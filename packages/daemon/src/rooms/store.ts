@@ -747,6 +747,15 @@ export class RoomStore {
   /** The last `limit` about one task, oldest first. */
   messagesOfTask(id: string, task: number, limit: number): Message[] { this.get(id); return parsed(this.db.taskTail(id, task, limit)); }
 
+  /** The messages meeting a filter without computing the total count across the whole room (`#6374` #5). */
+  findMessages(id: string, f: MessageFilter, limit: number): Message[] {
+    this.get(id);
+    let g = f;
+    if (f.replyTo !== undefined) { const { replyTo, ...rest } = f; g = { ...rest, thread: this.threadOf(id, replyTo) }; }
+    if (g.conversation !== undefined) g = { ...g, apart: this.apart(id, g.conversation) };
+    return parsed(this.db.find(id, g, limit));
+  }
+
   /** The messages meeting a filter (db.ts `find`), oldest first, and how many meet it in all. `replyTo` n: the
    *  replies of the conversation n is in, from its first message (user #1493). */
   find(id: string, f: MessageFilter, limit: number): { readonly messages: Message[]; readonly total: number } {
@@ -1004,6 +1013,7 @@ export class RoomStore {
     if (room.desk) throw new RoomError(409, "调度台不能解散：不要调度了，在设置 › Dispatch 里关掉它。");
     this.all().delete(id);
     this.db.dropRoom(id);
+    this.digestCache.delete(id);
     this.dropRecordIfAlone(id);
     this.discard(id, room.name);
   }
@@ -2021,22 +2031,54 @@ export class RoomStore {
     return { root: head, messages: parsed(got.rows), more: { before: got.before, after: got.after } };
   }
 
+  /** Cached per-room topic & reply-chain digests keyed by `(db.messageRev, room.topics)` (`#6374` #5). */
+  private readonly digestCache = new Map<string, {
+    msgRev: number;
+    topicsRef?: Room["topics"];
+    topics?: Record<string, TopicSummary>;
+    threads: Map<number, Record<string, ThreadSummary>>;
+  }>();
+
   /** Every topic of the room with its replies and its state. */
   topicsOf(id: string): Record<string, TopicSummary> {
     const room = this.get(id);
+    const msgRev = this.db.messageRev(id);
+    const cached = this.digestCache.get(id);
+    if (cached && cached.msgRev === msgRev && cached.topicsRef === room.topics && cached.topics) {
+      return cached.topics;
+    }
     const rows = this.db.topics(id);
     const following = this.followed(id, [...rows.keys()], rows);
     const roots = this.roots(id, [...rows.keys()]);
-    return Object.fromEntries([...rows].map(([n, row]) => [String(n), { ...row, ...(room.topics[n] ?? {}), recent: parsed(row.recent).map(topicReply), following: following.has(n), title: titleOf(roots.get(n), n) }]));
+    const result = Object.fromEntries([...rows].map(([n, row]) => [String(n), { ...row, ...(room.topics[n] ?? {}), recent: parsed(row.recent).map(topicReply), following: following.has(n), title: titleOf(roots.get(n), n) }]));
+    if (cached && cached.msgRev === msgRev) {
+      cached.topicsRef = room.topics;
+      cached.topics = result;
+    } else {
+      this.digestCache.set(id, { msgRev, topicsRef: room.topics, topics: result, threads: new Map() });
+    }
+    return result;
   }
 
   /** The chains of replies said in the room whose first message no topic hangs from, the latest `limit` (user #1508). */
   threadsOf(id: string, limit = THREADS_LISTED): Record<string, ThreadSummary> {
     this.get(id);
+    const msgRev = this.db.messageRev(id);
+    const cached = this.digestCache.get(id);
+    if (cached && cached.msgRev === msgRev) {
+      const hit = cached.threads.get(limit);
+      if (hit) return hit;
+    }
     const rows = this.db.chains(id, limit);
     const roots = this.roots(id, [...rows.keys()]);
-    return Object.fromEntries([...rows].map(([n, row]) => [String(n), { kind: "thread" as const, ...row, recent: parsed(row.recent).map(topicReply), title: titleOf(roots.get(n), n),
+    const result = Object.fromEntries([...rows].map(([n, row]) => [String(n), { kind: "thread" as const, ...row, recent: parsed(row.recent).map(topicReply), title: titleOf(roots.get(n), n),
       following: roots.get(n)?.from === YOU || row.people.includes(YOU) }]));
+    if (cached && cached.msgRev === msgRev) {
+      cached.threads.set(limit, result);
+    } else {
+      this.digestCache.set(id, { msgRev, threads: new Map([[limit, result]]) });
+    }
+    return result;
   }
 
   /** The messages topics hang from, by number. */

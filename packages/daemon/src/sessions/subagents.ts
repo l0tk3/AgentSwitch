@@ -286,13 +286,52 @@ type CodexSubCached = {
   } | null;
 };
 
-const CODEX_SUB_CACHE = new Map<string, CodexSubCached>();
-const CODEX_SUB_CACHE_MAX = 2000;
+/** Actual sub-agent rollout cache (LRU, `#6374` #4): isolated from normal rollouts so regular threads never evict sub-agents. */
+const CODEX_SUB_CACHE = new Map<string, { readonly mtime: number; readonly size: number; readonly entry: NonNullable<CodexSubCached["entry"]> }>();
+const CODEX_SUB_CACHE_MAX = 4_000;
+/** Compact negative cache for non-subagent rollout files (only `{ mtime, size }`, `#6374` #4). */
+const CODEX_NON_SUB_CACHE = new Map<string, { readonly mtime: number; readonly size: number }>();
+const CODEX_NON_SUB_CACHE_MAX = 20_000;
+/** Short-TTL shared parent-index cache for concurrent background `activeSubagents` polls (`#6374` #1). */
+const CODEX_SCAN_SHARE = new Map<string, { readonly at: number; readonly byParent: Map<string, NonNullable<CodexSubCached["entry"]>[]> }>();
 
-function codexSubEntry(path: string, mtime: number, size: number, born: number): CodexSubCached["entry"] {
-  const hit = CODEX_SUB_CACHE.get(path);
-  if (hit && hit.mtime === mtime && hit.size === size) return hit.entry;
+function lookupCodexSubCache(path: string, mtime: number, size: number): { readonly hit: true; readonly entry: CodexSubCached["entry"] } | { readonly hit: false } {
+  const pos = CODEX_SUB_CACHE.get(path);
+  if (pos && pos.mtime === mtime && pos.size === size) {
+    CODEX_SUB_CACHE.delete(path);
+    CODEX_SUB_CACHE.set(path, pos);
+    return { hit: true, entry: pos.entry };
+  }
+  const neg = CODEX_NON_SUB_CACHE.get(path);
+  if (neg && neg.mtime === mtime && neg.size === size) {
+    CODEX_NON_SUB_CACHE.delete(path);
+    CODEX_NON_SUB_CACHE.set(path, neg);
+    return { hit: true, entry: null };
+  }
+  return { hit: false };
+}
 
+function storeCodexSubCache(path: string, mtime: number, size: number, entry: CodexSubCached["entry"]): void {
+  if (entry) {
+    CODEX_NON_SUB_CACHE.delete(path);
+    if (CODEX_SUB_CACHE.has(path)) CODEX_SUB_CACHE.delete(path);
+    else if (CODEX_SUB_CACHE.size >= CODEX_SUB_CACHE_MAX) {
+      const oldest = CODEX_SUB_CACHE.keys().next().value;
+      if (oldest !== undefined) CODEX_SUB_CACHE.delete(oldest);
+    }
+    CODEX_SUB_CACHE.set(path, { mtime, size, entry });
+  } else {
+    CODEX_SUB_CACHE.delete(path);
+    if (CODEX_NON_SUB_CACHE.has(path)) CODEX_NON_SUB_CACHE.delete(path);
+    else if (CODEX_NON_SUB_CACHE.size >= CODEX_NON_SUB_CACHE_MAX) {
+      const oldest = CODEX_NON_SUB_CACHE.keys().next().value;
+      if (oldest !== undefined) CODEX_NON_SUB_CACHE.delete(oldest);
+    }
+    CODEX_NON_SUB_CACHE.set(path, { mtime, size });
+  }
+}
+
+function parseCodexSubEntry(path: string, mtime: number, size: number, born: number): CodexSubCached["entry"] {
   let entry: CodexSubCached["entry"] = null;
   try {
     const head = headLines(path).map(obj);
@@ -405,18 +444,20 @@ function codexSubEntry(path: string, mtime: number, size: number, born: number):
     }
   } catch { entry = null; }
 
-  if (CODEX_SUB_CACHE.size >= CODEX_SUB_CACHE_MAX) {
-    const oldest = CODEX_SUB_CACHE.keys().next().value;
-    if (oldest !== undefined) CODEX_SUB_CACHE.delete(oldest);
-  }
-  CODEX_SUB_CACHE.set(path, { mtime, size, entry });
+  storeCodexSubCache(path, mtime, size, entry);
   return entry;
 }
 
-export function codexSubagents(roots: readonly string[], rootId: string, cwd: string, now: number, parentBusy = false, maxAgeMs = CODEX_SCAN_AGE_MS): ResolvedSubagent[] {
-  const byParent = new Map<string, NonNullable<CodexSubCached["entry"]>[]>();
-  const bestById = new Map<string, NonNullable<CodexSubCached["entry"]>>();
+function codexSubParentIndex(roots: readonly string[], now: number, maxAgeMs: number, shareTtlMs: number): Map<string, NonNullable<CodexSubCached["entry"]>[]> {
+  const key = shareTtlMs > 0 ? `${maxAgeMs}\0${roots.join("\0")}` : "";
+  if (key) {
+    const shared = CODEX_SCAN_SHARE.get(key);
+    if (shared && now - shared.at >= 0 && now - shared.at < shareTtlMs) return shared.byParent;
+  }
 
+  // Two-pass lookup (#6374 #4): collect candidates first, consume all cache hits BEFORE parsing/inserting misses so
+  // fixed-order directory walks never thrash the cache even above the entry cap.
+  const candidates: { readonly p: string; readonly mtime: number; readonly size: number; readonly born: number }[] = [];
   const walk = (dir: string, left: number) => {
     for (const e of safeEntries(dir)) {
       const p = join(dir, e.name);
@@ -428,18 +469,43 @@ export function codexSubagents(roots: readonly string[], rootId: string, cwd: st
       let st;
       try { st = statSync(p); } catch { continue; }
       if (now - st.mtimeMs > maxAgeMs) continue;
-      const sub = codexSubEntry(p, st.mtimeMs, st.size, st.birthtimeMs || st.ctimeMs);
-      if (!sub) continue;
-      const prev = bestById.get(sub.id);
-      if (!prev || sub.updatedAt > prev.updatedAt) bestById.set(sub.id, sub);
+      candidates.push({ p, mtime: st.mtimeMs, size: st.size, born: st.birthtimeMs || st.ctimeMs });
     }
   };
   for (const root of roots) walk(root, 3);
 
+  const bestById = new Map<string, NonNullable<CodexSubCached["entry"]>>();
+  const misses: typeof candidates = [];
+  const record = (sub: CodexSubCached["entry"]) => {
+    if (!sub) return;
+    const prev = bestById.get(sub.id);
+    if (!prev || sub.updatedAt > prev.updatedAt) bestById.set(sub.id, sub);
+  };
+  for (const c of candidates) {
+    const got = lookupCodexSubCache(c.p, c.mtime, c.size);
+    if (got.hit) record(got.entry);
+    else misses.push(c);
+  }
+  // Parse newest misses first so if total files ever exceed CODEX_NON_SUB_CACHE_MAX, the newest files stay resident.
+  if (misses.length > 1) misses.sort((a, b) => b.mtime - a.mtime);
+  for (const c of misses) {
+    record(parseCodexSubEntry(c.p, c.mtime, c.size, c.born));
+  }
+
+  const byParent = new Map<string, NonNullable<CodexSubCached["entry"]>[]>();
   for (const sub of bestById.values()) {
     const arr = byParent.get(sub.parentId);
     if (arr) arr.push(sub); else byParent.set(sub.parentId, [sub]);
   }
+  if (key) {
+    if (CODEX_SCAN_SHARE.size >= 16) CODEX_SCAN_SHARE.clear();
+    CODEX_SCAN_SHARE.set(key, { at: now, byParent });
+  }
+  return byParent;
+}
+
+export function codexSubagents(roots: readonly string[], rootId: string, cwd: string, now: number, parentBusy = false, maxAgeMs = CODEX_SCAN_AGE_MS, shareTtlMs = 0): ResolvedSubagent[] {
+  const byParent = codexSubParentIndex(roots, now, maxAgeMs, shareTtlMs);
 
   const out: ResolvedSubagent[] = [];
   const seen = new Set<string>([rootId]);

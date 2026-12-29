@@ -10,7 +10,7 @@ import { existsSync, readdirSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { claudeFacts, claudeMessages } from "./claude.js";
-import { codexFacts, codexMessages, codexProviderOf, codexThreadName } from "./codex.js";
+import { codexFacts, codexMessages, codexProviderOf, codexThreadName, codexThreadNames } from "./codex.js";
 import { GROK_RECORD, grokChildren, grokFacts, grokHome, grokMessages } from "./grok.js";
 import { agyDelete, agyFacts, agyHome, agyMessagesIn, agyReadableTranscript, agySessions, agyTranscript } from "./agy.js";
 import { openCodeFacts, openCodeMessages, openCodeRevision, openCodeSessions, type OpenCodeDelete } from "./opencode.js";
@@ -102,16 +102,21 @@ export class SessionMonitor {
       return roots.some((root) => at === root || at.startsWith(root === "/" ? "/" : `${root}/`));
     };
     const shown = said.shown.map((f) => this.canon(f)), hidden = said.hidden.map((f) => this.canon(f));
+    const excluded = this.excludedRoots();
+    const excludedKeys = excluded.map(claudeKey);
+    const isExcluded = (cwd: string): boolean => !cwd || excluded.some((root) => cwd === root || cwd.startsWith(`${root}/`));
+    const isExcludedKey = (dir: string): boolean => excludedKeys.some((key) => dir === key || dir.startsWith(`${key}-`));
     // Claude Code keeps a folder's records under the folder's name: a folder the user shows is read whole, beside the
     // newest of everything else — an old session in it is not crowded out by the rest.
     const shownKeys = said.shown.flatMap(folderNames).map(claudeKey);
     const shownDir = (dir: string): boolean => shownKeys.some((key) => dir === key || dir.startsWith(`${key}-`));
-    const claude = [this.sources.claudeProjects, ...(this.sources.claudeProfileProjects?.() ?? [])].flatMap((root) => jsonlFiles(root, 1, now, this.scanFiles, (dir) => root === this.sources.claudeProjects && this.isExcludedKey(dir) && !shownDir(dir), (id) => this.sources.ranHere?.("claude-code", id) ?? false));
+    const claude = [this.sources.claudeProjects, ...(this.sources.claudeProfileProjects?.() ?? [])].flatMap((root) => jsonlFiles(root, 1, now, this.scanFiles, (dir) => root === this.sources.claudeProjects && isExcludedKey(dir) && !shownDir(dir), (id) => this.sources.ranHere?.("claude-code", id) ?? false));
     const forced = shownKeys.length ? jsonlFiles(this.sources.claudeProjects, 1, now, SHOWN_FILES, (dir) => !shownDir(dir)) : [];
     const have = new Set(claude.map((r) => r.path));
+    const codexRoots = this.codexRoots();
     const fromFiles = [
       ...this.scan([...claude, ...forced.filter((r) => !have.has(r.path))], "claude-code", now),
-      ...this.codexThreads(this.codexRoots().flatMap((root) => jsonlFiles(root, 3, now, this.scanFiles)), now),
+      ...this.codexThreads(codexRoots.flatMap((root) => jsonlFiles(root, 3, now, this.scanFiles)), now),
       ...(this.sources.piSessions ? this.scan(jsonlFiles(this.sources.piSessions, 1, now, this.scanFiles), "pi", now) : []),
       // Grok: a folder a session, two below its sessions folder; the conversation in it stands for the session. The
       // Mac's own folder, and those of the profiles that keep their own (§6.3).
@@ -126,22 +131,35 @@ export class SessionMonitor {
       return this.summary("agy", { ...s, named: true }, now);
     }) : [];
     const own = this.sources.ownIds?.() ?? new Set<string>();
-    return [...fromFiles, ...opencode, ...agy]
-      .filter((s): s is SessionSummary => s !== null && !within(s.cwd, hidden) && (!this.isExcluded(s.cwd) || within(s.cwd, shown) || (this.sources.ranHere?.(s.harness, s.id) ?? false)) && !own.has(s.id) && !!(s.title || s.lastText) && s.title !== RATE_LIMIT_PROBE_PROMPT)
+    const kept = [...fromFiles, ...opencode, ...agy]
+      .filter((s): s is SessionSummary => s !== null && !within(s.cwd, hidden) && (!isExcluded(s.cwd) || within(s.cwd, shown) || (this.sources.ranHere?.(s.harness, s.id) ?? false)) && !own.has(s.id) && !!(s.title || s.lastText) && s.title !== RATE_LIMIT_PROBE_PROMPT)
       .sort((a, b) => b.updatedAt - a.updatedAt)
-      .slice(0, limit)
-      .map((s) => this.titled(s));
+      .slice(0, limit);
+    // Load each Codex root's title map at most once per list() call instead of re-reading profiles.json & statSync per row (#6374 #1).
+    let codexTitleMaps: readonly ReadonlyMap<string, string>[] | null = null;
+    const titleMaps = (): readonly ReadonlyMap<string, string>[] => {
+      if (!codexTitleMaps) codexTitleMaps = codexRoots.map((root) => codexThreadNames(dirname(root)));
+      return codexTitleMaps;
+    };
+    return kept.map((s) => this.titled(s, s.harness === "codex" && !s.named ? titleMaps() : undefined));
   }
 
   /** `s` by the title its agent gave it, where the user gave it no name in the agent and one is known. Read each time
    *  the list is: the title changes while the record's file does not. */
-  private titled(s: SessionSummary): SessionSummary {
+  private titled(s: SessionSummary, codexTitleMaps?: readonly ReadonlyMap<string, string>[]): SessionSummary {
     const custom = this.sources.customTitle?.(s.harness, s.id);
     if (custom) return { ...s, title: oneLine(custom, TITLE_CHARS) };
     if (s.named) return s;
     // Codex's own name for the thread, kept beside its sessions and not in the record.
     // Codex's own name for the thread, kept in the home its record is in (a profile's own, or the Mac's).
-    const named = s.harness === "codex" ? this.codexRoots().map((root) => codexThreadName(dirname(root), s.id)).find((name) => name) ?? null : null;
+    let named: string | null = null;
+    if (s.harness === "codex") {
+      if (codexTitleMaps) {
+        for (const m of codexTitleMaps) { const hit = m.get(s.id); if (hit) { named = hit; break; } }
+      } else {
+        named = this.codexRoots().map((root) => codexThreadName(dirname(root), s.id)).find((name) => name) ?? null;
+      }
+    }
     if (named) return { ...s, title: oneLine(named, TITLE_CHARS), named: true };
     const given = this.sources.agentTitle?.(s.harness, s.id);
     return given ? { ...s, title: oneLine(given, TITLE_CHARS) } : s;
@@ -257,7 +275,7 @@ export class SessionMonitor {
    *  fed into `TerminalHost` so the sidebar tree and bottom live bar show them while busy (#5887). */
   activeSubagents(harness: SessionHarness, id: string): readonly { readonly id: string; readonly type: string; readonly name: string; readonly activity: SubagentActivity | null; readonly since: number }[] {
     if (harness !== "codex" && harness !== "agy") return [];
-    const resolved = this.resolveSubagents(harness, id, true, true, CODEX_ACTIVE_SCAN_MS);
+    const resolved = this.resolveSubagents(harness, id, true, true, CODEX_ACTIVE_SCAN_MS, 1_000);
     if (!resolved) return [];
     return resolved
       .filter((r) => r.info.status === "running")
@@ -298,14 +316,14 @@ export class SessionMonitor {
     return all?.find((r) => r.info.id === subId) ?? null;
   }
 
-  private resolveSubagents(harness: SessionHarness, id: string, ours: boolean, parentBusy: boolean, codexMaxAgeMs?: number): ResolvedSubagent[] | null {
+  private resolveSubagents(harness: SessionHarness, id: string, ours: boolean, parentBusy: boolean, codexMaxAgeMs?: number, codexShareTtlMs = 0): ResolvedSubagent[] | null {
     if (!SESSION_ID.test(id)) return null;
-    const found = this.open(harness, id, ours);
+    const found = this.open(harness, id, ours, false);
     if (!found) return null;
     const { session, path } = found;
     const now = this.now();
     if (harness === "claude-code") return path ? claudeSubagents(path, id, session.cwd) : [];
-    if (harness === "codex") return codexSubagents(this.codexRoots(), id, session.cwd, now, parentBusy, codexMaxAgeMs);
+    if (harness === "codex") return codexSubagents(this.codexRoots(), id, session.cwd, now, parentBusy, codexMaxAgeMs, codexShareTtlMs);
     if (harness === "agy") return this.sources.agyHome ? agySubagents(this.sources.agyHome, id, session.cwd, now, parentBusy) : [];
     if (harness === "opencode") return openCodeSubagents(this.sources.opencodeDb, id, session.cwd, now, parentBusy);
     if (harness === "grok") return path ? grokSubagents(path, this.grokRoots(), id, session.cwd) : [];
@@ -315,11 +333,20 @@ export class SessionMonitor {
   /** A session and where it is kept. `ours`: it is the session of a terminal of ours, read wherever it runs — the list
    *  leaves out scratch folders (a terminal started under /tmp) and sessions with nothing said yet, and such a
    *  terminal's simple view had no record to show (found with a live probe, 2026-10-07). Anyone else's unlisted session
-   *  stays unreadable by its id. */
-  private open(harness: SessionHarness, id: string, ours: boolean): { session: SessionSummary; path: string | undefined } | null {
+   *  stays unreadable by its id. For `ours === true`, locate the owned session directly without scanning every harness
+   *  via `list()` (`#6374` #1). */
+  private open(harness: SessionHarness, id: string, ours: boolean, withTitle = true): { session: SessionSummary; path: string | undefined } | null {
+    if (ours) {
+      const direct = this.openOwned(harness, id, withTitle);
+      if (direct) return direct;
+    }
     const listed = this.find(harness, id);
     if (listed) return { session: listed, path: this.files.get(`${harness}:${id}`) };
-    if (!ours) return null;
+    return null;
+  }
+
+  private openOwned(harness: SessionHarness, id: string, withTitle: boolean): { session: SessionSummary; path: string | undefined } | null {
+    if (!SESSION_ID.test(id)) return null;
     if (harness === "opencode") {
       const facts = openCodeFacts(this.sources.opencodeDb, id);
       return facts ? { session: this.summary("opencode", { ...facts, named: true }, this.now()), path: undefined } : null;
@@ -329,9 +356,21 @@ export class SessionMonitor {
     try {
       const st = statSync(path);
       if (harness === "codex") this.sources.pictures?.noticed(path, st.size, st.mtimeMs);
-      // (Antigravity's are in its index, by the conversation's id.)
-      const facts = harness === "agy" ? (this.sources.agyHome ? agyFacts(this.sources.agyHome, id) : null) : factsOf(harness, path, st.mtimeMs);
-      return facts ? { session: this.summary(harness, { startedAt: st.birthtimeMs || st.ctimeMs, ...facts }, this.now()), path } : null;
+      if (harness === "agy") {
+        const facts = this.sources.agyHome ? agyFacts(this.sources.agyHome, id) : null;
+        if (!facts) return null;
+        const summary = this.summary(harness, { startedAt: st.birthtimeMs || st.ctimeMs, ...facts, named: true }, this.now());
+        return { session: withTitle ? this.titled(summary) : summary, path };
+      }
+      const hit = this.cache.get(path);
+      if (hit && hit.mtime === st.mtimeMs && hit.size === st.size && hit.summary) {
+        return { session: withTitle ? this.titled(hit.summary) : hit.summary, path };
+      }
+      const facts = factsOf(harness, path, st.mtimeMs);
+      if (!facts) return null;
+      const summary = this.summary(harness, { startedAt: st.birthtimeMs || st.ctimeMs, ...facts }, this.now());
+      this.cache.set(path, { mtime: st.mtimeMs, size: st.size, summary });
+      return { session: withTitle ? this.titled(summary) : summary, path };
     } catch { return null; }
   }
 
@@ -541,17 +580,6 @@ export class SessionMonitor {
     const at = canonicalFolder(cwd);
     this.spelled.set(cwd, at);
     return at;
-  }
-
-  /** The folder or anything under it; `/private/tmp/` and `/private/tmp` mean the same. */
-  private isExcluded(cwd: string): boolean {
-    return !cwd || this.excludedRoots().some((root) => cwd === root || cwd.startsWith(`${root}/`));
-  }
-
-  /** A Claude project directory named after an excluded folder (Claude replaces every non-alphanumeric character with
-   *  `-`), skipped before the scan limit so probes and our own executors' sessions do not crowd the user's out. */
-  private isExcludedKey(dir: string): boolean {
-    return this.excludedRoots().map(claudeKey).some((key) => dir === key || dir.startsWith(`${key}-`));
   }
 
   private excludedRoots(): string[] {

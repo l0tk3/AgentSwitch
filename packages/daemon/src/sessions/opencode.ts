@@ -4,7 +4,7 @@
  *  every read opens and closes it. */
 
 import { execFile } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { dirname } from "node:path";
 import { promisify } from "node:util";
@@ -19,12 +19,12 @@ const BUSY_MS = 1_500;
 /** A part's place in its row: a row never has this many. */
 const PARTS = 1_000;
 
-function withDb<T>(path: string, fallback: T, read: (db: DatabaseSync) => T): T {
+function withDb<T>(path: string, fallback: T, read: (db: DatabaseSync) => T, busyMs = BUSY_MS): T {
   if (!existsSync(path)) return fallback;
   let db: DatabaseSync | null = null;
   try {
     db = new DatabaseSync(path, { readOnly: true });
-    db.exec(`PRAGMA busy_timeout=${BUSY_MS}`);
+    db.exec(`PRAGMA busy_timeout=${busyMs}`);
     return read(db);
   } catch {
     return fallback;
@@ -53,7 +53,7 @@ function partsFromTable(db: DatabaseSync, sessionId: string, messageIds: readonl
   const out = new Map<string, Record<string, unknown>[]>();
   if (!messageIds.length || !hasSessionPartTable(db)) return out;
   const cols = tableColumns(db, "session_part");
-  if (!cols.has("message_id") || !cols.has("data")) return out;
+  if (!cols.has("message_id") || !cols.has("session_id") || !cols.has("data")) return out;
   const typeCol = cols.has("type") ? "type" : "'' AS type";
   const orderCol = cols.has("ordinal") ? "ordinal ASC" : "rowid ASC";
   for (let i = 0; i < messageIds.length; i += 400) {
@@ -134,10 +134,32 @@ export function openCodeFacts(path: string, id: string): OpenCodeFacts | null {
   });
 }
 
+/** Bounded stat-stamp cache for `openCodeRevision` so 300ms `watchRecord` polling avoids reopening SQLite while the DB
+ *  and WAL files are unchanged (`#6402`). */
+const OC_REV_CACHE = new Map<string, { readonly stamp: string; readonly rev: string | null }>();
+const OC_REV_CACHE_MAX = 256;
+const REV_BUSY_MS = 150;
+
+function dbFileStamp(path: string): string | null {
+  let main: ReturnType<typeof statSync>;
+  try { main = statSync(path); } catch { return null; }
+  let wal = "";
+  try {
+    const w = statSync(`${path}-wal`);
+    wal = `${w.mtimeMs}:${w.size}`;
+  } catch { /* no WAL file */ }
+  return `${main.mtimeMs}:${main.size}|${wal}`;
+}
+
 /** Lightweight indexed revision string for one OpenCode session so SSE `watchRecord` and HTTP ETag detect new messages
  *  and `session_part` writes without scanning the database (`#6398`). Null when the DB or session row is absent. */
 export function openCodeRevision(path: string, id: string): string | null {
-  return withDb(path, null as string | null, (db) => {
+  const stamp = dbFileStamp(path);
+  if (stamp === null) return null;
+  const key = `${path}\0${id}`;
+  const hit = OC_REV_CACHE.get(key);
+  if (hit && hit.stamp === stamp) return hit.rev;
+  const rev = withDb(path, null as string | null, (db) => {
     const sess = db.prepare("SELECT time_updated FROM session_v2 WHERE id = ?").get(id) as { time_updated?: number } | undefined;
     if (!sess) return null;
     const msgCols = tableColumns(db, "session_message");
@@ -148,14 +170,22 @@ export function openCodeRevision(path: string, id: string): string | null {
     let partUpdated = 0;
     if (hasSessionPartTable(db)) {
       const partCols = tableColumns(db, "session_part");
-      const partUpd = partCols.has("time_updated") ? "MAX(time_updated)" : partCols.has("time_created") ? "MAX(time_created)" : "0";
-      const part = db.prepare(`SELECT COUNT(*) AS partCount, ${partUpd} AS partUpdated FROM session_part WHERE session_id = ?`)
-        .get(id) as { partCount?: number; partUpdated?: number | null } | undefined;
-      partCount = Number(part?.partCount) || 0;
-      partUpdated = Number(part?.partUpdated) || 0;
+      if (partCols.has("session_id")) {
+        const partUpd = partCols.has("time_updated") ? "MAX(time_updated)" : partCols.has("time_created") ? "MAX(time_created)" : "0";
+        const part = db.prepare(`SELECT COUNT(*) AS partCount, ${partUpd} AS partUpdated FROM session_part WHERE session_id = ?`)
+          .get(id) as { partCount?: number; partUpdated?: number | null } | undefined;
+        partCount = Number(part?.partCount) || 0;
+        partUpdated = Number(part?.partUpdated) || 0;
+      }
     }
     return `oc:${Number(sess.time_updated) || 0}:${Number(msg?.maxSeq) || 0}:${Number(msg?.msgUpdated) || 0}:${Number(msg?.msgCount) || 0}:${partCount}:${partUpdated}`;
-  });
+  }, REV_BUSY_MS);
+  if (OC_REV_CACHE.size >= OC_REV_CACHE_MAX) {
+    const oldest = OC_REV_CACHE.keys().next().value;
+    if (oldest !== undefined) OC_REV_CACHE.delete(oldest);
+  }
+  OC_REV_CACHE.set(key, { stamp, rev });
+  return rev;
 }
 
 /** A session's last messages. Null: the database could not be read just now (OpenCode is writing it) — which is not

@@ -699,7 +699,7 @@ export function mountRooms(app: Hono, deps: ApiDeps): void {
       // `main`: the room's own talk, the topics' replies left to their topics (user #568); screens of before get all.
       const main = c.req.query("main") === "1";
       const messages = main
-        ? rooms.find(room.id, { main: true, ...(Number.isInteger(after) && after >= 0 ? { afterSeq: after } : {}) }, Number.isInteger(after) && after >= 0 ? PAGE * 5 : PAGE).messages
+        ? rooms.findMessages(room.id, { main: true, ...(Number.isInteger(after) && after >= 0 ? { afterSeq: after } : {}) }, Number.isInteger(after) && after >= 0 ? PAGE * 5 : PAGE)
         : Number.isInteger(after) && after >= 0 ? rooms.messages(room.id, { after, limit: PAGE * 5 }) : rooms.messages(room.id, { limit: PAGE });
       return versionedJson(c, whole(room, messages));
     } catch (err) { return refused(c, err); }

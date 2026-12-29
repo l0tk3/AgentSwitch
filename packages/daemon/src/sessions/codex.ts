@@ -148,12 +148,8 @@ export function codexProviderOf(path: string, chunk = 512 * 1024): string | null
 /** By Codex home: what was read of it, and what its files looked like then. */
 const names = new Map<string, { stamp: string; by: Map<string, string> }>();
 
-/** The name Codex keeps for thread `id` (`thread/name/set`: the name it makes itself from the first message — the
- *  desktop app and, since 0.169, the command line — and `/rename`), or null. Codex keeps it in the `threads` table of
- *  the state database in its home (`state_<n>.sqlite`, column `name`); before that, as a line of `session_index.jsonl`
- *  there, `{id, thread_name, updated_at}`, a thread's newest line last — a file it has stopped writing (2026-11-22: on
- *  one Mac its last line was five weeks old). Both are read, the database's name first; again when either changed. */
-export function codexThreadName(codexHome: string, id: string): string | null {
+/** All known thread names for one Codex home, checked once per stat stamp (`#6374` #1). */
+export function codexThreadNames(codexHome: string): ReadonlyMap<string, string> {
   const index = join(codexHome, "session_index.jsonl"), db = stateDb(codexHome);
   const stamp = [index, db, db ? `${db}-wal` : null].map((file) => { try { const st = file ? statSync(file) : null; return st ? `${file}:${st.mtimeMs}:${st.size}` : ""; } catch { return ""; } }).join("|");
   let read = names.get(codexHome);
@@ -183,7 +179,16 @@ export function codexThreadName(codexHome: string, id: string): string | null {
     read = { stamp, by };
     names.set(codexHome, read);
   }
-  return read.by.get(id) ?? null;
+  return read.by;
+}
+
+/** The name Codex keeps for thread `id` (`thread/name/set`: the name it makes itself from the first message — the
+ *  desktop app and, since 0.169, the command line — and `/rename`), or null. Codex keeps it in the `threads` table of
+ *  the state database in its home (`state_<n>.sqlite`, column `name`); before that, as a line of `session_index.jsonl`
+ *  there, `{id, thread_name, updated_at}`, a thread's newest line last — a file it has stopped writing (2026-11-22: on
+ *  one Mac its last line was five weeks old). Both are read, the database's name first; again when either changed. */
+export function codexThreadName(codexHome: string, id: string): string | null {
+  return codexThreadNames(codexHome).get(id) ?? null;
 }
 
 /** Codex's state database in its home: `state_<n>.sqlite`, the highest `n` (it starts a new file when the layout changes). */

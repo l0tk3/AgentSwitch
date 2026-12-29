@@ -817,6 +817,11 @@ function resolveRecordPath(harness: RecordHarness, path: string): string {
   return harness === "agy" ? agyReadableTranscript(path) : path;
 }
 
+/** Bounded LRU cache for parsed `SessionRecord` pages keyed by file rev and query options so 304 polls on large
+ *  sparse transcripts avoid re-reading tens of megabytes from disk (`#6374` #5). */
+const RECORD_CACHE = new Map<string, SessionRecord | null>();
+const RECORD_CACHE_MAX = 64;
+
 /** The last `limit` items before `before` (the file's end without it). Null when the file holds no record this reads
  *  (an older Codex rollout): the caller falls back to the coarse messages. */
 export function readRecord(harness: RecordHarness, path: string, o: { limit?: number; before?: number; cwd?: string; includeSidechain?: boolean } = {}): SessionRecord | null {
@@ -824,6 +829,13 @@ export function readRecord(harness: RecordHarness, path: string, o: { limit?: nu
   const { rev, size } = fileRev(effective);
   const limit = Math.max(1, Math.min(o.limit ?? RECORD_LIMIT, MAX_RECORD_LIMIT));
   const end = Math.max(0, Math.min(o.before ?? size, size));
+  const cacheKey = `${harness}\0${effective}\0${rev}\0${limit}\0${o.before ?? ""}\0${o.cwd ?? ""}\0${o.includeSidechain === true ? 1 : 0}`;
+  if (RECORD_CACHE.has(cacheKey)) {
+    const cached = RECORD_CACHE.get(cacheKey) ?? null;
+    RECORD_CACHE.delete(cacheKey);
+    RECORD_CACHE.set(cacheKey, cached);
+    return cached;
+  }
   let built: Builder | null = null;
   let from = end;
   for (const window of WINDOWS) {
@@ -836,16 +848,23 @@ export function readRecord(harness: RecordHarness, path: string, o: { limit?: nu
     // A rollout with no items in its last megabytes has none earlier either.
     if (!built) break;
   }
-  if (!built) return null;
-  const all = built.items;
-  const kept = all.slice(-limit);
-  const names = ids(all).slice(-limit);
-  const cursor = kept.length < all.length ? kept[0]!.at : from;
-  return {
-    items: kept.map((it, i) => shown(it, names[i]!)), more: cursor > 0, cursor, rev,
-    // The plan, the usage and the mode are the session's latest: an earlier page does not carry them.
-    plan: o.before === undefined ? built.plan : [], usage: o.before === undefined ? built.usage : null, mode: o.before === undefined ? built.mode : null,
-  };
+  const result: SessionRecord | null = built ? (() => {
+    const all = built.items;
+    const kept = all.slice(-limit);
+    const names = ids(all).slice(-limit);
+    const cursor = kept.length < all.length ? kept[0]!.at : from;
+    return {
+      items: kept.map((it, i) => shown(it, names[i]!)), more: cursor > 0, cursor, rev,
+      // The plan, the usage and the mode are the session's latest: an earlier page does not carry them.
+      plan: o.before === undefined ? built.plan : [], usage: o.before === undefined ? built.usage : null, mode: o.before === undefined ? built.mode : null,
+    };
+  })() : null;
+  if (RECORD_CACHE.size >= RECORD_CACHE_MAX) {
+    const oldest = RECORD_CACHE.keys().next().value;
+    if (oldest !== undefined) RECORD_CACHE.delete(oldest);
+  }
+  RECORD_CACHE.set(cacheKey, result);
+  return result;
 }
 
 /** What changed, file by file: in one run of work (`work`, its id), else in the last turn (since the user last spoke). */

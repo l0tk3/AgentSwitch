@@ -45,6 +45,12 @@ CREATE TABLE IF NOT EXISTS federation_uploads (
   PRIMARY KEY (room_id, member, lease_epoch, upload_id)
 );
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_words USING fts5(words, room UNINDEXED, seq UNINDEXED, tokenize = 'trigram');
+CREATE TABLE IF NOT EXISTS messages_words_map (
+  room TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  fts_rowid INTEGER NOT NULL,
+  PRIMARY KEY (room, seq)
+);
 `;
 
 export type FederationOpRow = {
@@ -126,6 +132,8 @@ export function bothTracked(state: string, a: number, b: number): boolean {
 export class RoomDb {
   private readonly db: DatabaseSync;
   private readonly q: Record<string, StatementSync>;
+  /** Monotonic per-room counter bumped on every message mutation so `RoomStore` caches stay exact (`#6374` #5). */
+  private readonly msgRev = new Map<string, number>();
 
   constructor(readonly path: string, private readonly moveTopic: MoveTopic = (state) => state) {
     if (path !== ":memory:") mkdirSync(join(path, ".."), { recursive: true, mode: 0o700 });
@@ -154,6 +162,16 @@ export class RoomDb {
         this.db.exec("PRAGMA user_version = 3");
       });
     }
+    if (version < 4) {
+      // Backfill `(room, seq) -> fts_rowid` so FTS5 deletes & replacements use O(log N) rowid lookups instead of
+      // scanning all `messages_words` rows across every room (`#6374` #3).
+      this.tx(() => {
+        this.db.exec("DELETE FROM messages_words_map");
+        this.db.exec("INSERT OR REPLACE INTO messages_words_map (room, seq, fts_rowid) SELECT room, seq, rowid FROM messages_words");
+        this.db.exec("DELETE FROM messages_words WHERE rowid NOT IN (SELECT fts_rowid FROM messages_words_map)");
+        this.db.exec("PRAGMA user_version = 4");
+      });
+    }
     const fedOpCols = new Set((this.db.prepare("PRAGMA table_info(federation_ops)").all() as { name: string }[]).map((c) => c.name));
     if (!fedOpCols.has("read_seqs_json")) {
       this.db.exec("ALTER TABLE federation_ops ADD COLUMN read_seqs_json TEXT NOT NULL DEFAULT ''");
@@ -164,10 +182,14 @@ export class RoomDb {
       putRoom: p("INSERT INTO rooms (id, state) VALUES (?, ?) ON CONFLICT (id) DO UPDATE SET state = excluded.state"),
       dropRoom: p("DELETE FROM rooms WHERE id = ?"),
       dropMessages: p("DELETE FROM messages WHERE room = ?"),
-      dropWords: p("DELETE FROM messages_words WHERE room = ?"),
+      dropWordsMapped: p("DELETE FROM messages_words WHERE rowid IN (SELECT fts_rowid FROM messages_words_map WHERE room = ?)"),
+      dropWordsMapRoom: p("DELETE FROM messages_words_map WHERE room = ?"),
       add: p("INSERT OR REPLACE INTO messages (room, seq, at, sender, task, to_you, to_others, body, words, topic) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"),
       addWords: p("INSERT INTO messages_words (words, room, seq) VALUES (?, ?, ?)"),
-      dropWordsOf: p("DELETE FROM messages_words WHERE room = ? AND seq = ?"),
+      wordRowOf: p("SELECT fts_rowid FROM messages_words_map WHERE room = ? AND seq = ?"),
+      putWordRow: p("INSERT OR REPLACE INTO messages_words_map (room, seq, fts_rowid) VALUES (?, ?, ?)"),
+      delWordRow: p("DELETE FROM messages_words_map WHERE room = ? AND seq = ?"),
+      delWordById: p("DELETE FROM messages_words WHERE rowid = ?"),
       last: p("SELECT seq, body FROM messages WHERE room = ? ORDER BY seq DESC LIMIT 1"),
       tail: p("SELECT seq, body FROM messages WHERE room = ? ORDER BY seq DESC LIMIT ?"),
       after: p("SELECT seq, body FROM messages WHERE room = ? AND seq > ? ORDER BY seq LIMIT ?"),
@@ -222,19 +244,24 @@ export class RoomDb {
     try { const out = fn(); this.db.exec("COMMIT"); return out; } catch (err) { this.db.exec("ROLLBACK"); throw err; }
   }
 
+  messageRev(room: string): number { return this.msgRev.get(room) ?? 0; }
+  private bumpRev(room: string): void { this.msgRev.set(room, (this.msgRev.get(room) ?? 0) + 1); }
+
   rooms(): string[] { return (this.q.rooms!.all() as { state: string }[]).map((r) => r.state); }
   putRoom(id: string, state: string): void { this.q.putRoom!.run(id, state); }
   dropRoom(id: string): void {
     this.tx(() => {
       this.q.dropRoom!.run(id);
       this.q.dropMessages!.run(id);
-      this.q.dropWords!.run(id);
+      this.q.dropWordsMapped!.run(id);
+      this.q.dropWordsMapRoom!.run(id);
       this.q.dropSecrets!.run(id);
       this.q.fedOpDropRoom!.run(id);
       this.q.fedFloorDropRoom!.run(id);
       this.q.fedDelDropRoom!.run(id);
       this.q.fedUploadDropRoom!.run(id);
     });
+    this.bumpRev(id);
   }
 
   // ---- cross-node federation persistence (#6064)
@@ -310,14 +337,29 @@ export class RoomDb {
   }
 
   /** All that was said in a room, and its search entries; the room stays. */
-  clearMessages(room: string): void { this.tx(() => { this.q.dropMessages!.run(room); this.q.dropWords!.run(room); }); }
+  clearMessages(room: string): void {
+    this.tx(() => {
+      this.q.dropMessages!.run(room);
+      this.q.dropWordsMapped!.run(room);
+      this.q.dropWordsMapRoom!.run(room);
+    });
+    this.bumpRev(room);
+  }
   /** The user's last `n` messages that have the app's own number, oldest first. */
   sentByYou(room: string, n: number): { cid: string; seq: number; at: number }[] { return (this.q.sentByYou!.all(room, n) as { cid: string; seq: number; at: number }[]).map(({ cid, seq, at }) => ({ cid, seq, at })).reverse(); }
 
   add(room: string, m: { readonly seq: number; readonly at: number; readonly from: string; readonly task?: number; readonly to: readonly string[]; readonly text: string; readonly topic?: number }, body: string): void {
     this.q.add!.run(room, m.seq, m.at, m.from, m.task ?? null, m.to.includes("you") ? 1 : 0, m.to.some((h) => h !== "you") ? 1 : 0, body, m.text, m.topic ?? null);
-    this.q.dropWordsOf!.run(room, m.seq);
-    if (m.text) this.q.addWords!.run(m.text, room, m.seq);
+    const old = this.q.wordRowOf!.get(room, m.seq) as { fts_rowid: number } | undefined;
+    if (old) {
+      this.q.delWordById!.run(old.fts_rowid);
+      this.q.delWordRow!.run(room, m.seq);
+    }
+    if (m.text) {
+      const info = this.q.addWords!.run(m.text, room, m.seq);
+      this.q.putWordRow!.run(room, m.seq, Number(info.lastInsertRowid));
+    }
+    this.bumpRev(room);
   }
 
   last(room: string): StoredMessage | null { return (this.q.last!.get(room) as StoredMessage | undefined) ?? null; }
@@ -577,7 +619,8 @@ export class RoomDb {
   setSender(room: string, seq: number, sender: string): boolean {
     const res = this.db.prepare("UPDATE messages SET sender = ?, body = json_set(body, '$.from', ?) WHERE room = ? AND seq = ? AND sender != ?")
       .run(sender, sender, room, seq, sender);
-    return Number(res.changes) > 0;
+    if (Number(res.changes) > 0) { this.bumpRev(room); return true; }
+    return false;
   }
 
   /** How many replies said in the room each of these begins a chain of (an answer to an answer counts for the first,
