@@ -8,12 +8,16 @@ import UIKit
 // it. Inline code sits on the same wash. What a person typed is read for code only (TypedText); model output is Markdown.
 
 /// A fenced block; `Copy` puts its text on the clipboard (`Copied` for a moment).
+/// Supports Classic (rounded corners, hairline border) and Pixel (square, 1pt border) looks (`#6411`).
 struct CodeBlock: View {
     let code: String
     var language: String?
+    @Environment(\.interfaceLook) private var look
     @State private var copied = false
 
     var body: some View {
+        let classic = look.isClassic
+        let radius: CGFloat = classic ? Theme.Radius.control : 0
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
                 if let language { Text(language).foregroundStyle(.tertiary).lineLimit(1) }
@@ -40,8 +44,21 @@ struct CodeBlock: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Theme.code)
-        .overlay(Rectangle().strokeBorder(Theme.line, lineWidth: 1))
+        .background {
+            if classic {
+                RoundedRectangle(cornerRadius: radius, style: .continuous).fill(Theme.code)
+            } else {
+                Rectangle().fill(Theme.code)
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+        .overlay {
+            if classic {
+                RoundedRectangle(cornerRadius: radius, style: .continuous).strokeBorder(Theme.line, lineWidth: 0.5)
+            } else {
+                Rectangle().strokeBorder(Theme.line, lineWidth: 1)
+            }
+        }
     }
 
     private func copy() {

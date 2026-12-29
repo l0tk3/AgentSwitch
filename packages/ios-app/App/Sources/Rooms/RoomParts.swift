@@ -312,9 +312,9 @@ enum RoomWords {
     }
 }
 
-/// What a message says (RoomPage): as RoomWords.text draws it, and its pipe tables as tables (RoomTable, user #191) —
-/// the words around them as before. `fold`: the lines it is cut to while folded; a message with a table is cut to as
-/// high as those lines would be.
+/// What a message says (RoomPage): as RoomWords.text draws it, with its pipe tables as tables (RoomTable, user #191)
+/// and fenced code blocks as monospaced horizontally-scrollable CodeBlocks (`#6411`). `fold`: the lines it is cut to
+/// while folded; a message with blocks is cut to as high as those lines would be.
 struct RoomSaidText: View {
     let text: String
     let handles: Set<String>
@@ -330,8 +330,12 @@ struct RoomSaidText: View {
             VStack(alignment: .leading, spacing: 6) {
                 ForEach(stretches.indices, id: \.self) { i in
                     switch stretches[i] {
-                    case .text(let s): if !s.isEmpty { words(s) }
-                    case .table(let header, let rows): MarkdownTable(header: header, rows: rows)
+                    case .text(let s):
+                        if !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { words(s) }
+                    case .table(let header, let rows):
+                        MarkdownTable(header: header, rows: rows)
+                    case .code(let language, let code):
+                        CodeBlock(code: code, language: language)
                     }
                 }
             }

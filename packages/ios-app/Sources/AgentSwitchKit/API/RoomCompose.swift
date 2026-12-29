@@ -316,25 +316,40 @@ public enum RoomMentionsLimit {
     }
 }
 
-/// A message's text in stretches, its pipe tables apart (user #191, 2026-12-02; the Mac's and Android's the same rule):
-/// outside a ``` block, a line holding `|` whose next line is a separator (`|---|:--:|`) starts a table, and every
-/// line after it holding `|` is a row of it; the first line without one ends it. The rest stays as written.
+/// A message's text in stretches, its fenced code blocks (`MarkdownFence`, CommonMark `` ``` `` / `~~~`, `#6411`) and
+/// pipe tables (user `#191`) apart: inside a fenced block neither pipe tables nor `@mention`/`#ref`/inline Markdown are
+/// parsed; an unclosed fence runs to the end; inline `` ```ls``` `` is not a fence. Outside fences, a line holding `|`
+/// whose next line is a separator (`|---|:--:|`) starts a table, and every line after it holding `|` is a row of it.
 public enum RoomTable {
     public enum Stretch: Equatable, Sendable {
         case text(String)
         case table(header: [String], rows: [[String]])
+        case code(language: String?, text: String)
     }
 
     public static func stretches(_ text: String) -> [Stretch] {
-        let lines = text.components(separatedBy: "\n")
+        let lines = text.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
         var out: [Stretch] = []
         var plain: [String] = []
-        var fenced = false
         var i = 0
         while i < lines.count {
             let line = lines[i]
-            if line.trimmingCharacters(in: .whitespaces).hasPrefix("```") { fenced.toggle() }
-            else if !fenced, line.contains("|"), i + 1 < lines.count, isSeparator(lines[i + 1]) {
+            if let fence = MarkdownFence(opening: line) {
+                while plain.last?.trimmingCharacters(in: .whitespaces).isEmpty == true { plain.removeLast() }
+                if !plain.isEmpty { out.append(.text(plain.joined(separator: "\n"))); plain = [] }
+                var body: [String] = []
+                i += 1
+                while i < lines.count, !fence.closes(lines[i]) {
+                    body.append(fence.body(lines[i]))
+                    i += 1
+                }
+                if i < lines.count { i += 1 } // consume closing fence
+                while body.last?.trimmingCharacters(in: .whitespaces).isEmpty == true { body.removeLast() }
+                out.append(.code(language: fence.language, text: body.joined(separator: "\n")))
+                while i < lines.count, lines[i].trimmingCharacters(in: .whitespaces).isEmpty { i += 1 }
+                continue
+            }
+            if line.contains("|"), i + 1 < lines.count, isSeparator(lines[i + 1]) {
                 if !plain.isEmpty { out.append(.text(plain.joined(separator: "\n"))); plain = [] }
                 let header = cells(line)
                 var rows: [[String]] = []

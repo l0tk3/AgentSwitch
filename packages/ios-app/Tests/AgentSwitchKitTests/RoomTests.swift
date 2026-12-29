@@ -1284,7 +1284,61 @@ final class RoomTests: XCTestCase {
 
     func testPipesInACodeBlockAreNoTable() {
         let text = "看这段：\n```\n| a | b |\n|---|---|\n```\n完"
-        XCTAssertEqual(RoomTable.stretches(text), [.text(text)])
+        XCTAssertEqual(RoomTable.stretches(text), [
+            .text("看这段："),
+            .code(language: nil, text: "| a | b |\n|---|---|"),
+            .text("完"),
+        ])
+    }
+
+    /// `#6411`: fenced code blocks in room messages (CommonMark `` ``` `` / `~~~`, language tag, longer fences,
+    /// inline `` ```ls``` `` not misparsed, unclosed fence to EOF, CRLF, indented fences, and pipes/@/# staying literal).
+    func testFencedCodeBlocksInRoomStretches() {
+        // 1) Backtick fence with language, @mention and #ref literal inside, plus blank lines around fence
+        let swiftMsg = "@you 看下对齐表和代码：\n\n```swift\nlet note = \"@daemon #35\"\nprint(note)\n```\n\n以上。"
+        XCTAssertEqual(RoomTable.stretches(swiftMsg), [
+            .text("@you 看下对齐表和代码："),
+            .code(language: "swift", text: "let note = \"@daemon #35\"\nprint(note)"),
+            .text("以上。"),
+        ])
+
+        // 2) Tilde fence (`~~~`) with pipe table inside must NOT be parsed as `.table`
+        let tildeMsg = "~~~text\n| 平台 | 状态 |\n|---|---|\n| iOS | 通过 |\n~~~"
+        XCTAssertEqual(RoomTable.stretches(tildeMsg), [
+            .code(language: "text", text: "| 平台 | 状态 |\n|---|---|\n| iOS | 通过 |"),
+        ])
+
+        // 3) Four-backtick fence containing three backticks inside stays one code block
+        let nested = "````md\n```bash\necho hi\n```\n````"
+        XCTAssertEqual(RoomTable.stretches(nested), [
+            .code(language: "md", text: "```bash\necho hi\n```"),
+        ])
+
+        // 4) Inline triple-backtick code span (` ```ls``` `) on one line must NOT be treated as a fence
+        let inlineTriple = "运行 ```ls``` 查看当前目录"
+        XCTAssertEqual(RoomTable.stretches(inlineTriple), [.text(inlineTriple)])
+
+        // 5) Unclosed fence runs to the end of the message
+        let unclosed = "日志：\n```bash\ncargo test\n#32 @ios-app"
+        XCTAssertEqual(RoomTable.stretches(unclosed), [
+            .text("日志："),
+            .code(language: "bash", text: "cargo test\n#32 @ios-app"),
+        ])
+
+        // 6) Indented fence strips opening indent and handles CRLF line endings
+        let indentedCRLF = "说明：\r\n  ```json extra\r\n  {\"ok\": true}\r\n  ```\r\n完"
+        XCTAssertEqual(RoomTable.stretches(indentedCRLF), [
+            .text("说明："),
+            .code(language: "json", text: "{\"ok\": true}"),
+            .text("完"),
+        ])
+
+        // 7) Mixed table and fenced code block in the same message
+        let mixed = "| A | B |\n|---|---|\n| 1 | 2 |\n```text\n┌──────┬──────┐\n│ 端口 │ 状态 │\n└──────┴──────┘\n```"
+        XCTAssertEqual(RoomTable.stretches(mixed), [
+            .table(header: ["A", "B"], rows: [["1", "2"]]),
+            .code(language: "text", text: "┌──────┬──────┐\n│ 端口 │ 状态 │\n└──────┴──────┘"),
+        ])
     }
 
     func testAHeaderWithoutItsSeparatorIsNoTable() {
