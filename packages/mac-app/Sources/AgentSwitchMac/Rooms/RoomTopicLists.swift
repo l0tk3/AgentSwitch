@@ -354,7 +354,14 @@ private struct RoomTopicListRow: View {
         guard let last = item.info.last else { return "还没有回复" }
         let who = last.from == Room.you ? youWord : "@" + last.from
         let when = TimeText.at(Date(timeIntervalSince1970: Double(last.at) / 1000))
-        if let closed = item.info.closed { return "结论：" + closed.text }
+        if let closed = item.info.closed {
+            let body = DispatchMarkdown.stripFenceLines(closed.text)
+                .split(whereSeparator: \.isNewline)
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+                .joined(separator: " ")
+            return "结论：" + body
+        }
         return "\(item.info.replies) 条回复 · 最后 \(who) · \(when)"
     }
 
@@ -381,7 +388,7 @@ private struct RoomTopicListRow: View {
                             LookGlyph(icon: .bellFilled, symbol: "bell.fill", size: 10).foregroundStyle(Look.faint)
                         }
                         if let closed = item.info.closed {
-                            Text(DispatchMarkdown.preview("结论：" + closed.text)).font(.system(size: 11.5)).foregroundStyle(Look.faint).lineLimit(1).truncationMode(.tail)
+                            Text(DispatchMarkdown.preview("结论：" + DispatchMarkdown.stripFenceLines(closed.text))).font(.system(size: 11.5)).foregroundStyle(Look.faint).lineLimit(1).truncationMode(.tail)
                         } else {
                             Text(line).font(.system(size: 11.5)).foregroundStyle(Look.faint).lineLimit(1).truncationMode(.tail)
                         }

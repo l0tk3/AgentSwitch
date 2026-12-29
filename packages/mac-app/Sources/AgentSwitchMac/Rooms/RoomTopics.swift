@@ -42,7 +42,7 @@ struct RoomTopicClosedRow: View {
                     Text(DispatchMarkdown.preview(RoomText.quoteHead(message.text, handles: Set(room.seats.map(\.handle))))).font(.system(size: 12.5, weight: .medium)).foregroundStyle(Look.ink2).lineLimit(1)
                         .frame(maxWidth: 220, alignment: .leading)
                 }
-                Text(DispatchMarkdown.preview("结论：" + conclusion)).font(.system(size: 12.5)).foregroundStyle(Look.ink).lineLimit(1).truncationMode(.tail).layoutPriority(-1)
+                Text(DispatchMarkdown.preview("结论：" + DispatchMarkdown.stripFenceLines(conclusion))).font(.system(size: 12.5)).foregroundStyle(Look.ink).lineLimit(1).truncationMode(.tail).layoutPriority(-1)
                 Spacer(minLength: 6)
                 Text(verbatim: "\(peek.replies) 条回复 · 已结").font(.system(size: 11.5)).foregroundStyle(Look.faint).fixedSize()
                 LookGlyph(icon: .chevronRight, symbol: "chevron.right", size: 10).foregroundStyle(Look.faint)
@@ -424,7 +424,7 @@ struct RoomTopicPanel: View {
     private func closedLine(_ closed: RoomTopicInfo.Closed) -> some View {
         HStack(spacing: 6) {
             LookGlyph(icon: .check, symbol: "checkmark.circle.fill", size: 11).foregroundStyle(Color.ok)
-            Text(DispatchMarkdown.preview("已结：" + closed.text)).font(.system(size: 12)).foregroundStyle(Look.ink2).lineLimit(2)
+            Text(DispatchMarkdown.preview("已结：" + DispatchMarkdown.stripFenceLines(closed.text))).font(.system(size: 12)).foregroundStyle(Look.ink2).lineLimit(2)
             Spacer(minLength: 4)
             Button { model.closeTopic("") } label: { Text("重新打开").font(.system(size: 11.5)).foregroundStyle(Color.signal) }.buttonStyle(.plain)
         }

@@ -606,16 +606,22 @@ public struct RoomAttention: Decodable, Equatable, Sendable, Identifiable {
         let who = handle.map { "@" + $0 } ?? ""
         switch kind {
         case .trust: return "\(who) 等你信任它的文件夹"
-        case .asks: return "\(who) 在等你选：\(text)"
+        case .asks: return "\(who) 在等你选：\(RoomAttention.oneLine(text))"
         case .permission: return "\(who) 等你确认权限"
-        case .blocked: return "T\(task ?? 0) 卡住：\(text)"
+        case .blocked: return "T\(task ?? 0) 卡住：\(RoomAttention.oneLine(text))"
         case .question: return "\(who) 问你：\(RoomAttention.oneLine(text))"
         case .rounds: return "会话之间已聊 \(text) 条，没有你参与"
-        case .other: return text
+        case .other: return RoomAttention.oneLine(text)
         }
     }
 
-    static func oneLine(_ s: String) -> String { s.split(whereSeparator: \.isNewline).joined(separator: " ") }
+    static func oneLine(_ s: String) -> String {
+        DispatchMarkdown.stripFenceLines(s)
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+    }
 }
 
 /// A room in the list.

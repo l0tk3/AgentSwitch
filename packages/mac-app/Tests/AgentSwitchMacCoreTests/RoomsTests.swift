@@ -412,10 +412,28 @@ final class RoomsTests: XCTestCase {
         XCTAssertEqual(RoomText.quoteHead("```json\n{\"ok\": true}\n```", handles: []), "{\"ok\": true}")
         XCTAssertEqual(RoomText.quoteHead("直接跑 ```ls``` 看看", handles: []), "直接跑 ```ls``` 看看")
 
-        // DispatchMarkdown.preview strips fences before flattening newlines.
+        // DispatchMarkdown.preview strips fences before flattening newlines (including after pre-stripping prefixed conclusions).
         XCTAssertEqual(String(DispatchMarkdown.preview("```swift\nlet a = 1\n```").characters), "let a = 1")
         XCTAssertEqual(String(DispatchMarkdown.preview("说明\n~~~\necho hi\n~~~").characters), "说明 echo hi")
         XCTAssertEqual(String(DispatchMarkdown.preview("直接跑 ```ls``` 和 `git status`").characters), "直接跑 ls 和 git status")
+        XCTAssertEqual(String(DispatchMarkdown.preview("结论：" + DispatchMarkdown.stripFenceLines("```swift\nlet ok = true\n```")).characters), "结论：let ok = true")
+        XCTAssertEqual(String(DispatchMarkdown.preview("已结：" + DispatchMarkdown.stripFenceLines("~~~bash\nswift test…")).characters), "已结：swift test…")
+
+        // RoomAttention.line strips fences across asks / blocked / question / other before adding prefixes (#6475).
+        let attention = try JSONDecoder().decode([RoomAttention].self, from: Data("""
+        [{"kind":"question","room":"r1","roomName":"dev","handle":"api","seq":1,"text":"```swift\\nlet a = 1\\n```","at":1},
+         {"kind":"asks","room":"r1","roomName":"dev","handle":"cli","seq":2,"text":"~~~bash\\necho pick…","at":2},
+         {"kind":"blocked","room":"r1","roomName":"dev","task":4,"text":"```\\nmissing env\\n```","at":3},
+         {"kind":"future","room":"r1","roomName":"dev","text":"```json\\n{\\"ok\\":true}\\n```","at":4},
+         {"kind":"question","room":"r1","roomName":"dev","handle":"mac","seq":5,"text":"直接跑 ```ls``` 吗","at":5}]
+        """.utf8))
+        XCTAssertEqual(attention.map(\.line), [
+            "@api 问你：let a = 1",
+            "@cli 在等你选：echo pick…",
+            "T4 卡住：missing env",
+            "{\"ok\":true}",
+            "@mac 问你：直接跑 ```ls``` 吗",
+        ])
     }
 
     func testTheListIsRead() throws {
