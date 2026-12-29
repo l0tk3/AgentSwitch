@@ -331,4 +331,76 @@ describe("#6374 Daemon performance optimizations", () => {
     const later = monitor.record("codex", cid, {}, true);
     expect(later?.session.active).toBe(false);
   });
+
+  it("#6436 #1: Codex multi-page thread continuation preserves page-1 title/startedAt and sees new page via record(..., true)", () => {
+    const dir = makeTemp("as-perf-pages-");
+    const repo = join(dir, "repo");
+    mkdirSync(repo, { recursive: true });
+    const codexSessions = join(dir, "codex", "sessions");
+    const tid = "55555555-5555-5555-5555-555555555555";
+    const page2Id = "66666666-6666-6666-6666-666666666666";
+    const page1 = writeCodexRollout(codexSessions, tid, repo, "Page one prompt");
+    const t0 = Math.floor(Date.now() / 1000) - 60;
+    utimesSync(page1, t0, t0);
+
+    const sources: SessionSources = {
+      claudeProjects: join(dir, "claude"),
+      codexSessions,
+      opencodeDb: join(dir, "oc.db"),
+      piSessions: join(dir, "pi"),
+      excluded: [],
+    };
+    const monitor = new SessionMonitor(sources);
+    const old = monitor.record("codex", tid, {}, true);
+    expect(old?.session.title).toBe("Page one prompt");
+
+    // Add continuation rollout page (`_<pageId>.jsonl`) while keeping page 1 on disk.
+    const day = join(codexSessions, "2026", "12", "29");
+    const page2 = join(day, `rollout-2026-12-29T00-01-00-${tid}_${page2Id}.jsonl`);
+    writeFileSync(
+      page2,
+      [
+        JSON.stringify({ timestamp: "2026-12-29T00:01:00.000Z", type: "session_meta", payload: { id: tid, cwd: repo, timestamp: "2026-12-29T00:01:00.000Z" } }),
+        JSON.stringify({ timestamp: "2026-12-29T00:01:01.000Z", type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "Page two follow-up" }] } }),
+        JSON.stringify({ timestamp: "2026-12-29T00:01:02.000Z", type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "Output from page two" }] } }),
+      ].join("\n") + "\n",
+    );
+    utimesSync(page2, t0 + 120, t0 + 120);
+
+    const updated = monitor.record("codex", tid, {}, true);
+    expect(JSON.stringify(updated?.record.items)).toContain("Output from page two");
+    expect(updated?.session.title).toBe("Page one prompt");
+    expect(updated?.session.startedAt).toBe(old?.session.startedAt);
+
+    // Cold SessionMonitor also sees page 2 content with page 1 title/startedAt.
+    const cold = new SessionMonitor(sources).record("codex", tid, {}, true);
+    expect(JSON.stringify(cold?.record.items)).toContain("Output from page two");
+    expect(cold?.session.title).toBe("Page one prompt");
+    expect(cold?.session.startedAt).toBe(old?.session.startedAt);
+  });
+
+  it("#6436 #2: readRecord cache invalidates on equal-length sub-millisecond rewrite where rounded rev matches", () => {
+    const dir = makeTemp("as-perf-subms-");
+    const file = join(dir, "c1.jsonl");
+    const baseSec = Math.floor(Date.now() / 1000);
+    const write = (answer: string, subSec: number) => {
+      writeFileSync(
+        file,
+        [
+          JSON.stringify({ type: "user", cwd: dir, timestamp: "2026-12-29T00:00:01.000Z", message: { role: "user", content: "hi" } }),
+          JSON.stringify({ type: "assistant", cwd: dir, timestamp: "2026-12-29T00:00:02.000Z", message: { role: "assistant", content: [{ type: "text", text: answer }] } }),
+        ].join("\n") + "\n",
+      );
+      utimesSync(file, baseSec, baseSec + subSec);
+    };
+
+    write("Answer A", 0.0001);
+    const r1 = readRecord("claude-code", file, { limit: 20, cwd: dir });
+    expect(JSON.stringify(r1?.items)).toContain("Answer A");
+
+    write("Answer B", 0.0004);
+    const r2 = readRecord("claude-code", file, { limit: 20, cwd: dir });
+    expect(r2).not.toBe(r1);
+    expect(JSON.stringify(r2?.items)).toContain("Answer B");
+  });
 });

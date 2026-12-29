@@ -656,9 +656,18 @@ function shown(it: Built, id: string): RecordItem {
   }
 }
 
-export function fileRev(path: string): { rev: string; size: number } {
+function fileRevWithStamp(path: string): { rev: string; size: number; stamp: string } {
   const st = statSync(path);
-  return { rev: `${st.size.toString(36)}-${Math.round(st.mtimeMs).toString(36)}`, size: st.size };
+  return {
+    rev: `${st.size.toString(36)}-${Math.round(st.mtimeMs).toString(36)}`,
+    size: st.size,
+    stamp: `${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`,
+  };
+}
+
+export function fileRev(path: string): { rev: string; size: number } {
+  const { rev, size } = fileRevWithStamp(path);
+  return { rev, size };
 }
 
 function agyArgText(value: unknown): string {
@@ -825,13 +834,13 @@ function agyDbStamp(path: string): string {
   if (basename(brain) !== "brain" || !AGY_UUID.test(id)) return "";
   const dbPath = join(dirname(brain), "conversations", `${id}.db`);
   const part = (p: string) => {
-    try { const st = statSync(p); return `${st.mtimeMs}:${st.size}`; } catch { return ""; }
+    try { const st = statSync(p); return `${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`; } catch { return ""; }
   };
   return `${part(dbPath)}|${part(`${dbPath}-wal`)}`;
 }
 
-/** Bounded LRU cache for parsed `SessionRecord` pages keyed by file rev and query options so 304 polls on large
- *  sparse transcripts avoid re-reading tens of megabytes from disk (`#6374` #5). */
+/** Bounded LRU cache for parsed `SessionRecord` pages keyed by exact file stat stamp and query options so 304 polls on
+ *  large sparse transcripts avoid re-reading tens of megabytes from disk without missing sub-ms rewrites (`#6374` #5, `#6436`). */
 const RECORD_CACHE = new Map<string, SessionRecord | null>();
 const RECORD_CACHE_MAX = 64;
 
@@ -839,11 +848,11 @@ const RECORD_CACHE_MAX = 64;
  *  (an older Codex rollout): the caller falls back to the coarse messages. */
 export function readRecord(harness: RecordHarness, path: string, o: { limit?: number; before?: number; cwd?: string; includeSidechain?: boolean } = {}): SessionRecord | null {
   const effective = resolveRecordPath(harness, path);
-  const { rev, size } = fileRev(effective);
+  const { rev, size, stamp } = fileRevWithStamp(effective);
   const limit = Math.max(1, Math.min(o.limit ?? RECORD_LIMIT, MAX_RECORD_LIMIT));
   const end = Math.max(0, Math.min(o.before ?? size, size));
   const dbStamp = harness === "agy" ? agyDbStamp(effective) : "";
-  const cacheKey = `${harness}\0${effective}\0${rev}\0${dbStamp}\0${limit}\0${o.before ?? ""}\0${o.cwd ?? ""}\0${o.includeSidechain === true ? 1 : 0}`;
+  const cacheKey = `${harness}\0${effective}\0${stamp}\0${dbStamp}\0${limit}\0${o.before ?? ""}\0${o.cwd ?? ""}\0${o.includeSidechain === true ? 1 : 0}`;
   if (RECORD_CACHE.has(cacheKey)) {
     const cached = RECORD_CACHE.get(cacheKey) ?? null;
     RECORD_CACHE.delete(cacheKey);

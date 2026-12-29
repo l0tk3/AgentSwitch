@@ -318,7 +318,7 @@ export class SessionMonitor {
 
   private resolveSubagents(harness: SessionHarness, id: string, ours: boolean, parentBusy: boolean, codexMaxAgeMs?: number, codexShareTtlMs = 0): ResolvedSubagent[] | null {
     if (!SESSION_ID.test(id)) return null;
-    const found = this.open(harness, id, ours, false);
+    const found = this.open(harness, id, ours, true);
     if (!found) return null;
     const { session, path } = found;
     const now = this.now();
@@ -333,16 +333,18 @@ export class SessionMonitor {
   /** A session and where it is kept. `ours`: it is the session of a terminal of ours, read wherever it runs — the list
    *  leaves out scratch folders (a terminal started under /tmp) and sessions with nothing said yet, and such a
    *  terminal's simple view had no record to show (found with a live probe, 2026-10-07). Anyone else's unlisted session
-   *  stays unreadable by its id. For `ours === true`, locate the owned session directly without scanning every harness
-   *  via `list()` (`#6374` #1). */
-  private open(harness: SessionHarness, id: string, ours: boolean, withTitle = true): { session: SessionSummary; path: string | undefined } | null {
-    if (ours) {
-      const direct = this.openOwned(harness, id, withTitle);
+   *  stays unreadable by its id. When `fast` is true (active subagent discovery, which only needs cwd/path and not full
+   *  multi-page Codex summary merging), locate the owned session directly without scanning every harness via `list()`
+   *  (`#6374` #1, `#6436`). */
+  private open(harness: SessionHarness, id: string, ours: boolean, fast = false): { session: SessionSummary; path: string | undefined } | null {
+    if (fast && ours) {
+      const direct = this.openOwned(harness, id, false);
       if (direct) return direct;
     }
     const listed = this.find(harness, id);
     if (listed) return { session: listed, path: this.files.get(`${harness}:${id}`) };
-    return null;
+    if (!ours) return null;
+    return this.openOwned(harness, id, !fast);
   }
 
   private openOwned(harness: SessionHarness, id: string, withTitle: boolean): { session: SessionSummary; path: string | undefined } | null {
