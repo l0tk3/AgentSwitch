@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.7.6
+
+- **Daemon & Mac Pixel Performance**: Eliminates working-terminal session/subagent scan churn (hoisting profile/excluded/Codex SQLite title lookups per `list()`, fast-pathing active subagent discovery while preserving multi-page Codex thread merging, and splitting Codex subagent caches into 4k positive / 20k negative LRU tiers with a short-TTL shared scan index), migrates room FTS5 search to an indexed `messages_words_map` table for O(log N) deletes, adds exact-stat bounded `readRecord` caching and cached room topic/thread digests, adds a `db`/`-wal` stat fast-path to OpenCode `watchRecord` revision polling, and moves Mac Pixel `BrailleSpinner` from a 90ms SwiftUI `TimelineView` to GPU-composited discrete `CALayer` frames.
+- **Chat Room Fenced Code Blocks (Mac, iOS & Android)**: Extracts CommonMark ` ``` ` / `~~~` fenced code blocks in Chat Room messages across Mac, iOS, and Android into monospaced, horizontally-scrollable `CodeBlock` containers with language labels and one-click Copy (keeping wide aligned tables unwrapped, keeping `@mention` / `#ref` / pipe characters literal inside fences, and supporting folded long messages).
+- **OpenCode Simple View Replies**: Binds OpenCode sessions directly via SSE `session.updated` events (catching fast turns that finish between polls), polls indexed OpenCode DB revisions in `watchRecord`, supports `session_part` fallback content, and resolves owned sessions directly before they enter the main list.
+
 ## v1.7.5
 
 - **External Session Read-Only Live View, Lock-Release Takeover & ChatGPT Handoff**: Sessions currently held by an external app (ChatGPT, iTerm2, VS Code, etc.) now open directly into a live read-only Simple View across Mac, iOS, and Android (polling `/record` with ETag `304` and `/sessions/:harness/:id/elsewhere` only while visible), automatically enabling one-click **Take Over** once the external lock releases (plus **Fork** anytime and automatic switching if already opened in AgentSwitch). On Mac, local default-profile Codex terminals also offer one-click **Hand off to ChatGPT**, awaiting `codex app-server` lock release (`DELETE /terminals/:id?wait=1`) before deep-linking directly to `codex://threads/<id>`.
