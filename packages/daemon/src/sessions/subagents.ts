@@ -486,8 +486,8 @@ function codexSubParentIndex(roots: readonly string[], now: number, maxAgeMs: nu
     if (got.hit) record(got.entry);
     else misses.push(c);
   }
-  // Parse newest misses first so if total files ever exceed CODEX_NON_SUB_CACHE_MAX, the newest files stay resident.
-  if (misses.length > 1) misses.sort((a, b) => b.mtime - a.mtime);
+  // Parse oldest misses first so Map FIFO eviction keeps the newest files resident if total files exceed CODEX_NON_SUB_CACHE_MAX.
+  if (misses.length > 1) misses.sort((a, b) => a.mtime - b.mtime);
   for (const c of misses) {
     record(parseCodexSubEntry(c.p, c.mtime, c.size, c.born));
   }

@@ -229,4 +229,106 @@ describe("#6374 Daemon performance optimizations", () => {
     expect(rev2).not.toBe(rev1);
     oc.close();
   });
+
+  it("#6420 #1: agy readRecord invalidates cache when conversations/<id>.db records an error without touching transcript.jsonl", () => {
+    const dir = makeTemp("as-perf-agy-");
+    const id = "33333333-3333-3333-3333-333333333333";
+    const logs = join(dir, "brain", id, ".system_generated", "logs");
+    const convs = join(dir, "conversations");
+    mkdirSync(logs, { recursive: true });
+    mkdirSync(convs, { recursive: true });
+    const transcript = join(logs, "transcript.jsonl");
+    writeFileSync(
+      transcript,
+      [
+        JSON.stringify({ step_index: 1, type: "USER_INPUT", content: "hi", created_at: "2026-12-29T00:00:01.000Z" }),
+        JSON.stringify({ step_index: 2, type: "PLANNER_RESPONSE", content: "working", created_at: "2026-12-29T00:00:02.000Z" }),
+      ].join("\n") + "\n",
+    );
+
+    const before = readRecord("agy", transcript, { limit: 20, cwd: dir });
+    expect(before?.items.some((i) => i.type === "note")).toBe(false);
+
+    // Encode a minimal protobuf payload matching agyErrorOf: field 24 -> field 3 -> field 2 (detail string).
+    const encodeVarint = (n: number): number[] => {
+      const out: number[] = [];
+      let v = n >>> 0;
+      while (v >= 0x80) { out.push((v & 0x7f) | 0x80); v >>>= 7; }
+      out.push(v);
+      return out;
+    };
+    const encodeField = (num: number, bytes: Uint8Array): Uint8Array => {
+      const tag = encodeVarint((num << 3) | 2);
+      const len = encodeVarint(bytes.length);
+      return Uint8Array.from([...tag, ...len, ...bytes]);
+    };
+    const detail = new TextEncoder().encode("Error 429, Message: rate limited, Status: RESOURCE_EXHAUSTED");
+    const payload = encodeField(24, encodeField(3, encodeField(2, detail)));
+
+    const dbPath = join(convs, `${id}.db`);
+    const db = new DatabaseSync(dbPath);
+    db.exec("CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, step_payload BLOB)");
+    db.prepare("INSERT INTO steps (idx, step_type, step_payload) VALUES (3, 17, ?)").run(payload);
+    db.close();
+
+    const after = readRecord("agy", transcript, { limit: 20, cwd: dir });
+    expect(after).not.toBe(before);
+    expect(after?.items.some((i) => i.type === "note" && i.text.includes("429 rate limited"))).toBe(true);
+  });
+
+  it("#6420 #2: openCodeRevision does not cache transient SQLITE_BUSY errors", () => {
+    const dir = makeTemp("as-perf-ocbusy-");
+    const ocPath = join(dir, "opencode.db");
+    const writer = new DatabaseSync(ocPath);
+    writer.exec("CREATE TABLE session_v2 (id TEXT PRIMARY KEY, time_updated INTEGER); CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, seq INTEGER, type TEXT, data TEXT, time_created INTEGER);");
+    writer.prepare("INSERT INTO session_v2 VALUES ('s1', 100)").run();
+
+    // Hold an exclusive lock so openCodeRevision hits SQLITE_BUSY at this exact file stamp.
+    writer.exec("BEGIN EXCLUSIVE");
+    expect(openCodeRevision(ocPath, "s1")).toBeNull();
+    writer.exec("ROLLBACK");
+
+    // Same file stamp, lock released: must NOT return cached null.
+    expect(openCodeRevision(ocPath, "s1")).toBe("oc:100:0:0:0:0:0");
+    writer.close();
+  });
+
+  it("#6420 #3: openOwned preserves opencode customTitle and recomputes active on cache hit", () => {
+    const dir = makeTemp("as-perf-owned-");
+    const repo = join(dir, "repo");
+    mkdirSync(repo, { recursive: true });
+    const ocPath = join(dir, "opencode.db");
+    const oc = new DatabaseSync(ocPath);
+    oc.exec("CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT, title TEXT, model TEXT, time_created INTEGER, time_updated INTEGER, parent_id TEXT); CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, seq INTEGER, type TEXT, data TEXT, time_created INTEGER);");
+    oc.prepare("INSERT INTO session_v2 VALUES ('oc_sess_1', ?, 'Original', NULL, 1000, 2000, NULL)").run(repo);
+    oc.prepare("INSERT INTO session_message VALUES ('m1', 'oc_sess_1', 1, 'user', ?, 2000)").run(JSON.stringify({ text: "hello" }));
+    oc.close();
+
+    const codexSessions = join(dir, "codex", "sessions");
+    const cid = "44444444-4444-4444-4444-444444444444";
+    const rollout = writeCodexRollout(codexSessions, cid, repo, "Ping");
+    const t0 = Date.now();
+    utimesSync(rollout, t0 / 1000, t0 / 1000);
+
+    let clock = t0 + 1_000;
+    const monitor = new SessionMonitor({
+      claudeProjects: join(dir, "claude"),
+      codexSessions,
+      opencodeDb: ocPath,
+      piSessions: join(dir, "pi"),
+      excluded: [],
+      customTitle: (h, id) => (h === "opencode" && id === "oc_sess_1" ? "My Renamed OC" : null),
+    }, () => clock);
+
+    // OpenCode ours=true preserves customTitle via titled().
+    const ocFound = monitor.record("opencode", "oc_sess_1", {}, true);
+    expect(ocFound?.session.title).toBe("My Renamed OC");
+
+    // Codex ours=true cache hit recomputes `active` as clock moves past ACTIVE_MS (2m).
+    const first = monitor.record("codex", cid, {}, true);
+    expect(first?.session.active).toBe(true);
+    clock = t0 + 10 * 60 * 1000;
+    const later = monitor.record("codex", cid, {}, true);
+    expect(later?.session.active).toBe(false);
+  });
 });

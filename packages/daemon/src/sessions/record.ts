@@ -7,7 +7,7 @@
 
 import { closeSync, openSync, readSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { agyErrors, agyPrompt, agyReadableTranscript } from "./agy.js";
 import { isTypedText, obj, str, time, unwrapPastes, type Json } from "./jsonl.js";
@@ -817,6 +817,19 @@ function resolveRecordPath(harness: RecordHarness, path: string): string {
   return harness === "agy" ? agyReadableTranscript(path) : path;
 }
 
+/** Stat stamp of `conversations/<id>.db` (and `-wal`) for `agy` transcripts so `RECORD_CACHE` invalidates when API or
+ *  cancellation errors are written to the sidecar DB without modifying `transcript*.jsonl`. */
+function agyDbStamp(path: string): string {
+  const brain = dirname(dirname(dirname(dirname(path))));
+  const id = basename(dirname(dirname(dirname(path))));
+  if (basename(brain) !== "brain" || !AGY_UUID.test(id)) return "";
+  const dbPath = join(dirname(brain), "conversations", `${id}.db`);
+  const part = (p: string) => {
+    try { const st = statSync(p); return `${st.mtimeMs}:${st.size}`; } catch { return ""; }
+  };
+  return `${part(dbPath)}|${part(`${dbPath}-wal`)}`;
+}
+
 /** Bounded LRU cache for parsed `SessionRecord` pages keyed by file rev and query options so 304 polls on large
  *  sparse transcripts avoid re-reading tens of megabytes from disk (`#6374` #5). */
 const RECORD_CACHE = new Map<string, SessionRecord | null>();
@@ -829,7 +842,8 @@ export function readRecord(harness: RecordHarness, path: string, o: { limit?: nu
   const { rev, size } = fileRev(effective);
   const limit = Math.max(1, Math.min(o.limit ?? RECORD_LIMIT, MAX_RECORD_LIMIT));
   const end = Math.max(0, Math.min(o.before ?? size, size));
-  const cacheKey = `${harness}\0${effective}\0${rev}\0${limit}\0${o.before ?? ""}\0${o.cwd ?? ""}\0${o.includeSidechain === true ? 1 : 0}`;
+  const dbStamp = harness === "agy" ? agyDbStamp(effective) : "";
+  const cacheKey = `${harness}\0${effective}\0${rev}\0${dbStamp}\0${limit}\0${o.before ?? ""}\0${o.cwd ?? ""}\0${o.includeSidechain === true ? 1 : 0}`;
   if (RECORD_CACHE.has(cacheKey)) {
     const cached = RECORD_CACHE.get(cacheKey) ?? null;
     RECORD_CACHE.delete(cacheKey);

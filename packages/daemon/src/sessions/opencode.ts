@@ -139,6 +139,7 @@ export function openCodeFacts(path: string, id: string): OpenCodeFacts | null {
 const OC_REV_CACHE = new Map<string, { readonly stamp: string; readonly rev: string | null }>();
 const OC_REV_CACHE_MAX = 256;
 const REV_BUSY_MS = 150;
+const DB_ERROR = Symbol("db_error");
 
 function dbFileStamp(path: string): string | null {
   let main: ReturnType<typeof statSync>;
@@ -159,7 +160,7 @@ export function openCodeRevision(path: string, id: string): string | null {
   const key = `${path}\0${id}`;
   const hit = OC_REV_CACHE.get(key);
   if (hit && hit.stamp === stamp) return hit.rev;
-  const rev = withDb(path, null as string | null, (db) => {
+  const rev = withDb<string | null | typeof DB_ERROR>(path, DB_ERROR, (db) => {
     const sess = db.prepare("SELECT time_updated FROM session_v2 WHERE id = ?").get(id) as { time_updated?: number } | undefined;
     if (!sess) return null;
     const msgCols = tableColumns(db, "session_message");
@@ -180,7 +181,11 @@ export function openCodeRevision(path: string, id: string): string | null {
     }
     return `oc:${Number(sess.time_updated) || 0}:${Number(msg?.maxSeq) || 0}:${Number(msg?.msgUpdated) || 0}:${Number(msg?.msgCount) || 0}:${partCount}:${partUpdated}`;
   }, REV_BUSY_MS);
-  if (OC_REV_CACHE.size >= OC_REV_CACHE_MAX) {
+  // Never cache transient SQLite errors (e.g. SQLITE_BUSY) or subsequent polls at the same stamp would stick on null.
+  if (rev === DB_ERROR) return null;
+  if (OC_REV_CACHE.has(key)) {
+    OC_REV_CACHE.delete(key);
+  } else if (OC_REV_CACHE.size >= OC_REV_CACHE_MAX) {
     const oldest = OC_REV_CACHE.keys().next().value;
     if (oldest !== undefined) OC_REV_CACHE.delete(oldest);
   }

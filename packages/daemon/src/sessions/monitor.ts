@@ -349,7 +349,9 @@ export class SessionMonitor {
     if (!SESSION_ID.test(id)) return null;
     if (harness === "opencode") {
       const facts = openCodeFacts(this.sources.opencodeDb, id);
-      return facts ? { session: this.summary("opencode", { ...facts, named: true }, this.now()), path: undefined } : null;
+      if (!facts) return null;
+      const summary = this.summary("opencode", { ...facts, named: true }, this.now());
+      return { session: withTitle ? this.titled(summary) : summary, path: undefined };
     }
     const path = this.locate(harness, id);
     if (!path) return null;
@@ -364,7 +366,8 @@ export class SessionMonitor {
       }
       const hit = this.cache.get(path);
       if (hit && hit.mtime === st.mtimeMs && hit.size === st.size && hit.summary) {
-        return { session: withTitle ? this.titled(hit.summary) : hit.summary, path };
+        const fresh = { ...hit.summary, active: this.now() - hit.summary.updatedAt < ACTIVE_MS };
+        return { session: withTitle ? this.titled(fresh) : fresh, path };
       }
       const facts = factsOf(harness, path, st.mtimeMs);
       if (!facts) return null;
