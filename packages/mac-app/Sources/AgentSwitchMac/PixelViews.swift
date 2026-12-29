@@ -225,8 +225,9 @@ struct ProfileDot: View {
     }
 }
 
-/// In progress, everywhere the same (web page, Mac, phone): ⠋⠙⠹…; a still first frame under Reduce Motion. It turns
-/// only while seen, every spinner on the same beat (ui-v0 §7.4, 2026-10-03).
+/// In progress, everywhere the same (web page, Mac, phone): ⠋⠙⠹…; a still first frame under Reduce Motion. Driven
+/// purely in Core Animation (`GPUBrailleSpinner`, `#6405`) so spinning terminals incur zero main-thread SwiftUI
+/// `TimelineView` ticks; turns only while seen, every spinner on the same beat (ui-v0 §7.4).
 struct BrailleSpinner: View {
     static let frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
     /// The glyph's size: 12 in a line of words, smaller as a mark off an icon (the rail).
@@ -239,28 +240,16 @@ struct BrailleSpinner: View {
         if look.isClassic {
             ClassicSpinner(size: size)
         } else {
-            braille
+            let box = BrailleLayerView.frameSize(for: size)
+            GPUBrailleSpinner(
+                size: size,
+                color: NSColor(Color.busy),
+                animating: onScreen && !reduceMotion,
+                paletteVersion: PaletteColorTokens.shared.version
+            )
+            .frame(width: box.width, height: box.height)
+            .accessibilityLabel("Busy")
         }
-    }
-
-    private var braille: some View {
-        Group {
-            if reduceMotion {
-                glyph(0)
-            } else if onScreen {
-                TimelineView(.periodic(from: Motion.epoch, by: Motion.spinner)) { timeline in
-                    glyph(Motion.step(at: timeline.date, every: Motion.spinner))
-                }
-            } else {
-                glyph(Motion.step(at: Date(), every: Motion.spinner))
-            }
-        }
-        .frame(width: (size * 2 / 3).rounded())
-        .accessibilityLabel("Busy")
-    }
-
-    private func glyph(_ step: Int) -> some View {
-        Text(Self.frames[step % Self.frames.count]).font(.system(size: size, design: .monospaced)).foregroundStyle(Color.busy)
     }
 }
 

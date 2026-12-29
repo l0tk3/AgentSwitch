@@ -611,3 +611,195 @@ struct BreathingLight: NSViewRepresentable {
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: BreathingLightView, context: Context) -> CGSize? { proposal.replacingUnspecifiedDimensions() }
 }
+
+/// Pixel-mode braille spinner (`BrailleSpinner`): pre-renders the 10 monospaced braille glyphs into shared `CGImage`
+/// frames and steps them purely in Core Animation (`CAKeyframeAnimation` on `contents`, `calculationMode = .discrete`),
+/// eliminating the 90 ms SwiftUI `TimelineView` main-thread ticks (`#6405`).
+final class BrailleLayerView: NSView {
+    private struct CacheKey: Hashable {
+        let sizeTenths: Int
+        let scaleTenths: Int
+        let r: UInt8
+        let g: UInt8
+        let b: UInt8
+        let a: UInt8
+    }
+
+    private static var frameCache: [CacheKey: [CGImage]] = [:]
+    private static let maxCacheEntries = 32
+
+    private let glyphLayer = CALayer()
+    private var frames: [CGImage] = []
+    private var renderedKey: CacheKey?
+
+    var glyphSize: CGFloat = 12 { didSet { if abs(glyphSize - oldValue) > 0.01 { rebuildFrames(); needsLayout = true } } }
+    var color: NSColor = .controlAccentColor { didSet { rebuildFrames() } }
+    var animating = false { didSet { if animating != oldValue { move() } } }
+    var paletteVersion = 0 { didSet { if paletteVersion != oldValue { rebuildFrames() } } }
+
+    var hasActiveAnimation: Bool { glyphLayer.animation(forKey: Self.key) != nil }
+    var activeAnimation: CAKeyframeAnimation? { glyphLayer.animation(forKey: Self.key) as? CAKeyframeAnimation }
+    var currentContentsScale: CGFloat { glyphLayer.contentsScale }
+    var currentFrameCount: Int { frames.count }
+    var currentStaticFrame: CGImage? { frames.first }
+    var currentRenderedRGBA: (UInt8, UInt8, UInt8, UInt8)? { renderedKey.map { ($0.r, $0.g, $0.b, $0.a) } }
+
+    static func frameSize(for glyphSize: CGFloat) -> CGSize {
+        let width = max(4, (glyphSize * 2 / 3).rounded())
+        let font = NSFont.monospacedSystemFont(ofSize: glyphSize, weight: .regular)
+        let height = ceil(max(glyphSize, font.ascender - font.descender + font.leading))
+        return CGSize(width: width, height: height)
+    }
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        glyphLayer.contentsGravity = .center
+        glyphLayer.actions = ["position": NSNull(), "bounds": NSNull(), "contents": NSNull(), "contentsScale": NSNull()]
+        layer?.addSublayer(glyphLayer)
+    }
+
+    required init?(coder: NSCoder) { fatalError("not from a nib") }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func layout() {
+        super.layout()
+        let box = Self.frameSize(for: glyphSize)
+        glyphLayer.bounds = CGRect(origin: .zero, size: box)
+        glyphLayer.position = CGPoint(x: bounds.midX, y: bounds.midY)
+        rebuildFrames()
+        move()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window != nil { rebuildFrames() }
+        move()
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        rebuildFrames()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        rebuildFrames()
+    }
+
+    private func currentScale() -> CGFloat {
+        max(1, window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2)
+    }
+
+    private func resolvedSRGB() -> (color: NSColor, r: UInt8, g: UInt8, b: UInt8, a: UInt8) {
+        var resolved: NSColor = .labelColor
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            resolved = color.usingColorSpace(.sRGB)
+                ?? NSColor(cgColor: color.cgColor)?.usingColorSpace(.sRGB)
+                ?? NSColor.labelColor.usingColorSpace(.sRGB)
+                ?? color
+        }
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 1
+        resolved.getRed(&r, green: &g, blue: &b, alpha: &a)
+        func byte(_ v: CGFloat) -> UInt8 { UInt8(max(0, min(255, Int((v * 255).rounded())))) }
+        return (resolved, byte(r), byte(g), byte(b), byte(a))
+    }
+
+    private static func rasterizeFrames(glyphSize: CGFloat, scale: CGFloat, color: NSColor) -> [CGImage] {
+        let box = frameSize(for: glyphSize)
+        let pxW = max(1, Int((box.width * scale).rounded()))
+        let pxH = max(1, Int((box.height * scale).rounded()))
+        let font = NSFont.monospacedSystemFont(ofSize: glyphSize, weight: .regular)
+        let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color]
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue
+
+        return BrailleSpinner.frames.compactMap { glyph in
+            guard let ctx = CGContext(data: nil, width: pxW, height: pxH, bitsPerComponent: 8, bytesPerRow: 0,
+                                      space: colorSpace, bitmapInfo: bitmapInfo) else { return nil }
+            ctx.scaleBy(x: scale, y: scale)
+            let nsCtx = NSGraphicsContext(cgContext: ctx, flipped: false)
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = nsCtx
+            let attr = NSAttributedString(string: glyph, attributes: attrs)
+            let textSize = attr.size()
+            let origin = NSPoint(x: (box.width - textSize.width) / 2, y: (box.height - textSize.height) / 2)
+            attr.draw(at: origin)
+            NSGraphicsContext.restoreGraphicsState()
+            return ctx.makeImage()
+        }
+    }
+
+    private func rebuildFrames() {
+        let scale = currentScale()
+        layer?.contentsScale = scale
+        glyphLayer.contentsScale = scale
+
+        let resolved = resolvedSRGB()
+        let key = CacheKey(
+            sizeTenths: Int((glyphSize * 10).rounded()),
+            scaleTenths: Int((scale * 10).rounded()),
+            r: resolved.r, g: resolved.g, b: resolved.b, a: resolved.a
+        )
+        if key == renderedKey, !frames.isEmpty { return }
+
+        let nextFrames: [CGImage]
+        if let cached = Self.frameCache[key] {
+            nextFrames = cached
+        } else {
+            let built = Self.rasterizeFrames(glyphSize: glyphSize, scale: scale, color: resolved.color)
+            if Self.frameCache.count >= Self.maxCacheEntries { Self.frameCache.removeAll(keepingCapacity: true) }
+            Self.frameCache[key] = built
+            nextFrames = built
+        }
+
+        renderedKey = key
+        frames = nextFrames
+        glyphLayer.contents = nextFrames.first
+        if animating, window != nil, !nextFrames.isEmpty {
+            attachAnimation()
+        }
+    }
+
+    func move() {
+        guard animating, window != nil, !frames.isEmpty else {
+            glyphLayer.removeAllAnimations()
+            glyphLayer.contents = frames.first
+            return
+        }
+        guard glyphLayer.animation(forKey: Self.key) == nil else { return }
+        attachAnimation()
+    }
+
+    private func attachAnimation() {
+        let anim = CAKeyframeAnimation(keyPath: "contents")
+        anim.values = frames
+        anim.calculationMode = .discrete
+        anim.duration = Motion.spinner * Double(frames.count)
+        glyphLayer.add(anim.keepingTime(), forKey: Self.key)
+    }
+
+    private static let key = "braille"
+}
+
+struct GPUBrailleSpinner: NSViewRepresentable {
+    var size: CGFloat
+    var color: NSColor
+    var animating = true
+    var paletteVersion: Int = 0
+
+    func makeNSView(context: Context) -> BrailleLayerView { BrailleLayerView() }
+
+    func updateNSView(_ view: BrailleLayerView, context: Context) {
+        view.glyphSize = size
+        view.color = color
+        view.animating = animating
+        view.paletteVersion = paletteVersion
+        view.move()
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: BrailleLayerView, context: Context) -> CGSize? {
+        BrailleLayerView.frameSize(for: size)
+    }
+}

@@ -171,6 +171,170 @@ final class LayerMotionTests: XCTestCase {
         XCTAssertFalse(shimmer.hasActiveAnimation)
     }
 
+    func testBrailleLayerAnimatesDiscretelyOnlyWhenActiveInWindowAndHotUpdatesAppearanceAndPalette() throws {
+        let box = BrailleLayerView.frameSize(for: 12)
+        XCTAssertEqual(box.width, 8)
+        XCTAssertGreaterThanOrEqual(box.height, 12)
+
+        let braille = BrailleLayerView(frame: NSRect(origin: .zero, size: box))
+        braille.glyphSize = 12
+        braille.animating = true
+        XCTAssertFalse(braille.hasActiveAnimation, "detached BrailleLayerView must not animate off-window")
+
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 120, height: 80))
+        container.addSubview(braille)
+        let win = makeWindow(content: container)
+        defer { win.close() }
+        win.appearance = NSAppearance(named: .darkAqua)
+        braille.layoutSubtreeIfNeeded()
+
+        XCTAssertTrue(braille.hasActiveAnimation)
+        XCTAssertEqual(braille.currentFrameCount, BrailleSpinner.frames.count)
+        XCTAssertEqual(braille.currentContentsScale, win.backingScaleFactor)
+        XCTAssertNotNil(braille.currentStaticFrame)
+
+        let anim = try XCTUnwrap(braille.activeAnimation)
+        XCTAssertEqual(anim.keyPath, "contents")
+        XCTAssertEqual(anim.calculationMode, .discrete)
+        XCTAssertEqual(anim.duration, Motion.spinner * Double(BrailleSpinner.frames.count), accuracy: 0.0001)
+        XCTAssertEqual((anim.values as? [CGImage])?.count, BrailleSpinner.frames.count)
+
+        // Repeated no-op updates must not reset the running animation phase.
+        let firstOffset = anim.timeOffset
+        braille.move()
+        XCTAssertEqual(braille.activeAnimation?.timeOffset, firstOffset)
+
+        // Dynamic appearance change (Dark -> Light) must re-render frames and update live animation values.
+        let dynamic = NSColor(name: nil) { appearance in
+            appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? .systemCyan : .systemBlue
+        }
+        braille.color = dynamic
+        braille.paletteVersion = 1
+        let darkRGBA = try XCTUnwrap(braille.currentRenderedRGBA)
+        let darkFirst = try XCTUnwrap(braille.currentStaticFrame)
+
+        win.appearance = NSAppearance(named: .aqua)
+        braille.viewDidChangeEffectiveAppearance()
+        let lightRGBA = try XCTUnwrap(braille.currentRenderedRGBA)
+        let lightFirst = try XCTUnwrap(braille.currentStaticFrame)
+        XCTAssertFalse(darkRGBA == lightRGBA, "Light/Dark appearance flip must re-rasterize braille frames")
+        XCTAssertFalse(darkFirst === lightFirst)
+        let updatedFirst = try XCTUnwrap((braille.activeAnimation?.values as? [CGImage])?.first)
+        XCTAssertTrue(updatedFirst === lightFirst, "live CAKeyframeAnimation must carry the refreshed frames")
+
+        // Explicit color + paletteVersion update must hot-update frames too.
+        braille.color = .systemOrange
+        braille.paletteVersion = 2
+        let orangeRGBA = try XCTUnwrap(braille.currentRenderedRGBA)
+        XCTAssertFalse(orangeRGBA == lightRGBA)
+
+        // Turning animating off (off-screen or Reduce Motion) stops CAAnimation while keeping static frame 0.
+        braille.animating = false
+        XCTAssertFalse(braille.hasActiveAnimation)
+        XCTAssertNotNil(braille.currentStaticFrame)
+
+        // Turning back on resumes animation; leaving the window removes it immediately.
+        braille.animating = true
+        XCTAssertTrue(braille.hasActiveAnimation)
+        braille.removeFromSuperview()
+        XCTAssertFalse(braille.hasActiveAnimation)
+    }
+
+    func testBrailleSpinnerRendersCrisplyInPixelLightAndDark() throws {
+        let renderDir = ProcessInfo.processInfo.environment["AGENTSWITCH_RENDER_6405_DIR"]
+            .map { URL(fileURLWithPath: $0, isDirectory: true) }
+
+        let savedLook = UserDefaults.standard.string(forKey: InterfaceLook.key)
+        let savedLight = PaletteStore.loadLightID()
+        let savedDark = PaletteStore.loadDarkID()
+        let savedHoliday = UserDefaults.standard.string(forKey: HolidayTheme.activeKey)
+        defer {
+            if let savedLook { UserDefaults.standard.set(savedLook, forKey: InterfaceLook.key) }
+            else { UserDefaults.standard.removeObject(forKey: InterfaceLook.key) }
+            PaletteStore.setLightID(savedLight)
+            PaletteStore.setDarkID(savedDark)
+            if let savedHoliday { UserDefaults.standard.set(savedHoliday, forKey: HolidayTheme.activeKey) }
+            else { UserDefaults.standard.removeObject(forKey: HolidayTheme.activeKey) }
+            InterfaceLook.forgetCache()
+            PaletteCache.shared.forget()
+            PaletteColorTokens.shared.syncIfNeeded()
+        }
+
+        UserDefaults.standard.set(InterfaceLook.pixel.rawValue, forKey: InterfaceLook.key)
+        PaletteStore.setLightID(.default)
+        PaletteStore.setDarkID(.default)
+        UserDefaults.standard.set(HolidayTheme.none.rawValue, forKey: HolidayTheme.activeKey)
+        InterfaceLook.forgetCache()
+        PaletteCache.shared.forget()
+        PaletteColorTokens.shared.syncIfNeeded()
+
+        let card = VStack(alignment: .leading, spacing: 12) {
+            PartLabel("GPU BrailleSpinner (#6405 · CALayer discrete frames)")
+            HStack(spacing: 14) {
+                HStack(spacing: 6) {
+                    BrailleSpinner(size: 9)
+                    Text("9pt rail").mono(11).foregroundStyle(Look.ink2)
+                }
+                HStack(spacing: 6) {
+                    BrailleSpinner(size: 10)
+                    Text("10pt note").mono(11).foregroundStyle(Look.ink2)
+                }
+                HStack(spacing: 6) {
+                    BrailleSpinner(size: 12)
+                    Text("12pt working").mono(12).foregroundStyle(Look.ink)
+                }
+                HStack(spacing: 6) {
+                    BrailleSpinner(size: 13)
+                    Text("13pt bar").mono(12.5).foregroundStyle(Look.ink)
+                }
+            }
+            .padding(12)
+            .background(Look.panel)
+            .overlay(Rectangle().stroke(Look.line, lineWidth: 1))
+
+            HStack(spacing: 16) {
+                HStack(spacing: 6) {
+                    BrailleSpinner(size: 12)
+                    Text("onScreen: true").mono(11.5).foregroundStyle(Look.ink)
+                }
+                .environment(\.onScreen, true)
+                HStack(spacing: 6) {
+                    BrailleSpinner(size: 12)
+                    Text("onScreen: false (paused)").mono(11.5).foregroundStyle(Look.faint)
+                }
+                .environment(\.onScreen, false)
+            }
+            .padding(12)
+            .background(Look.panel)
+            .overlay(Rectangle().stroke(Look.line, lineWidth: 1))
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(Look.ground)
+        .environment(\.interfaceLook, .pixel)
+        .environment(\.onScreen, true)
+
+        func findBrailleViews(in view: NSView) -> [BrailleLayerView] {
+            var found: [BrailleLayerView] = []
+            if let b = view as? BrailleLayerView { found.append(b) }
+            for child in view.subviews { found.append(contentsOf: findBrailleViews(in: child)) }
+            return found
+        }
+
+        for (scheme, appearance, filename) in [
+            (ColorScheme.dark, NSAppearance.Name.darkAqua, "mac-6405-pixel-dark-braille.png"),
+            (ColorScheme.light, NSAppearance.Name.aqua, "mac-6405-pixel-light-braille.png"),
+        ] {
+            let (win, hosting) = host(card.environment(\.colorScheme, scheme), appearance: appearance, size: NSSize(width: 520, height: 170))
+            defer { win.close() }
+            XCTAssertGreaterThan(hosting.bounds.width, 480)
+            let spinners = findBrailleViews(in: hosting)
+            XCTAssertEqual(spinners.count, 6, "expected 6 GPU BrailleLayerViews in Pixel showcase")
+            XCTAssertEqual(spinners.filter(\.hasActiveAnimation).count, 5, "5 onScreen spinners must animate, 1 off-screen spinner must pause")
+            if let renderDir { try snapshot(hosting, to: renderDir.appendingPathComponent(filename)) }
+        }
+    }
+
     func testBrowserPageHostDisablesAutoLayoutSizingOptions() throws {
         let state = MainWindowState(page: .browser)
         let model = BrowserPageModel(service: { DaemonClient(port: 1) }, state: state, defaults: nil)
