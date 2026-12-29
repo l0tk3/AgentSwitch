@@ -39,9 +39,60 @@ class RoomTablesTests {
     }
 
     @Test
-    fun barsInACodeBlockAreNotATable() {
+    fun barsInACodeBlockAreCodeNotATable() {
         val text = "看这段：\n```\n| a | b |\n|---|---|\n| 1 | 2 |\n```\n完"
+        assertEquals(
+            listOf(
+                Segment.Text("看这段："),
+                Segment.Code(null, "| a | b |\n|---|---|\n| 1 | 2 |"),
+                Segment.Text("完"),
+            ),
+            RoomTables.segments(text),
+        )
+    }
+
+    @Test
+    fun fencedCodeBlocksWithLanguageTildeAndNestedBackticks() {
+        val text = "@web 命令如下：\n```bash\n# @web #42 不应解析\ncurl -s https://example.com/api | jq .\n```\n\n~~~kotlin\nval sample = \"```not-a-fence```\"\nprintln(sample)\n~~~"
+        assertEquals(
+            listOf(
+                Segment.Text("@web 命令如下："),
+                Segment.Code("bash", "# @web #42 不应解析\ncurl -s https://example.com/api | jq ."),
+                Segment.Code("kotlin", "val sample = \"```not-a-fence```\"\nprintln(sample)"),
+            ),
+            RoomTables.segments(text),
+        )
+    }
+
+    @Test
+    fun inlineTripleBacktickSpanIsNotAFence() {
+        val text = "直接跑 ```ls``` 看看，不要开围栏"
         assertEquals(listOf(Segment.Text(text)), RoomTables.segments(text))
+    }
+
+    @Test
+    fun unclosedFenceRunsToEndAndStripsOpeningIndent() {
+        val text = "日志：\n  ```text\n  项目     状态   说明\n  Mac      已过   #6411 @mac-agy\n  Android  测试中"
+        assertEquals(
+            listOf(
+                Segment.Text("日志："),
+                Segment.Code("text", "项目     状态   说明\nMac      已过   #6411 @mac-agy\nAndroid  测试中"),
+            ),
+            RoomTables.segments(text),
+        )
+    }
+
+    @Test
+    fun mixedCodeBlockAndPipeTableWithCrlf() {
+        val text = "对照：\r\n````md\r\n```\r\n| not | table |\r\n|---|---|\r\n```\r\n````\r\n| 端 | 结果 |\r\n|---|---|\r\n| Android | OK |"
+        assertEquals(
+            listOf(
+                Segment.Text("对照："),
+                Segment.Code("md", "```\n| not | table |\n|---|---|\n```"),
+                table(listOf("端", "结果"), listOf("Android", "OK")),
+            ),
+            RoomTables.segments(text),
+        )
     }
 
     @Test

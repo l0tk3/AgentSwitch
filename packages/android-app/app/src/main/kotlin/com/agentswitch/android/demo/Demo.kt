@@ -107,6 +107,7 @@ object Demo {
         val roomDetail = when (screen) {
             "roomturnfailed" -> DemoRooms.failedDetail
             "roommembersremote", "roomcardremote" -> DemoRooms.remoteDetail
+            "roomcode" -> DemoRooms.codeDetail
             else -> DemoRooms.detail
         }
         model.rooms.setDemo(DemoRooms.list, mapOf(DemoRooms.room to roomDetail, DemoRooms.desk to DemoRooms.deskDetail), mapOf(DemoRooms.room to DemoRooms.files), DemoRooms.bytes, if (screen == "roomsmany") DemoRooms.manyAttention else DemoRooms.attention, DemoRooms.avatars, topics = mapOf(DemoRooms.room to DemoRooms.topics), followed = DemoRooms.followed)

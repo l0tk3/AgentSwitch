@@ -15,6 +15,7 @@ import com.agentswitch.android.components.LocalOpenLink
 import com.agentswitch.kit.api.RoomRefs
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.CompositionLocalProvider
+import com.agentswitch.android.components.CodeBlock
 import com.agentswitch.android.components.TableView
 import com.agentswitch.android.design.plain
 import com.agentswitch.kit.api.RoomTables
@@ -451,10 +452,10 @@ fun RoomRefTaps(known: RoomRefs.Known?, go: (Int) -> Unit, content: @Composable 
 }
 
 /**
- * What a message says (user #191: tables in the room): its stretches of text as `RoomWords.text` draws them, its tables
- * (RoomTables) as the Markdown view's, their cells' inline Markdown, `code` and links as anywhere. With no table it is
- * the one text it always was. `folded`: a long message's first 12 lines — a text's lines, or that height cut off when
- * it holds a table.
+ * What a message says (user #191 tables, #6411 fenced code blocks): its stretches of text as `RoomWords.text` draws
+ * them, its tables (`TableView`), and its fenced code blocks (`CodeBlock`: monospace, horizontal scroll, language tag
+ * & Copy, no `@mention`/`#ref` parsing inside). With no table or code block it is the one text it always was.
+ * `folded`: a long message's first 12 lines — a text's lines, or that height clipped when it holds tables/code blocks.
  */
 @Composable
 fun RoomMessageText(text: String, handles: Set<String>, classic: Boolean, folded: Boolean) {
@@ -482,6 +483,7 @@ fun RoomMessageText(text: String, handles: Set<String>, classic: Boolean, folded
                 color = Theme.ink, style = style,
             )
             is RoomTables.Segment.Table -> TableView(segment.table, size = 15)
+            is RoomTables.Segment.Code -> CodeBlock(segment.text, language = segment.language)
         }
     }
 }

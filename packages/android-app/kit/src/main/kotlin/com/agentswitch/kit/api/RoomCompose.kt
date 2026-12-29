@@ -290,15 +290,17 @@ object RoomSearch {
 }
 
 /**
- * A message cut into the stretches it is drawn in (user #191: tables in the room): outside ``` fences, a line with a
- * `|` whose next line is a separator row (`|---|:--:|`) begins a table, every following line with a `|` belongs to it,
- * and the first line without one ends it. The rest is text, drawn as before. A message with no table is one `Text`
- * holding it unchanged. The Mac's and the iPhone's room tables.
+ * A message cut into the stretches it is drawn in (user #191 tables, #6411 fenced code blocks): CommonMark fenced
+ * code blocks (` ``` ` / `~~~`, parsed via [com.agentswitch.kit.feed.MarkdownFence]) become [Segment.Code] — pipes,
+ * `@mentions`, and `#refs` inside are kept verbatim, inline ```` ```ls``` ```` stays text, and an unclosed fence runs
+ * to the end. Outside fences, a line with a `|` whose next line is a separator row (`|---|:--:|`) begins a
+ * [Segment.Table]. A message with neither tables nor fenced code blocks is one [Segment.Text] holding it unchanged.
  */
 object RoomTables {
     sealed class Segment {
         data class Text(val text: String) : Segment()
         data class Table(val table: com.agentswitch.kit.feed.MarkdownBlock.Table) : Segment()
+        data class Code(val language: String?, val text: String) : Segment()
     }
 
     private val separatorCell = Regex("^:?-+:?$")
@@ -315,36 +317,43 @@ object RoomTables {
         line.contains("|") && cells(line).all { separatorCell.matches(it) }
 
     fun segments(text: String): List<Segment> {
-        val lines = text.split("\n")
+        val lines = text.replace("\r\n", "\n").split("\n")
         val out = ArrayList<Segment>()
         val plain = ArrayList<String>()
-        var tables = false
-        var fence: com.agentswitch.kit.feed.MarkdownFence? = null
+        var special = false
         var i = 0
         while (i < lines.size) {
             val line = lines[i]
-            val open = fence
-            if (open != null) {
-                if (open.closes(line)) fence = null
-                plain += line; i++; continue
-            }
             val opening = com.agentswitch.kit.feed.MarkdownFence.opening(line)
-            if (opening != null) { fence = opening; plain += line; i++; continue }
+            if (opening != null) {
+                if (plain.isNotEmpty()) { out += Segment.Text(plain.joinToString("\n")); plain.clear() }
+                val body = ArrayList<String>()
+                i++
+                while (i < lines.size && !opening.closes(lines[i])) {
+                    body += opening.body(lines[i])
+                    i++
+                }
+                if (i < lines.size) i++ // consume closing fence; unclosed fence runs to the end
+                while (body.lastOrNull()?.all { it == ' ' || it == '\t' } == true) body.removeAt(body.size - 1)
+                out += Segment.Code(opening.language, body.joinToString("\n"))
+                special = true
+                continue
+            }
             if (line.contains("|") && i + 1 < lines.size && isSeparator(lines[i + 1])) {
                 var end = i + 2
                 while (end < lines.size && lines[end].contains("|")) end++
                 if (plain.isNotEmpty()) { out += Segment.Text(plain.joinToString("\n")); plain.clear() }
                 out += Segment.Table(com.agentswitch.kit.feed.MarkdownBlock.Table(cells(line), lines.subList(i + 2, end).map(::cells)))
-                tables = true
+                special = true
                 i = end
                 continue
             }
             plain += line
             i++
         }
-        if (!tables) return listOf(Segment.Text(text))
+        if (!special) return listOf(Segment.Text(text))
         if (plain.isNotEmpty()) out += Segment.Text(plain.joinToString("\n"))
-        // The line breaks around a table are its own edges: text that only ends or starts with one loses it.
+        // The line breaks around a table or code block are its own edges: text that only ends or starts with one loses it.
         return out.mapNotNull { s -> if (s is Segment.Text) s.text.trim('\n').takeIf { it.isNotBlank() }?.let { Segment.Text(it) } else s }
     }
 }

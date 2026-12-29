@@ -154,6 +154,29 @@ object DemoRooms {
         )
     }
 
+    /** [detail] with fenced code blocks (CJK-aligned table, bash, tilde fence, inline triple-backtick) for `roomcode` (#6411). */
+    val codeDetail: RoomDetail
+        get() = detail.copy(
+            room = detail.room.copy(lastSeq = 8, readSeq = 8),
+            messages = listOf(
+                RoomMessage(
+                    seq = 6, from = "daemon", to = listOf("web", RoomSeat.you),
+                    text = "@web 对齐清单放代码块里，宽表可横向滚动且内部 `@web` / `#2` 不误解析：\n```text\n模块          | 负责人    | 状态     | 说明\n--------------+-----------+----------+-------------------------------------\nMac 端        | @mac-agy  | 已完成   | RoomText.segments + CodeBlockView\niOS 端        | @ios-agy  | 已完成   | RoomTable.stretches + 横滚等宽\nAndroid 端    | @ui-agy   | 验收中   | RoomTables.segments + CodeBlock #6411\n```",
+                    at = ago(6),
+                ),
+                RoomMessage(
+                    seq = 7, from = RoomSeat.you, to = listOf("daemon"),
+                    text = "@daemon 本地跑一下 ```ls``` 确认产物，顺便用这个命令验证：\n```bash\n# 验证单测与 Release 构建\n./gradlew --no-daemon :kit:test :app:assembleRelease\n```",
+                    at = ago(3),
+                ),
+                RoomMessage(
+                    seq = 8, from = "web", to = listOf(RoomSeat.you),
+                    text = "波浪线围栏也一起测了：\n~~~kotlin\nval segments = RoomTables.segments(raw)\nassertTrue(segments.any { it is RoomTables.Segment.Code })\n~~~",
+                    at = ago(1),
+                ),
+            ),
+        )
+
     /** [detail] with live & offline cross-node remote seats plus an `elsewhere` seat (`roommembersremote`, `roomcardremote`; #6064, #6229). */
     val remoteDetail: RoomDetail
         get() = detail.copy(
