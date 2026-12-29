@@ -1,3 +1,4 @@
+import AgentSwitchLive
 import XCTest
 @testable import AgentSwitchKit
 
@@ -1339,6 +1340,58 @@ final class RoomTests: XCTestCase {
             .table(header: ["A", "B"], rows: [["1", "2"]]),
             .code(language: "text", text: "┌──────┬──────┐\n│ 端口 │ 状态 │\n└──────┴──────┘"),
         ])
+    }
+
+    /// `#6460`: single-line previews (`RoomSummary.lastLine`, `RoomMarkdown.preview`, `RoomTopicReply.line`,
+    /// `RoomRow.quoteLine`, `RoomRow.quote`, `RoomSnippet.of`, `RoomAttentionItem.line`, `LiveSummary`, `ChannelsSnapshot`)
+    /// strip CommonMark fence opener/closer lines BEFORE flattening `\n`, preserving code body and inline `` `code` `` / `` ```ls``` ``.
+    func testSingleLinePreviewsStripFencedCodeDelimiters() {
+        // 1) Fence-first message (```swift ... ```)
+        let fenceFirst = "```swift\nlet x = 1\n```\n已通过 **测试**"
+        XCTAssertEqual(RoomMarkdown.stripFences(fenceFirst), "let x = 1 已通过 **测试**")
+        let summary1 = RoomSummary(id: "r1", name: "Dev", last: .init(seq: 1, from: "daemon", text: fenceFirst, at: 0))
+        XCTAssertEqual(summary1.lastLine, "daemon: let x = 1 已通过 **测试**")
+        XCTAssertFalse(summary1.lastLine.contains("```"))
+        let preview1 = RoomMarkdown.preview(summary1.lastLine)
+        XCTAssertEqual(String(preview1.characters), "daemon: let x = 1 已通过 测试")
+
+        // 2) Truncated / unclosed fence (common when daemon truncates last.text)
+        let truncated = "看日志：\n```bash\nnpm test -- clash"
+        let summary2 = RoomSummary(id: "r2", name: "Dev", last: .init(seq: 2, from: "daemon", text: truncated, at: 0))
+        XCTAssertEqual(summary2.lastLine, "daemon: 看日志： npm test -- clash")
+        XCTAssertEqual(String(RoomMarkdown.preview(truncated).characters), "看日志： npm test -- clash")
+
+        // 3) Tilde fence (`~~~`) + indented fence + CRLF
+        let tilde = "~~~json\r\n{\"ok\": true}\r\n~~~"
+        XCTAssertEqual(RoomMarkdown.stripFences(tilde), "{\"ok\": true}")
+        let bareTruncated = "结果如下：\n```"
+        XCTAssertEqual(RoomMarkdown.stripFences(bareTruncated), "结果如下：")
+
+        // 4) Inline `code` and single-line ```ls``` are NOT stripped as fences
+        let inlineCmd = "运行 ```ls``` 和 `git status`"
+        XCTAssertEqual(RoomMarkdown.stripFences(inlineCmd), inlineCmd)
+        let inlinePreview = RoomMarkdown.preview(inlineCmd)
+        XCTAssertEqual(String(inlinePreview.characters), "运行 ls 和 git status")
+        XCTAssertTrue(inlinePreview.runs.contains { $0.inlinePresentationIntent?.contains(.code) == true })
+
+        // 5) Topic reply line, reply quote line, RoomRow.quote, RoomSnippet, RoomAttentionItem, and ChannelsSnapshot
+        let reply = RoomTopicReply(seq: 5, from: "ios", text: "```text\n│ iOS │ OK │\n```", at: 0)
+        XCTAssertEqual(reply.line, "│ iOS │ OK │")
+        XCTAssertEqual(RoomRow.quoteLine("复测：\n```swift\nlet ok = true\n```"), "复测： let ok = true")
+        XCTAssertEqual(RoomRow.quote("@you 看：\n```bash\necho hi\n```"), "看： echo hi")
+        let snippet = RoomSnippet.of("说明：\n```swift\nlet ok = true\n```", query: "ok")
+        XCTAssertFalse((snippet.before + snippet.hit + snippet.after).contains("```"))
+        XCTAssertFalse((snippet.before + snippet.hit + snippet.after).contains("swift"))
+        let attn = RoomAttentionItem(room: "r1", roomName: "Dev", kind: .question, handle: "ios", seq: 9, text: "看这段：\n```sh\nls -la\n```")
+        XCTAssertEqual(attn.line, "ios 问你：看这段： ls -la")
+
+        // 6) LiveSummary (LiveChat) & ChannelsSnapshot widget strip fences cleanly
+        let feedRoom = LiveFeed.Room(id: "r1", name: "Dev", unread: 1, forYou: true, questions: 0, working: 0,
+                                     last: .init(seq: 1, from: "daemon", text: "```swift\nlet a = 1\n```", at: Date(), face: nil, avatar: nil), faces: [])
+        let liveRoom = LiveSummary.room(feedRoom, text: 80)
+        XCTAssertEqual(liveRoom.last?.text, "let a = 1")
+        let snapshot = ChannelsSnapshot(RoomList(rooms: [summary1]), classic: true, you: nil)
+        XCTAssertEqual(snapshot.channels.first?.text, "let x = 1 已通过 测试")
     }
 
     func testAHeaderWithoutItsSeparatorIsNoTable() {

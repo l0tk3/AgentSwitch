@@ -128,7 +128,7 @@ public struct RoomAttentionItem: Decodable, Sendable, Hashable, Identifiable {
     /// No task numbers (user #837: no tasks, only topics).
     public var line: String {
         let who = handle.map { $0 == RoomSeat.you ? "你" : $0 } ?? "成员"
-        let said = text.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespaces)
+        let said = RoomMarkdown.stripFences(text)
         switch kind {
         case .trust: return "⚠ \(who) 等你信任文件夹"
         case .asks: return said.isEmpty ? "⚠ \(who) 的屏幕在等你选择" : "⚠ \(who) 在问：\(said)"
@@ -244,10 +244,11 @@ public struct RoomReaders: Sendable, Hashable {
 }
 
 extension RoomRow {
-    /// A reply's one-line quote (design v2): the message it answers in its first `limit` characters, its Markdown kept
-    /// (bold, `code`) and closed where the cut left one open; new lines become spaces.
+    /// A reply's one-line quote (design v2): strips fenced code-block delimiter lines before flattening (`#6460`),
+    /// keeps the message it answers in its first `limit` characters with inline Markdown (`**bold**`, `` `code` ``)
+    /// closed where the cut left one open.
     public static func quoteLine(_ text: String, limit: Int = 60) -> String {
-        var line = text.replacingOccurrences(of: "\n", with: " ")
+        var line = RoomMarkdown.stripFences(text)
         while line.contains("  ") { line = line.replacingOccurrences(of: "  ", with: " ") }
         line = line.trimmingCharacters(in: .whitespaces)
         guard line.count > limit else { return line }
@@ -269,8 +270,8 @@ public struct RoomSnippet: Sendable, Hashable {
     /// `around`: how many characters each side. Matched without case; when the words are not in the text (the
     /// service matched them otherwise), its beginning.
     public static func of(_ text: String, query: String, around: Int = 24) -> RoomSnippet {
-        // Read as words: no Markdown marks.
-        let flat = text.replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: "**", with: "").replacingOccurrences(of: "`", with: "")
+        // Read as words: no fence lines (`#6460`) or Markdown marks.
+        let flat = RoomMarkdown.stripFences(text).replacingOccurrences(of: "**", with: "").replacingOccurrences(of: "`", with: "")
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty, let range = flat.range(of: q, options: [.caseInsensitive, .diacriticInsensitive]) else {
             return RoomSnippet(before: "", hit: "", after: flat.count > around * 3 ? String(flat.prefix(around * 3)) + "…" : flat)

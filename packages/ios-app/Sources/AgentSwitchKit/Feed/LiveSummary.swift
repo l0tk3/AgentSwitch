@@ -115,7 +115,7 @@ public enum LiveSummary {
     static func room(_ room: LiveFeed.Room, text: Int, counts: Bool = false, look: Look = Look()) -> LiveState.Room {
         LiveState.Room(id: room.id, name: counts ? "" : clip(room.name, look.chars(nameChars)), unread: room.unread, forYou: room.forYou, questions: room.questions,
                        working: room.working,
-                       last: counts ? nil : room.last.map { .init(from: clip($0.from, look.chars(handleChars)), text: clip(MessageDisplay.readable($0.text), look.chars(text)), at: $0.at,
+                       last: counts ? nil : room.last.map { .init(from: clip($0.from, look.chars(handleChars)), text: clip(RoomMarkdown.stripFences(MessageDisplay.readable($0.text)), look.chars(text)), at: $0.at,
                                                                   face: $0.from == "you" ? nil : avatar($0.from, $0.face, $0.avatar, look: look, letter: true)) },
                        faces: counts ? [] : room.faces.prefix(roomFaces).map { avatar($0.handle, $0.face, $0.avatar, look: look, letter: true) })
     }

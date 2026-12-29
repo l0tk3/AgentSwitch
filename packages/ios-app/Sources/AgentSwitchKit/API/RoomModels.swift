@@ -1010,10 +1010,10 @@ public struct RoomTopicReply: Decodable, Sendable, Hashable, Identifiable {
         self.init(seq: m.seq, from: m.from, text: RoomRow.quote(m.text), at: m.at, files: m.files.count, deleted: m.deleted)
     }
 
-    /// What the line says.
+    /// What the line says (fenced code-block delimiter lines stripped before flattening, `#6460`).
     public var line: String {
         if deleted { return "（已删除）" }
-        let words = text.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        let words = RoomMarkdown.stripFences(text)
         return words.isEmpty && files > 0 ? "[文件]" : words
     }
 }
@@ -1502,10 +1502,11 @@ public struct RoomSummary: Decodable, Sendable, Hashable, Identifiable {
         return room
     }
 
-    /// The list's second line: who said the last thing and what; the topic before anything was said.
+    /// The list's second line: who said the last thing and what (fenced code-block delimiter lines stripped before
+    /// flattening newlines, `#6460`); the topic before anything was said.
     public var lastLine: String {
         guard let last else { return topic.isEmpty ? "还没有消息" : topic }
-        let text = last.text.replacingOccurrences(of: "\n", with: " ")
+        let text = RoomMarkdown.stripFences(last.text)
         return "\(last.from == RoomSeat.you ? RoomSeat.youWord : last.from): \(text)"
     }
 }
@@ -1589,15 +1590,16 @@ public struct RoomRow: Sendable, Hashable, Identifiable {
         return rows
     }
 
-    /// A quoted message in one line: no code marks, no `@names`.
+    /// A quoted message in one line: no fence delimiter lines (`#6460`), no code marks, no `@names`.
     public static func quote(_ text: String) -> String {
-        let plain = RoomText.pieces(text, handles: nil).compactMap { piece -> String? in
+        let stripped = RoomMarkdown.stripFences(text)
+        let plain = RoomText.pieces(stripped, handles: nil).compactMap { piece -> String? in
             switch piece {
             case .text(let s), .code(let s): return s
             case .mention: return nil
             }
         }.joined()
-        return plain.replacingOccurrences(of: "\n", with: " ").replacingOccurrences(of: "  ", with: " ").trimmingCharacters(in: .whitespaces)
+        return plain.replacingOccurrences(of: "  ", with: " ").trimmingCharacters(in: .whitespaces)
     }
 }
 

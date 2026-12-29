@@ -185,9 +185,9 @@ struct SeatTurnSection: View {
         .padding(.vertical, Theme.Space.xs)
     }
 
-    /// Text on one line: a few lines of a preview are not the place for its breaks.
+    /// Text on one line: strips fenced code-block delimiter lines before flattening (`#6460`).
     private static func flat(_ text: String) -> String {
-        text.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }.joined(separator: " ")
+        RoomMarkdown.stripFences(text)
     }
 
     /// What it is at now: trying its service again, compacting, or the tool in hand — nothing once it has stopped or works elsewhere.

@@ -76,7 +76,7 @@ struct AgentSwitchApp: App {
                 model.files.handoff = .init(terminal: "a1b2c3d4", picks: [MacPick(path: "\(DemoFiles.project)/src/app.ts", isFolder: false),
                                                                           MacPick(path: "\(DemoFiles.project)/.env", isFolder: false, sensitive: true)])
             // Chat Room (docs/chatroom-v0.md): the list, a room, its members, a member's card, a new room.
-            case "rooms", "roomnew", "roomattention", "topics", "topicsclosed": model.tab = .rooms
+            case "rooms", "roomspreview", "roomnew", "roomattention", "topics", "topicsclosed": model.tab = .rooms
             case "room", "roomcode", "roompaused", "roomended", "roomcarried", "roomcarriedcard", "roomrounds", "roomnotes", "roomboard", "roomfiles", "roommembers", "roommembersremote", "roomcard", "roomcardremote", "roomturn", "roomturnfailed", "roomavatar", "roomavatarclassic", "roomname", "roomtopic", "roomtopicmention", "roomtopicclosed", "roomtopicnostatus", "roompicture", "roompicturepage", "roompicturezoom", "roompictureopen", "roompictureback", "roomswipe", "roomsend", "roomsendslow", "roomsendtwo", "roomsending", "roomchain", "roomchainlist", "roomchainopen", "roomrefs", "roomrefstopic", "roomrefsroom", "roomrefslist", "roomtopiclist", "roomtopicliststatus", "roomtopiclistopen", "roomtopics", "roomadd", "roomaddpeers", "roomsearch", "roomattach", "roomtextfiles": model.tab = .rooms; model.openRoomRequest = DemoRooms.roomId
             case let s? where s.hasPrefix("browser"): model.tab = .browser; model.openBrowserRequest = DemoBrowser.openRequest(s)
             // A link tapped on a terminal's screen: its page over the terminal, `Done` back to it.

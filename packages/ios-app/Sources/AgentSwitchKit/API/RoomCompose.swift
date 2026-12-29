@@ -265,13 +265,38 @@ public enum RoomMarkdown {
         return out
     }
 
-    /// Single/two-line list preview: flattens newlines, parses inline Markdown (`**bold**`, `*italic*`, `` `code` ``),
-    /// and strips every `.link` attribute so tapping a row never opens an external link (#5186).
+    /// Strips fenced code-block opener/closer lines (`MarkdownFence`: `` ``` ``, `` ```lang ``, `~~~`, including
+    /// truncated/unclosed fences and fence-first messages) BEFORE flattening newlines into a single line (`#6460`).
+    /// Keeps code body text and inline `` `code` `` / `` ```ls``` `` spans intact.
+    public static func stripFences(_ s: String) -> String {
+        let lines = s.replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .components(separatedBy: "\n")
+        var out: [String] = []
+        var open: MarkdownFence?
+        for line in lines {
+            if let fence = open {
+                if fence.closes(line) {
+                    open = nil
+                    continue
+                }
+                let trimmed = fence.body(line).trimmingCharacters(in: .whitespaces)
+                if !trimmed.isEmpty { out.append(trimmed) }
+            } else if let fence = MarkdownFence(opening: line) {
+                open = fence
+            } else {
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                if !trimmed.isEmpty { out.append(trimmed) }
+            }
+        }
+        return out.joined(separator: " ")
+    }
+
+    /// Single/two-line list preview: strips fenced code-block delimiter lines before flattening newlines (`#6460`),
+    /// parses inline Markdown (`**bold**`, `*italic*`, `` `code` ``), and strips every `.link` attribute so tapping a
+    /// row never opens an external link (`#5186`).
     public static func preview(_ s: String) -> AttributedString {
-        let flat = s.components(separatedBy: .newlines)
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
-            .joined(separator: " ")
+        let flat = stripFences(s)
         var out = attributed(flat, lineStart: false)
         for r in out.runs where r.link != nil { out[r.range].link = nil }
         return out
