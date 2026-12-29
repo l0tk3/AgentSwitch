@@ -679,11 +679,14 @@ public struct RoomSummary: Decodable, Equatable, Sendable, Identifiable {
         pinned = (try? c.decodeIfPresent(Double.self, forKey: .pinnedAt)) != nil
     }
 
-    /// The list's second line: who said the last thing and what, on one line; the topic before anything is said.
-    /// `you`: what the user is called on the node the list is from (`Room.youWord`).
+    /// The list's second line: who said the last thing and what, on one line (with fenced code delimiter lines stripped
+    /// first, #6460); the topic before anything is said. `you`: what the user is called on the node the list is from.
     public func lastLine(you: String) -> String {
         guard let last else { return topic }
-        let text = last.text.split(separator: "\n", omittingEmptySubsequences: true).first.map(String.init) ?? ""
+        let text = DispatchMarkdown.stripFenceLines(last.text)
+            .split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .first(where: { !$0.isEmpty }) ?? ""
         return "\(last.from == Room.you ? you : last.from): \(text)"
     }
 }
@@ -1599,12 +1602,37 @@ public enum RoomText {
 
     private static func wordish(_ c: Character) -> Bool { c.isLetter || c.isNumber || c == "_" || c == "@" || c == "." || c == "-" }
 
-    /// A quoted message's first words for the line above a reply, its Markdown kept (2026-11-24): one line, at most
-    /// `limit` characters, a bold or a code cut in two closed again so it is drawn and not shown as marks.
+    /// A quoted message's first words for the line above a reply, its Markdown kept (2026-11-24, #6460): strips fenced
+    /// code delimiter lines first (`DispatchFence`), joins to one line up to `limit` characters, and closes a bold or
+    /// inline code span cut in two so it renders cleanly instead of leaking raw marks.
     public static func quoteHead(_ text: String, handles: Set<String>, limit: Int = 60) -> String {
-        var line = text.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
-            .map { $0.replacingOccurrences(of: #"^(#{1,6}|[-*+]|>)\s+"#, with: "", options: .regularExpression) }
-            .filter { !$0.isEmpty }.joined(separator: " ")
+        let rawLines = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .components(separatedBy: "\n")
+        var parts: [String] = []
+        var open: DispatchFence? = nil
+        for (idx, raw) in rawLines.enumerated() {
+            if let active = open {
+                let trimmed = raw.trimmingCharacters(in: .whitespaces)
+                let isTruncatedClose = idx == rawLines.count - 1
+                    && trimmed.hasSuffix("…")
+                    && active.closes(String(trimmed.dropLast()))
+                if active.closes(raw) || isTruncatedClose {
+                    open = nil
+                } else {
+                    let body = active.body(raw).trimmingCharacters(in: .whitespaces)
+                    if !body.isEmpty { parts.append(body) }
+                }
+            } else if let fence = DispatchFence(opening: raw) {
+                open = fence
+            } else {
+                let cleaned = raw.trimmingCharacters(in: .whitespaces)
+                    .replacingOccurrences(of: #"^(#{1,6}|[-*+]|>)\s+"#, with: "", options: .regularExpression)
+                if !cleaned.isEmpty { parts.append(cleaned) }
+            }
+        }
+        var line = parts.joined(separator: " ")
         if line.count > limit { line = String(line.prefix(limit)).trimmingCharacters(in: .whitespaces) + "…" }
         if line.components(separatedBy: "`").count % 2 == 0 { line += "`" }
         if line.replacingOccurrences(of: "`[^`]*`", with: "", options: .regularExpression).components(separatedBy: "**").count % 2 == 0 { line += "**" }

@@ -39,6 +39,36 @@ struct DispatchFence: Equatable {
 }
 
 extension DispatchMarkdown {
+    /// Removes CommonMark fenced code block opening and closing delimiter lines (` ``` `, ` ```lang `, `~~~`,
+    /// including unclosed/truncated fences and messages starting with a fence) while preserving code body lines and
+    /// inline code spans such as `` `code` `` or `` ```ls``` `` (#6460).
+    public static func stripFenceLines(_ source: String) -> String {
+        let lines = source
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .components(separatedBy: "\n")
+        var out: [String] = []
+        var open: DispatchFence? = nil
+        for (idx, line) in lines.enumerated() {
+            if let active = open {
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                let isTruncatedClose = idx == lines.count - 1
+                    && trimmed.hasSuffix("…")
+                    && active.closes(String(trimmed.dropLast()))
+                if active.closes(line) || isTruncatedClose {
+                    open = nil
+                } else {
+                    out.append(active.body(line))
+                }
+            } else if let fence = DispatchFence(opening: line) {
+                open = fence
+            } else {
+                out.append(line)
+            }
+        }
+        return out.joined(separator: "\n")
+    }
+
     /// What a person typed, as typed, with only its code read: fenced blocks become `.code`, the text between them one
     /// `.paragraph` each, whole — blank lines, `#`, `*`, `-` and `1.` stay as typed (draw it with `codeSpans`). A fence
     /// left open runs to the end, as in model output.

@@ -65,6 +65,10 @@ final class RoomCodeBlockTests: XCTestCase {
         ((view as? NSScrollView).map { [$0] } ?? []) + view.subviews.flatMap { findScrollViews(in: $0) }
     }
 
+    private func findAnchors(in view: NSView) -> [RoomMessageContextAnchorView] {
+        ((view as? RoomMessageContextAnchorView).map { [$0] } ?? []) + view.subviews.flatMap { findAnchors(in: $0) }
+    }
+
     private func selectableTextString(_ view: NSView) -> String {
         if let tv = view as? NSTextView { return tv.string }
         if let tf = view as? NSTextField {
@@ -109,9 +113,12 @@ final class RoomCodeBlockTests: XCTestCase {
         let (window, host) = makeWindow(bubble, appearance: .aqua, size: NSSize(width: 640, height: 260))
         defer { window.close() }
 
-        for _ in 0..<25 {
+        for _ in 0..<40 {
             host.layoutSubtreeIfNeeded()
-            if !findSelectableTextViews(in: host).isEmpty && !findScrollViews(in: host).isEmpty {
+            let anchors = findAnchors(in: host)
+            let anchorReady = !anchors.isEmpty && anchors.allSatisfy { RoomMessageContextBridge.shared.contains($0) }
+            let codeReady = findSelectableTextViews(in: host).contains { selectableTextString($0).contains("swift-test-wide-column") }
+            if anchorReady && codeReady && !findScrollViews(in: host).isEmpty {
                 try await Task.sleep(for: .milliseconds(40))
                 host.layoutSubtreeIfNeeded()
                 break
@@ -267,6 +274,90 @@ final class RoomCodeBlockTests: XCTestCase {
             )
             defer { win.close() }
             XCTAssertGreaterThan(hosting.bounds.width, 650)
+            if let renderDir { try snapshot(hosting, to: renderDir.appendingPathComponent(filename)) }
+        }
+    }
+
+    func testFenceStrippedPreviewsRenderCleanlyAcrossClassicAndPixel() throws {
+        let renderDir = ProcessInfo.processInfo.environment["AGENTSWITCH_RENDER_6460_DIR"]
+            .map { URL(fileURLWithPath: $0, isDirectory: true) }
+
+        let savedLook = UserDefaults.standard.string(forKey: InterfaceLook.key)
+        let savedLight = PaletteStore.loadLightID()
+        let savedDark = PaletteStore.loadDarkID()
+        let savedHoliday = UserDefaults.standard.string(forKey: HolidayTheme.activeKey)
+        defer {
+            if let savedLook { UserDefaults.standard.set(savedLook, forKey: InterfaceLook.key) }
+            else { UserDefaults.standard.removeObject(forKey: InterfaceLook.key) }
+            PaletteStore.setLightID(savedLight)
+            PaletteStore.setDarkID(savedDark)
+            if let savedHoliday { UserDefaults.standard.set(savedHoliday, forKey: HolidayTheme.activeKey) }
+            else { UserDefaults.standard.removeObject(forKey: HolidayTheme.activeKey) }
+            InterfaceLook.forgetCache()
+            PaletteCache.shared.forget()
+            PaletteColorTokens.shared.syncIfNeeded()
+        }
+
+        func configureLook(_ look: InterfaceLook) {
+            UserDefaults.standard.set(look.rawValue, forKey: InterfaceLook.key)
+            PaletteStore.setLightID(.default)
+            PaletteStore.setDarkID(.default)
+            UserDefaults.standard.set(HolidayTheme.none.rawValue, forKey: HolidayTheme.activeKey)
+            InterfaceLook.forgetCache()
+            PaletteCache.shared.forget()
+            PaletteColorTokens.shared.syncIfNeeded()
+        }
+
+        let summaries = try JSONDecoder().decode([RoomSummary].self, from: Data("""
+        [{"id":"r1","name":"构建排查","topic":"","paused":false,"createdAt":1,"members":3,"faces":[],"last":{"seq":12,"from":"daemon","text":"```swift\\nlet status = 200\\n```","at":100},"unread":2,"forYou":true},
+         {"id":"r2","name":"日志同步","topic":"","paused":false,"createdAt":1,"members":2,"faces":[],"last":{"seq":15,"from":"mac-app","text":"~~~bash\\nswift test --filter RoomTablesTests…","at":200},"unread":0,"forYou":false},
+         {"id":"r3","name":"命令提示","topic":"","paused":false,"createdAt":1,"members":2,"faces":[],"last":{"seq":18,"from":"ios-app","text":"直接跑 ```ls``` 和 `git status`","at":300},"unread":0,"forYou":false}]
+        """.utf8))
+        let quoted = RoomText.quoteHead("看日志：\n```bash\n# run tests\nswift test\n```", handles: ["daemon"])
+
+        func card(look: InterfaceLook) -> some View {
+            let classic = look.isClassic
+            return VStack(alignment: .leading, spacing: 12) {
+                PartLabel("Single-Line Previews Without Raw Fences (#6460)")
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(summaries) { room in
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("# \(room.name)").mono(12.5, weight: .semibold).foregroundStyle(Look.ink)
+                            Text(DispatchMarkdown.preview(room.lastLine(you: "You")))
+                                .font(.system(size: 12)).foregroundStyle(Look.ink2).lineLimit(1)
+                        }
+                    }
+                    Divider()
+                    HStack(spacing: 6) {
+                        Text("Quote:").mono(11).foregroundStyle(Look.faint)
+                        Text(DispatchMarkdown.preview(quoted))
+                            .font(.system(size: 12)).foregroundStyle(Look.ink2).lineLimit(1)
+                    }
+                }
+                .padding(12)
+                .background(RoundedRectangle(cornerRadius: classic ? Look.cardRadius : 0, style: .continuous).fill(Look.panel))
+                .overlay(RoundedRectangle(cornerRadius: classic ? Look.cardRadius : 0, style: .continuous).stroke(Look.line, lineWidth: 1))
+            }
+            .padding(18)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .background(Look.ground)
+            .environment(\.interfaceLook, look)
+        }
+
+        let cases: [(InterfaceLook, ColorScheme, NSAppearance.Name, String)] = [
+            (.classic, .light, .aqua, "mac-6460-classic-light-preview.png"),
+            (.classic, .dark, .darkAqua, "mac-6460-classic-dark-preview.png"),
+            (.pixel, .dark, .darkAqua, "mac-6460-pixel-dark-preview.png"),
+        ]
+        for (look, scheme, appearance, filename) in cases {
+            configureLook(look)
+            let (win, hosting) = makeWindow(
+                card(look: look).environment(\.colorScheme, scheme),
+                appearance: appearance,
+                size: NSSize(width: 520, height: 260)
+            )
+            defer { win.close() }
+            XCTAssertGreaterThan(hosting.bounds.width, 480)
             if let renderDir { try snapshot(hosting, to: renderDir.appendingPathComponent(filename)) }
         }
     }

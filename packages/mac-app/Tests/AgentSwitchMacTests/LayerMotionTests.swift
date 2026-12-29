@@ -218,9 +218,12 @@ final class LayerMotionTests: XCTestCase {
         let lightRGBA = try XCTUnwrap(braille.currentRenderedRGBA)
         let lightFirst = try XCTUnwrap(braille.currentStaticFrame)
         XCTAssertFalse(darkRGBA == lightRGBA, "Light/Dark appearance flip must re-rasterize braille frames")
-        XCTAssertFalse(darkFirst === lightFirst)
+        let darkPixels = try XCTUnwrap(darkFirst.dataProvider?.data as Data?)
+        let lightPixels = try XCTUnwrap(lightFirst.dataProvider?.data as Data?)
+        XCTAssertNotEqual(darkPixels, lightPixels, "Dark vs Light braille bitmaps must differ")
         let updatedFirst = try XCTUnwrap((braille.activeAnimation?.values as? [CGImage])?.first)
-        XCTAssertTrue(updatedFirst === lightFirst, "live CAKeyframeAnimation must carry the refreshed frames")
+        let updatedPixels = try XCTUnwrap(updatedFirst.dataProvider?.data as Data?)
+        XCTAssertEqual(updatedPixels, lightPixels, "live CAKeyframeAnimation must carry the refreshed frames")
 
         // Explicit color + paletteVersion update must hot-update frames too.
         braille.color = .systemOrange
@@ -240,7 +243,7 @@ final class LayerMotionTests: XCTestCase {
         XCTAssertFalse(braille.hasActiveAnimation)
     }
 
-    func testBrailleSpinnerRendersCrisplyInPixelLightAndDark() throws {
+    func testBrailleSpinnerRendersCrisplyInPixelLightAndDark() async throws {
         let renderDir = ProcessInfo.processInfo.environment["AGENTSWITCH_RENDER_6405_DIR"]
             .map { URL(fileURLWithPath: $0, isDirectory: true) }
 
@@ -321,16 +324,26 @@ final class LayerMotionTests: XCTestCase {
             return found
         }
 
+        let expectedAnimating = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 5
         for (scheme, appearance, filename) in [
             (ColorScheme.dark, NSAppearance.Name.darkAqua, "mac-6405-pixel-dark-braille.png"),
             (ColorScheme.light, NSAppearance.Name.aqua, "mac-6405-pixel-light-braille.png"),
         ] {
             let (win, hosting) = host(card.environment(\.colorScheme, scheme), appearance: appearance, size: NSSize(width: 520, height: 170))
             defer { win.close() }
+            var spinners: [BrailleLayerView] = []
+            for _ in 0..<25 {
+                hosting.layoutSubtreeIfNeeded()
+                spinners = findBrailleViews(in: hosting)
+                if spinners.count == 6 && spinners.filter(\.hasActiveAnimation).count == expectedAnimating {
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(25))
+            }
             XCTAssertGreaterThan(hosting.bounds.width, 480)
-            let spinners = findBrailleViews(in: hosting)
             XCTAssertEqual(spinners.count, 6, "expected 6 GPU BrailleLayerViews in Pixel showcase")
-            XCTAssertEqual(spinners.filter(\.hasActiveAnimation).count, 5, "5 onScreen spinners must animate, 1 off-screen spinner must pause")
+            XCTAssertEqual(spinners.filter(\.hasActiveAnimation).count, expectedAnimating,
+                           "5 onScreen spinners must animate (or 0 under Reduce Motion), 1 off-screen spinner must pause")
             if let renderDir { try snapshot(hosting, to: renderDir.appendingPathComponent(filename)) }
         }
     }

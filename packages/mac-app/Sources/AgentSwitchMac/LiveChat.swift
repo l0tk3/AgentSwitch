@@ -152,7 +152,8 @@ struct IslandContent: View {
                         if let at = room.last?.at { Text(IslandTime.ago(at, now: now)).font(.system(size: 11.5)).foregroundStyle(LiveLook.ink3) }
                     }
                     Text("@\(room.last?.from ?? "")").font(.system(size: 14.5, weight: .semibold)).foregroundStyle(LiveLook.ink).lineLimit(1)
-                    Text(room.last?.text ?? "").font(.system(size: 13.5)).foregroundStyle(LiveLook.ink2).lineLimit(3).fixedSize(horizontal: false, vertical: true)
+                    Text(DispatchMarkdown.stripFenceLines(room.last?.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines))
+                        .font(.system(size: 13.5)).foregroundStyle(LiveLook.ink2).lineLimit(3).fixedSize(horizontal: false, vertical: true)
                     if room.unread > 1 {
                         Text("还有 \(room.unread - 1) 条未读").font(.system(size: 12)).foregroundStyle(LiveLook.ink3).padding(.top, 2)
                     }
@@ -301,7 +302,11 @@ struct IslandContent: View {
                             HStack(spacing: 4) { IslandBars(color: LiveLook.busy, still: still).scaleEffect(0.8); Text("\(room.working) 位成员工作中").font(.system(size: 11.5)).foregroundStyle(LiveLook.busy) }
                         }
                         if let last = room.last {
-                            Text("\(last.from == "you" ? "你" : "@" + last.from)：\(last.text)").font(.system(size: 12.5)).foregroundStyle(LiveLook.ink2).lineLimit(1)
+                            let body = DispatchMarkdown.stripFenceLines(last.text)
+                                .split(whereSeparator: \.isNewline)
+                                .map { $0.trimmingCharacters(in: .whitespaces) }
+                                .first(where: { !$0.isEmpty }) ?? ""
+                            Text("\(last.from == "you" ? "你" : "@" + last.from)：\(body)").font(.system(size: 12.5)).foregroundStyle(LiveLook.ink2).lineLimit(1)
                         }
                         Spacer(minLength: 4)
                         if room.unread > 0 { IslandBadge(count: room.unread, hot: room.forYou) }

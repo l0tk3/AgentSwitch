@@ -292,10 +292,10 @@ final class RoomMessageContextBridge {
     /// overlays such as member cards, topic drawers, stage panels, or sheets from matching a row underneath), and
     /// hit containment inside the anchor's currently visible bounds.
     private func matchingAnchor(for hit: NSView, in window: NSWindow, at location: NSPoint) -> RoomMessageContextAnchorView? {
-        guard let hitHost = Self.enclosingHostingView(of: hit) else { return nil }
+        guard Self.enclosingHostingView(of: hit) != nil else { return nil }
         for anchor in registered.allObjects {
             guard anchor.isActive, anchor.window === window, !anchor.isHiddenOrHasHiddenAncestor else { continue }
-            guard Self.enclosingHostingView(of: anchor) === hitHost else { continue }
+            guard let anchorHost = Self.enclosingHostingView(of: anchor), hit.isDescendant(of: anchorHost) else { continue }
             if let anchorScroll = Self.enclosingScrollView(of: anchor), !hit.isDescendant(of: anchorScroll) {
                 continue
             }

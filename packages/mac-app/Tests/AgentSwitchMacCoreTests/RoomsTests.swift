@@ -388,6 +388,36 @@ final class RoomsTests: XCTestCase {
         XCTAssertEqual(RoomText.quoteHead("`" + String(repeating: "a", count: 70) + "`", handles: []).suffix(2), "…`")
     }
 
+    func testSingleLinePreviewsStripFencedCodeDelimitersAndKeepInlineCode() throws {
+        // Opening/closing fences (` ``` `, ` ```lang `, `~~~`), leading fence, unclosed/truncated fence, empty fence.
+        XCTAssertEqual(DispatchMarkdown.stripFenceLines("```swift\nlet x = 1\n```"), "let x = 1")
+        XCTAssertEqual(DispatchMarkdown.stripFenceLines("```\nline 1\nline 2"), "line 1\nline 2")
+        XCTAssertEqual(DispatchMarkdown.stripFenceLines("```swift\nlet x = 1\n```…"), "let x = 1")
+        XCTAssertEqual(DispatchMarkdown.stripFenceLines("~~~bash\necho hi\n~~~"), "echo hi")
+        XCTAssertEqual(DispatchMarkdown.stripFenceLines("```swift\n```"), "")
+        XCTAssertEqual(DispatchMarkdown.stripFenceLines("直接跑 `ls` 和 ```ls```"), "直接跑 `ls` 和 ```ls```")
+
+        // RoomSummary.lastLine strips leading/unclosed fences and keeps inline code spans.
+        let list = try JSONDecoder().decode([RoomSummary].self, from: Data("""
+        [{"id":"a","name":"代码","topic":"","paused":false,"createdAt":1,"members":2,"faces":[],"last":{"seq":1,"from":"daemon","text":"```swift\\nlet x = 1\\n```","at":5},"unread":1,"forYou":false},
+         {"id":"b","name":"截断","topic":"","paused":false,"createdAt":1,"members":2,"faces":[],"last":{"seq":2,"from":"daemon","text":"~~~bash\\necho hi…","at":6},"unread":0,"forYou":false},
+         {"id":"c","name":"行内","topic":"","paused":false,"createdAt":1,"members":2,"faces":[],"last":{"seq":3,"from":"daemon","text":"```ls```","at":7},"unread":0,"forYou":false}]
+        """.utf8))
+        XCTAssertEqual(list[0].lastLine(you: "You"), "daemon: let x = 1")
+        XCTAssertEqual(list[1].lastLine(you: "You"), "daemon: echo hi…")
+        XCTAssertEqual(list[2].lastLine(you: "You"), "daemon: ```ls```")
+
+        // RoomText.quoteHead strips fences while preserving code body (including `#` comments) and inline spans.
+        XCTAssertEqual(RoomText.quoteHead("看日志：\n```bash\n# run\nswift test\n```", handles: []), "看日志： # run swift test")
+        XCTAssertEqual(RoomText.quoteHead("```json\n{\"ok\": true}\n```", handles: []), "{\"ok\": true}")
+        XCTAssertEqual(RoomText.quoteHead("直接跑 ```ls``` 看看", handles: []), "直接跑 ```ls``` 看看")
+
+        // DispatchMarkdown.preview strips fences before flattening newlines.
+        XCTAssertEqual(String(DispatchMarkdown.preview("```swift\nlet a = 1\n```").characters), "let a = 1")
+        XCTAssertEqual(String(DispatchMarkdown.preview("说明\n~~~\necho hi\n~~~").characters), "说明 echo hi")
+        XCTAssertEqual(String(DispatchMarkdown.preview("直接跑 ```ls``` 和 `git status`").characters), "直接跑 ls 和 git status")
+    }
+
     func testTheListIsRead() throws {
         let list = try JSONDecoder().decode([RoomSummary].self, from: Data("""
         [{"id":"a","name":"登录","topic":"先定接口","paused":true,"createdAt":1,"members":3,"faces":[],"last":{"seq":1,"from":"you","text":"@daemon 好\\n第二行","at":5},"unread":2,"forYou":true},
