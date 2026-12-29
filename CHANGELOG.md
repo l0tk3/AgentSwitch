@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.7.7
+
+- **Chat Room Fenced Code Previews & Context Menu (Mac, iOS & Android)**: Strips CommonMark ` ``` ` / `~~~` fence delimiter lines before flattening single-line previews across channel lists, Mentions, topic lists & conclusions, reply quotes, Live Chat banners, and widgets (preserving code content and inline `` `code` `` / `` ```ls``` `` spans across Mac, iOS, and Android), fixes Android multi-backtick inline spans, and fixes Mac right-click context menu detection inside nested horizontal-scrolling `CodeBlockView`s on macOS 26.
+- **Includes all `v1.7.6` improvements** (rolled directly into the `v1.7.7` GitHub Release after fixing a headless macOS 26 CI test assertion):
+  - **Daemon & Mac Pixel Performance**: Eliminates working-terminal session/subagent scan churn, migrates room FTS5 search to an indexed `messages_words_map` table for O(log N) deletes, adds exact-stat bounded `readRecord` caching and cached room topic/thread digests, adds a `db`/`-wal` stat fast-path to OpenCode `watchRecord`, and moves Mac Pixel `BrailleSpinner` from a 90ms SwiftUI `TimelineView` to GPU-composited discrete `CALayer` frames.
+  - **Chat Room Fenced Code Blocks (Mac, iOS & Android)**: Renders fenced code blocks in Chat Room messages inside monospaced, horizontally-scrollable `CodeBlock` containers with language labels, Copy, and folded-message support.
+  - **OpenCode Simple View Replies**: Binds OpenCode sessions directly via SSE `/api/event` `session.*` events, polls indexed DB revisions in `watchRecord`, supports `session_part` fallback content, and resolves owned sessions directly before they enter the main list.
+
 ## v1.7.6
 
 - **Daemon & Mac Pixel Performance**: Eliminates working-terminal session/subagent scan churn (hoisting profile/excluded/Codex SQLite title lookups per `list()`, fast-pathing active subagent discovery while preserving multi-page Codex thread merging, and splitting Codex subagent caches into 4k positive / 20k negative LRU tiers with a short-TTL shared scan index), migrates room FTS5 search to an indexed `messages_words_map` table for O(log N) deletes, adds exact-stat bounded `readRecord` caching and cached room topic/thread digests, adds a `db`/`-wal` stat fast-path to OpenCode `watchRecord` revision polling, and moves Mac Pixel `BrailleSpinner` from a 90ms SwiftUI `TimelineView` to GPU-composited discrete `CALayer` frames.
