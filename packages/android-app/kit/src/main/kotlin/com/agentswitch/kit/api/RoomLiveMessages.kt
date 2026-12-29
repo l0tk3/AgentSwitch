@@ -140,4 +140,4 @@ suspend fun AgentSwitchAPI.liveRooms(): LiveRooms? =
     catch (e: APIError.Http) { if (e.status == 404) null else throw e }
 
 /** What a room's notification says: `@daemon：好了` (the room's name is its title). */
-fun LiveRooms.Last.notice(): String = "${if (from == RoomSeat.you) RoomYou.word else "@$from"}：$text"
+fun LiveRooms.Last.notice(): String = "${if (from == RoomSeat.you) RoomYou.word else "@$from"}：${RoomText.singleLine(text)}"

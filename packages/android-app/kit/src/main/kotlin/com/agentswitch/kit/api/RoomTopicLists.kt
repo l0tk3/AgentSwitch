@@ -132,7 +132,7 @@ object RoomTopicList {
 
     /** Its second line's words: `5 条回复 · 最后 @daemon · 16:15`; closed, `结论：…`. */
     fun line(info: RoomTopicInfo, time: (Long) -> String): String {
-        info.closed?.let { return "结论：" + it.text }
+        info.closed?.let { return "结论：" + RoomText.singleLine(it.text) }
         val last = info.last?.takeIf { info.replies > 0 } ?: return "还没有回复"
         return "${info.replies} 条回复 · 最后 ${if (last.from == RoomSeat.you) RoomYou.word else "@" + last.from} · ${time(last.at)}"
     }

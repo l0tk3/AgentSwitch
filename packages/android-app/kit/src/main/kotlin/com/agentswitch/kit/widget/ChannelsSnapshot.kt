@@ -100,9 +100,9 @@ data class ChannelsSnapshot(
 
         fun decode(text: String): ChannelsSnapshot? = try { KitJson.decodeFromString(serializer(), text) } catch (_: Exception) { null }
 
-        /** One line of what was said, as a widget row shows it: Markdown's marks and line breaks gone, and short. */
+        /** One line of what was said, as a widget row shows it: fenced delimiters, Markdown marks and line breaks gone, and short. */
         fun line(text: String, limit: Int = 120): String {
-            var s = text.replace("\r", " ").replace("\n", " ")
+            var s = com.agentswitch.kit.api.RoomText.singleLine(text)
             for (mark in listOf("**", "__", "`", "~~")) s = s.replace(mark, "")
             while (s.contains("  ")) s = s.replace("  ", " ")
             s = s.trim()

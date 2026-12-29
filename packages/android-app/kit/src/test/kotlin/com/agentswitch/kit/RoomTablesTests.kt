@@ -1,10 +1,20 @@
 package com.agentswitch.kit
 
+import com.agentswitch.kit.api.LiveRooms
+import com.agentswitch.kit.api.RoomAttentionItem
+import com.agentswitch.kit.api.RoomRow
+import com.agentswitch.kit.api.RoomSummary
 import com.agentswitch.kit.api.RoomTables
 import com.agentswitch.kit.api.RoomTables.Segment
+import com.agentswitch.kit.api.RoomText
+import com.agentswitch.kit.api.RoomTopicInfo
+import com.agentswitch.kit.api.RoomTopicList
+import com.agentswitch.kit.api.notice
 import com.agentswitch.kit.feed.MarkdownBlock
+import com.agentswitch.kit.widget.ChannelsSnapshot
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 
 /** A room message cut into text and tables (user #191). */
 class RoomTablesTests {
@@ -106,5 +116,34 @@ class RoomTablesTests {
     fun aTableEndsAtTheFirstLineWithoutABar() {
         val text = "| a |\n|---|\n| 1 |\n后面\n| 2 |"
         assertEquals(listOf(table(listOf("a"), listOf("1")), Segment.Text("后面\n| 2 |")), RoomTables.segments(text))
+    }
+
+    @Test
+    fun singleLinePreviewsStripFenceLinesAndPreserveCodeBodyAndInlineSpans() {
+        // Line-1 fence + language tag + closing fence
+        val line1Fence = "```bash\n./gradlew :kit:test\n```"
+        assertEquals("./gradlew :kit:test", RoomText.singleLine(line1Fence))
+        assertEquals("daemon: ./gradlew :kit:test", RoomSummary(id = "r", last = RoomSummary.Last(from = "daemon", text = line1Fence)).lastLine)
+
+        // Truncated / unclosed fence + inline triple-backtick span preserved
+        val truncated = "跑一下 ```ls```，命令：\n```kotlin\nval ok = true"
+        assertEquals("跑一下 ```ls```，命令： val ok = true", RoomText.singleLine(truncated))
+        assertEquals("daemon: 跑一下 ```ls```，命令： val ok = true", RoomSummary(id = "r", last = RoomSummary.Last(from = "daemon", text = truncated)).lastLine)
+
+        // Tilde fence & indented fence stripped
+        val tilde = "看下改动：\n  ~~~diff\n  - old\n  + new\n  ~~~"
+        assertEquals("看下改动： - old + new", RoomText.singleLine(tilde))
+
+        // Only a truncated opening fence leaves no stray backticks
+        assertEquals("", RoomText.singleLine("```bash"))
+        assertEquals("daemon", RoomSummary(id = "r", last = RoomSummary.Last(from = "daemon", text = "```bash")).lastLine)
+
+        // QuoteBar, Mention line, closed topic line, notification, and widget snapshot all strip fences
+        assertEquals("看这段： val x = 1", RoomRow.quoteLine("看这段：\n```kotlin\nval x = 1\n```"))
+        assertEquals("daemon 问你：核对 `api.md` {\"ok\":true}", RoomAttentionItem(room = "r", kind = "question", handle = "daemon", text = "核对 `api.md`\n```json\n{\"ok\":true}\n```").line)
+        assertEquals("结论：val x = 1", RoomTopicList.line(RoomTopicInfo(closed = RoomTopicInfo.Closed(text = "```kotlin\nval x = 1\n```"))) { "" })
+        assertEquals("@daemon：./gradlew test", LiveRooms.Last(from = "daemon", text = "```bash\n./gradlew test\n```").notice())
+        assertEquals("echo hi", ChannelsSnapshot.line("```sh\necho hi\n```"))
+        assertFalse(RoomText.singleLine("```text\nhello\n```").contains("```"))
     }
 }

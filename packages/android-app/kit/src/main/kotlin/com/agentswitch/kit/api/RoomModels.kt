@@ -720,7 +720,8 @@ data class RoomSummary(
     val lastLine: String
         get() {
             val last = last ?: return topic.ifEmpty { "还没有消息" }
-            return "${RoomYou.who(last.from)}: ${last.text.replace("\n", " ")}"
+            val body = RoomText.singleLine(last.text)
+            return if (body.isNotEmpty()) "${RoomYou.who(last.from)}: $body" else RoomYou.who(last.from)
         }
 }
 
@@ -777,7 +778,7 @@ data class RoomAttentionItem(
     val line: String
         get() {
             val who = handle ?: ""
-            val words = text.replace("\n", " ").trim()
+            val words = RoomText.singleLine(text)
             return when (kind) {
                 "trust" -> "⚠ $who 问要不要信任这个文件夹"
                 "asks" -> "⚠ $who 等你选：$words"
@@ -918,7 +919,7 @@ data class RoomRow(
          * the lines joined, cut at `most` characters. A `code` span cut in two is closed again.
          */
         fun quoteLine(text: String, most: Int = 60): String {
-            val one = text.replace(Regex("\\s*\n\\s*"), " ").replace(Regex("^#{1,6}\\s+"), "").trim()
+            val one = RoomText.singleLine(text).replace(Regex("^#{1,6}\\s+"), "").trim()
             if (one.codePointCount(0, one.length) <= most) return one
             var cut = one.substring(0, one.offsetByCodePoints(0, most)).trimEnd()
             if (cut.count { it == '`' } % 2 == 1) cut += "`"
@@ -935,6 +936,43 @@ data class RoomRow(
 
 /** A message's text in pieces: plain words, `code` between backticks, and the `@names` that are seats of the room. */
 object RoomText {
+    private val lineBreaks = Regex("[\\r\\n]+")
+    private val multiSpace = Regex(" {2,}")
+
+    /**
+     * Strips CommonMark fenced code block opening and closing delimiter lines (` ``` `, ` ```lang `, `~~~`, including
+     * truncated/unclosed fences and a fence on line 1) while preserving code body lines and inline code spans such as
+     * `` `code` `` or ```` ```ls``` ```` (#6460).
+     */
+    fun stripFences(text: String): String {
+        if (!text.contains('`') && !text.contains('~')) return text
+        val lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        val out = ArrayList<String>(lines.size)
+        var open: com.agentswitch.kit.feed.MarkdownFence? = null
+        for (line in lines) {
+            val current = open
+            if (current != null) {
+                if (current.closes(line)) {
+                    open = null
+                } else {
+                    out += current.body(line)
+                }
+                continue
+            }
+            val opening = com.agentswitch.kit.feed.MarkdownFence.opening(line)
+            if (opening != null) {
+                open = opening
+                continue
+            }
+            out += line
+        }
+        return out.joinToString("\n")
+    }
+
+    /** Strips fenced code delimiters line-by-line first, then flattens newlines for single-line previews (#6460). */
+    fun singleLine(text: String): String =
+        stripFences(text).replace(lineBreaks, " ").replace(multiSpace, " ").trim()
+
     /** A message folded in the timeline (user #280): more than `lines` lines, or more than 60 characters a line of them. */
     fun isLong(text: String, lines: Int = foldLines): Boolean {
         var n = 1
@@ -978,15 +1016,34 @@ object RoomText {
                 continue
             }
             if (c == '`'.code) {
-                var end = i + 1
-                while (end < chars.size && chars[end] != '`'.code && chars[end] != '\n'.code) end++
-                if (end < chars.size && chars[end] == '`'.code && end > i + 1) {
+                // CommonMark code span: a run of N backticks closes only with an exact run of N backticks on the same line
+                // (so ```ls``` is one code span, not stray backticks; #6460).
+                var openLen = 0
+                while (i + openLen < chars.size && chars[i + openLen] == '`'.code) openLen++
+                var j = i + openLen
+                var close = -1
+                while (j < chars.size && chars[j] != '\n'.code) {
+                    if (chars[j] != '`'.code) { j++; continue }
+                    var runLen = 0
+                    while (j + runLen < chars.size && chars[j + runLen] == '`'.code) runLen++
+                    if (runLen == openLen) { close = j; break }
+                    j += runLen
+                }
+                if (close > i + openLen) {
+                    var code = str(i + openLen, close)
+                    if (code.length >= 2 && code.first() == ' ' && code.last() == ' ' && code.any { it != ' ' }) {
+                        code = code.substring(1, code.length - 1)
+                    }
                     flush()
-                    pieces += Piece.Code(str(i + 1, end))
+                    pieces += Piece.Code(code)
                     before = '`'.code
-                    i = end + 1
+                    i = close + openLen
                     continue
                 }
+                repeat(openLen) { plain.append('`') }
+                before = '`'.code
+                i += openLen
+                continue
             }
             val b = before
             if (c == '@'.code && (b == null || (!wordly(b) && b != '@'.code && b != '.'.code && b != '-'.code)) && i + 1 < chars.size &&

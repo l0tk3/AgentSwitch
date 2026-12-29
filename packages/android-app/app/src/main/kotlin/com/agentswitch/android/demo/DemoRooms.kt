@@ -402,4 +402,29 @@ object DemoRooms {
         ),
         RoomSummary(id = "cd34ef56ab", name = "文档整理", topic = "换主题之后的构建问题", paused = true, createdAt = ago(3000), members = 2, last = RoomSummary.Last(seq = 12, from = RoomSeat.you, text = "先停一下，明天再说", at = ago(1400))),
     ))
+
+    /** Sample rooms list & mentions with fenced code blocks for `roomsfencepreview` (#6460). */
+    val fencePreviewList = RoomList(listOf(
+        RoomSummary(
+            id = desk, name = "调度台", topic = "你和调度", createdAt = ago(4000), members = 2, desk = true,
+            last = RoomSummary.Last(seq = 31, from = "dispatch", text = "```bash\n./gradlew :kit:test :app:assembleRelease\n```", at = ago(4)), unread = 1,
+        ),
+        RoomSummary(
+            id = room, name = "登录", topic = detail.room.topic, createdAt = ago(300), members = 4,
+            faces = listOf(RoomSummary.Sitter("daemon", daemonFace), RoomSummary.Sitter("web", webFace), RoomSummary.Sitter("docs", docsFace)),
+            last = RoomSummary.Last(seq = 9, from = "daemon", text = "跑一下 ```ls```，命令：\n```kotlin\nval clean = RoomText.singleLine(raw)", at = ago(2)), unread = 2, forYou = true,
+            tasks = RoomTaskCounts(todo = 3, doing = 2, done = 2), attention = 1, endsAt = ends, pinnedAt = ago(200),
+        ),
+        RoomSummary(
+            id = "cd34ef56ab", name = "文档整理", topic = "换主题之后的构建问题", createdAt = ago(3000), members = 2,
+            last = RoomSummary.Last(seq = 15, from = "web", text = "波浪线围栏：\n~~~diff\n- oldLine\n+ newLine\n~~~", at = ago(15)),
+        ),
+    ))
+
+    val fencePreviewAttention = listOf(
+        RoomAttentionItem(
+            room = room, roomName = "登录", kind = "question", handle = "daemon", seq = 9,
+            text = "请核对 `api.md`：\n```json\n{\"status\": \"ok\"}\n```", at = ago(2),
+        ),
+    )
 }

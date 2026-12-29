@@ -110,7 +110,13 @@ object Demo {
             "roomcode" -> DemoRooms.codeDetail
             else -> DemoRooms.detail
         }
-        model.rooms.setDemo(DemoRooms.list, mapOf(DemoRooms.room to roomDetail, DemoRooms.desk to DemoRooms.deskDetail), mapOf(DemoRooms.room to DemoRooms.files), DemoRooms.bytes, if (screen == "roomsmany") DemoRooms.manyAttention else DemoRooms.attention, DemoRooms.avatars, topics = mapOf(DemoRooms.room to DemoRooms.topics), followed = DemoRooms.followed)
+        val roomList = if (screen == "roomsfencepreview") DemoRooms.fencePreviewList else DemoRooms.list
+        val roomAttention = when (screen) {
+            "roomsmany" -> DemoRooms.manyAttention
+            "roomsfencepreview" -> DemoRooms.fencePreviewAttention
+            else -> DemoRooms.attention
+        }
+        model.rooms.setDemo(roomList, mapOf(DemoRooms.room to roomDetail, DemoRooms.desk to DemoRooms.deskDetail), mapOf(DemoRooms.room to DemoRooms.files), DemoRooms.bytes, roomAttention, DemoRooms.avatars, topics = mapOf(DemoRooms.room to DemoRooms.topics), followed = DemoRooms.followed)
         // What was sent and the Mac has not said back yet (batch2-send.md): `roomsending`, one Sending… and one Not Sent.
         if (screen == "roomsending") {
             val now = System.currentTimeMillis()
@@ -138,7 +144,7 @@ object Demo {
             screen == null -> Unit
             screen in settingsScreens -> model.tab = MainTab.Settings
             // The Rooms tab (docs/chatroom-v0.md §10); `room…`: the sample room's page, and the sheet its name says (RoomPage).
-            screen == "rooms" || screen == "roomsmany" -> model.tab = MainTab.Rooms
+            screen == "rooms" || screen == "roomsmany" || screen == "roomsfencepreview" -> model.tab = MainTab.Rooms
             screen == "roomdesk" -> { model.tab = MainTab.Rooms; model.openRoomRequest = DemoRooms.desk }
             screen.startsWith("room") -> { model.tab = MainTab.Rooms; model.openRoomRequest = DemoRooms.room }
             // The Dispatch page itself (the app opens on the terminals).

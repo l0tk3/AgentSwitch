@@ -350,8 +350,9 @@ object RoomWords {
 
     /**
      * Inline Markdown for list & topic previews (`RoomListRow`, `MentionRow`, `RoomTopicLists`, `RoomTopics`, `QuoteBar`;
-     * #5186, #5333): flattens newlines and renders bold, italic, strikethrough, mentions, and inline code while
-     * stripping clickable `LinkAnnotation` spans so taps always open the row or card.
+     * #5186, #5333, #6460): strips fenced code delimiters line-by-line before flattening newlines, renders bold, italic,
+     * strikethrough, mentions, and inline code while stripping clickable `LinkAnnotation` spans so taps always open the
+     * row or card.
      */
     fun preview(
         text: String,
@@ -362,7 +363,7 @@ object RoomWords {
         code: Color,
         handles: Set<String> = emptySet(),
     ): AnnotatedString {
-        val flat = text.replace(NEWLINES, " ")
+        val flat = RoomText.singleLine(text)
         return buildAnnotatedString {
             val words = ArrayList<InlineRun>()
             fun flush() {
@@ -399,8 +400,6 @@ object RoomWords {
             flush()
         }
     }
-
-    private val NEWLINES = Regex("[\\r\\n]+")
 
     fun text(text: String, handles: Set<String>, classic: Boolean, ink: Color, base: Color, signal: Color, code: Color, onLink: (String) -> Unit = {}, known: RoomRefs.Known? = null): AnnotatedString = buildAnnotatedString {
         val words = ArrayList<InlineRun>()

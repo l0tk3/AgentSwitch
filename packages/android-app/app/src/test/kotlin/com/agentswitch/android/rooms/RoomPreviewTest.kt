@@ -56,4 +56,46 @@ class RoomPreviewTest {
         assertTrue(rendered.spanStyles.any { it.item.fontWeight == FontWeight.Bold })
         assertTrue(rendered.getLinkAnnotations(0, rendered.length).isEmpty())
     }
+
+    @Test
+    fun previewStripsFencedCodeDelimitersWhileKeepingInlineCodeAndCodeBody() {
+        // Fence on line 1 + language + closing fence
+        val fenced = RoomWords.preview(
+            text = "```bash\n./gradlew :kit:test\n```",
+            classic = true,
+            ink = Color.Black,
+            base = Color.White,
+            signal = Color.Blue,
+            code = Color.LightGray,
+        )
+        assertEquals("./gradlew :kit:test", fenced.text)
+        assertFalse(fenced.text.contains("```"))
+        assertFalse(fenced.text.contains("bash"))
+
+        // Truncated unclosed fence + tilde fence + inline `code` & ```ls``` preserved
+        val mixed = RoomWords.preview(
+            text = "先跑 ```ls``` 和 `git status`：\n```kotlin\nval x = 1",
+            classic = true,
+            ink = Color.Black,
+            base = Color.White,
+            signal = Color.Blue,
+            code = Color.LightGray,
+        )
+        assertEquals("先跑 ls 和 git status： val x = 1", mixed.text)
+        assertFalse(mixed.text.contains("```"))
+        assertFalse(mixed.text.contains("kotlin"))
+        assertTrue(mixed.spanStyles.any { it.item.fontFamily == Fonts.mono && it.item.background == Color.LightGray })
+
+        val tilde = RoomWords.preview(
+            text = "修改：\n~~~diff\n- old\n+ new\n~~~",
+            classic = false,
+            ink = Color.White,
+            base = Color.Black,
+            signal = Color.Magenta,
+            code = Color.DarkGray,
+        )
+        assertEquals("修改： - old + new", tilde.text)
+        assertFalse(tilde.text.contains("~~~"))
+        assertFalse(tilde.text.contains("diff"))
+    }
 }

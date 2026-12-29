@@ -573,7 +573,8 @@ fun RoomTopicPage(model: RoomPageModel, n: Int, at: Int? = null) {
         // Who it reaches (the Mac's head): only those in it; `@` someone and they are in it.
         Text("只有参与的人会收到这里的消息；@ 别人会把他拉进来。", Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp), color = Theme.inkDim, style = plain(12))
         closed?.let { c ->
-            val summary = "✓ 已结" + (if (c.text.isNotBlank()) "：${c.text}" else "") + " · ${RoomWords.who(c.by)} ${RoomWords.time(c.at)}"
+            val clean = com.agentswitch.kit.api.RoomText.singleLine(c.text)
+            val summary = "✓ 已结" + (if (clean.isNotBlank()) "：$clean" else "") + " · ${RoomWords.who(c.by)} ${RoomWords.time(c.at)}"
             Text(
                 RoomWords.preview(summary, classic, Theme.ink, Theme.base, Theme.signal, Theme.code, handles = handles),
                 Modifier.fillMaxWidth().background(Theme.done.copy(alpha = 0.10f)).padding(horizontal = 14.dp, vertical = 8.dp),
