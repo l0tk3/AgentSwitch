@@ -61,7 +61,7 @@
   <g font-size="13" fill="#64748B">
     <text x="104" y="284">Mac app · menu bar · gateway</text>
     <text x="484" y="284">Mac app · build &amp; review node</text>
-    <text x="864" y="284">headless · x86_64 / aarch64 · systemd</text>
+    <text x="864" y="284">Linux CLI · x86_64 / aarch64 · systemd</text>
   </g>
 
   <!-- Node Pills -->
