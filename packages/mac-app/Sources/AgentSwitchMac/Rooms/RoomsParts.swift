@@ -768,14 +768,14 @@ private struct ReplyHook: Shape {
     }
 }
 
-/// What a message says as it is drawn: its words (RoomRich), and its tables as tables (2026-12-02, user #191: 聊天框里要
-/// 支持表格渲染; RoomText.segments). A message without a table is the one text it always was.
+/// What a message says as it is drawn: its words (RoomRich), its tables as tables (2026-12-02, user #191), and its
+/// fenced code blocks as monospaced horizontally-scrolling `CodeBlockView`s (`#6411`; `RoomText.segments`). A message
+/// without tables or fenced code is the one text it always was.
 struct RoomMessageText: View {
     let text: String
     let handles: Set<String>
     var size: CGFloat = 13.5
-    /// Folded to this many lines (a long message before 展开全文): then only what comes before its first table, and
-    /// the table's first rows, are shown.
+    /// Folded to this many lines (a long message before 展开全文): trims text, table rows, and fenced code lines to fit.
     var fold: Int? = nil
     /// The classic look's tint behind an `@name`; off: the name in the accent alone.
     var tinted = true
@@ -785,39 +785,57 @@ struct RoomMessageText: View {
     @Environment(\.interfaceLook) private var look
     @Environment(\.roomNumbers) private var numbers
 
+    struct DisplayedSegment: Equatable {
+        let segment: RoomText.Segment
+        /// Full code source when a folded `.code` segment was truncated for display.
+        let copyText: String?
+    }
+
     var body: some View {
         let segments = RoomText.segments(text)
         if segments.count == 1, case .text(let all) = segments[0] {
             words(all, limit: fold)
         } else {
             VStack(alignment: .leading, spacing: 8) {
-                ForEach(Array(shown(segments).enumerated()), id: \.offset) { _, segment in
-                    switch segment {
+                ForEach(Array(Self.shown(segments, fold: fold).enumerated()), id: \.offset) { _, item in
+                    switch item.segment {
                     case .text(let part): words(part, limit: nil)
                     case .table(let header, let rows):
                         MarkdownBlockView(block: .table(header: header, rows: rows), size: Look.scaled(size), lineSpacing: 4)
                             .foregroundStyle(Look.ink)
                             .textSelection(.enabled)
+                    case .code(let language, let code):
+                        CodeBlockView(code: code, language: language, size: max(10, Look.scaled(size) - 1.5), copyText: item.copyText)
                     }
                 }
             }
         }
     }
 
-    /// Folded: the segments up to about `fold` lines, a table counted a line a row.
-    private func shown(_ segments: [RoomText.Segment]) -> [RoomText.Segment] {
-        guard let fold else { return segments }
+    /// Folded: the segments up to about `fold` lines, counting a table row or code line as one line plus one header line.
+    static func shown(_ segments: [RoomText.Segment], fold: Int?) -> [DisplayedSegment] {
+        guard let fold else { return segments.map { DisplayedSegment(segment: $0, copyText: nil) } }
         var left = fold
-        var out: [RoomText.Segment] = []
+        var out: [DisplayedSegment] = []
         for segment in segments where left > 0 {
             switch segment {
             case .text(let words):
                 let lines = words.components(separatedBy: "\n")
-                out.append(.text(lines.prefix(left).joined(separator: "\n")))
+                out.append(DisplayedSegment(segment: .text(lines.prefix(left).joined(separator: "\n")), copyText: nil))
                 left -= lines.count
             case .table(let header, let rows):
-                out.append(.table(header: header, rows: Array(rows.prefix(max(1, left - 1)))))
+                out.append(DisplayedSegment(segment: .table(header: header, rows: Array(rows.prefix(max(1, left - 1)))), copyText: nil))
                 left -= rows.count + 1
+            case .code(let language, let code):
+                let lines = code.components(separatedBy: "\n")
+                let budget = max(1, left - 1)
+                if lines.count <= budget {
+                    out.append(DisplayedSegment(segment: .code(language: language, text: code), copyText: nil))
+                } else {
+                    let preview = lines.prefix(budget).joined(separator: "\n") + "\n…"
+                    out.append(DisplayedSegment(segment: .code(language: language, text: preview), copyText: code))
+                }
+                left -= lines.count + 1
             }
         }
         return out

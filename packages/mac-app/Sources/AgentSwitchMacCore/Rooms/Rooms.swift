@@ -1419,27 +1419,41 @@ public enum RoomText {
     /// A receipt that says something went wrong (red); the others are quiet.
     public static func failed(_ receipt: RoomReceipt) -> Bool { receipt == .ended }
 
-    /// A stretch of a message's text (2026-12-02, user #191: 聊天框里要支持表格渲染): words as they are drawn now, or a
-    /// table drawn as one.
+    /// A stretch of a message's text (2026-12-02, user #191: 聊天框里要支持表格渲染; #6411: 围栏代码块渲染): words as
+    /// they are drawn now, a table drawn as one, or a fenced code block drawn in monospace with horizontal scrolling.
     public enum Segment: Equatable, Sendable {
         case text(String)
         case table(header: [String], rows: [[String]])
+        case code(language: String?, text: String)
     }
 
-    /// A message's text cut where its tables are. A table, outside a fenced block (```), begins at a line with `|`
-    /// whose next line is a separator row with a `|` of its own (`|---|:--:|`; a `---` alone is a rule), and goes on while its lines have `|`. A text without one is
-    /// one stretch, as it was.
+    /// A message's text cut where its fenced code blocks (` ``` ` / `~~~`, `DispatchFence`) and tables are. A table,
+    /// outside a fenced block, begins at a line with `|` whose next line is a separator row with a `|` of its own
+    /// (`|---|:--:|`; a `---` alone is a rule), and goes on while its lines have `|`. A text without either is one
+    /// stretch, as it was.
     public static func segments(_ text: String) -> [Segment] {
-        let lines = text.components(separatedBy: "\n")
+        let normalized = text.replacingOccurrences(of: "\r\n", with: "\n")
+        let lines = normalized.components(separatedBy: "\n")
         var out: [Segment] = []
         var words: [String] = []
-        var fenced = false
         var i = 0
         func flush() { if !words.isEmpty { out.append(.text(words.joined(separator: "\n"))); words = [] } }
         while i < lines.count {
             let line = lines[i]
-            if line.trimmingCharacters(in: .whitespaces).hasPrefix("```") { fenced.toggle(); words.append(line); i += 1; continue }
-            if !fenced, line.contains("|"), i + 1 < lines.count, lines[i + 1].contains("|"), DispatchBlockParser.isTableSeparator(lines[i + 1]) {
+            if let fence = DispatchFence(opening: line) {
+                flush()
+                var body: [String] = []
+                i += 1
+                while i < lines.count, !fence.closes(lines[i]) {
+                    body.append(fence.body(lines[i]))
+                    i += 1
+                }
+                if i < lines.count { i += 1 }
+                while body.last?.trimmingCharacters(in: .whitespaces).isEmpty == true { body.removeLast() }
+                out.append(.code(language: fence.language, text: body.joined(separator: "\n")))
+                continue
+            }
+            if line.contains("|"), i + 1 < lines.count, lines[i + 1].contains("|"), DispatchBlockParser.isTableSeparator(lines[i + 1]) {
                 var end = i + 2
                 while end < lines.count, lines[end].contains("|"), !lines[end].trimmingCharacters(in: .whitespaces).isEmpty { end += 1 }
                 if case .table(let header, let rows)? = DispatchMarkdown.blocks(lines[i..<end].joined(separator: "\n")).first {
@@ -1455,10 +1469,15 @@ public enum RoomText {
             i += 1
         }
         flush()
-        guard out.contains(where: { if case .table = $0 { return true } else { return false } }) else { return [.text(text)] }
-        // Words before a table end where the table begins: the empty line between them is the table's own spacing.
+        guard out.contains(where: {
+            switch $0 {
+            case .table, .code: return true
+            case .text: return false
+            }
+        }) else { return [.text(text)] }
+        // Words before/after a table or fenced code block end where it begins: the empty line between them is the block's own spacing.
         return out.map { if case .text(let t) = $0 { return .text(t.trimmingCharacters(in: .newlines)) } else { return $0 } }
-            .filter { if case .text(let t) = $0 { return !t.isEmpty } else { return true } }
+            .filter { if case .text(let t) = $0 { return !t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } else { return true } }
     }
 
     /// A piece of a message's text: plain, code between backticks, or an `@name` of the room.
@@ -1478,38 +1497,60 @@ public enum RoomText {
         var i = 0
         while i < chars.count {
             let c = chars[i]
-            // A fenced block (```), at a line's start, to its closing fence or the end (user #281: 这个代码框怎么还失效了):
-            // its lines as they are, the language word after the fence left out.
+            // A fenced block (```), at a line's start with no backtick in its info string (so ```ls``` stays an inline
+            // code span), to its closing fence or the end (user #281, #6411): its lines as they are, language left out.
             if c == "`", i + 2 < chars.count, chars[i + 1] == "`", chars[i + 2] == "`", i == 0 || chars[i - 1] == "\n" {
-                var start = i + 3
-                while start < chars.count, chars[start] != "\n" { start += 1 }
-                if start < chars.count { start += 1 }
-                var end = start, close = chars.count
-                while end < chars.count {
-                    if (end == start || chars[end - 1] == "\n"), end + 2 < chars.count + 0, chars[end] == "`", chars[end + 1] == "`", chars[end + 2] == "`" { close = end; break }
-                    end += 1
-                }
-                flush()
-                var body = start < close ? String(chars[start..<close]) : ""
-                if body.hasSuffix("\n") { body.removeLast() }
-                out.append(.code(body))
-                i = close
-                if i < chars.count {
-                    i += 3
-                    while i < chars.count, chars[i] != "\n" { i += 1 }
-                    if i < chars.count { plain.append("\n"); i += 1 }
-                }
-                continue
-            }
-            if c == "`", let end = chars[(i + 1)...].firstIndex(of: "`"), end > i + 1, !chars[(i + 1)..<end].contains("\n") {
-                if !inlineCode {
-                    plain += String(chars[i...end])
-                    i = end + 1
+                var openEnd = i
+                while openEnd < chars.count, chars[openEnd] == "`" { openEnd += 1 }
+                var lineEnd = openEnd
+                while lineEnd < chars.count, chars[lineEnd] != "\n" { lineEnd += 1 }
+                if !chars[openEnd..<lineEnd].contains("`") {
+                    let start = lineEnd < chars.count ? lineEnd + 1 : lineEnd
+                    var end = start, close = chars.count
+                    while end < chars.count {
+                        if (end == start || chars[end - 1] == "\n"), end + 2 < chars.count, chars[end] == "`", chars[end + 1] == "`", chars[end + 2] == "`" { close = end; break }
+                        end += 1
+                    }
+                    flush()
+                    var body = start < close ? String(chars[start..<close]) : ""
+                    if body.hasSuffix("\n") { body.removeLast() }
+                    out.append(.code(body))
+                    i = close
+                    if i < chars.count {
+                        i += 3
+                        while i < chars.count, chars[i] != "\n" { i += 1 }
+                        if i < chars.count { plain.append("\n"); i += 1 }
+                    }
                     continue
                 }
-                flush()
-                out.append(.code(String(chars[(i + 1)..<end])))
-                i = end + 1
+            }
+            if c == "`" {
+                var open = 0
+                while i + open < chars.count, chars[i + open] == "`" { open += 1 }
+                var j = i + open
+                var close: Int? = nil
+                while j < chars.count, chars[j] != "\n" {
+                    if chars[j] == "`" {
+                        var run = 0
+                        while j + run < chars.count, chars[j + run] == "`" { run += 1 }
+                        if run == open { close = j; break }
+                        j += run
+                    } else {
+                        j += 1
+                    }
+                }
+                if let close, close > i + open {
+                    if !inlineCode {
+                        plain += String(chars[i..<(close + open)])
+                    } else {
+                        flush()
+                        out.append(.code(String(chars[(i + open)..<close])))
+                    }
+                    i = close + open
+                    continue
+                }
+                plain += String(chars[i..<(i + open)])
+                i += open
                 continue
             }
             if c == "@", i == 0 || !wordish(chars[i - 1]) {

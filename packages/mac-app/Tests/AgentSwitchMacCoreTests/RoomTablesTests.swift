@@ -22,7 +22,63 @@ final class RoomTablesTests: XCTestCase {
 
     func testBarsInAFencedBlockAreNoTable() {
         let text = "```\n| a | b |\n|---|---|\n| 1 | 2 |\n```"
-        XCTAssertEqual(RoomText.segments(text), [.text(text)])
+        XCTAssertEqual(RoomText.segments(text), [.code(language: nil, text: "| a | b |\n|---|---|\n| 1 | 2 |")])
+    }
+
+    func testFencedCodeBlocksBackticksTildesLanguageAndMixedWithTables() {
+        let text = """
+        看下日志 @daemon #123：
+
+        ```swift
+        // @daemon #123 stay literal inside code
+        let x = 1
+        ```
+
+        | 指标 | 值 |
+        |---|---|
+        | p50 | 12ms |
+
+        ~~~bash
+        echo "hi"
+        ~~~
+        """
+        XCTAssertEqual(RoomText.segments(text), [
+            .text("看下日志 @daemon #123："),
+            .code(language: "swift", text: "// @daemon #123 stay literal inside code\nlet x = 1"),
+            .table(header: ["指标", "值"], rows: [["p50", "12ms"]]),
+            .code(language: "bash", text: "echo \"hi\""),
+        ])
+    }
+
+    func testInlineTripleBackticksAreNotFencesAndUnclosedFenceRunsToEnd() {
+        let inline = "直接跑 ```ls``` 看看"
+        XCTAssertEqual(RoomText.segments(inline), [.text(inline)])
+
+        let inlineLine = "```ls```"
+        XCTAssertEqual(RoomText.segments(inlineLine), [.text(inlineLine)])
+        XCTAssertEqual(RoomText.pieces(inlineLine, handles: ["daemon"]), [.code("ls")])
+        XCTAssertEqual(
+            RoomText.pieces("跑 ```ls``` 后看 `@daemon` 和 `#123`", handles: ["daemon"], inlineCode: false),
+            [.plain("跑 ```ls``` 后看 `@daemon` 和 `#123`")]
+        )
+
+        let unclosed = "说明：\n```json\n{\"ok\": true}\n| a | b |\n|---|---|\n| 1 | 2 |"
+        XCTAssertEqual(RoomText.segments(unclosed), [
+            .text("说明："),
+            .code(language: "json", text: "{\"ok\": true}\n| a | b |\n|---|---|\n| 1 | 2 |"),
+        ])
+    }
+
+    func testLongerFenceContainsShorterFenceAndCRLFAndIndentStripping() {
+        let nested = "````md\r\n```\r\ninner\r\n```\r\n````"
+        XCTAssertEqual(RoomText.segments(nested), [
+            .code(language: "md", text: "```\ninner\n```"),
+        ])
+
+        let indented = "  ```py\n  def f():\n      return 1\n  ```"
+        XCTAssertEqual(RoomText.segments(indented), [
+            .code(language: "py", text: "def f():\n    return 1"),
+        ])
     }
 
     func testAHeaderWithoutItsSeparatorIsNoTable() {

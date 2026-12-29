@@ -12,6 +12,8 @@ struct CodeBlockView: View {
     let code: String
     var language: String?
     var size: CGFloat = 12
+    /// Full source placed on the clipboard when `code` is a folded preview; `nil` copies `code` itself.
+    var copyText: String? = nil
     @State private var copied = false
 
     var body: some View {
@@ -47,7 +49,7 @@ struct CodeBlockView: View {
     }
 
     private func copy() {
-        Clipboard.copy(code)
+        Clipboard.copy(copyText ?? code)
         copied = true
         Task {
             try? await Task.sleep(for: .seconds(1.2))
