@@ -81,7 +81,7 @@ Six Agent CLIs (Claude Code / Codex / OpenCode / pi / Grok / agy)
    - `remote/app.ts:95,124` 的 `/healthz` 位于设备鉴权之前；现有 `api/terminals.ts:1148` 的 `: ping\n\n` 注释行会被两端解析器直接丢弃（`SSEParser.swift:61`、`SSEParser.kt:54`）。`backhaulReady` 必须由绑定 `(nodeId, deviceId, pairingEpoch, connectionEpoch)` 的认证往返确认（显式 `event: heartbeat` + 认证 `POST /edge/heartbeat` 回执），超期自动降为 `unknown`，旧连接代次绝不延续新连接。
 3. **严格区分「收到待审通知」与「一次性开工许可」（防 SSE 半帧与失步误开工）**：
    - 基线 `SSEParser.swift`（`7c1726a1`）实测 34 处分片中有 26 处在事件未完整交付时即前移 `lastId`（`SSEParser.kt:52–54,72–81` 同理），故绝不把解析器 `lastId` 视为已收单；
-   - 严格区分四步：① **通知落盘回执（`POST /edge/jobs/:id/notice-ack`）**：手机完整接收并原子持久化待审通知后才回执，**仅表示通知已达、绝不授予执行权**；② **前台审批提交（`POST /edge/jobs/:id/approval`）**：提交冻结审批快照，由 Daemon 执行条件 CAS 成功落库（写入 `approval_digest`、推进 `dispatch_epoch` 并置 `exec_lease_issued = 1`）后签发**一次性开工许可 `exec_lease`（绑定 `jobId + approvalDigest + pairingEpoch + dispatchEpoch + leaseExpiresAt`）**；③ 手机仅在收到服务端签发的有效 `exec_lease` 后方可本地持久化去重并开工（若本地点了同意但审批 `POST` 丢失，或 Daemon 重启把未发许可的 `pending_approval`/`queued` 置为 `expired`，手机无有效 `exec_lease` 绝不凭旧通知回执开工；若许可响应丢包导致服务端已 `accepted` 但手机未收到，重连后经 `reconciling` 核实收口）；④ 结果经服务端持久化确认（`delivery_acked`）后才清理本地暂存。
+   - 严格区分四步：① **通知落盘回执（`POST /edge/jobs/:id/notice-ack`）**：手机完整接收并原子持久化待审通知后才回执，**仅表示通知已达、绝不授予执行权**；② **前台审批提交（`POST /edge/jobs/:id/approval`）**：提交冻结审批快照，由 Daemon 执行条件 CAS 成功落库（写入 `approval_digest`、推进 `dispatch_epoch` 并置 `exec_lease_issued = 1`）后签发**一次性开工许可 `exec_lease`（绑定 `jobId + approvalDigest + pairingEpoch + dispatchEpoch + leaseExpiresAt`，且 `leaseExpiresAt <= min(job.deadline_at, grant.expires_at)`）**；③ 手机仅在收到服务端签发的有效 `exec_lease`、且实际开工前再次核对 `leaseExpiresAt` 未过期及无已知取消后，方可本地持久化去重并开工（若本地点了同意但审批 `POST` 丢失，或 Daemon 启动恢复/到期把未发许可的 `pending_approval`/`queued` 置为 `expired`，手机无有效 `exec_lease` 绝不凭旧通知回执开工；若许可已发但未确认停止或响应丢包，服务端与重连后只经 `reconciling` 对账，不误置 `expired`）；④ 结果经服务端持久化确认（`delivery_acked`）后才清理本地暂存。
 4. **手机本地存储强分区 + 平台推送边界**：
    - `PairedMacs.swift:22–27` 与 `PairedMacs.kt:25–33` 在同证书指纹重配时会原位替换节点条目（`ServerProfile` 已存完整指纹与 `deviceId`）。因此手机本地游标、待审通知、审批状态、去重表与待上传结果必须按 **`(fullNodeFingerprint, deviceId, pairingEpoch)`** 严格分区（`connectionEpoch` 仅管当前流）：切节点 `A → B → A` 时不把 A 的数据发给 B，切回同一配对可补交；同一节点撤配再重配时 `pairingEpoch` 变化，新配对绝不继承旧单；
    - **iOS APNs**：现有 `packages/daemon/src/push/pusher.ts` 仅支持 iOS APNs Relay。扩展定向唤醒通知时须携带 `nodeFingerprint`、`route: "edge_job"` 与 `jobId`（适配 `Notifier.swift:131–141`，并收紧 `AppModel.swift:243–255`），点开后重新核对来源节点指纹、配对代次、任务状态与期限，绝不改投当前活跃的其他节点；通知本身绝不授权；
@@ -151,9 +151,10 @@ Six Agent CLIs (Claude Code / Codex / OpenCode / pi / Grok / agy)
 | 迁移 | 强制 CAS 条件（短事务内执行） | 关键语义 |
 | --- | --- | --- |
 | `pending_approval → queued`（管理审批/入队） | `execution_state='pending_approval' AND deadline_at > now AND cancel_requested_at IS NULL AND pairing_epoch=?` + 校验冻结审批快照与授权 | 写入 `approval_digest`、原子消费一次性审批令牌并递增 `dispatch_epoch`（`exec_lease_issued` 保持 `0`） |
-| `queued → accepted`（或手机自批直达 `pending_approval → accepted`） | `execution_state='queued' AND deadline_at > now AND cancel_requested_at IS NULL AND exec_lease_issued=0 AND approval_digest IS NOT NULL AND dispatch_epoch=? AND pairing_epoch=?` | 仅抢到 1 行（`[1,0]`）的执行连接置 `exec_lease_issued=1` 并签发一次性 `exec_lease` 允许开工；手机经 `/approval` 自批可在单事务内完成快照写入、`dispatch_epoch+1` 与 `exec_lease_issued=1` |
-| `accepted → running`（确认开工） | `execution_state='accepted' AND exec_lease_issued=1 AND dispatch_epoch=? AND pairing_epoch=?` | 绑定当前 `dispatch_epoch` 推进为执行中 |
-| `pending_approval / queued → expired`（未开工到期） | `execution_state IN ('pending_approval','queued') AND deadline_at <= now AND exec_lease_issued=0` | 确认未签发执行权后转终态 `expired`；Daemon 重启后无法恢复内存参数的未开工任务同理转 `expired` |
+| `queued → accepted`（或手机自批直达 `pending_approval → accepted`） | `execution_state='queued' AND deadline_at > now AND cancel_requested_at IS NULL AND exec_lease_issued=0 AND approval_digest IS NOT NULL AND dispatch_epoch=? AND pairing_epoch=?` | 仅抢到 1 行（`[1,0]`）的执行连接置 `exec_lease_issued=1` 并签发一次性 `exec_lease`（`leaseExpiresAt <= min(deadline_at, grant.expires_at)`）允许开工；执行端实际开工前须再核有效期与已知取消；手机经 `/approval` 自批可在单事务内完成快照写入、`dispatch_epoch+1` 与 `exec_lease_issued=1` |
+| `accepted → running`（记录已开工证据） | `execution_state='accepted' AND exec_lease_issued=1 AND dispatch_epoch=? AND pairing_epoch=?` | **仅记录执行端回传的已开工事实，绝不据此签发或授予执行权**；已发许可未确认停止前只走 `reconciling` 对账 |
+| `pending_approval / queued → expired`（定时到期） | `execution_state IN ('pending_approval','queued') AND deadline_at <= now AND exec_lease_issued=0` | 确认未签发执行权且到期后转终态 `expired` |
+| `pending_approval / queued → expired`（Daemon 启动恢复） | `execution_state IN ('pending_approval','queued') AND exec_lease_issued=0`（**不查 `deadline_at <= now`**） | **在接流量、放开领单前执行**：对确认内存参数不可恢复的未发许可任务原子置 `expired`；已发许可（`exec_lease_issued=1`）绝不误置 `expired`，启动后仅转 `reconciling` 对账 |
 | `accepted / running → reconciling`（锁屏/失联/许可丢包/取消超时） | `execution_state IN ('accepted','running') AND dispatch_epoch=?`（**不查 `deadline_at > now`**） | 挂起、断流、许可响应丢包或取消待确认先转待核对，不武断落终态 |
 | `accepted / running / reconciling → succeeded / failed / canceled / interrupted / unknown`（终态收敛） | `execution_state IN ('accepted','running','reconciling') AND dispatch_epoch=? AND pairing_epoch=?`（**不查 `deadline_at > now`**） | 允许在 `deadline` 前已完成但因断网迟到的证据正常入库并返 `delivery_acked`；绝不再开工、不延长授权 |
 | 已处于终态收到重复回包 | `execution_state IN (terminal_states)` | 仅返回幂等 `delivery_acked`，**严禁改写终态与结果** |
@@ -192,7 +193,7 @@ Six Agent CLIs (Claude Code / Codex / OpenCode / pi / Grok / agy)
 | `GET /edge/providers`、`GET /edge/grants`、`DELETE /edge/grants/:id`、`PATCH /edge/devices/:id`、`GET /edge/admin/pending`、`POST /edge/admin/jobs/:id/decision` | **仅本机管理端**（`127.0.0.1` + `localAuth` + 本机用户显式确认） | 本机 Mac UI / 无头 Linux `agentswitch edge approve` / 本机一次性 Web Console 专用；**绝不加入 `REMOTE_ROUTES`**；**严禁用 hook 令牌、普通 Mesh 代理（`api/nodes.ts:4–7`）或手机令牌访问或代批**；`/edge/admin/pending` 仅返回本机生成的最小脱敏摘要，不含参数包/结果引用/凭据 | 仅本地 `app` |
 | `POST /edge/providers/register`、`POST /edge/heartbeat`、`GET /edge/stream`、`GET /edge/jobs/pending` | `caller.role === "phone"` 且 `edge_enabled === 1` | 仅可操作认证上下文派生出的**自身 `device:<caller.deviceId>`**；设备撤配后立即断开 SSE 并作废待开工任务 | `REMOTE_ROUTES` |
 | `POST /edge/jobs/:id/{notice-ack,approval,progress,result}` | `caller.role === "phone"` 且 `edge_enabled === 1` | 核验 `job.provider_id === "device:" + caller.deviceId`、`pairing_epoch` 与 `dispatch_epoch`；`approval` 核验冻结审批快照并原子消费一次性令牌；撤配后旧卡重放一律拒绝 | `REMOTE_ROUTES` |
-| `GET /edge/mesh/providers`、`POST /edge/mesh/jobs`、`GET /edge/mesh/jobs/:id`、`POST /edge/mesh/jobs/:id/cancel` | `caller.role === "node"`（**硬校验，不兜底**） | 经本机 `nodes/book.ts:128` `book.byInbound(caller.deviceId)` 解析双向配对完整指纹与 `pairingEpoch` 作为 `requester_scope` 前缀；A 仅可查/提交/取消自身任务，**绝不可看 B 的审批队列、不可改 B 授权、不可代 B 审批** | `REMOTE_ROUTES` |
+| `GET /edge/mesh/providers`、`POST /edge/mesh/jobs`、`GET /edge/mesh/jobs/:id`、`POST /edge/mesh/jobs/:id/cancel` | `caller.role === "node"`（**硬校验，不兜底**） | 经本机 `nodes/book.ts:128` `book.byInbound(caller.deviceId)` 取双向配对 `Peer` 的完整指纹，并用同一已认证 `caller.deviceId` 查本机 `edge_device_settings` 取当前 `pairingEpoch`，共同作为 `requester_scope` 前缀；A 仅可查/提交/取消自身任务，**绝不可看 B 的审批队列、不可改 B 授权、不可代 B 审批** | `REMOTE_ROUTES` |
 | `POST /terminals/edge`（或扩展 `/terminals/room`） | 本机终端 MCP 桥 | 校验 per-terminal `AGENTSWITCH_TERMINAL_HOOK_TOKEN`，强制绑定 `(terminalId, sessionEpoch)` | 仅本地 `localAuth` 豁免 |
 
 - **无头节点审批边界（v0 最小安全闭环）**：节点 B（含无头 Linux）上的任务只能由节点 B **本机**经 `localAuth` 管理通道（Mac 前台、Linux `agentswitch edge approve` CLI/TUI、本机 `agentswitch console`）由本地拥有者显式审批；v0 禁用任何普通 Mesh 代理代批与未定义的远端管理端代批——若节点 B 无可用本地审批人，返回 `approval_unavailable` 或限时待审至到期，绝不自动批准。
@@ -266,7 +267,7 @@ Six Agent CLIs (Claude Code / Codex / OpenCode / pi / Grok / agy)
 | `mobile.net.http` | `scoped_read` / `mutating` | 对已授权 HTTPS 服务（明文默认关闭，仅限无凭据单次诊断）执行单次请求，执行端先本地投影脱敏，**禁用一切自动重定向**（禁用 iOS 后台 `URLSession`） | Phase 1 |
 | `mobile.net.subscribe` | `scoped_read` | 限时（≤120s）WS/SSE 订阅，按真实完成条数报进度，受条数/字节/绝对时限约束；未知总量事件流不承诺后台常驻 | Phase 2 |
 | `mobile.file.download` / `mobile.file.upload` | `scoped_read` / **`mutating`** | 下载与上传独立能力与审批：下载限大小与 SHA-256；向外上传按 `mutating` 单独确认 | Phase 2 |
-| `mobile.job.offline_bundle` | `scoped_read` | **仅预发有时限的只读计划**（需实时撤销的任务禁离线）；切热点照常触发换网失效，抵达现场后手机必须重新核验目标并由用户本地重批后才执行，提供本地停止按钮，离线取消标 `cancel_requested_at` 待确认，回网后仅对账补交 | Phase 2 |
+| `mobile.job.offline_bundle` | `scoped_read` | **严格区分「联网时签发的限时只读计划」与「到现场核验目标后本机重批的本次授权」**：两者均有效才可执行，禁止沿用旧网络代次授权（需实时撤销的任务禁离线）；切热点照常触发换网失效，提供本地停止按钮，离线取消标 `cancel_requested_at` 待确认，回网后仅对账补交；**离线许可契约未落实前该能力保持 `unavailable`** | Phase 2 |
 
 **平台权限与清单策略**：
 
@@ -324,7 +325,7 @@ $AGENTSWITCH_HOME/plugins/       # 纳入 core/protected.ts 禁读/禁写保护
 ### 5.2 SQLite 数据表草案（置于现有 `agentswitch.db`）
 
 ```sql
--- 已配对设备的端侧执行器开关、配对代次与连续事件游标（默认关闭）
+-- 已配对设备与入站节点的端侧执行器开关、配对代次与连续事件游标（以已认证 device_id 为键，默认关闭）
 CREATE TABLE IF NOT EXISTS edge_device_settings (
   device_id TEXT PRIMARY KEY,
   edge_enabled INTEGER NOT NULL DEFAULT 0,
@@ -424,7 +425,7 @@ CREATE TABLE IF NOT EXISTS edge_audit (
 | **防 SSRF 与最终拨号** | DNS 重绑定换答、混合双栈（公网 + `::ffff:127.0.0.1`）、自定义/动态控制端口（含 `4714` 与 `modelGate` 随机端口）、同源与跨源 `302` 重定向 | **被禁止的目标收到 0 请求**；固定 DNS 后仅已核准地址可收到请求；`302` 原站最多 1 次、跳转目标 0 次 |
 | **角色、跨节点与审批主权** | 缺 `role` 设备调用 `/edge/*`；节点 A 与 C 同终端号/同幂等键互访；节点 A 试图看 B 审批队列或用节点令牌代批；撤配后旧审批卡重放；同群换会话查旧结果 | A/C 互不冲突且互读/撤拒；节点令牌看不到 B 审批队列且不可批准；撤配后旧卡重放失败；同群换会话不继承授权也不读旧结果 |
 | **冻结审批快照与凭据** | 同站换账号（`credential_version` 变更）、同 IP 换现场、改动动作路径/参数；响应头/正文/压缩超限/跨片边界/异常回显密码；带凭据不可检二进制 | 任一快照字段变更旧批立即失效；执行端先脱敏/扣下 + Daemon `EdgeRedactor` 兜底；缓存/上传/推送/日志（含 `remote/app.ts:176`）零明文泄露 |
-| **分场景 CAS 与时序** | 两终端同 `idempotency_key`；同主体异参；双并发 SSE 抢 `queued`；`t=99` 完成 `t=101` 迟到回传（`deadline=100`）；`t=100` 到期转 `expired`；`cancel_requested_at` 落盘后 Daemon 重启；本地点同意但审批 POST 丢失 / Daemon 重启过期后尝试凭旧通知回执开工 | 异主体不冲突、同主体异参 `409`；抢单 `[1,0]`；迟到证据成功落库并 ACK、到期未开工转 `expired`；重启后已设取消标志仍阻止开工；无 `exec_lease` 绝不开工；终态重复回包不改写 |
+| **分场景 CAS 与时序** | 两终端同 `idempotency_key`；同主体异参；双并发 SSE 抢 `queued`；`t=99` 完成 `t=101` 迟到回传（`deadline=100`）；`t=100` 到期转 `expired`；未到期（`t=95 < 100`）重启丢参数时启动恢复 CAS；`cancel_requested_at` 落盘后 Daemon 重启；本地点同意但审批 POST 丢失后尝试凭旧通知回执开工 | 异主体不冲突、同主体异参 `409`；抢单 `[1,0]`；迟到证据成功落库并 ACK、到期转 `expired`；重启未到期时未发许可任务原子转 `expired` 领单 `0` 行、已发许可者保留对账不误过期；重启后取消标志仍阻领单；无 `exec_lease` 绝不开工；终态重复回包不改写 |
 | **PC 与无头 Linux** | Mac 与无头 Linux 执行 `pc.system.info`/`pc.net.diag`/`pc.net.http`，经 Mac 弹窗 / `agentswitch edge approve` 审批；在 `LISTS_ONCE` CLI（Codex/OpenCode/Grok/agy）、`pi` 与跨节点群聊调用 4 元工具 | 审批严格在本机 `localAuth` 完成，无可用审批人返 `approval_unavailable` 或待审到期；6 家 CLI 全部正常调用 |
 | **插件沙箱（Phase 3）** | 校验后换文件/符号链接、降报风险、上报未批能力、进度无限续命、取消超时/崩溃 | 全部拒绝或按硬绝对 `deadlineMs` 强杀标 `unknown`（绝不误报 `canceled`），不影响 Daemon 其余业务 |
 
@@ -439,5 +440,5 @@ CREATE TABLE IF NOT EXISTS edge_audit (
 | 1 | 手机前台但 App 已锁；锁屏时比较已有连接与需重读凭据的新连接 | 不接新单、不泄露详情；解锁前不可读的资料不降级；锁屏本身先标 `reconciling` 不决定任务终态 |
 | 1 | 同接口同 IP 换现场且证书改变；VPN 重叠、访客隔离网与无外网热点加蜂窝 | 目标、回程、接单资格独立报告；现场链路断开后不切默认网继续旧请求 |
 | 1 | 任务已送到目标时杀进程；结果已落盘但回传确认丢失 | 前者标 `unknown` 先核实，后者只补回传；取消与超时都不伪报现场已撤回 |
-| 2 | 切热点测试离线只读计划：计划到期、离线撤销与用户本机停止 | 现场重验和重批，过期不执行；`cancel_requested_at` 待确认与已停止有区分，恢复后仅对账补交 |
+| 2 | 切热点测试离线只读计划：计划到期、离线撤销与用户本机停止 | 联网限时只读计划与现场核验本机重批均有效才执行（禁沿用旧网络授权），过期不执行；`cancel_requested_at` 待确认与已停止有区分，恢复后仅对账补交；离线许可契约未落实前该能力保持 `unavailable` |
 | 2 | 无事件订阅超时、下载与外发上传审批分离、同源及跨源重定向 | 限时可结束；上传按 `mutating` 单独确认；不自动跟随任何跳转，无法落实的传输禁用 |
