@@ -149,7 +149,7 @@ export function seatSayBlocked(info: TerminalInfo | null, waiter: WaiterState = 
     : (info.permissions?.length ? SAY_BLOCK_REASONS.waiting : info.choices?.own ? SAY_BLOCK_REASONS.choices : null);
   if (reason && !isTypingOnlySayBlock(reason)) return reason;
   if (waiter === "live") return null;
-  if (waiter === "grace") return WAITER_RECONNECTING;
+  if (waiter === "grace" || info.acp) return WAITER_RECONNECTING;
   return reason;
 }
 

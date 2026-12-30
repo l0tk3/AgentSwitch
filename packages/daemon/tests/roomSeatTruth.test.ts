@@ -296,9 +296,10 @@ describe("idle seat truth when host.say refuses (#2895)", () => {
     expect(seatLive(ocHost.get(oc.id))).toMatchObject({ state: "idle", sayBlocked: "屏幕上没看到输入框" });
     expect(await ocHost.say(oc.id, "blocked-oc")).toBe(false);
 
-    // 4. ACP terminal: ready even without prompt line; blocked during auto-retry.
-    expect(seatLive(acpHost.get(acp.id))?.sayBlocked).toBeUndefined();
-    expect(await acpHost.say(acp.id, "hello-acp")).toBe(true);
+    // 4. ACP delivery requires a live waiter, never direct terminal input (#7067, #7115).
+    expect(seatLive(acpHost.get(acp.id))?.sayBlocked).toBe(WAITER_RECONNECTING);
+    expect(seatLive(acpHost.get(acp.id), "live")?.sayBlocked).toBeUndefined();
+    expect(await acpHost.say(acp.id, "hello-acp")).toBe(false);
 
     // 5. Waiting on permission -> `host.sayBlocked` explains waiting, `seatState` is `waiting`.
     const ccTok = hookTokenOf(host, cc.id);
@@ -724,6 +725,49 @@ describe("idle seat truth when host.say refuses (#2895)", () => {
       e5.delivery.look();
       await until(() => e5.store.get(e5.room.id).receipts[1]?.oc === "delivered");
       expect(postedSessions).toEqual(["ses_5a", "ses_5b"]);
+    }
+  }, 20_000);
+
+  it("reports ACP idle seat deliverable only while its room waiter is live, never falling back to PTY say (#7115)", async () => {
+    for (const mode of ["cold", "gone", "live"] as const) {
+      let now = 2_000_000;
+      const dir = mkdtempSync(join(tmpdir(), `as-acptruth-${mode}-`));
+      closers.push(() => rmSync(dir, { recursive: true, force: true }));
+      const host = new TerminalHost({ launcher: fakeLauncher({ acp: true }), now: () => now });
+      closers.push(() => host.closeAll());
+      const sender = await host.spawn({ harness: "claude-code", cwd: tmpdir() });
+      const acp = await host.spawn({ harness: "codex", cwd: tmpdir() });
+      await until(() => host.get(acp.id)!.title === "fake agent" && host.get(sender.id)!.title === "fake agent");
+      const store = new RoomStore(dir, () => now);
+      let delivery!: RoomDelivery;
+      const seat = (id: string) => seatLive(host.get(id), delivery.waiterState(id));
+      delivery = new RoomDelivery({ store, seat, push: (id, text) => host.say(id, text), now: () => now });
+      const kit = new RoomKit({ store, seat, delivery });
+      const room = store.create({ name: "acp-truth" });
+      for (const [t, name] of [[sender, "lead"], [acp, "cp"]] as const) {
+        store.seat(room.id, { terminal: t.id, was: { agent: t.harness, name, cwd: tmpdir(), model: null, profile: null } });
+      }
+      if (mode === "gone") {
+        const c = new AbortController();
+        const first = delivery.wait(acp.id, c.signal, []);
+        c.abort();
+        await first;
+        expect(seat(acp.id)?.sayBlocked).toBe(WAITER_RECONNECTING);
+        now += 20_000;
+      }
+      const waiting = mode === "live" ? delivery.wait(acp.id, undefined, []) : null;
+      expect(await host.say(acp.id, "never-type")).toBe(false);
+      const info = (await kit.call(sender.id, "room_info", { show: "members" })).text;
+      const reply = (await kit.call(sender.id, "room_post", { text: "@cp test" })).text;
+      expect(store.get(room.id).receipts[1]?.cp).toBe("sent");
+      const got = await (waiting ?? delivery.wait(acp.id, undefined, []));
+      expect(got).toMatchObject({ text: expect.stringContaining("@cp test"), handoff: expect.any(String) });
+      if (!("handoff" in got) || !got.handoff) throw new Error("no handoff");
+      expect(delivery.beginHandoff(acp.id, got.handoff).accepted).toBe(true);
+      expect(store.get(room.id).receipts[1]?.cp).toBe("delivered");
+      const target = info.split("@cp —")[1]!;
+      expect(target.includes("idle: it gets the message now")).toBe(mode === "live");
+      if (mode !== "live") expect(reply).not.toContain("@cp: idle: it gets the message now");
     }
   }, 20_000);
 });
