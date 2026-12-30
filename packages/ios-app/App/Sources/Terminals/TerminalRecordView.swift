@@ -106,11 +106,17 @@ struct TerminalRecordView: View {
                                       subagents: subagents,
                                       onOpenSubagent: onOpenSubagent)
                     }
-                    // What it is writing now, as its answer will read (docs/simple-view-v0.md §5.14).
+                    // What it is writing now, as its answer will read (docs/simple-view-v0.md §5.14, `c5081095`).
                     if let writing = page.writing {
-                        MarkdownView(text: writing.text + " ▍").opacity(writing.thinking ? 0.62 : 1)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .accessibilityLabel(writing.thinking ? "Thinking" : "Writing")
+                        Group {
+                            if writing.thinking {
+                                RecordThinkingBlock(text: writing.text + " ▍", selectable: false)
+                            } else {
+                                MarkdownView(text: writing.text + " ▍")
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
+                        .accessibilityLabel(writing.thinking ? "Thinking" : "Writing")
                     }
                     if working && page.permissions.isEmpty {
                         NowLine(activity: page.activity ?? terminal.activity, subagents: page.activityKnown ? page.subagents : terminal.subagents, since: page.activitySince, progress: page.progress, retry: page.retry, onOpenSubagent: onOpenSubagent)

@@ -115,44 +115,74 @@ final class RoomClearTests: XCTestCase {
         XCTAssertNil(RoomAsking([m.asDeleted()], kind: nil, in: read, clearedUpTo: nil, call: call))
     }
 
-    /// Audit #17: `agy` sessions cannot rewind yet, so recall is excluded when only `agy` seats are affected.
-    func testRecallExcludesAgySeats() throws {
-        let agyRoom = """
-        {"room":{"id":"r","name":"Agy Room","lastSeq":4},
+    /// Local `agy` seats can rewind in place (`#6813`, `#7037`), while `grok` and cross-node remote seats are excluded (`7ef5e052`).
+    func testRecallAllowsLocalAgyAndExcludesGrokAndRemoteSeats() throws {
+        let mixedRoom = """
+        {"room":{"id":"r","name":"Mixed Room","lastSeq":5},
          "seats":[
            {"handle":"you","kind":"user"},
-           {"handle":"a1","kind":"session","card":{"agent":"agy","cwd":"/w"}},
-           {"handle":"c1","kind":"session","card":{"agent":"claude-code","cwd":"/w"}}
+           {"handle":"a1","kind":"session","terminal":"t-a1","card":{"agent":"agy","cwd":"/w"}},
+           {"handle":"g1","kind":"session","terminal":"t-g1","card":{"agent":"grok","cwd":"/w"}},
+           {"handle":"a-remote","kind":"session","terminal":"t-r","nodeId":"peer-b","from":"Mac B","card":{"agent":"agy","cwd":"/w","node":"Mac B"}}
          ],
          "messages":[
-           {"seq":1,"from":"you","to":["a1"],"text":"hi agy"},
-           {"seq":2,"from":"a1","to":["you"],"text":"from agy"},
-           {"seq":3,"from":"a1","to":["c1"],"text":"agy to claude"},
-           {"seq":4,"from":"you","text":"read only by agy"}
+           {"seq":1,"from":"you","to":["a1"],"text":"hi local agy"},
+           {"seq":2,"from":"you","to":["g1"],"text":"hi grok"},
+           {"seq":3,"from":"you","to":["a-remote"],"text":"hi remote agy"},
+           {"seq":4,"from":"you","to":["a1","g1","a-remote"],"text":"hi all"},
+           {"seq":5,"from":"you","text":"read only by local agy"}
          ],
-         "receipts":{"1":{"a1":"delivered"},"3":{"c1":"delivered"}},
-         "reads":{"4":["a1"]}}
+         "receipts":{"1":{"a1":"delivered"},"2":{"g1":"delivered"},"3":{"a-remote":"delivered"},"4":{"a1":"delivered","g1":"delivered","a-remote":"delivered"}},
+         "reads":{"5":["a1"]}}
         """
-        let d = try detail(agyRoom)
+        let d = try detail(mixedRoom)
         let by = Dictionary(uniqueKeysWithValues: d.messages.map { ($0.seq, $0) })
-        XCTAssertEqual(RoomPicks.takenBack(d, [by[1]!]), [])
-        XCTAssertEqual(RoomPicks.takenBack(d, [by[2]!]), [])
-        XCTAssertEqual(RoomPicks.takenBack(d, [by[3]!]), ["c1"])
-        XCTAssertEqual(RoomPicks.takenBack(d, [by[4]!]), [])
-        XCTAssertFalse(RoomPicks.offers(.recall, [by[1]!], in: d))
-        XCTAssertFalse(RoomPicks.offers(.recall, [by[2]!], in: d))
-        XCTAssertFalse(RoomPicks.offers(.recall, [by[4]!], in: d))
-        XCTAssertTrue(RoomPicks.offers(.recall, [by[3]!], in: d))
+        let a1 = try XCTUnwrap(d.seat("a1"))
+        let g1 = try XCTUnwrap(d.seat("g1"))
+        let aRemote = try XCTUnwrap(d.seat("a-remote"))
 
-        let agyOnlyRoom = """
-        {"room":{"id":"r2","name":"Agy Only","lastSeq":2},
-         "seats":[{"handle":"you","kind":"user"},{"handle":"a1","kind":"session","card":{"agent":"agy","cwd":"/w"}}],
-         "messages":[{"seq":1,"from":"a1","to":["you"],"text":"hi"}]}
-        """
-        let d2 = try detail(agyOnlyRoom)
-        XCTAssertFalse(RoomPicks.offers(.recall, d2.messages, unseen: 5, in: d2), "no rewindable seat in room")
+        XCTAssertTrue(RoomPicks.canRewind(a1))
+        XCTAssertFalse(RoomPicks.canRewind(g1))
+        XCTAssertTrue(aRemote.isRemote)
+        XCTAssertFalse(RoomPicks.canRewind(aRemote))
+
+        // Local agy: rewindable and included in takenBack + recall offers
+        XCTAssertEqual(RoomPicks.takenBack(d, [by[1]!]), ["a1"])
+        XCTAssertTrue(RoomPicks.offers(.recall, [by[1]!], in: d))
+        XCTAssertEqual(RoomPicks.takenBack(d, [by[5]!]), ["a1"])
+        XCTAssertTrue(RoomPicks.offers(.recall, [by[5]!], in: d))
+
+        // Grok alone & remote agy alone: excluded from rewind
+        XCTAssertEqual(RoomPicks.takenBack(d, [by[2]!]), [])
+        XCTAssertFalse(RoomPicks.offers(.recall, [by[2]!], in: d))
+        XCTAssertEqual(RoomPicks.takenBack(d, [by[3]!]), [])
+        XCTAssertFalse(RoomPicks.offers(.recall, [by[3]!], in: d))
+
+        // Mixed local agy + grok + remote agy: rewinds ONLY local agy
+        XCTAssertEqual(RoomPicks.takenBack(d, [by[4]!]), ["a1"])
+        XCTAssertTrue(RoomPicks.offers(.recall, [by[4]!], in: d))
         let call = MacCall(api(Mac()), turn: MacTurn())
-        XCTAssertEqual(RoomAsking([by[1]!], kind: nil, in: d, clearedUpTo: nil, call: call)?.offers, [.delete, .tell])
+        let askMixed = try XCTUnwrap(RoomAsking([by[4]!], kind: nil, in: d, clearedUpTo: nil, call: call))
+        XCTAssertEqual(askMixed.offers, [.delete, .tell, .recall])
+        XCTAssertEqual(askMixed.back, ["a1"])
+        XCTAssertTrue(askMixed.says.contains("@a1"))
+        XCTAssertFalse(askMixed.says.contains("@g1"))
+        XCTAssertFalse(askMixed.says.contains("@a-remote"))
+
+        // Room with only grok + remote agy: unseen recall is also excluded
+        let nonRewindableRoom = """
+        {"room":{"id":"r2","name":"Remote & Grok Only","lastSeq":2},
+         "seats":[
+           {"handle":"you","kind":"user"},
+           {"handle":"g1","kind":"session","terminal":"t-g1","card":{"agent":"grok","cwd":"/w"}},
+           {"handle":"a-remote","kind":"session","terminal":"t-r","nodeId":"peer-b","from":"Mac B","card":{"agent":"agy","cwd":"/w","node":"Mac B"}}
+         ],
+         "messages":[{"seq":1,"from":"you","to":["g1","a-remote"],"text":"hi"}]}
+        """
+        let d2 = try detail(nonRewindableRoom)
+        XCTAssertFalse(RoomPicks.offers(.recall, d2.messages, unseen: 5, in: d2), "no local rewindable seat in room")
+        XCTAssertEqual(RoomAsking([by[2]!], kind: nil, in: d, clearedUpTo: nil, call: call)?.offers, [.delete, .tell])
+        XCTAssertEqual(RoomAsking([by[3]!], kind: nil, in: d, clearedUpTo: nil, call: call)?.offers, [.delete, .tell])
     }
 
     func testNoMoreThanTheServiceTakesAndNoneThatAreGone() {

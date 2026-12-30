@@ -114,6 +114,56 @@ final class RecordTests: XCTestCase {
         XCTAssertNil(RecordDisplay.plan([]))
     }
 
+    func testParsesCompleteTruncatedWrappedAndTodoWriteTasksJSON() throws {
+        // 1) Complete agy update_steps JSON
+        let raw = #"steps: [{"status":"done","title":"Inspect Mach-O GOT"},{"status":"done","title":"Implement HTTP hook"},{"status":"in_progress","title":"Implement UDP ASSOCIATE"},{"status":"pending","title":"Run regression suite"}]"#
+        let summary = try XCTUnwrap(RecordDisplay.parseTasks(raw))
+        XCTAssertFalse(summary.truncated)
+        XCTAssertEqual(summary.doneCount, 2)
+        XCTAssertEqual(summary.totalCount, 4)
+        XCTAssertEqual(summary.activeTitle, "Implement UDP ASSOCIATE")
+        XCTAssertEqual(summary.headline, "2/4 done · Implement UDP ASSOCIATE")
+        XCTAssertEqual(summary.items.map(\.status), [.done, .done, .inProgress, .pending])
+
+        // 2) Truncated agy steps JSON with trailing in_progress
+        let truncated = #"steps: [{"status":"done","title":"Inspect Mach-O GOT and build toolchain"},{"status":"done","title":"Implement config, HTTP hook, and model override"},{"status":"in_progress",..."#
+        let rec = try XCTUnwrap(RecordDisplay.parseTasks(truncated))
+        XCTAssertTrue(rec.truncated)
+        XCTAssertTrue(rec.trailingInProgress)
+        XCTAssertEqual(rec.doneCount, 2)
+        XCTAssertEqual(rec.totalCount, 2)
+        XCTAssertEqual(rec.headline, "2/2+ done · in progress…")
+        XCTAssertEqual(rec.items[0].title, "Inspect Mach-O GOT and build toolchain")
+        XCTAssertEqual(rec.items[1].title, "Implement config, HTTP hook, and model override")
+
+        // 3) TodoWrite todos: JSON and plain human text rejection
+        let todoWrite = #"todos: [{"status":"completed","content":"Fix parser"},{"status":"failed","content":"Verify CI"},{"status":"skipped","content":"Legacy path"}]"#
+        let todoSummary = try XCTUnwrap(RecordDisplay.parseTasks(todoWrite))
+        XCTAssertFalse(todoSummary.truncated)
+        XCTAssertEqual(todoSummary.doneCount, 1)
+        XCTAssertEqual(todoSummary.totalCount, 3)
+        XCTAssertEqual(todoSummary.headline, "1/3 done")
+        XCTAssertEqual(todoSummary.items.map(\.status), [.done, .failed, .skipped])
+        XCTAssertNil(RecordDisplay.parseTasks("3/5 tasks completed"))
+        XCTAssertNil(RecordDisplay.parseTasks(""))
+
+        // 4) Wrapper object & escaped braces in truncated JSON
+        let wrapped = #"{"steps":[{"status":"done","title":"Fix {foo} and \"bar\""},{"status":"in_progress","title":"Ship patch"}]}"#
+        let complete = try XCTUnwrap(RecordDisplay.parseTasks(wrapped))
+        XCTAssertFalse(complete.truncated)
+        XCTAssertEqual(complete.items.count, 2)
+        XCTAssertEqual(complete.items[0].title, #"Fix {foo} and "bar""#)
+        XCTAssertEqual(complete.headline, "1/2 done · Ship patch")
+
+        let truncatedWrapped = #"{"tasks":[{"status":"done","title":"Handle {a} and \"b\""},{"status":"pending","title":"Next""#
+        let partial = try XCTUnwrap(RecordDisplay.parseTasks(truncatedWrapped))
+        XCTAssertTrue(partial.truncated)
+        XCTAssertFalse(partial.trailingInProgress)
+        XCTAssertEqual(partial.items.count, 1)
+        XCTAssertEqual(partial.items[0].title, #"Handle {a} and "b""#)
+        XCTAssertEqual(partial.headline, "1/1+ done…")
+    }
+
     func testAMacWithOnlyTheMessagesStillGivesARecord() throws {
         let summary = try JSONDecoder().decode(SessionSummary.self, from: Data(session.utf8))
         let detail = SessionDetail(session: summary, messages: [

@@ -81,7 +81,7 @@ enum DemoData {
         let clash = screen == "simpledaybreakclash", daybreak = screen == "simpledaybreak" || clash
         let retry = screen == "simpleretry", busy = screen == "simplebusy" || retry || compact || screen == "simplesubagents" || screen == "simplesubagentssheet", prompt = screen == "simpleprompt",
             errorDemo = screen == "simpleerror" || screen == "simpleerrorrate" || screen == "simpleerrorauth" || screen == "simpleerrorpixel",
-            idle = daybreak || errorDemo || screen == "simpleidle" || screen == "simpleeffort" || screen == "simplepaste" || screen == "simplestep" || screen == "simplesuggest"
+            idle = daybreak || errorDemo || screen == "simpleidle" || screen == "simpleeffort" || screen == "simplepaste" || screen == "simplestep" || screen == "simplesuggest" || screen == "simplerecordui"
         let five = ["low", "medium", "high", "xhigh", "max"]
         return TerminalList(terminals: ([
             TerminalInfo(id: "a1b2c3d4", harness: daybreak ? "codex" : "claude-code", cwd: repo, model: clash ? "gpt-6.1-sol" : daybreak ? "gpt-6-sol" : "claude-opus-5-5", mode: daybreak ? "manual" : "auto", name: "iPhone 终端标签页",
@@ -289,6 +289,23 @@ enum DemoData {
                     RecordStep(kind: .agent, text: "Test Runner", note: "Verify Kit unit tests", subagentId: "sub-test-runner"),
                 ]),
                 RecordItem(id: "sa3", kind: .answer, at: ago(40), text: "Dispatched parallel subagents for route security audit and UI spacing review. `Test Runner` has already completed; waiting on `API Auditor` and `UI Reviewer`."),
+            ]
+        } else if demo == "simplerecordui" {
+            items = [
+                RecordItem(id: "ru-user", kind: .user, at: ago(180), text: "同步 Mac 的 Worked / 过程摘要 / Tasks 视觉分层"),
+                RecordItem(id: "ru-think", kind: .answer, at: ago(170), text: "先核对 Mac c5081095 的折叠条、展开容器与 Tasks 解析逻辑，再统一同步到 iOS 的 Classic 与 Pixel 主题。", thinking: true),
+                RecordItem(id: "ru-work-collapsed", kind: .work, at: ago(150), seconds: 42, steps: [
+                    RecordStep(kind: .read, text: "packages/ios-app/Sources/AgentSwitchKit/Feed/RecordDisplay.swift"),
+                    RecordStep(kind: .read, text: "packages/ios-app/App/Sources/Terminals/RecordViews.swift"),
+                    RecordStep(kind: .run, text: "swift test --filter RecordTests"),
+                ]),
+                RecordItem(id: "ru-work-open", kind: .work, at: ago(100), seconds: 78, steps: [
+                    RecordStep(kind: .todo, text: #"steps: [{"status":"done","title":"开放本机 agy 群撤回并排除 grok/远端"},{"status":"done","title":"实现 RecordDisplay.parseTasks 截断恢复"},{"status":"in_progress","title":"同步 Worked 折叠条与左导轨展开容器"},{"status":"pending","title":"运行全量 swift test 与 Release 构建"}]"#),
+                    RecordStep(kind: .todo, text: #"steps: [{"status":"done","title":"Inspect Mach-O GOT and build toolchain"},{"status":"done","title":"Implement HTTP hook and model override"},{"status":"in_progress",..."#),
+                    RecordStep(kind: .edit, text: "packages/ios-app/App/Sources/Terminals/RecordViews.swift", added: 14, removed: 2),
+                    RecordStep(kind: .run, text: "swift test --filter RecordTests", note: "Verify task parser and rewind tests", out: "Executed 24 tests, with 0 failures in 0.14s"),
+                ]),
+                RecordItem(id: "ru-answer", kind: .answer, at: ago(20), text: "已完成 `Worked` 轻质条、左导轨展开步骤容器、`thinking` 左导轨缩进以及 `Tasks` JSON 进度清单解析，Classic 与 Pixel 双外观均已对齐。"),
             ]
         }
         // The first run of work alone, so a step opened on its picture is in view.

@@ -1,8 +1,161 @@
 import Foundation
 
+/// One parsed step inside a `.todo` (`Tasks` / `update_steps` / `TodoWrite`) record line (`#6931`, `#6951`, `#7037`).
+public struct RecordTaskItem: Equatable, Sendable, Identifiable {
+    public enum Status: String, Equatable, Sendable {
+        case done
+        case inProgress = "in_progress"
+        case pending
+        case skipped
+        case failed
+
+        init(raw: String) {
+            switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            case "done", "completed", "complete": self = .done
+            case "in_progress", "in-progress", "active", "running": self = .inProgress
+            case "skipped": self = .skipped
+            case "failed", "error": self = .failed
+            default: self = .pending
+            }
+        }
+    }
+
+    public let id: Int
+    public let status: Status
+    public let title: String
+
+    public init(id: Int, status: Status, title: String) {
+        self.id = id
+        self.status = status
+        self.title = title
+    }
+}
+
+/// Structured summary parsed from raw `steps: [...]` / `todos: [...]` / `tasks: [...]` JSON in `.todo` steps (`#6931`, `#6951`, `#7037`).
+public struct RecordTaskSummary: Equatable, Sendable {
+    public let items: [RecordTaskItem]
+    public let truncated: Bool
+    public let trailingInProgress: Bool
+
+    public var doneCount: Int { items.filter { $0.status == .done }.count }
+    public var totalCount: Int { items.count }
+    public var activeTitle: String? { items.first(where: { $0.status == .inProgress })?.title }
+
+    public var headline: String {
+        if truncated {
+            let suffix = activeTitle.map { " · \($0)" } ?? (trailingInProgress ? " · in progress…" : "…")
+            return "\(doneCount)/\(totalCount)+ done\(suffix)"
+        }
+        if let active = activeTitle {
+            return "\(doneCount)/\(totalCount) done · \(active)"
+        }
+        return "\(doneCount)/\(totalCount) done"
+    }
+
+    public init(items: [RecordTaskItem], truncated: Bool = false, trailingInProgress: Bool = false) {
+        self.items = items
+        self.truncated = truncated
+        self.trailingInProgress = trailingInProgress
+    }
+}
+
 /// How the simple view words a session's record (docs/simple-view-v0.md §2, §5): a run of work as one line, each step's
 /// label, how full the context is, the mode. Short English words in title case (ui-v0 §7.2.7).
 public enum RecordDisplay {
+    /// Parses `agy` `update_steps` (`steps: [{"status":"done","title":"..."}]`) and `TodoWrite` (`todos: [...]`)
+    /// JSON payloads — including strings truncated mid-JSON with `...` — into a human-readable `RecordTaskSummary`.
+    /// Returns `nil` for plain human-readable text so non-JSON `.todo` lines render verbatim.
+    public static func parseTasks(_ raw: String) -> RecordTaskSummary? {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return nil }
+        for prefix in ["steps:", "todos:", "tasks:"] {
+            if s.lowercased().hasPrefix(prefix) {
+                s = String(s.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                break
+            }
+        }
+        guard s.hasPrefix("[") || s.hasPrefix("{") else { return nil }
+
+        // 1) Fast path: complete valid JSON array or wrapper object.
+        if let data = s.data(using: .utf8), let obj = try? JSONSerialization.jsonObject(with: data) {
+            let rawList: [[String: Any]]?
+            if let arr = obj as? [[String: Any]] {
+                rawList = arr
+            } else if let dict = obj as? [String: Any] {
+                rawList = (dict["steps"] as? [[String: Any]]) ?? (dict["todos"] as? [[String: Any]]) ?? (dict["tasks"] as? [[String: Any]])
+            } else {
+                rawList = nil
+            }
+            if let rawList {
+                let items = decodeTaskItems(rawList)
+                if !items.isEmpty { return RecordTaskSummary(items: items, truncated: false, trailingInProgress: false) }
+            }
+        }
+
+        // 2) Truncated JSON recovery (e.g. `[{"status":"done","title":"..."},{"status":"in_progress",...`).
+        guard let openBracket = s.firstIndex(of: "[") else { return nil }
+        let slice = s[s.index(after: openBracket)...]
+        var dicts: [[String: Any]] = []
+        var depth = 0
+        var inString = false
+        var escaped = false
+        var objStart: String.Index?
+        var lastConsumed = slice.startIndex
+
+        var idx = slice.startIndex
+        while idx < slice.endIndex {
+            let ch = slice[idx]
+            if inString {
+                if escaped { escaped = false }
+                else if ch == "\\" { escaped = true }
+                else if ch == "\"" { inString = false }
+            } else {
+                if ch == "\"" { inString = true }
+                else if ch == "{" {
+                    if depth == 0 { objStart = idx }
+                    depth += 1
+                } else if ch == "}" {
+                    if depth > 0 {
+                        depth -= 1
+                        if depth == 0, let start = objStart {
+                            let end = slice.index(after: idx)
+                            if let data = String(slice[start..<end]).data(using: .utf8),
+                               let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                                dicts.append(dict)
+                            }
+                            lastConsumed = end
+                            objStart = nil
+                        }
+                    }
+                } else if ch == "]", depth == 0 {
+                    break
+                }
+            }
+            idx = slice.index(after: idx)
+        }
+
+        let items = decodeTaskItems(dicts)
+        guard !items.isEmpty else { return nil }
+        let tail = String(slice[lastConsumed...]).lowercased()
+        let trailingActive = tail.contains("\"in_progress\"") || tail.contains("\"in-progress\"") || tail.contains("\"running\"")
+        return RecordTaskSummary(items: items, truncated: true, trailingInProgress: trailingActive)
+    }
+
+    private static func decodeTaskItems(_ dicts: [[String: Any]]) -> [RecordTaskItem] {
+        var out: [RecordTaskItem] = []
+        for dict in dicts {
+            let title = (dict["title"] as? String)
+                ?? (dict["content"] as? String)
+                ?? (dict["text"] as? String)
+                ?? (dict["subject"] as? String)
+                ?? ""
+            let cleaned = title.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleaned.isEmpty else { continue }
+            let rawStatus = (dict["status"] as? String) ?? "pending"
+            out.append(RecordTaskItem(id: out.count, status: .init(raw: rawStatus), title: cleaned))
+        }
+        return out
+    }
     /// What a picture is, by its first bytes: the extension the system's viewer opens it by (`png` when unknown).
     public static func pictureExtension(_ data: Data) -> String {
         let head = [UInt8](data.prefix(12))

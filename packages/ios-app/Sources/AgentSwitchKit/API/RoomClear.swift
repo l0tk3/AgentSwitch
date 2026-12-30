@@ -300,20 +300,20 @@ public struct RoomPicks: Sendable, Hashable {
     /// One that can be chosen: not deleted, and on the Mac.
     public static func can(_ m: RoomMessage) -> Bool { !m.deleted && m.seq > 0 }
 
-    /// Agents whose sessions can be rewound by the service (`agy` cannot rewind yet, audit #17).
-    private static func rewindable(_ seat: RoomSeat) -> Bool {
-        seat.card?.agent != "agy"
+    /// Whether a room seat supports rewinding in place: local non-`grok` seats only (`agy` enabled in `#6813`, remote seats excluded per `#6834`, `#7037`).
+    public static func canRewind(_ seat: RoomSeat) -> Bool {
+        !seat.isRemote && seat.card?.agent != "grok"
     }
 
     /// 撤回 has someone to take back: its sender, whom it is for, or a member that read it by itself with `room_read` —
-    /// one that names nobody too (lead #4614, the service's `recallAll`). Excludes seats that cannot rewind (`agy`).
+    /// one that names nobody too (lead #4614, the service's `recallAll`). Excludes remote and non-rewindable (`grok`) seats.
     public static func recallable(_ m: RoomMessage, in detail: RoomDetail) -> Bool {
         guard !m.deleted else { return false }
         if !takenBack(detail, [m]).isEmpty { return true }
         let involved = Set(([m.from] + m.to).filter { $0 != RoomSeat.you })
         guard !involved.isEmpty else { return false }
         let seats = involved.compactMap { detail.seat($0) }
-        if !seats.isEmpty && seats.allSatisfy({ !rewindable($0) || $0.left != nil }) { return false }
+        if !seats.isEmpty && seats.allSatisfy({ !canRewind($0) || $0.left != nil }) { return false }
         return m.recallable
     }
 
@@ -325,7 +325,7 @@ public struct RoomPicks: Sendable, Hashable {
         case .tell: return unseen > 0 || messages.contains { $0.to.contains { $0 != RoomSeat.you } }
         case .recall:
             guard messages.count + unseen <= mostRecalled else { return false }
-            if unseen > 0 { return detail.sessions.contains(where: rewindable) }
+            if unseen > 0 { return detail.sessions.contains(where: canRewind) }
             return messages.contains { recallable($0, in: detail) }
         }
     }
@@ -344,7 +344,7 @@ public struct RoomPicks: Sendable, Hashable {
             who.formUnion(m.to.filter { receipts[$0] != .sent && receipts[$0] != .queued })
             who.formUnion(detail.reads[m.seq] ?? [])
         }
-        return detail.sessions.filter(rewindable).map(\.handle).filter(who.contains)
+        return detail.sessions.filter(canRewind).map(\.handle).filter(who.contains)
     }
 
     static func names(_ who: [String]) -> String { who.map { "@" + $0 }.joined(separator: "、") }

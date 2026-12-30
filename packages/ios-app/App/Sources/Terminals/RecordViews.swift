@@ -85,6 +85,32 @@ private struct PeerRow: View {
     }
 }
 
+/// Process summary (`thinking`) rendered behind a subtle left guide rail and slight indent so it reads cleanly
+/// distinct from both the `Worked` bar above and the full-contrast final reply below (`c5081095`, `#7037`).
+struct RecordThinkingBlock: View {
+    let text: String
+    var selectable = true
+
+    var body: some View {
+        let base = MarkdownView(text: text)
+            .font(.footnote)
+            .foregroundStyle(Theme.secondaryInk)
+            .padding(.leading, 11)
+            .padding(.vertical, 2)
+            .overlay(alignment: .leading) {
+                Rectangle()
+                    .fill(Theme.line)
+                    .frame(width: 1.5)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        if selectable {
+            base.textSelection(.enabled).linkMenu(for: text)
+        } else {
+            base
+        }
+    }
+}
+
 private struct AnswerRow: View {
     let item: RecordItem
     @State private var whole = false
@@ -94,9 +120,13 @@ private struct AnswerRow: View {
     var body: some View {
         let head = whole ? nil : RecordDisplay.preview(item.text)
         VStack(alignment: .leading, spacing: 8) {
-            // What it thought on the way reads quieter than what it has to say to you.
+            // Process summary (`thinking`) sits behind a subtle left guide rail and slight indent (`c5081095`).
             if !item.text.isEmpty {
-                MarkdownView(text: head ?? item.text).textSelection(.enabled).linkMenu(for: item.text).opacity(item.thinking ? 0.62 : 1)
+                if item.thinking {
+                    RecordThinkingBlock(text: head ?? item.text)
+                } else {
+                    MarkdownView(text: head ?? item.text).textSelection(.enabled).linkMenu(for: item.text)
+                }
             }
             if !item.files.isEmpty { RecordFileChips(files: item.files) { file in (openMacFile ?? { model.showInFiles($0.folder) })(file) } }
             if head != nil {
@@ -106,6 +136,52 @@ private struct AnswerRow: View {
                 Text("这条回答很长，Mac 只发来了开头。").font(.footnote).foregroundStyle(.tertiary)
             }
         }
+    }
+}
+
+/// Compact, restrained clickable bar for a `Worked ...` tool run (`c5081095`, `#7037`): clearly separated from
+/// process summary prose without heavy color fills (Classic: subtle rounded chip; Pixel: square hairline bar).
+private struct RecordWorkSummaryBar: View {
+    let summary: String
+    let open: Bool
+    let running: Bool
+    let expandable: Bool
+    let toggle: () -> Void
+    @Environment(\.interfaceLook) private var look
+
+    var body: some View {
+        let radius: CGFloat = look.isClassic ? Theme.Radius.control : 0
+        Button(action: toggle) {
+            HStack(spacing: 6) {
+                if !look.isClassic {
+                    LookGlyph.fold(open: open).foregroundStyle(Theme.inkDim)
+                } else {
+                    Image(systemName: running ? "gearshape" : "wrench.and.screwdriver")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(Theme.inkDim)
+                }
+                Text(summary)
+                    .mono(12, weight: .medium)
+                    .foregroundStyle(Theme.secondaryInk)
+                    .lineLimit(1)
+                    .shimmer(running)
+                if look.isClassic, expandable {
+                    Image(systemName: open ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(Theme.inkDim)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(Theme.panel, in: RoundedRectangle(cornerRadius: radius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: radius, style: .continuous)
+                    .strokeBorder(open ? Theme.ink.opacity(look.isClassic ? 0.22 : 0.45) : Theme.line, lineWidth: 1)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!expandable)
     }
 }
 
@@ -120,6 +196,7 @@ private struct WorkRow: View {
     let source: RecordPictureSource?
     let subagents: [SubagentSummary]
     let onOpenSubagent: ((String, SubagentScope) -> Void)?
+    @Environment(\.interfaceLook) private var look
     @State private var open = false
 
     private var linkedSubagents: [(offset: Int, summary: SubagentSummary)] {
@@ -151,25 +228,25 @@ private struct WorkRow: View {
         let steps = Array(item.steps.enumerated()).filter {
             (verbose || $0.element.kind != .think) && !linkedOffsets.contains($0.offset)
         }
+        let shown = open || verbose
+        let containerRadius: CGFloat = look.isClassic ? Theme.Radius.control : 0
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
-                Button { withAnimation(.snappy(duration: 0.2)) { open.toggle() } } label: {
-                    HStack(spacing: 6) {
-                        LookGlyph.fold(open: open || verbose).foregroundStyle(.tertiary)
-                        Text(RecordDisplay.summary(item, running: running)).mono(12).foregroundStyle(.secondary).lineLimit(1)
-                            .shimmer(running)
-                        Spacer(minLength: 0)
-                    }
-                    .contentShape(Rectangle())
+                RecordWorkSummaryBar(
+                    summary: RecordDisplay.summary(item, running: running),
+                    open: shown,
+                    running: running,
+                    expandable: !verbose && !steps.isEmpty
+                ) {
+                    withAnimation(.snappy(duration: 0.2)) { open.toggle() }
                 }
-                .buttonStyle(.plain)
-                .disabled(verbose || steps.isEmpty)
                 if let stat = RecordDisplay.stat(item.steps) {
                     Button { changes?() } label: { DiffStat(added: stat.added, removed: stat.removed) }
                         .buttonStyle(.plain)
                         .disabled(changes == nil)
                         .accessibilityLabel("changes")
                 }
+                Spacer(minLength: 0)
             }
             if !linked.isEmpty, let onOpenSubagent {
                 let peerIds = linked.map(\.summary.id)
@@ -179,12 +256,35 @@ private struct WorkRow: View {
                     }
                 }
             }
-            if open || verbose {
-                ForEach(steps, id: \.offset) { index, step in StepRow(step: step, verbose: verbose, source: source, work: item.id, index: index) }
+            if shown, !steps.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(steps, id: \.offset) { index, step in
+                        StepRow(step: step, verbose: verbose, source: source, work: item.id, index: index, indented: false)
+                    }
+                }
+                .padding(.leading, 12)
+                .padding(.trailing, 10)
+                .padding(.vertical, 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Theme.panel.opacity(look.isClassic ? 0.55 : 0.75))
+                .overlay(alignment: .leading) {
+                    Rectangle().fill(Theme.line).frame(width: 2)
+                }
+                .clipShape(RoundedRectangle(cornerRadius: containerRadius, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: containerRadius, style: .continuous)
+                        .strokeBorder(Theme.line.opacity(look.isClassic ? 0.65 : 1), lineWidth: 1)
+                )
+                .padding(.leading, 4)
             }
         }
         #if DEBUG
-        .onAppear { if UserDefaults.standard.bool(forKey: "uiDemoOpenTools") { open = true } }
+        .onAppear {
+            if UserDefaults.standard.bool(forKey: "uiDemoOpenTools")
+                || (UserDefaults.standard.string(forKey: "uiDemoScreen") == "simplerecordui" && item.id == "ru-work-open") {
+                open = true
+            }
+        }
         #endif
     }
 }
@@ -197,6 +297,8 @@ private struct StepRow: View {
     let source: RecordPictureSource?
     let work: String
     let index: Int
+    /// When inside the left-railed expanded work container (`c5081095`), outer container supplies the indent.
+    var indented = true
     @Environment(AppModel.self) private var model
     @Environment(\.interfaceLook) private var look
     @State private var whole = false
@@ -207,13 +309,21 @@ private struct StepRow: View {
     /// 能不能展开后看到真的png内容呢).
     private var opens: Bool { (step.kind == .run || step.images > 0) && source != nil }
     private var isCommand: Bool { step.kind == .run }
+    private var parsedTasks: RecordTaskSummary? {
+        guard step.kind == .todo else { return nil }
+        return RecordDisplay.parseTasks(step.text)
+    }
 
     var body: some View {
+        let tasks = parsedTasks
         VStack(alignment: .leading, spacing: 4) {
             if opens {
-                Button { withAnimation(.snappy(duration: 0.18)) { whole.toggle() } } label: { head.contentShape(Rectangle()) }.buttonStyle(.plain)
+                Button { withAnimation(.snappy(duration: 0.18)) { whole.toggle() } } label: { head(tasks: tasks).contentShape(Rectangle()) }.buttonStyle(.plain)
             } else {
-                head
+                head(tasks: tasks)
+            }
+            if let tasks {
+                taskChecklist(tasks)
             }
             if whole, opens {
                 if isCommand {
@@ -231,7 +341,7 @@ private struct StepRow: View {
                 if let out = step.out, !out.isEmpty, step.note == nil || step.failed || verbose { output(out, lines: verbose ? 14 : 4) }
             }
         }
-        .padding(.leading, 18)
+        .padding(.leading, indented ? 18 : 0)
         // Asked again once it has printed (a command still running has not).
         .task(id: whole && opens && isCommand ? "\(work)/\(index)/\(step.out?.count ?? -1)" : "") {
             guard whole, opens, isCommand, let source else { return }
@@ -252,7 +362,7 @@ private struct StepRow: View {
         #endif
     }
 
-    private var head: some View {
+    private func head(tasks: RecordTaskSummary?) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 6) {
             // The classic look puts a small picture of the kind before the line; the pixel look's word is its mark.
             if look.isClassic {
@@ -261,7 +371,13 @@ private struct StepRow: View {
             }
             Text(RecordDisplay.label(step)).mono(12, weight: .medium).foregroundStyle(step.failed ? Theme.failed : Theme.ink.opacity(0.72)).lineLimit(1)
                 .layoutPriority(1)
-            if let note = step.note {
+            if let tasks {
+                Text(tasks.headline)
+                    .font(look.isClassic ? .caption : .caption.monospaced())
+                    .foregroundStyle(Theme.secondaryInk)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            } else if let note = step.note {
                 Text(note).font(.footnote).foregroundStyle(Theme.ink.opacity(0.85)).lineLimit(2)
             } else if opens, isCommand {
                 Text(MessageDisplay.readable(step.text)).font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(verbose ? 6 : 2)
@@ -275,6 +391,75 @@ private struct StepRow: View {
             if step.added != nil || step.removed != nil {
                 DiffStat(added: step.added ?? 0, removed: step.removed ?? 0, plain: true)
             }
+        }
+    }
+
+    private func taskChecklist(_ summary: RecordTaskSummary) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            ForEach(summary.items) { task in
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    taskMark(task.status)
+                    Text(task.title)
+                        .font(look.isClassic ? .caption : .caption2.monospaced())
+                        .foregroundStyle(taskColor(task.status))
+                        .lineLimit(2)
+                }
+            }
+            if summary.truncated {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(look.isClassic ? "…" : "[…]")
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(Theme.inkDim)
+                        .frame(width: look.isClassic ? 12 : nil)
+                    Text(summary.trailingInProgress ? "More steps in progress…" : "More steps…")
+                        .font(look.isClassic ? .caption2 : .caption2.monospaced())
+                        .foregroundStyle(Theme.inkDim)
+                }
+            }
+        }
+        .padding(.leading, look.isClassic ? 26 : 12)
+        .padding(.top, 1)
+    }
+
+    @ViewBuilder
+    private func taskMark(_ status: RecordTaskItem.Status) -> some View {
+        if look.isClassic {
+            switch status {
+            case .done:
+                Image(systemName: "checkmark").font(.system(size: 10, weight: .semibold)).foregroundStyle(Theme.done).frame(width: 12)
+            case .inProgress:
+                Image(systemName: "arrowtriangle.right.fill").font(.system(size: 8.5)).foregroundStyle(Theme.signal).frame(width: 12)
+            case .failed:
+                Image(systemName: "xmark").font(.system(size: 10, weight: .semibold)).foregroundStyle(Theme.failed).frame(width: 12)
+            case .skipped:
+                Image(systemName: "minus").font(.system(size: 10, weight: .semibold)).foregroundStyle(Theme.inkDim).frame(width: 12)
+            case .pending:
+                Image(systemName: "circle").font(.system(size: 8.5)).foregroundStyle(Theme.inkDim).frame(width: 12)
+            }
+        } else {
+            let glyph: String = switch status {
+            case .done: "[x]"
+            case .inProgress: "[>]"
+            case .failed: "[!]"
+            case .skipped: "[-]"
+            case .pending: "[ ]"
+            }
+            let color: Color = switch status {
+            case .done: Theme.done
+            case .inProgress: Theme.signal
+            case .failed: Theme.failed
+            case .skipped, .pending: Theme.inkDim
+            }
+            Text(glyph).font(.caption2.monospaced()).foregroundStyle(color)
+        }
+    }
+
+    private func taskColor(_ status: RecordTaskItem.Status) -> Color {
+        switch status {
+        case .done, .skipped: return Theme.inkDim
+        case .inProgress: return Theme.ink
+        case .failed: return Theme.failed
+        case .pending: return Theme.secondaryInk
         }
     }
 
