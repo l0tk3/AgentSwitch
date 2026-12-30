@@ -133,7 +133,8 @@ fun ShadedSpriteView(
     val flat = pixelIconForShaded(sprite)
     if (flat != null) {
         val tint = if (onDark == true) Color(0xFFECEAE4) else Theme.secondaryInk
-        PixelIconView(flat, modifier.alpha(strength), cellDp = cell, color = tint)
+        // Pixel v3 grids are 2x denser than v2 (26x26 / 22x22), so halve legacy v2 cell dp to preserve visual size (#6037).
+        PixelIconView(flat, modifier.alpha(strength), cellDp = cell * 0.5, color = tint)
         return
     }
     val dark = onDark ?: Theme.isDark
