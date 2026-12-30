@@ -147,6 +147,8 @@ class EdgeCoordinator(
     @Volatile
     private var reconciling: Boolean = false
     private val gapBuffer = ArrayList<EdgeStreamEvent>()
+    // Highest unreached `Gap.notice.cursor` required before thawing auto-approval on a given partition (#7500/#7506).
+    private val pendingGapMinCursorByPartition = HashMap<EdgePartitionKey, Long>()
     private val nodePurgeCounters = java.util.concurrent.ConcurrentHashMap<String, AtomicLong>()
 
     private fun isReconciliationSettled(): Boolean =
@@ -267,6 +269,7 @@ class EdgeCoordinator(
         val toCancel = ArrayList<Job>()
         mutex.withLock {
             clearAutoApprovalAttemptedForNode(norm)
+            pendingGapMinCursorByPartition.entries.removeAll { EdgeNodeAllowList.normalizeFingerprint(it.key.nodeFingerprint) == norm }
             val iter = runningJobs.entries.iterator()
             while (iter.hasNext()) {
                 val entry = iter.next()
@@ -466,6 +469,7 @@ class EdgeCoordinator(
                 lastErrorCode = EdgeErrorCode.EDGE_STALE_EPOCH.wire
                 reconciling = false
                 gapBuffer.clear()
+                pendingGapMinCursorByPartition.remove(cur)
                 clearAutoApprovalAttemptedForPartition(cur)
                 val iter = runningJobs.entries.iterator()
                 while (iter.hasNext()) {
@@ -772,6 +776,7 @@ class EdgeCoordinator(
                         }
                     }
                     clearAutoApprovalAttemptedForPartition(cur)
+                    pendingGapMinCursorByPartition.remove(cur)
                     true
                 } else {
                     false
@@ -842,6 +847,7 @@ class EdgeCoordinator(
         val crashedLeasesToReportUnknown = ArrayList<EdgeActiveLeaseRecord>()
         val lostLeaseRequestsToReportInterrupted = ArrayList<EdgePendingLeaseRequest>()
         val oldJobsToCancel = ArrayList<Job>()
+        var syncSnapshotAuthoritative = false
         val committedState: EdgePartitionState? = mutex.withLock {
             // Abort commit if a newer syncAndReconcile, invalidation, or forgetNode superseded this request (#6733/#7239).
             if (syncGeneration.get() != mySyncGen || nodePurgeCount(nodeFingerprint) != myNodePurgeGen) {
@@ -854,6 +860,7 @@ class EdgeCoordinator(
                 val oldKey = activePartition
                 if (oldKey != null) {
                     clearAutoApprovalAttemptedForPartition(oldKey)
+                    pendingGapMinCursorByPartition.remove(oldKey)
                     val iter = runningJobs.entries.iterator()
                     while (iter.hasNext()) {
                         val entry = iter.next()
@@ -890,7 +897,13 @@ class EdgeCoordinator(
                 store.update(key) { prev ->
                     val nextPending = LinkedHashMap<String, EdgePendingJob>()
                     val nextCanceled = LinkedHashSet(prev.canceledJobIds)
-                    val snapshotFresh = pendingSnap.cursor >= prev.cursor
+                    val requiredCursor = maxOf(
+                        prev.cursor,
+                        prev.pendingGapMinCursor ?: 0L,
+                        pendingGapMinCursorByPartition[key] ?: 0L,
+                    )
+                    val snapshotFresh = pendingSnap.cursor >= requiredCursor
+                    syncSnapshotAuthoritative = snapshotFresh
                     for (job in pendingSnap.jobs) {
                         // Reject snapshot rows belonging to another pairingEpoch or provider (#6788).
                         if (job.pairingEpoch.isNotBlank() && job.pairingEpoch != key.pairingEpoch) continue
@@ -990,6 +1003,7 @@ class EdgeCoordinator(
                         }
                         prev.copy(
                             cursor = pendingSnap.cursor,
+                            pendingGapMinCursor = null,
                             pendingJobs = nextPending,
                             canceledJobIds = nextCanceled,
                             activeLeases = nextActiveLeases,
@@ -1002,10 +1016,19 @@ class EdgeCoordinator(
                         )
                     }
                 }.also {
+                    if (syncSnapshotAuthoritative) {
+                        val curReq = pendingGapMinCursorByPartition[key] ?: 0L
+                        if (pendingSnap.cursor >= curReq) {
+                            pendingGapMinCursorByPartition.remove(key)
+                        }
+                    }
                     if (reconcileGeneration.get() == myReconcileGen) {
-                        committedReconcileGeneration.set(myReconcileGen)
                         reconciling = false
                         gapBuffer.clear()
+                        // Only thaw auto-approval when `/pending` is at least as fresh as local cursor & any unreached Gap watermark (#7500/#7506).
+                        if (syncSnapshotAuthoritative) {
+                            committedReconcileGeneration.set(myReconcileGen)
+                        }
                     }
                 }
             }
@@ -1033,8 +1056,8 @@ class EdgeCoordinator(
         if (syncGeneration.get() == mySyncGen) {
             flushPendingResults(api, key)
         }
-        // Claim pre-approved queued jobs and auto-approve eligible non-credentialed jobs when unlocked & in foreground (#6701/#7393).
-        if (syncGeneration.get() == mySyncGen && gate.canAcceptNewJob && !reconciling && !sessionRevoked) {
+        // Claim pre-approved queued jobs and auto-approve eligible non-credentialed jobs when unlocked & in foreground (#6701/#7393/#7500).
+        if (syncGeneration.get() == mySyncGen && gate.canAcceptNewJob && isReconciliationSettled() && !sessionRevoked) {
             for (job in queuedToClaim) {
                 if (syncGeneration.get() != mySyncGen) break
                 claimAndExecuteQueued(api, key, job, scope)
@@ -1141,6 +1164,23 @@ class EdgeCoordinator(
                     }
                     reconciling = true
                     myReconcileGen = reconcileGeneration.incrementAndGet()
+                    if (event.notice.cursor > 0L) {
+                        val prevReq = pendingGapMinCursorByPartition[key] ?: 0L
+                        if (event.notice.cursor > prevReq) {
+                            pendingGapMinCursorByPartition[key] = event.notice.cursor
+                        }
+                        // Persist highest unreached Gap watermark on this partition without advancing `cursor` (#7506/#7510).
+                        runCatching {
+                            store.update(key) { prev ->
+                                if (prev.corrupted) prev
+                                else {
+                                    val nextMin = maxOf(prev.pendingGapMinCursor ?: 0L, event.notice.cursor)
+                                    if (prev.pendingGapMinCursor == nextMin) prev
+                                    else prev.copy(pendingGapMinCursor = nextMin)
+                                }
+                            }
+                        }
+                    }
                     gapAutoToCancel.addAll(cancelAutoApproveJobsLocked(onlyPartition = key, includeInFlight = false, releaseUncommittedAttempts = true))
                     store.load(key).pendingLeaseRequests.filterKeys { (key to it) !in inFlightLeaseRequests }
                 }
@@ -1171,6 +1211,8 @@ class EdgeCoordinator(
                     val crashedOrphans = ArrayList<EdgeActiveLeaseRecord>()
                     val lostLeaseReqs = ArrayList<EdgePendingLeaseRequest>()
                     var buffered: List<EdgeStreamEvent> = emptyList()
+                    val requiredGapCursor = if (event.notice.cursor > 0L) event.notice.cursor else 0L
+                    var gapSnapshotAuthoritative = false
                     val committed = mutex.withLock {
                         if (syncGeneration.get() != mySyncGen || sessionGeneration.get() != mySessionGen ||
                             sessionRevoked || activeApi !== api || activePartition != key
@@ -1192,7 +1234,14 @@ class EdgeCoordinator(
                         store.update(key) { prev ->
                             val nextPending = LinkedHashMap<String, EdgePendingJob>()
                             val nextCanceled = LinkedHashSet(prev.canceledJobIds)
-                            val snapshotFresh = snap.cursor >= prev.cursor
+                            val requiredCursor = maxOf(
+                                prev.cursor,
+                                prev.pendingGapMinCursor ?: 0L,
+                                pendingGapMinCursorByPartition[key] ?: 0L,
+                                requiredGapCursor,
+                            )
+                            val gapCaughtUp = snap.cursor >= requiredCursor
+                            gapSnapshotAuthoritative = gapCaughtUp
                             for (j in snap.jobs) {
                                 if (j.pairingEpoch.isNotBlank() && j.pairingEpoch != key.pairingEpoch) continue
                                 if (j.providerId.isNotBlank() && j.providerId != expectedProviderId && j.providerId != "device:${key.deviceId}") continue
@@ -1222,7 +1271,7 @@ class EdgeCoordinator(
                                     nextCanceled.add(j.jobId)
                                     continue
                                 }
-                                if (!snapshotFresh) continue
+                                if (!gapCaughtUp) continue
                                 nextPending[j.jobId] = j
                                 if (j.state == EdgeExecutionState.PENDING_APPROVAL && (j.deliveryState == "pending" || j.jobId !in prev.pendingJobs)) {
                                     toNotice.add(j.jobId)
@@ -1256,9 +1305,18 @@ class EdgeCoordinator(
                                 matchedLostIds.add(lostReq.jobId)
                                 nextCompleted.add(lostReq.jobId)
                             }
-                            if (!snapshotFresh) {
-                                // Stale snapshot MUST NOT discard newer SSE events, activeLeases, or pendingLeaseRequests (#6820/#6830).
-                                prev.copy(canceledJobIds = nextCanceled)
+                            if (!gapCaughtUp) {
+                                // Stale or behind-notice snapshot MUST NOT discard newer SSE events, activeLeases, or pendingLeaseRequests,
+                                // and MUST NOT thaw auto-approval until a caught-up full reconcile succeeds (#6820/#6830/#7500/#7510).
+                                val persistedMin = maxOf(
+                                    prev.pendingGapMinCursor ?: 0L,
+                                    pendingGapMinCursorByPartition[key] ?: 0L,
+                                    requiredGapCursor,
+                                ).takeIf { it > 0L }
+                                prev.copy(
+                                    pendingGapMinCursor = persistedMin,
+                                    canceledJobIds = nextCanceled,
+                                )
                             } else {
                                 val serverActive = snap.jobs.mapTo(HashSet()) { it.jobId to it.dispatchEpoch }
                                 val reconciledResults = newlyPendingResults.filterValues { item ->
@@ -1284,6 +1342,7 @@ class EdgeCoordinator(
                                 }
                                 prev.copy(
                                     cursor = snap.cursor,
+                                    pendingGapMinCursor = null,
                                     pendingJobs = nextPending,
                                     canceledJobIds = nextCanceled,
                                     activeLeases = nextActiveLeases,
@@ -1296,8 +1355,16 @@ class EdgeCoordinator(
                                 )
                             }
                         }
+                        if (gapSnapshotAuthoritative) {
+                            val curReq = pendingGapMinCursorByPartition[key] ?: 0L
+                            if (snap.cursor >= curReq) {
+                                pendingGapMinCursorByPartition.remove(key)
+                            }
+                        }
                         if (reconcileGeneration.get() == myReconcileGen) {
-                            committedReconcileGeneration.set(myReconcileGen)
+                            if (gapSnapshotAuthoritative) {
+                                committedReconcileGeneration.set(myReconcileGen)
+                            }
                             reconciling = false
                         }
                         buffered = gapBuffer.toList()
@@ -1314,6 +1381,10 @@ class EdgeCoordinator(
                         }
                     }
                     flushPendingResults(api, key)
+                    if (!gapSnapshotAuthoritative) {
+                        // Snapshot did not catch up to local cursor or `notice.cursor`: keep auto-approve frozen and close stream to trigger full re-sync (#7500).
+                        return false
+                    }
                     if (gate.canAcceptNewJob && !sessionRevoked && isReconciliationSettled()) {
                         for (j in toClaim) claimAndExecuteQueued(api, key, j, scope)
                         autoApproveEligiblePendingJobs(api, key, scope)
@@ -1379,6 +1450,7 @@ class EdgeCoordinator(
                             }
                         }
                         clearAutoApprovalAttemptedForPartition(key)
+                        pendingGapMinCursorByPartition.remove(key)
                     }
                 }
                 if (ignoredStale) return true
@@ -1877,6 +1949,10 @@ class EdgeCoordinator(
                 throw EdgeException(EdgeErrorCode.EDGE_INTERNAL_ERROR, "edge partition storage corrupted")
             }
             if (autoApproved) {
+                val persistedGapMin = latest.pendingGapMinCursor
+                if (persistedGapMin != null && latest.cursor < persistedGapMin) {
+                    throw EdgeException(EdgeErrorCode.EDGE_STALE_EPOCH, "persisted gap watermark not yet reached before auto-approval commit")
+                }
                 val currentJob = latest.pendingJobs[jobId]
                 val nowCommit = nowMs()
                 if (currentJob == null ||
@@ -3298,6 +3374,8 @@ class EdgeCoordinator(
             }
             val state = store.load(key)
             if (state.corrupted) return
+            val persistedGapMin = state.pendingGapMinCursor
+            if (persistedGapMin != null && state.cursor < persistedGapMin) return
             val now = nowMs()
             val candidates = state.pendingJobs.values.sortedBy { it.createdAt }
             for (job in candidates) {

@@ -93,6 +93,8 @@ data class EdgePendingLeaseRequest(
 data class EdgePartitionState(
     val key: EdgePartitionKey,
     val cursor: Long = 0L,
+    /** Highest unreached `Gap.notice.cursor` persisted for this partition; cleared atomically once a caught-up snapshot commits (#7506/#7510). */
+    val pendingGapMinCursor: Long? = null,
     val pendingJobs: Map<String, EdgePendingJob> = emptyMap(),
     val savedApprovals: Map<String, EdgeSavedApproval> = emptyMap(),
     val localGrants: Map<String, EdgeLocalGrant> = emptyMap(),

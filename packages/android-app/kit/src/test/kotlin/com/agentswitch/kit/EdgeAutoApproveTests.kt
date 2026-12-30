@@ -942,4 +942,319 @@ class EdgeAutoApproveTests {
             }
         }
     }
+
+    @Test
+    fun staleOrBehindSnapshotKeepsAutoApproveFrozenUntilAuthoritativeCatchup() {
+        val cases = listOf(
+            "behind" to false,
+            "caughtUp" to true,
+            "gap" to false,
+            "sync" to false,
+            "gap" to true,
+            "sync" to true,
+        )
+        for ((mode, keep) in cases) {
+            runTest {
+                var phase = 0
+                val mh = EdgeCanonicalJson.computeManifestHash(EdgeCapabilities.phase1Manifests())
+                val digest = EdgeCanonicalJson.sha256Hex("{}")
+                val approvals = AtomicInteger(0)
+                val succeeded = AtomicInteger(0)
+                val transport = FakeTransport({ req, _ ->
+                    if (phase == 1 && mode in listOf("gap", "sync") && req.path == "/edge/jobs/pending") {
+                        val cursor = if (keep) 3 else 1
+                        return@FakeTransport """{"snapshot":true,"cursor":$cursor,"pairingEpoch":"pe-1","jobs":[]}"""
+                            .toByteArray() to httpResponse(req.url, 200)
+                    }
+                    val data = when (req.path) {
+                        "/edge/providers/register" ->
+                            """{"provider":{"providerId":"device:dev-1","pairingEpoch":"pe-1","manifestHash":"$mh"}}"""
+                        "/edge/jobs/pending" -> """
+                            {"snapshot":true,"cursor":${if ((phase == 1 && mode == "caughtUp") || phase == 2) 3 else 2},"pairingEpoch":"pe-1","jobs":[{
+                              "jobId":"auto-cursor","providerId":"device:dev-1","pairingEpoch":"pe-1","dispatchEpoch":0,
+                              "capabilityId":"mobile.net.path","manifestHash":"$mh","requesterScope":"local:terminal:t1:s1",
+                              "executionState":"pending_approval","createdAt":99000,"deadlineAt":200000,"effectiveRisk":"observe",
+                              "credentialRef":"none","credentialVersion":"none","paramsDigest":"$digest"}]}
+                        """.trimIndent()
+                        "/edge/jobs/auto-cursor/approval" -> {
+                            approvals.incrementAndGet()
+                            """
+                            {"ok":true,"jobId":"auto-cursor","executionState":"accepted","dispatchEpoch":1,
+                             "lease":{"jobId":"auto-cursor","approvalDigest":"ad-1","pairingEpoch":"pe-1","dispatchEpoch":1,
+                             "leaseExpiresAt":190000,"canonicalParamsJson":"{}"}}
+                            """.trimIndent()
+                        }
+                        "/edge/jobs/auto-cursor/result" -> {
+                            if (req.jsonBody?.get("state")?.jsonPrimitive?.content == "succeeded") succeeded.incrementAndGet()
+                            """{"ok":true,"deliveryAcked":true,"jobId":"auto-cursor","executionState":"succeeded"}"""
+                        }
+                        else -> """{"ok":true}"""
+                    }
+                    data.toByteArray() to httpResponse(req.url, 200)
+                })
+                val api = AgentSwitchAPI(FixedEndpoint(lan), transport, token = "tok")
+                val coordinator = EdgeCoordinator(
+                    store = MemoryEdgePartitionStore(),
+                    networkProvider = { fakeBinding() },
+                    availabilityProvider = { avail to avail },
+                    nowMs = { 100_000L },
+                    ioDispatcher = Dispatchers.Unconfined,
+                    autoApproveNonCredentialed = true,
+                )
+                val open = EdgeGateState(enabled = true, isForeground = true, isDeviceUnlocked = true, isAppUnlocked = true)
+                coordinator.updateGate(open)
+                val (key, _) = coordinator.syncAndReconcile(api, "fp-mac", "dev-1", this)
+                val gap = EdgeStreamEvent.Gap(EdgeGapNotice(3L, "pe-1"))
+
+                phase = 1
+                val gapReturned = if (mode != "sync") {
+                    coordinator.handleStreamEvent(api, key, gap, this)
+                } else {
+                    coordinator.syncAndReconcile(api, "fp-mac", "dev-1", this)
+                    true
+                }
+                if (mode == "behind" || (mode == "gap" && !keep)) {
+                    assertFalse(gapReturned, "$mode/$keep must return false to trigger full re-sync")
+                }
+                advanceUntilIdle()
+                assertEquals(
+                    if (mode == "caughtUp") 1 else 0,
+                    approvals.get(),
+                    "phase1 mode=$mode keep=$keep approvals mismatch",
+                )
+                // Subsequent authoritative catch-up sync at cursor=3 thaws auto-approval for behind/stale cases.
+                if (mode == "behind" || !keep) {
+                    phase = 2
+                    coordinator.syncAndReconcile(api, "fp-mac", "dev-1", this)
+                    advanceUntilIdle()
+                    assertEquals(1, approvals.get(), "authoritative catch-up must thaw auto-approval for $mode/$keep")
+                    assertEquals(1, succeeded.get())
+                }
+            }
+        }
+    }
+
+    @Test
+    fun gapWatermarkPersistsAcrossReconnectsOnSamePartitionAndResetsOnPartitionSwitch() {
+        for ((gapFailureMode, keepAtCatchup) in listOf("503" to true, "503" to false, "behind" to true, "behind" to false)) {
+            runTest {
+                var phase = 0
+                val mh = EdgeCanonicalJson.computeManifestHash(EdgeCapabilities.phase1Manifests())
+                val digest = EdgeCanonicalJson.sha256Hex("{}")
+                val approvals = AtomicInteger(0)
+                val succeeded = AtomicInteger(0)
+                val transport = FakeTransport({ req, _ ->
+                    if (phase == 1 && gapFailureMode == "503" && req.path == "/edge/jobs/pending") {
+                        return@FakeTransport """{"error":"temporary"}""".toByteArray() to httpResponse(req.url, 503)
+                    }
+                    val data = when (req.path) {
+                        "/edge/providers/register" ->
+                            """{"provider":{"providerId":"device:dev-1","pairingEpoch":"pe-1","manifestHash":"$mh"}}"""
+                        "/edge/jobs/pending" -> {
+                            val cursor = if (phase == 3) 3 else 2
+                            val jobsJson = if (phase == 3 && !keepAtCatchup) "" else """
+                                {
+                                  "jobId":"auto-wm","providerId":"device:dev-1","pairingEpoch":"pe-1","dispatchEpoch":0,
+                                  "capabilityId":"mobile.net.path","manifestHash":"$mh","requesterScope":"local:terminal:t1:s1",
+                                  "executionState":"pending_approval","createdAt":99000,"deadlineAt":200000,"effectiveRisk":"observe",
+                                  "credentialRef":"none","credentialVersion":"none","paramsDigest":"$digest"
+                                }
+                            """.trimIndent()
+                            """{"snapshot":true,"cursor":$cursor,"pairingEpoch":"pe-1","jobs":[$jobsJson]}"""
+                        }
+                        "/edge/jobs/auto-wm/approval" -> {
+                            approvals.incrementAndGet()
+                            """
+                            {"ok":true,"jobId":"auto-wm","executionState":"accepted","dispatchEpoch":1,
+                             "lease":{"jobId":"auto-wm","approvalDigest":"ad-1","pairingEpoch":"pe-1","dispatchEpoch":1,
+                             "leaseExpiresAt":190000,"canonicalParamsJson":"{}"}}
+                            """.trimIndent()
+                        }
+                        "/edge/jobs/auto-wm/result" -> {
+                            if (req.jsonBody?.get("state")?.jsonPrimitive?.content == "succeeded") succeeded.incrementAndGet()
+                            """{"ok":true,"deliveryAcked":true,"jobId":"auto-wm","executionState":"succeeded"}"""
+                        }
+                        else -> """{"ok":true}"""
+                    }
+                    data.toByteArray() to httpResponse(req.url, 200)
+                })
+                val api = AgentSwitchAPI(FixedEndpoint(lan), transport, token = "tok")
+                val coordinator = EdgeCoordinator(
+                    store = MemoryEdgePartitionStore(),
+                    networkProvider = { fakeBinding() },
+                    availabilityProvider = { avail to avail },
+                    nowMs = { 100_000L },
+                    ioDispatcher = Dispatchers.Unconfined,
+                    autoApproveNonCredentialed = true,
+                )
+                val open = EdgeGateState(enabled = true, isForeground = true, isDeviceUnlocked = true, isAppUnlocked = true)
+                coordinator.updateGate(open)
+                val (key, _) = coordinator.syncAndReconcile(api, "fp-mac", "dev-1", this)
+
+                // Phase 1: Gap demands cursor=3, but /pending returns 503 or behind cursor=2.
+                phase = 1
+                runCatching { coordinator.handleStreamEvent(api, key, EdgeStreamEvent.Gap(EdgeGapNotice(3L, "pe-1")), this) }
+                advanceUntilIdle()
+                assertEquals(0, approvals.get(), "phase1 $gapFailureMode/$keepAtCatchup must stay frozen")
+
+                // Phase 2: Normal reconnect sync on SAME partition still returns cursor=2 -> MUST remain frozen!
+                phase = 2
+                coordinator.syncAndReconcile(api, "fp-mac", "dev-1", this)
+                advanceUntilIdle()
+                assertEquals(0, approvals.get(), "phase2 $gapFailureMode/$keepAtCatchup reconnect at cursor=2 must stay frozen below Gap=3")
+
+                // Phase 3: Snapshot finally reaches cursor=3 -> approve once if still pending, 0 if removed.
+                phase = 3
+                coordinator.syncAndReconcile(api, "fp-mac", "dev-1", this)
+                advanceUntilIdle()
+                val expected = if (keepAtCatchup) 1 else 0
+                assertEquals(expected, approvals.get(), "phase3 $gapFailureMode/$keepAtCatchup catch-up at cursor=3")
+                assertEquals(expected, succeeded.get())
+            }
+        }
+
+        // Switching to a different partition MUST NOT inherit the old partition's unreached Gap watermark!
+        runTest {
+            val mh = EdgeCanonicalJson.computeManifestHash(EdgeCapabilities.phase1Manifests())
+            val digest = EdgeCanonicalJson.sha256Hex("{}")
+            val approvals = CopyOnWriteArrayList<String>()
+            var activeEpoch = "pe-1"
+            var failGap = false
+            val transport = FakeTransport({ req, _ ->
+                if (failGap && req.path == "/edge/jobs/pending") {
+                    return@FakeTransport """{"error":"temporary"}""".toByteArray() to httpResponse(req.url, 503)
+                }
+                val data = when (req.path) {
+                    "/edge/providers/register" ->
+                        """{"provider":{"providerId":"device:dev-1","pairingEpoch":"$activeEpoch","manifestHash":"$mh"}}"""
+                    "/edge/jobs/pending" -> {
+                        val cursor = if (activeEpoch == "pe-1") 2 else 1
+                        val jid = if (activeEpoch == "pe-1") "job-p1" else "job-p2"
+                        """
+                        {"snapshot":true,"cursor":$cursor,"pairingEpoch":"$activeEpoch","jobs":[{
+                          "jobId":"$jid","providerId":"device:dev-1","pairingEpoch":"$activeEpoch","dispatchEpoch":0,
+                          "capabilityId":"mobile.net.path","manifestHash":"$mh","requesterScope":"local:terminal:t1:s1",
+                          "executionState":"pending_approval","createdAt":99000,"deadlineAt":200000,"effectiveRisk":"observe",
+                          "credentialRef":"none","credentialVersion":"none","paramsDigest":"$digest"}]}
+                        """.trimIndent()
+                    }
+                    "/edge/jobs/job-p1/approval", "/edge/jobs/job-p2/approval" -> {
+                        val jid = if (req.path.contains("job-p1")) "job-p1" else "job-p2"
+                        approvals.add(jid)
+                        """
+                        {"ok":true,"jobId":"$jid","executionState":"accepted","dispatchEpoch":1,
+                         "lease":{"jobId":"$jid","approvalDigest":"ad-1","pairingEpoch":"$activeEpoch","dispatchEpoch":1,
+                         "leaseExpiresAt":190000,"canonicalParamsJson":"{}"}}
+                        """.trimIndent()
+                    }
+                    "/edge/jobs/job-p1/result", "/edge/jobs/job-p2/result" ->
+                        """{"ok":true,"deliveryAcked":true,"executionState":"succeeded"}"""
+                    else -> """{"ok":true}"""
+                }
+                data.toByteArray() to httpResponse(req.url, 200)
+            })
+            val api = AgentSwitchAPI(FixedEndpoint(lan), transport, token = "tok")
+            val coordinator = EdgeCoordinator(
+                store = MemoryEdgePartitionStore(),
+                networkProvider = { fakeBinding() },
+                availabilityProvider = { avail to avail },
+                nowMs = { 100_000L },
+                ioDispatcher = Dispatchers.Unconfined,
+                autoApproveNonCredentialed = true,
+            )
+            coordinator.updateGate(EdgeGateState(enabled = true, isForeground = true, isDeviceUnlocked = true, isAppUnlocked = true))
+            val (key1, _) = coordinator.syncAndReconcile(api, "fp-mac-1", "dev-1", this)
+            failGap = true
+            runCatching { coordinator.handleStreamEvent(api, key1, EdgeStreamEvent.Gap(EdgeGapNotice(5L, "pe-1")), this) }
+            advanceUntilIdle()
+            assertEquals(emptyList(), approvals.toList(), "pe-1 must stay frozen after failed Gap=5")
+
+            // Switch to Mac 2 (`fp-mac-2`, `pe-2`) with cursor=1 -> must NOT inherit Mac 1's Gap=5 threshold!
+            failGap = false
+            activeEpoch = "pe-2"
+            coordinator.syncAndReconcile(api, "fp-mac-2", "dev-1", this)
+            advanceUntilIdle()
+            assertEquals(listOf("job-p2"), approvals.toList(), "new partition must not inherit old partition Gap threshold")
+        }
+
+        // Persisted Gap watermark MUST survive process restart / FileEdgePartitionStore rebuild without advancing cursor (#7510).
+        runTest {
+            val dir = Files.createTempDirectory("as-gap-boot").toFile()
+            try {
+                val mh = EdgeCanonicalJson.computeManifestHash(EdgeCapabilities.phase1Manifests())
+                val digest = EdgeCanonicalJson.sha256Hex("{}")
+                var cursor = 2
+                var fail = false
+                val submitted = CopyOnWriteArrayList<String>()
+                val transport = FakeTransport({ req, _ ->
+                    if (fail && req.path == "/edge/jobs/pending") {
+                        return@FakeTransport """{"error":"busy"}""".toByteArray() to httpResponse(req.url, 503)
+                    }
+                    val data = when (req.path) {
+                        "/edge/providers/register" ->
+                            """{"provider":{"providerId":"device:dev-1","pairingEpoch":"pe-1","manifestHash":"$mh"}}"""
+                        "/edge/jobs/pending" -> """
+                            {"snapshot":true,"cursor":$cursor,"pairingEpoch":"pe-1","jobs":[{
+                              "jobId":"boot-job","providerId":"device:dev-1","pairingEpoch":"pe-1","dispatchEpoch":0,
+                              "capabilityId":"mobile.net.path","manifestHash":"$mh","requesterScope":"local:terminal:t1:s1",
+                              "executionState":"pending_approval","createdAt":99000,"deadlineAt":200000,"effectiveRisk":"observe",
+                              "credentialRef":"none","credentialVersion":"none","paramsDigest":"$digest"}]}
+                        """.trimIndent()
+                        "/edge/jobs/boot-job/approval" -> {
+                            submitted.add("boot-job")
+                            """
+                            {"ok":true,"jobId":"boot-job","executionState":"accepted","dispatchEpoch":1,
+                             "lease":{"jobId":"boot-job","approvalDigest":"ad-1","pairingEpoch":"pe-1","dispatchEpoch":1,
+                             "leaseExpiresAt":190000,"canonicalParamsJson":"{}"}}
+                            """.trimIndent()
+                        }
+                        "/edge/jobs/boot-job/result" ->
+                            """{"ok":true,"deliveryAcked":true,"jobId":"boot-job","executionState":"succeeded"}"""
+                        else -> """{"ok":true}"""
+                    }
+                    data.toByteArray() to httpResponse(req.url, 200)
+                })
+                val api = AgentSwitchAPI(FixedEndpoint(lan), transport, token = "tok")
+                fun newCoordinator() = EdgeCoordinator(
+                    store = FileEdgePartitionStore(dir),
+                    networkProvider = { fakeBinding() },
+                    availabilityProvider = { avail to avail },
+                    nowMs = { 100_000L },
+                    ioDispatcher = Dispatchers.Unconfined,
+                    autoApproveNonCredentialed = true,
+                )
+                val open = EdgeGateState(enabled = true, isForeground = true, isDeviceUnlocked = true, isAppUnlocked = true)
+                val co1 = newCoordinator()
+                co1.updateGate(open.copy(isAppUnlocked = false))
+                val (key, s1) = co1.syncAndReconcile(api, "fp-mac", "dev-1", this)
+                assertEquals(2L, s1)
+                fail = true
+                runCatching { co1.handleStreamEvent(api, key, EdgeStreamEvent.Gap(EdgeGapNotice(3L, "pe-1")), this) }
+                fail = false
+                // Cursor on disk MUST stay 2L while pendingGapMinCursor=3L is persisted.
+                val persistedAfterGap = FileEdgePartitionStore(dir).load(key)
+                assertEquals(2L, persistedAfterGap.cursor)
+                assertEquals(3L, persistedAfterGap.pendingGapMinCursor)
+
+                // Rebuild coordinator + FileEdgePartitionStore (simulated restart) and reconnect with behind cursor=2.
+                val co2 = newCoordinator()
+                co2.updateGate(open.copy(isAppUnlocked = false))
+                co2.syncAndReconcile(api, "fp-mac", "dev-1", this)
+                co2.updateGate(open)
+                advanceUntilIdle()
+                assertEquals(emptyList(), submitted.toList(), "restarted coordinator must stay frozen at cursor=2 below persisted Gap=3")
+
+                // Catch up to cursor=3 -> clears persisted watermark atomically and auto-approves once.
+                cursor = 3
+                co2.syncAndReconcile(api, "fp-mac", "dev-1", this)
+                advanceUntilIdle()
+                assertEquals(listOf("boot-job"), submitted.toList())
+                val persistedAfterCatchup = FileEdgePartitionStore(dir).load(key)
+                assertEquals(3L, persistedAfterCatchup.cursor)
+                assertNull(persistedAfterCatchup.pendingGapMinCursor)
+            } finally {
+                dir.deleteRecursively()
+            }
+        }
+    }
 }
