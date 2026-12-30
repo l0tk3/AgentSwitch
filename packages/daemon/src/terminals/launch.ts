@@ -342,7 +342,7 @@ export function claudeHookSettings(command: string, prot?: ProtectedPaths, roomF
 
 /** Antigravity under a profile that pays by a key: `sh -c <this> sh <node> <hook script> <agy> <its arguments>`. The
  *  key is asked of the service; without one nothing is started (the hook program has said why on the terminal). */
-export const AGY_KEYED = 'k="$("$1" "$2" key)" || exit 1; shift 2; GEMINI_API_KEY="$k" exec "$@"';
+export const AGY_KEYED = 'k="$("$1" "$2" key)" || exit 1; [ -n "$k" ] || { printf "AgentSwitch: missing API key\\n" >&2; exit 1; }; shift 2; export GEMINI_API_KEY="$k"; exec "$@"';
 
 export function agentLauncher(opts: LauncherOptions): Launcher {
   const node = opts.node ?? process.execPath;
@@ -653,7 +653,7 @@ export function agentLauncher(opts: LauncherOptions): Launcher {
         // A profile that pays by a Gemini API key (docs/profiles-v0.md §6.4): `modelProvider: "gemini"` for this start
         // (nobody is signed in or out; the Mac's own settings.json is not written), and the address when it is not
         // Google's own.
-        const args = ["--settings", JSON.stringify({ ...agySettings(req.mode, `${hookCommand} agy`, agyDenyRules(opts.protected, env.HOME ?? "")), ...(req.api ? { modelProvider: "gemini" } : {}) })];
+        const args = ["--settings", JSON.stringify({ ...agySettings(req.mode, `${hookCommand} agy`, agyDenyRules(opts.protected, env.HOME ?? "")), modelProvider: req.api ? "gemini" : "" })];
         if (req.api?.baseUrl) env.GOOGLE_GEMINI_BASE_URL = req.api.baseUrl;
         // A home other than `~/.gemini` (AgentSwitch's own variable: tests, probes): the program's own flag for it,
         // resolved to an absolute path so child processes in `req.cwd` read the same directory as the daemon (#4288).

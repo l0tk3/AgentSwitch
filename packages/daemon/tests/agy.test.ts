@@ -76,7 +76,7 @@ describe("an Antigravity terminal", () => {
     const plain = launch({ id: "a1", harness: "agy", cwd: "/tmp", mode: "manual", hookToken: "tok" });
     // Asking each time is stated (it starts in `auto` unless told), and its status line is the hook program.
     expect(plain.args[0]).toBe("--settings");
-    expect(JSON.parse(plain.args[1]!)).toEqual({ agentMode: "", toolPermission: "request-review", statusLine: { type: "command", command: '"/n/node" "/h/hook.js" agy', enabled: true } });
+    expect(JSON.parse(plain.args[1]!)).toEqual({ agentMode: "", toolPermission: "request-review", modelProvider: "", statusLine: { type: "command", command: '"/n/node" "/h/hook.js" agy', enabled: true } });
     expect(plain.args.slice(2)).toEqual([]);
     expect(plain.hooks).toBe(true);
     // No look for a new version; the entry in its MCP configuration is looked for at the start, and the kit's
@@ -90,7 +90,7 @@ describe("an Antigravity terminal", () => {
     expect(gated.env).toMatchObject({ AGY_CA_CERT: "/gate/ca.pem", HTTPS_PROXY: "http://s:t@127.0.0.1:9", https_proxy: "http://s:t@127.0.0.1:9" });
     // The level goes into the model's id: named beside `--effort`, the program takes neither.
     const chosen = launch({ id: "a2", harness: "agy", cwd: "/tmp", model: "gemini-4-hydrogen-high", effort: "low", mode: "auto", hookToken: "tok" });
-    expect(JSON.parse(chosen.args[1]!)).toEqual({ statusLine: { type: "command", command: '"/n/node" "/h/hook.js" agy', enabled: true } });
+    expect(JSON.parse(chosen.args[1]!)).toEqual({ modelProvider: "", statusLine: { type: "command", command: '"/n/node" "/h/hook.js" agy', enabled: true } });
     expect(chosen.args.slice(2)).toEqual(["--model", "gemini-4-hydrogen-low", "--mode", "auto"]);
     expect(launch({ id: "a3", harness: "agy", cwd: "/tmp", effort: "xhigh", mode: "bypass", hookToken: "tok" }).args.slice(2)).toEqual(["--effort", "xhigh", "--dangerously-skip-permissions"]);
     expect(launch({ id: "a4", harness: "agy", cwd: "/tmp", model: "claude-sonnet-4-6", mode: "manual", hookToken: "tok" }).args.slice(2)).toEqual(["--model", "claude-sonnet-4-6"]);
@@ -113,14 +113,17 @@ describe("an Antigravity terminal", () => {
     const ownAddress = launch({ id: "a10", harness: "agy", cwd: "/tmp", model: "gemini-4-carbon-low", mode: "manual", hookToken: "tok", api: { name: "Gemini key", model: "gemini-4-neon-high" } });
     expect(ownAddress.env.GOOGLE_GEMINI_BASE_URL).toBeUndefined();
     expect(ownAddress.args.slice(8)).toEqual(["--model", "gemini-4-carbon-low"]);
-    // The Mac's own is as it was: no provider named.
-    expect(JSON.parse(plain.args[1]!).modelProvider).toBeUndefined();
-    // The wrapper itself: the key goes into the program's environment; without one nothing is started.
+    // Default (non-API-key) profile explicitly overrides modelProvider to "" so a stale "gemini" in ~/.gemini/antigravity-cli/settings.json cannot break Google OAuth (#6812).
+    expect(JSON.parse(plain.args[1]!).modelProvider).toBe("");
+    // The wrapper itself: the key goes into the program's environment; without one (or empty key) nothing is started.
     const say = (helper: string) => { try { return execFileSync("/bin/sh", ["-c", AGY_KEYED, "sh", "/bin/sh", helper, "/bin/sh", "-c", 'printf "%s|%s" "$GEMINI_API_KEY" "$1"', "x", "arg"], { env: { PATH: "/usr/bin:/bin" }, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }); } catch (err) { return `exit ${(err as { status: number }).status}`; } };
     const helpers = tmp("helpers");
-    writeFileSync(join(helpers, "ok.sh"), 'echo "made-up-key"\n'); writeFileSync(join(helpers, "no.sh"), "exit 1\n");
+    writeFileSync(join(helpers, "ok.sh"), 'echo "made-up-key"\n');
+    writeFileSync(join(helpers, "no.sh"), "exit 1\n");
+    writeFileSync(join(helpers, "empty.sh"), 'printf ""\n');
     expect(say(join(helpers, "ok.sh"))).toBe("made-up-key|arg");
     expect(say(join(helpers, "no.sh"))).toBe("exit 1");
+    expect(say(join(helpers, "empty.sh"))).toBe("exit 1");
     expect(agySettings("auto", null)).toEqual({});
     // Its levels, and how one is named at a start.
     expect(effortArgs("agy", "high", undefined)).toEqual({ args: ["--effort", "high"], model: undefined });

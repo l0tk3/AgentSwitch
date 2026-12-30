@@ -286,6 +286,33 @@ describe("agyAcpCliDir & acpPlan protected-path merging (#4262)", () => {
     expect(out).toContain("升级 agy");
     expect(out).not.toContain("。");
   });
+
+  it("strips stale modelProvider from per-terminal agy ACP settings.json for default Google OAuth profiles without mutating user settings (#6812)", () => {
+    const root = makeTmp("as-agy-acp-mp-");
+    const geminiDir = join(root, ".gemini");
+    const appDataDir = join(geminiDir, "antigravity-cli");
+    const termDir = join(root, "state", "t-mp");
+    mkdirSync(appDataDir, { recursive: true });
+    mkdirSync(termDir, { recursive: true });
+    const origPath = join(appDataDir, "settings.json");
+    const origJson = `${JSON.stringify({ modelProvider: "gemini", theme: "dark" }, null, 2)}\n`;
+    writeFileSync(origPath, origJson);
+
+    const plan = acpPlan(
+      { id: "t-mp", harness: "agy", cwd: root, mode: "auto", hookToken: "tok" },
+      { file: "/bin/agy", args: ["--settings", JSON.stringify({ modelProvider: "" })], env: { PATH: "/usr/bin", HOME: root }, hooks: true },
+      ["/bin/agy", "acp"],
+      { node: "/bin/node", driver: "/bin/driver.js", hookScript: "/bin/hook.js", roomKitScript: "/bin/kit.js", binaries: { agy: "/bin/agy" }, dir: termDir },
+    );
+    const spec = JSON.parse(plan.env.AGENTSWITCH_ACP_SPEC!) as AcpSpec;
+    const flag = spec.command.find((a) => a.startsWith("--cli_dir_name="));
+    expect(flag).toBeTruthy();
+    const copy = JSON.parse(readFileSync(join(termDir, "agy-acp", "settings.json"), "utf8")) as Record<string, unknown>;
+    expect(copy.modelProvider).toBeUndefined();
+    expect(copy.theme).toBe("dark");
+    // Original file is never mutated
+    expect(readFileSync(origPath, "utf8")).toBe(origJson);
+  });
 });
 
 describe.skipIf(!existsSync(INSTALLED_AGY))("real agy ACP protected-path enforcement with fake Gemini server (#4262)", () => {

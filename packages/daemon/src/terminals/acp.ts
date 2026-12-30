@@ -156,7 +156,7 @@ export class AcpAgents {
 
 /** What a hook program prints of a profile's key (`hookClient key`), put into `name` for the agent alone:
  *  `sh -c <this> sh <node> <hook script> <NAME> <program> <its arguments>`. Without a key nothing is started. */
-export const ACP_KEYED = 'k="$("$1" "$2" key)" || exit 1; n="$3"; shift 3; export "$n=$k"; exec "$@"';
+export const ACP_KEYED = 'k="$("$1" "$2" key)" || exit 1; [ -n "$k" ] || { printf "AgentSwitch: missing API key\\n" >&2; exit 1; }; n="$3"; shift 3; export "$n=$k"; exec "$@"';
 
 export type AcpPlanContext = {
   readonly node: string;
@@ -234,7 +234,29 @@ function agySettingsDeny(args: readonly string[]): readonly string[] {
  *  returns the `--cli_dir_name` relative path from `resolve(geminiDir)/antigravity-cli` (kept lexical to match Go's
  *  `filepath.Join`, review #4291) to the canonical `<terminalDir>/agy-acp`. Fails closed if the user's file exists
  *  (including a dangling symlink) but cannot be read or is malformed (lead #4262, review #4288). */
-export function agyAcpCliDir(geminiDir: string, terminalDir: string, deny: readonly string[], trustKeys: readonly string[] = [], manual = false): string {
+/** Read-only check whether `<geminiDir>/antigravity-cli/settings.json` sets a non-empty `modelProvider` (e.g.
+ *  `"gemini"`), which would otherwise break a default Google-OAuth `agy acp` session when `GEMINI_API_KEY` is unset (#6812). */
+function agyHasModelProvider(geminiDir: string): boolean {
+  if (!geminiDir) return false;
+  try {
+    const raw = readFileSync(join(resolve(geminiDir), "antigravity-cli", "settings.json"), "utf8");
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+    const mp = (parsed as Record<string, unknown>).modelProvider;
+    return typeof mp === "string" && mp.trim().length > 0;
+  } catch {
+    return false;
+  }
+}
+
+export function agyAcpCliDir(
+  geminiDir: string,
+  terminalDir: string,
+  deny: readonly string[],
+  trustKeys: readonly string[] = [],
+  manual = false,
+  clearModelProvider = false,
+): string {
   if (!geminiDir) throw new Error("无法确定 agy 的数据目录，为保护敏感路径已拒绝启动 ACP");
   const appDataDir = join(resolve(geminiDir), "antigravity-cli");
   const origFile = join(appDataDir, "settings.json");
@@ -290,6 +312,7 @@ export function agyAcpCliDir(geminiDir: string, terminalDir: string, deny: reado
     ...(manual ? { agentMode: "", toolPermission: "request-review" } : {}),
     ...(mergedDeny.length || base.permissions !== undefined ? { permissions: { ...userPerms, ...(mergedDeny.length ? { deny: mergedDeny } : {}) } } : {}),
   };
+  if (clearModelProvider) delete merged.modelProvider;
   if (trustKeys.length) {
     const had = base.trustedWorkspaces;
     if (had === undefined || Array.isArray(had)) {
@@ -345,10 +368,11 @@ export function acpPlan(req: LaunchRequest, plan: LaunchPlan, command: readonly 
       const trustKeys = ctx.agyTrust ?? [];
       const absGeminiArg = geminiDirArg ? resolve(geminiDirArg) : null;
       if (absGeminiArg) cmd.push(`--gemini_dir=${absGeminiArg}`);
-      if (deny.length || trustKeys.length || (req.mode === "manual" && ctx.dir)) {
+      const geminiDir = absGeminiArg ?? resolve(agyGeminiDir(env));
+      const needsClearProvider = !req.api && agyHasModelProvider(geminiDir);
+      if (deny.length || trustKeys.length || (req.mode === "manual" && ctx.dir) || (needsClearProvider && ctx.dir)) {
         if (!ctx.dir) throw new Error("agy ACP 需要终端专属目录来写入受保护路径规则");
-        const geminiDir = absGeminiArg ?? resolve(agyGeminiDir(env));
-        cmd.push(`--cli_dir_name=${agyAcpCliDir(geminiDir, ctx.dir, deny, trustKeys, req.mode === "manual")}`);
+        cmd.push(`--cli_dir_name=${agyAcpCliDir(geminiDir, ctx.dir, deny, trustKeys, req.mode === "manual", !req.api)}`);
       }
       // Its modes over ACP are default / accept-edits / plan (1.5.18): its own `auto` is refused there ("needs the OS
       // terminal sandbox"), so auto is accept-edits — edits without asking, a command still asks; manual sets default
