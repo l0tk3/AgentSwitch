@@ -1,13 +1,12 @@
 import AgentSwitchKit
 import SwiftUI
 
-/// `Settings › This Phone › Edge Tools` (§1.2, §1.3, TN3179 three-state local network controls).
-/// Zero `Binding(get:set:)` in `body` (uses `@State` synced via `.onChange`).
+/// `Settings › This Phone › Edge Tools` (`#6592`, `#7191` per-node sovereignty & isolated remote Mac approvals).
+/// Uses `@State` synced via `.onChange` (no inline custom closures in view body).
 struct EdgeSettingsView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.interfaceLook) private var look
     @Environment(\.paletteSignature) private var paletteSignature
-    @State private var toggleOn = false
     @State private var showAddCredential = false
     @State private var newCredRef = ""
     @State private var newCredAccount = ""
@@ -20,15 +19,77 @@ struct EdgeSettingsView: View {
         let _ = paletteSignature
         LookForm {
             Section {
-                Toggle("Enable Edge Tools on This Phone", isOn: $toggleOn)
-                    .tint(look.isClassic ? Theme.signal : Theme.ink)
-                if edge.snapshot.disabledByMac {
+                if model.macs.servers.isEmpty {
+                    Text("No paired Macs yet. Pair a Mac to configure Edge Tools access.")
+                        .font(.footnote)
+                        .foregroundStyle(Theme.inkDim)
+                } else {
+                    ForEach(model.macs.servers, id: \.fingerprint) { server in
+                        let isActive = server.fingerprint == model.profile?.fingerprint
+                        let isEnabled = edge.isNodeEnabled(fingerprint: server.fingerprint, deviceId: server.deviceId)
+                        EdgeNodeToggleRow(
+                            server: server,
+                            isActive: isActive,
+                            isEnabled: isEnabled,
+                            statusText: nodeStatusText(server: server, isActive: isActive, isEnabled: isEnabled),
+                            statusColor: nodeStatusColor(isActive: isActive, isEnabled: isEnabled)
+                        ) { next in
+                            edge.setNodeEnabled(next, fingerprint: server.fingerprint, deviceId: server.deviceId)
+                            if isActive {
+                                edge.syncConnection(
+                                    profile: model.profile,
+                                    api: model.api,
+                                    endpoint: model.connection.endpoint,
+                                    allPairedPorts: Set(model.macs.servers.map(\.port))
+                                )
+                            }
+                        }
+                    }
+                }
+                if edge.isActiveNodeEnabled && edge.snapshot.disabledByMac {
                     Text("Mac side has Edge Tools disabled for this phone. Enable it in Mac Settings › Edge Tools.")
                         .font(.footnote)
                         .foregroundStyle(Theme.waiting)
                 }
             } header: {
-                SectionLabel("Provider")
+                SectionLabel("Share Edge Tools With Nodes")
+            } footer: {
+                Text("Each paired Mac stays off until you enable it on this phone. Re-pairing or rotating credentials resets access to off.")
+            }
+
+            if !edge.remoteLocalApprovals.isEmpty {
+                Section {
+                    let macName = edge.remoteLocalNodeName ?? model.profile?.name ?? "Mac"
+                    ForEach(edge.remoteLocalApprovals) { item in
+                        Button {
+                            edge.presentedApproval = nil
+                            edge.presentedRemoteLocalApproval = item
+                        } label: {
+                            HStack(spacing: 10) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text("Mac · \(macName) · \(item.capabilityId)")
+                                        .mono(13, weight: .semibold)
+                                        .foregroundStyle(Theme.ink)
+                                        .lineLimit(1)
+                                    Text(item.targetOrigin ?? item.impactSummary)
+                                        .font(.footnote)
+                                        .foregroundStyle(Theme.secondaryInk)
+                                        .lineLimit(1)
+                                }
+                                Spacer(minLength: 8)
+                                Text("Review")
+                                    .mono(12.5, weight: .medium)
+                                    .foregroundStyle(look.isClassic ? Theme.signal : Theme.ink)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                } header: {
+                    SectionLabel("Remote Mac Approvals")
+                } footer: {
+                    Text("Local PC requests forwarded by your connected Mac for remote approval.")
+                }
             }
 
             Section {
@@ -112,12 +173,13 @@ struct EdgeSettingsView: View {
 
             Section {
                 if edge.snapshot.pendingApprovals.isEmpty {
-                    Text("No pending Edge approval requests.")
+                    Text("No pending mobile Edge approval requests.")
                         .font(.subheadline)
                         .foregroundStyle(Theme.inkDim)
                 } else {
                     ForEach(edge.snapshot.pendingApprovals) { job in
                         Button {
+                            edge.presentedRemoteLocalApproval = nil
                             edge.presentedApproval = job
                         } label: {
                             HStack(spacing: 10) {
@@ -195,7 +257,7 @@ struct EdgeSettingsView: View {
         .navigationTitle("Edge Tools")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
-            toggleOn = edge.enabled
+            edge.reloadNodePermissions()
             edge.reloadEnrolledCredentials()
         }
         .sheet(isPresented: $showAddCredential) {
@@ -241,23 +303,28 @@ struct EdgeSettingsView: View {
             }
             .presentationDetents([.medium])
         }
-        .onChange(of: toggleOn) { _, next in
-            if next != edge.enabled {
-                edge.setEnabled(next)
-                edge.syncConnection(
-                    profile: model.profile,
-                    api: model.api,
-                    endpoint: model.connection.endpoint,
-                    allPairedPorts: Set(model.macs.servers.map(\.port))
-                )
-            }
-        }
-        .onChange(of: edge.enabled) { _, next in
-            if toggleOn != next { toggleOn = next }
-        }
         .refreshable {
             await edge.refreshPending()
         }
+    }
+
+    private func nodeStatusText(server: ServerProfile, isActive: Bool, isEnabled: Bool) -> String {
+        guard isEnabled else { return "Off" }
+        if isActive {
+            if edge.snapshot.disabledByMac { return "Paused by Mac" }
+            if edge.snapshot.backhaulReady == .ready { return "Active" }
+            return model.connection.endpoint != nil ? "Enabled · Connecting" : "Enabled · Offline"
+        }
+        return "Enabled (not connected)"
+    }
+
+    private func nodeStatusColor(isActive: Bool, isEnabled: Bool) -> Color {
+        guard isEnabled else { return Theme.inkDim }
+        if isActive {
+            if edge.snapshot.disabledByMac { return Theme.waiting }
+            if edge.snapshot.backhaulReady == .ready { return Theme.done }
+        }
+        return Theme.secondaryInk
     }
 
     private var backhaulWord: String {
@@ -297,6 +364,58 @@ struct EdgeSettingsView: View {
         case .available: Theme.done
         case .needsUserAction: Theme.waiting
         case .unavailable: Theme.failed
+        }
+    }
+}
+
+/// Per-node toggle row with `@State` sync.
+private struct EdgeNodeToggleRow: View {
+    let server: ServerProfile
+    let isActive: Bool
+    let isEnabled: Bool
+    let statusText: String
+    let statusColor: Color
+    let onToggle: (Bool) -> Void
+
+    @Environment(\.interfaceLook) private var look
+    @State private var toggleOn = false
+
+    var body: some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(server.name)
+                        .font(look.isClassic ? .subheadline.weight(.medium) : .system(size: 13.5, weight: .medium, design: .monospaced))
+                        .foregroundStyle(Theme.ink)
+                        .lineLimit(1)
+                    if isActive {
+                        Text("Current")
+                            .mono(10.5, weight: .medium)
+                            .foregroundStyle(look.isClassic ? Theme.signal : Theme.secondaryInk)
+                    }
+                }
+                HStack(spacing: 6) {
+                    Text(statusText)
+                        .mono(12)
+                        .foregroundStyle(statusColor)
+                    Text("· \(String(server.fingerprint.prefix(8)))")
+                        .mono(11)
+                        .foregroundStyle(Theme.inkDim)
+                }
+            }
+            Spacer(minLength: 8)
+            Toggle("", isOn: $toggleOn)
+                .labelsHidden()
+                .tint(look.isClassic ? Theme.signal : Theme.ink)
+        }
+        .onAppear {
+            toggleOn = isEnabled
+        }
+        .onChange(of: isEnabled) { _, next in
+            if toggleOn != next { toggleOn = next }
+        }
+        .onChange(of: toggleOn) { _, next in
+            if next != isEnabled { onToggle(next) }
         }
     }
 }

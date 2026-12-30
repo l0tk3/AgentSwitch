@@ -352,6 +352,7 @@ final class AppModel {
         terminals.reset()
         browser.reset()
         rooms.reset()
+        edge.resetSession()
         // A folder of the Mac before's not opened yet is not one of the next.
         if files.openRequest != nil { files.openRequest = nil; filesShown = false }
         let left = files.uploads.anotherMac()

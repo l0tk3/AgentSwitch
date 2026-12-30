@@ -165,7 +165,9 @@ struct SettingsView: View {
                 NavigationLink(value: SettingsRoute.edgeTools) {
                     LabeledContent("Edge Tools") {
                         let pending = model.edge.pendingApprovalCount
-                        Text(pending > 0 ? "\(pending) Pending" : (model.edge.enabled ? "On" : "Off"))
+                        let count = model.edge.enabledNodeCount(among: model.macs.servers)
+                        let word = pending > 0 ? "\(pending) Pending" : (count == 0 ? "Off" : (count == 1 ? "1 Node" : "\(count) Nodes"))
+                        Text(word)
                             .mono(13)
                             .foregroundStyle(pending > 0 ? Theme.waiting : Theme.secondaryInk)
                     }

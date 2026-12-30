@@ -5,19 +5,13 @@ import Observation
 import os
 import UIKit
 
-/// App-level `@MainActor @Observable` coordinator bridging `EdgeRuntime`, `NWPathMonitor`, `AppLock`,
-/// `LocalNetworkGate` (TN3179), and foreground approval presentation.
-///
-/// Hardening (#6711, #6725, #6727, #6728):
-/// - Generates a fresh random `networkEpoch` on every launch, WiFi/interface switch, and reconnect; clears stale cert previews.
-/// - Tracks monotonic `bindingGen` and invalidates replaced runtimes so stale Mac callbacks/cards never cross-contaminate.
-/// - Uses non-secret `KeychainEdgeCredentialVault.version(ref:)` during approval (never unseals Keychain plaintext upfront).
-/// - Refuses to fall back to in-memory storage if `FileEdgePartitionStore` is unavailable.
-/// - Blocks all paired Mac control ports (`macs.servers.map(\.port)` + 4714) dynamically.
+/// App-level `@MainActor @Observable` coordinator bridging:
+/// 1. Mobile outgoing Edge provider (`EdgeRuntime`, per-node allow-list `EdgeNodeAllowList`, `NWPathMonitor`, `AppLock`, TN3179).
+/// 2. Isolated remote Mac local approvals (`/edge/local-approvals/*`) — completely separate state, never mixed into
+///    `EdgePendingJob`, never claiming `ExecLease`, never running mobile TLS probes (`#7191`).
 @MainActor
 @Observable
 final class EdgeCoordinator {
-    private static let enabledKey = "edgeToolsEnabled"
     private static let credRefsKey = "edgeLocalCredentialRefs"
 
     struct EnrolledCredentialSummary: Identifiable, Equatable {
@@ -26,7 +20,13 @@ final class EdgeCoordinator {
         var id: String { ref }
     }
 
-    private(set) var enabled: Bool
+    /// Durable per-node allow-list (fail-closed on upgrade; never reads legacy global `edgeToolsEnabled`, `#7191`).
+    @ObservationIgnored let allowList: EdgeNodeAllowList
+
+    /// Observable mirror of `allowList.allEntries()` so SwiftUI views track per-node toggle updates cleanly.
+    private(set) var nodePermissions: [String: EdgeNodePermissionEntry] = [:]
+    private(set) var activeProfile: ServerProfile?
+
     private(set) var snapshot = EdgeRuntimeSnapshot()
     private(set) var pathSnapshot: EdgeNetworkPathSnapshot
     private(set) var lastError: String?
@@ -35,8 +35,19 @@ final class EdgeCoordinator {
     private(set) var probingCertJobId: String?
     private(set) var enrolledCredentials: [EnrolledCredentialSummary] = []
 
-    /// Pending approval currently presented as a foreground sheet.
+    /// Pending mobile approval currently presented as a foreground sheet.
     var presentedApproval: EdgePendingJob?
+
+    // MARK: - Isolated Remote Mac Local Approvals (`GET /edge/local-approvals/pending`, `#7191`)
+
+    /// Pending local PC (`pc.*`) approval requests on the currently connected Mac.
+    /// Completely isolated from mobile `EdgeRuntime`, `EdgePendingJob`, and `disabledByMac`.
+    private(set) var remoteLocalApprovals: [EdgeLocalPendingApproval] = []
+    private(set) var remoteLocalNodeName: String?
+    private(set) var remoteLocalNodeFingerprint: String?
+    private(set) var busyRemoteLocalJobId: String?
+    private(set) var remoteLocalError: String?
+    var presentedRemoteLocalApproval: EdgeLocalPendingApproval?
 
     let localNetwork = LocalNetworkGate()
 
@@ -49,6 +60,7 @@ final class EdgeCoordinator {
     @ObservationIgnored private let portsBox: OSAllocatedUnfairLock<Set<Int>>
     @ObservationIgnored private var boundKey: String?
     @ObservationIgnored private var boundFingerprint: String?
+    @ObservationIgnored private var boundDeviceId: String?
     @ObservationIgnored private var pendingNotificationJob: (jobId: String, nodeFingerprint: String, seq: Int)?
     @ObservationIgnored private var notificationSeq = 0
     @ObservationIgnored private var flushingNotificationKey: (gen: Int, seq: Int)?
@@ -59,9 +71,15 @@ final class EdgeCoordinator {
     @ObservationIgnored private var isDemoMode = false
     @ObservationIgnored private var observers: [NSObjectProtocol] = []
 
-    init() {
-        let on = UserDefaults.standard.bool(forKey: Self.enabledKey)
-        self.enabled = on
+    // Isolated remote Mac local-approval polling state
+    @ObservationIgnored private var remoteLocalAPI: (any EdgeLocalApprovalsAPI)?
+    @ObservationIgnored private var remoteLocalPollTask: Task<Void, Never>?
+    @ObservationIgnored private var remoteLocalBoundKey: String?
+    @ObservationIgnored private var remoteLocalGen = 0
+
+    init(allowList: EdgeNodeAllowList = EdgeNodeAllowList()) {
+        self.allowList = allowList
+        self.nodePermissions = allowList.allEntries()
         let initialPath = EdgeNetworkPathSnapshot(
             status: "unsatisfied",
             interfaceTypes: [],
@@ -80,6 +98,75 @@ final class EdgeCoordinator {
         reloadEnrolledCredentials()
         startPathMonitor()
         observeDeviceLock()
+    }
+
+    // MARK: - Per-Node Outgoing Edge Allow-List (`#7191`)
+
+    func reloadNodePermissions() {
+        #if DEBUG
+        if isDemoMode { return }
+        #endif
+        nodePermissions = allowList.allEntries()
+    }
+
+    func isNodeEnabled(fingerprint: String, deviceId: String) -> Bool {
+        let norm = EdgeNodeAllowList.normalizeFingerprint(fingerprint)
+        let cleanDev = deviceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !norm.isEmpty, !cleanDev.isEmpty, let entry = nodePermissions[norm] else { return false }
+        return entry.enabled && entry.deviceId == cleanDev
+    }
+
+    func isNodeEnabled(_ profile: ServerProfile?) -> Bool {
+        guard let profile else { return false }
+        return isNodeEnabled(fingerprint: profile.fingerprint, deviceId: profile.deviceId)
+    }
+
+    func nodeEntry(for fingerprint: String) -> EdgeNodePermissionEntry? {
+        let norm = EdgeNodeAllowList.normalizeFingerprint(fingerprint)
+        return nodePermissions[norm]
+    }
+
+    func enabledNodeCount(among servers: [ServerProfile]) -> Int {
+        servers.reduce(into: 0) { count, server in
+            if isNodeEnabled(fingerprint: server.fingerprint, deviceId: server.deviceId) {
+                count += 1
+            }
+        }
+    }
+
+    /// Whether the currently active paired Mac is enabled on this phone's outgoing Edge allow-list.
+    var isActiveNodeEnabled: Bool {
+        isNodeEnabled(activeProfile)
+    }
+
+    /// Toggle outgoing `mobile.*` Edge Tools for a specific paired Mac `(fingerprint, deviceId)`.
+    func setNodeEnabled(_ on: Bool, fingerprint: String, deviceId: String) {
+        let norm = EdgeNodeAllowList.normalizeFingerprint(fingerprint)
+        guard !norm.isEmpty else { return }
+        #if DEBUG
+        if isDemoMode {
+            nodePermissions[norm] = EdgeNodePermissionEntry(
+                enabled: on,
+                deviceId: deviceId,
+                pairingEpoch: on ? nodePermissions[norm]?.pairingEpoch : nil
+            )
+            if !on, let active = activeProfile, EdgeNodeAllowList.normalizeFingerprint(active.fingerprint) == norm {
+                snapshot = EdgeRuntimeSnapshot()
+                presentedApproval = nil
+            }
+            return
+        }
+        #endif
+        allowList.setEnabled(on, fingerprint: norm, deviceId: deviceId)
+        reloadNodePermissions()
+        if !on, boundFingerprint == norm {
+            teardownActiveRuntime()
+            boundKey = nil
+            boundFingerprint = nil
+            boundDeviceId = nil
+            snapshot = EdgeRuntimeSnapshot()
+        }
+        syncGate()
     }
 
     // MARK: - Device-Local Field Credentials (Keychain `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`, #6735 B3)
@@ -140,7 +227,7 @@ final class EdgeCoordinator {
             isForeground: isForeground,
             isDeviceUnlocked: isDeviceUnlocked,
             isAppUnlocked: isAppUnlocked,
-            edgeEnabled: enabled
+            edgeEnabled: isActiveNodeEnabled
         )
     }
 
@@ -149,24 +236,11 @@ final class EdgeCoordinator {
     }
 
     var pendingApprovalCount: Int {
-        snapshot.pendingApprovals.count
+        snapshot.pendingApprovals.count + remoteLocalApprovals.count
     }
 
-    func setEnabled(_ on: Bool) {
-        guard on != enabled else { return }
-        enabled = on
-        UserDefaults.standard.set(on, forKey: Self.enabledKey)
-        if !on {
-            teardownActiveRuntime()
-            snapshot = EdgeRuntimeSnapshot()
-            presentedApproval = nil
-            probedCertByJob.removeAll()
-            probingCertJobId = nil
-        }
-        syncGate()
-    }
-
-    /// Re-bind `EdgeRuntime` whenever the active paired Mac, connection endpoint, paired ports, or enabled flag changes.
+    /// Re-bind `EdgeRuntime` and remote Mac local-approval polling whenever the active paired Mac,
+    /// connection endpoint, paired ports, or per-node enablement changes (`#7191`).
     func syncConnection(
         profile: ServerProfile?,
         api: AgentSwitchAPI?,
@@ -176,6 +250,8 @@ final class EdgeCoordinator {
         #if DEBUG
         if isDemoMode { return }
         #endif
+
+        activeProfile = profile
 
         if endpoint?.kind == .lan {
             localNetwork.markGrantedFromLAN()
@@ -190,11 +266,17 @@ final class EdgeCoordinator {
         let snapshotPorts = ports
         portsBox.withLock { $0 = snapshotPorts }
 
-        guard enabled, let profile, let api, let endpoint else {
+        // 1. Remote Mac local approvals run independently of outgoing `mobile.*` allow-list toggle (#7191)
+        syncRemoteLocalApprovals(profile: profile, api: api, endpoint: endpoint)
+
+        // 2. Outgoing mobile Edge provider requires explicit per-node `(fingerprint, deviceId)` enablement BEFORE register/SSE
+        let activeAllowed = profile.map { allowList.isEnabled(fingerprint: $0.fingerprint, deviceId: $0.deviceId) } ?? false
+        guard activeAllowed, let profile, let api, let endpoint else {
             teardownActiveRuntime()
             boundKey = nil
             boundFingerprint = nil
-            if !enabled {
+            boundDeviceId = nil
+            if !activeAllowed {
                 snapshot = EdgeRuntimeSnapshot()
             } else {
                 snapshot = EdgeRuntimeSnapshot(
@@ -212,7 +294,8 @@ final class EdgeCoordinator {
             return
         }
 
-        let nextKey = "\(profile.fingerprint)|\(profile.deviceId)|\(endpoint.host):\(endpoint.port)"
+        let normFp = EdgeNodeAllowList.normalizeFingerprint(profile.fingerprint)
+        let nextKey = "\(normFp)|\(profile.deviceId)|\(endpoint.host):\(endpoint.port)"
         if boundKey == nextKey, streamTask != nil {
             syncGate()
             return
@@ -221,7 +304,8 @@ final class EdgeCoordinator {
         // Switching Mac / re-binding: invalidate old runtime, clear approval UI & cert previews (#6728)
         teardownActiveRuntime()
         boundKey = nextKey
-        boundFingerprint = profile.fingerprint
+        boundFingerprint = normFp
+        boundDeviceId = profile.deviceId
         bindingGen += 1
         let gen = bindingGen
 
@@ -237,19 +321,42 @@ final class EdgeCoordinator {
 
         let box = pathBox
         let pBox = portsBox
+        let allowListRef = allowList
+        let devId = profile.deviceId
         let executor = DefaultEdgeCapabilityExecutor(
             pathProvider: { box.withLock { $0 } },
             forbiddenPorts: { pBox.withLock { $0 } }
         )
         let rt = EdgeRuntime(
-            nodeFingerprint: profile.fingerprint,
-            deviceId: profile.deviceId,
+            nodeFingerprint: normFp,
+            deviceId: devId,
             api: api,
             store: store,
             executor: executor,
             gate: currentGate,
             localNetwork: localNetwork.state,
             networkEpoch: pathSnapshot.networkEpoch,
+            onVerifyPairingEpoch: { [weak self] observedEpoch in
+                let outcome = allowListRef.reconcilePairingEpoch(
+                    observedEpoch,
+                    fingerprint: normFp,
+                    deviceId: devId
+                )
+                switch outcome {
+                case .bound:
+                    Task { @MainActor [weak self] in
+                        self?.reloadNodePermissions()
+                    }
+                    return true
+                case .matched:
+                    return true
+                case .rotated, .notEnabled:
+                    Task { @MainActor [weak self] in
+                        self?.handlePairingEpochRotated(fingerprint: normFp, gen: gen)
+                    }
+                    return false
+                }
+            },
             onSnapshot: { [weak self] next in
                 Task { @MainActor [weak self] in
                     guard let self, self.bindingGen == gen else { return }
@@ -281,23 +388,68 @@ final class EdgeCoordinator {
             rotateNetworkEpoch(satisfied: true)
         }
         syncGate()
-        if !currentGate.canAcceptNewJob {
+        let activeUI = foreground && !appLocked && isDeviceUnlocked
+        if !activeUI {
             probeGen += 1
             probeTask?.cancel()
             probeTask = nil
             probingCertJobId = nil
-        }
-        if foreground && !appLocked && isDeviceUnlocked && enabled {
-            if let rt = runtime, streamTask == nil {
+            remoteLocalPollTask?.cancel()
+            remoteLocalPollTask = nil
+        } else {
+            if isActiveNodeEnabled, let rt = runtime, streamTask == nil {
                 startStreamLoop(runtime: rt, gen: bindingGen)
+            }
+            if let localAPI = remoteLocalAPI, remoteLocalPollTask == nil {
+                startRemoteLocalPollLoop(api: localAPI, gen: remoteLocalGen)
             }
             Task { await flushPendingNotificationIfReady() }
         }
     }
 
+    /// Synchronously clears active mobile runtime and remote Mac local approvals when switching or disconnecting Macs (`#7191`).
+    func resetSession() {
+        #if DEBUG
+        if isDemoMode { return }
+        #endif
+        teardownActiveRuntime()
+        boundKey = nil
+        boundFingerprint = nil
+        boundDeviceId = nil
+        snapshot = EdgeRuntimeSnapshot()
+        teardownRemoteLocalApprovals()
+        clearPendingNotification()
+    }
+
+    /// Removes both the per-node allow-list entry and the node's durable partition storage (called on `AppModel.forget()`, `#7191`, `#7239`).
     func clearNodeStorage(fingerprint: String) {
+        let norm = EdgeNodeAllowList.normalizeFingerprint(fingerprint)
+        allowList.remove(fingerprint: norm)
+        reloadNodePermissions()
+        var retiredRuntime: EdgeRuntime?
+        if boundFingerprint == norm {
+            retiredRuntime = runtime
+            teardownActiveRuntime()
+            boundKey = nil
+            boundFingerprint = nil
+            boundDeviceId = nil
+            snapshot = EdgeRuntimeSnapshot()
+        }
+        if remoteLocalNodeFingerprint == norm {
+            teardownRemoteLocalApprovals()
+        }
         if let store = try? FileEdgePartitionStore.standard() {
-            try? store.clearNode(fingerprint: fingerprint)
+            try? store.clearNode(fingerprint: norm)
+            if let old = retiredRuntime {
+                // After actor-serialized invalidation completes, sweep once more if node wasn't re-added (#7239).
+                let allowListRef = allowList
+                Task {
+                    await old.invalidate()
+                    if allowListRef.entry(for: norm) == nil {
+                        try? store.clearNode(fingerprint: norm)
+                    }
+                }
+            }
         }
     }
 
@@ -311,6 +463,7 @@ final class EdgeCoordinator {
 
     @discardableResult
     func refreshPending() async -> Bool {
+        await refreshRemoteLocalApprovals()
         guard let rt = runtime else { return false }
         do {
             _ = try await rt.registerAndReconcile()
@@ -325,6 +478,224 @@ final class EdgeCoordinator {
         }
     }
 
+    // MARK: - Remote Mac Local Approvals Actions (`#7191`)
+
+    func refreshRemoteLocalApprovals() async {
+        #if DEBUG
+        if isDemoMode { return }
+        #endif
+        guard isForeground && isAppUnlocked && isDeviceUnlocked,
+              let api = remoteLocalAPI else { return }
+        let gen = remoteLocalGen
+        do {
+            let outcome = try await EdgeRemoteLocalApprovalsService.fetchPending(api: api)
+            guard remoteLocalGen == gen else { return }
+            applyRemoteLocalFetchOutcome(outcome)
+        } catch is CancellationError {
+            // Cancelled cleanly on Mac switch or lifecycle pause
+        } catch {
+            // Keep quiet on unexpected poll error
+        }
+    }
+
+    func approveRemoteLocal(item: EdgeLocalPendingApproval, allowApprovedPrivate: Bool) async {
+        #if DEBUG
+        if isDemoMode {
+            remoteLocalApprovals.removeAll { $0.jobId == item.jobId }
+            if presentedRemoteLocalApproval?.jobId == item.jobId {
+                presentedRemoteLocalApproval = nil
+            }
+            return
+        }
+        #endif
+        guard isForeground && isAppUnlocked && isDeviceUnlocked else {
+            remoteLocalError = "请先解锁应用后再审批 Mac 请求"
+            return
+        }
+        guard let api = remoteLocalAPI else {
+            remoteLocalError = "当前未连接到 Mac"
+            return
+        }
+        let gen = remoteLocalGen
+        busyRemoteLocalJobId = item.jobId
+        remoteLocalError = nil
+        defer { if busyRemoteLocalJobId == item.jobId { busyRemoteLocalJobId = nil } }
+
+        let outcome = await EdgeRemoteLocalApprovalsService.approveOnce(
+            api: api,
+            item: item,
+            allowApprovedPrivate: allowApprovedPrivate
+        )
+        guard remoteLocalGen == gen else { return }
+        handleRemoteLocalDecisionOutcome(outcome, jobId: item.jobId)
+    }
+
+    func denyRemoteLocal(item: EdgeLocalPendingApproval) async {
+        #if DEBUG
+        if isDemoMode {
+            remoteLocalApprovals.removeAll { $0.jobId == item.jobId }
+            if presentedRemoteLocalApproval?.jobId == item.jobId {
+                presentedRemoteLocalApproval = nil
+            }
+            return
+        }
+        #endif
+        guard isForeground && isAppUnlocked && isDeviceUnlocked else {
+            remoteLocalError = "请先解锁应用后再审批 Mac 请求"
+            return
+        }
+        guard let api = remoteLocalAPI else { return }
+        let gen = remoteLocalGen
+        busyRemoteLocalJobId = item.jobId
+        remoteLocalError = nil
+        defer { if busyRemoteLocalJobId == item.jobId { busyRemoteLocalJobId = nil } }
+
+        let outcome = await EdgeRemoteLocalApprovalsService.deny(api: api, item: item)
+        guard remoteLocalGen == gen else { return }
+        handleRemoteLocalDecisionOutcome(outcome, jobId: item.jobId)
+    }
+
+    private func handleRemoteLocalDecisionOutcome(_ outcome: EdgeRemoteLocalDecisionOutcome, jobId: String) {
+        switch outcome {
+        case .decided:
+            remoteLocalApprovals.removeAll { $0.jobId == jobId }
+            if presentedRemoteLocalApproval?.jobId == jobId { presentedRemoteLocalApproval = nil }
+            remoteLocalError = nil
+            Task { await refreshRemoteLocalApprovals() }
+        case .stale:
+            remoteLocalApprovals.removeAll { $0.jobId == jobId }
+            if presentedRemoteLocalApproval?.jobId == jobId { presentedRemoteLocalApproval = nil }
+            remoteLocalError = nil
+            Task { await refreshRemoteLocalApprovals() }
+        case .disabled:
+            remoteLocalApprovals = []
+            presentedRemoteLocalApproval = nil
+            remoteLocalError = nil
+        case .unauthorized:
+            remoteLocalApprovals = []
+            presentedRemoteLocalApproval = nil
+            remoteLocalError = nil
+            remoteLocalPollTask?.cancel()
+            remoteLocalPollTask = nil
+        case .failed(let message):
+            remoteLocalError = message
+        }
+    }
+
+    private func applyRemoteLocalFetchOutcome(_ outcome: EdgeRemoteLocalFetchOutcome) {
+        switch outcome {
+        case .items(let items):
+            remoteLocalApprovals = items
+            if let shown = presentedRemoteLocalApproval,
+               !items.contains(where: { $0.jobId == shown.jobId }) {
+                presentedRemoteLocalApproval = nil
+            }
+            remoteLocalError = nil
+        case .disabledOrUnsupported:
+            remoteLocalApprovals = []
+            presentedRemoteLocalApproval = nil
+            remoteLocalError = nil
+        case .unauthorized:
+            remoteLocalApprovals = []
+            presentedRemoteLocalApproval = nil
+            remoteLocalError = nil
+        case .transientError:
+            break
+        }
+    }
+
+    private func syncRemoteLocalApprovals(
+        profile: ServerProfile?,
+        api: AgentSwitchAPI?,
+        endpoint: APIEndpoint?
+    ) {
+        guard let profile, let api, let endpoint else {
+            teardownRemoteLocalApprovals()
+            return
+        }
+        let normFp = EdgeNodeAllowList.normalizeFingerprint(profile.fingerprint)
+        let nextKey = "\(normFp)|\(profile.deviceId)|\(endpoint.host):\(endpoint.port)"
+        if remoteLocalBoundKey == nextKey {
+            remoteLocalNodeName = profile.name
+            if isForeground && isAppUnlocked && isDeviceUnlocked, remoteLocalPollTask == nil {
+                startRemoteLocalPollLoop(api: api, gen: remoteLocalGen)
+            }
+            return
+        }
+        teardownRemoteLocalApprovals()
+        remoteLocalGen += 1
+        let gen = remoteLocalGen
+        remoteLocalBoundKey = nextKey
+        remoteLocalNodeFingerprint = normFp
+        remoteLocalNodeName = profile.name
+        remoteLocalAPI = api
+        if isForeground && isAppUnlocked && isDeviceUnlocked {
+            startRemoteLocalPollLoop(api: api, gen: gen)
+        }
+    }
+
+    private func teardownRemoteLocalApprovals() {
+        remoteLocalGen += 1
+        remoteLocalPollTask?.cancel()
+        remoteLocalPollTask = nil
+        remoteLocalAPI = nil
+        remoteLocalBoundKey = nil
+        remoteLocalNodeFingerprint = nil
+        remoteLocalNodeName = nil
+        remoteLocalApprovals = []
+        presentedRemoteLocalApproval = nil
+        busyRemoteLocalJobId = nil
+        remoteLocalError = nil
+    }
+
+    private func startRemoteLocalPollLoop(api: any EdgeLocalApprovalsAPI, gen: Int) {
+        remoteLocalPollTask?.cancel()
+        remoteLocalPollTask = Task { [weak self] in
+            var transientBackoffSec: Double = 8
+            while !Task.isCancelled {
+                let outcome: EdgeRemoteLocalFetchOutcome
+                do {
+                    outcome = try await EdgeRemoteLocalApprovalsService.fetchPending(api: api)
+                } catch is CancellationError {
+                    break
+                } catch {
+                    outcome = .transientError(error.localizedDescription)
+                }
+                if Task.isCancelled { break }
+                let stillActive = await MainActor.run { [weak self] () -> Bool in
+                    guard let self, self.remoteLocalGen == gen else { return false }
+                    self.applyRemoteLocalFetchOutcome(outcome)
+                    return self.isForeground && self.isAppUnlocked && self.isDeviceUnlocked
+                }
+                if !stillActive { break }
+
+                let sleepSec: Double
+                switch outcome {
+                case .items:
+                    transientBackoffSec = 8
+                    sleepSec = 5
+                case .disabledOrUnsupported(let status):
+                    transientBackoffSec = 8
+                    sleepSec = (status == 404) ? 60 : 30
+                case .unauthorized:
+                    sleepSec = 0
+                case .transientError:
+                    sleepSec = transientBackoffSec
+                    transientBackoffSec = min(transientBackoffSec * 2, 30)
+                }
+                if sleepSec <= 0 { break }
+                try? await Task.sleep(for: .seconds(sleepSec))
+            }
+            await MainActor.run { [weak self] in
+                if let self, self.remoteLocalGen == gen {
+                    self.remoteLocalPollTask = nil
+                }
+            }
+        }
+    }
+
+    // MARK: - APNs Notification Handling
+
     /// Invalidates any queued Edge notification tap (e.g. when a newer notification or Mac switch supersedes it, #6958).
     func clearPendingNotification() {
         notificationSeq += 1
@@ -338,7 +709,7 @@ final class EdgeCoordinator {
     func openFromNotification(jobId: String, nodeFingerprint: String) {
         notificationSeq += 1
         let seq = notificationSeq
-        pendingNotificationJob = (jobId: jobId, nodeFingerprint: nodeFingerprint, seq: seq)
+        pendingNotificationJob = (jobId: jobId, nodeFingerprint: EdgeNodeAllowList.normalizeFingerprint(nodeFingerprint), seq: seq)
         Task { await flushPendingNotificationIfReady() }
     }
 
@@ -375,9 +746,12 @@ final class EdgeCoordinator {
               pendingNotificationJob?.jobId == req.jobId else { return }
         pendingNotificationJob = nil
         if let job = latestSnap.pendingApprovals.first(where: { $0.jobId == req.jobId }) {
+            presentedRemoteLocalApproval = nil
             presentedApproval = job
         }
     }
+
+    // MARK: - Mobile Certificate Probe & Approval
 
     /// Foreground one-tap certificate probe for unpinned `https://` targets so user sees exact `tls_sha256:` before approving.
     /// Bound to current foreground/unlocked gate, job deadline, local network permission, `networkEpoch`, and `bindingGen` (#6725 ①③, #6800 ①).
@@ -576,6 +950,16 @@ final class EdgeCoordinator {
 
     // MARK: - Internals
 
+    private func handlePairingEpochRotated(fingerprint: String, gen: Int) {
+        reloadNodePermissions()
+        guard bindingGen == gen, boundFingerprint == fingerprint else { return }
+        teardownActiveRuntime()
+        boundKey = nil
+        boundFingerprint = nil
+        boundDeviceId = nil
+        snapshot = EdgeRuntimeSnapshot()
+    }
+
     private func teardownActiveRuntime() {
         bindingGen += 1
         streamTask?.cancel()
@@ -584,6 +968,7 @@ final class EdgeCoordinator {
         probeTask?.cancel()
         probeTask = nil
         if let old = runtime {
+            old.invalidateNow()
             runtime = nil
             Task { await old.invalidate() }
         }
@@ -649,6 +1034,13 @@ final class EdgeCoordinator {
                     break
                 } catch let err as EdgeFailure where err.code == .edgeDisabled {
                     backoffSec = 30
+                } catch let err as EdgeFailure where err.code == .edgeStaleEpoch {
+                    let stillAllowed = await MainActor.run { [weak self] in
+                        guard let self, self.bindingGen == gen else { return false }
+                        return self.isActiveNodeEnabled
+                    }
+                    if !stillAllowed { break }
+                    backoffSec = min(backoffSec * 2, 20)
                 } catch {
                     backoffSec = min(backoffSec * 2, 20)
                 }
@@ -763,27 +1155,54 @@ final class EdgeCoordinator {
                 self.probeTask?.cancel()
                 self.probeTask = nil
                 self.probingCertJobId = nil
+                self.remoteLocalPollTask?.cancel()
+                self.remoteLocalPollTask = nil
                 self.syncGate()
             }
         }
         let unlockedObs = center.addObserver(forName: UIApplication.protectedDataDidBecomeAvailableNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.isDeviceUnlocked = true
-                self?.syncGate()
+                guard let self else { return }
+                self.isDeviceUnlocked = true
+                self.syncGate()
+                if self.isForeground && self.isAppUnlocked, let api = self.remoteLocalAPI, self.remoteLocalPollTask == nil {
+                    self.startRemoteLocalPollLoop(api: api, gen: self.remoteLocalGen)
+                }
             }
         }
         observers = [lockedObs, unlockedObs]
     }
 
     #if DEBUG
-    /// Populates realistic sample pending approval + settings state for `-uiDemoScreen edgeapproval|edgesettings`.
-    func loadDemo(screen: String) {
+    /// Populates realistic sample per-node allow-list + remote Mac local approval + mobile approval state
+    /// for `-uiDemoScreen edgesettings|edgeapproval|edgelocalapproval`.
+    func loadDemo(screen: String, servers: [ServerProfile] = [], active: ServerProfile? = nil) {
         isDemoMode = true
-        enabled = true
         isForeground = true
         isDeviceUnlocked = true
         isAppUnlocked = true
         localNetwork.setDemoState(.granted)
+        activeProfile = active ?? servers.first
+        let primary = active ?? servers.first
+        var demoPerms: [String: EdgeNodePermissionEntry] = [:]
+        if let primary {
+            let norm = EdgeNodeAllowList.normalizeFingerprint(primary.fingerprint)
+            demoPerms[norm] = EdgeNodePermissionEntry(
+                enabled: true,
+                deviceId: primary.deviceId,
+                pairingEpoch: "pe-7b4d92a1"
+            )
+        }
+        for other in servers where other.fingerprint != primary?.fingerprint {
+            let norm = EdgeNodeAllowList.normalizeFingerprint(other.fingerprint)
+            demoPerms[norm] = EdgeNodePermissionEntry(
+                enabled: false,
+                deviceId: other.deviceId,
+                pairingEpoch: nil
+            )
+        }
+        nodePermissions = demoPerms
+
         let now = Int64(Date().timeIntervalSince1970 * 1000)
         let sampleJob = EdgePendingJob(
             jobId: "job_8f3a2c91",
@@ -811,6 +1230,29 @@ final class EdgeCoordinator {
             paramsDigest: "66c222dbbed34b5e8a6bb09d96b4fa57a8caa37d8ab8b85d54325c59191eda44",
             readOnlyUnverified: true
         )
+        let sampleLocal = EdgeLocalPendingApproval(
+            jobId: "job_local_4d8a1f",
+            providerId: "local",
+            capabilityId: "pc.net.diag",
+            effectiveRisk: .scopedRead,
+            targetOrigin: "https://192.168.1.20:8443",
+            targetIdentity: nil,
+            method: nil,
+            canonicalActionPath: "pc.net.diag",
+            impactSummary: "PC Network Diagnostic (scoped_read) · Run DNS, TCP, and TLS diagnostic from Mac mini against internal staging host",
+            credentialRef: "none",
+            credentialVersion: "none",
+            requesterScope: "local:terminal:a1b2c3d4:se-41c8",
+            requesterHandle: "@agentswitch-dev-agy",
+            pairingEpoch: "local-5124c239c8f8df49",
+            manifestHash: "9569166caffc2985af2c6660f0aa9aab02715ef7853c1f3c69242adf27670da0",
+            paramsDigest: "ecb592976fbd6f2b85159238d47ccdf6321a064d2ca9dd349fe4bc22462e3d0a",
+            createdAt: now - 12_000,
+            deadlineAt: now + 108_000,
+            allowApprovedPrivate: false,
+            readOnlyUnverified: nil
+        )
+
         let pathSnap = EdgeNetworkPathSnapshot(
             status: "satisfied",
             interfaceTypes: ["wifi"],
@@ -835,8 +1277,14 @@ final class EdgeCoordinator {
             pendingResultCount: 0,
             disabledByMac: false
         )
+        remoteLocalNodeName = primary?.name ?? "Mac mini"
+        remoteLocalNodeFingerprint = primary.map { EdgeNodeAllowList.normalizeFingerprint($0.fingerprint) }
+        remoteLocalApprovals = [sampleLocal]
+
         if screen == "edgeapproval" {
             presentedApproval = sampleJob
+        } else if screen == "edgelocalapproval" {
+            presentedRemoteLocalApproval = sampleLocal
         }
     }
     #endif

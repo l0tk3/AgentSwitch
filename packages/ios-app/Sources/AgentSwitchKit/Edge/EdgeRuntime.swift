@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// Execution gate combining foreground, OS device-unlock, AppLock, and user Edge toggle (§1.3, §2.4).
 /// ONLY when all four are true may the phone approve or claim a NEW job.
@@ -77,6 +78,7 @@ public actor EdgeRuntime {
     private let store: any EdgePartitionStoring
     private let executor: any EdgeCapabilityExecuting
     private let nowMs: @Sendable () -> Int64
+    private let onVerifyPairingEpoch: (@Sendable (String) -> Bool)?
     private let onSnapshot: (@Sendable (EdgeRuntimeSnapshot) -> Void)?
     private let onLocalNetworkPolicyDenied: (@Sendable () -> Void)?
 
@@ -96,7 +98,12 @@ public actor EdgeRuntime {
     private var dirtyStateNeedsPersist = false
     private var gapPendingReconcile = false
     private var invalidated = false
+    private let syncInvalidated = OSAllocatedUnfairLock<Bool>(initialState: false)
     private var sentJobIds: Set<String> = []
+
+    private var isInvalidated: Bool {
+        invalidated || syncInvalidated.withLock { $0 }
+    }
     private var inMemoryCanceledJobIdsByPartition: [EdgePartitionKey: Set<String>] = [:]
     private var inMemoryRejectedIntentsByPartition: [EdgePartitionKey: [String: EdgeLeaseRequestIntent]] = [:]
     private var runningTasks: [String: Task<Void, Never>] = [:]
@@ -164,7 +171,7 @@ public actor EdgeRuntime {
     }
 
     private var canAcceptNow: Bool {
-        !invalidated && !disabledByMac && !gapPendingReconcile && gate.canAcceptNewJob
+        !isInvalidated && !disabledByMac && !gapPendingReconcile && gate.canAcceptNewJob
     }
 
     public init(
@@ -177,6 +184,7 @@ public actor EdgeRuntime {
         localNetwork: EdgeLocalNetworkAvailability = .undetermined,
         networkEpoch: String? = nil,
         nowMs: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) },
+        onVerifyPairingEpoch: (@Sendable (String) -> Bool)? = nil,
         onSnapshot: (@Sendable (EdgeRuntimeSnapshot) -> Void)? = nil,
         onLocalNetworkPolicyDenied: (@Sendable () -> Void)? = nil
     ) {
@@ -189,12 +197,20 @@ public actor EdgeRuntime {
         self.localNetwork = localNetwork
         self.networkEpoch = networkEpoch
         self.nowMs = nowMs
+        self.onVerifyPairingEpoch = onVerifyPairingEpoch
         self.onSnapshot = onSnapshot
         self.onLocalNetworkPolicyDenied = onLocalNetworkPolicyDenied
     }
 
+    /// Synchronous immediate invalidation callable from any thread (e.g. `AppModel.forget()`),
+    /// ensuring any suspended async reconcile/commit sees invalidation BEFORE touching disk (#7239).
+    nonisolated public func invalidateNow() {
+        syncInvalidated.withLock { $0 = true }
+    }
+
     /// Permanently invalidates this runtime instance when switching Macs or disconnecting (#6728).
     public func invalidate() {
+        syncInvalidated.withLock { $0 = true }
         invalidated = true
         gate = EdgeExecutionGate(isForeground: false, isDeviceUnlocked: false, isAppUnlocked: false, edgeEnabled: false)
         connectionEpoch = nil
@@ -206,7 +222,9 @@ public actor EdgeRuntime {
 
     public var currentSnapshot: EdgeRuntimeSnapshot {
         let effectiveBackhaul: EdgeBackhaulState
-        if gapPendingReconcile {
+        if isInvalidated {
+            effectiveBackhaul = .offline
+        } else if gapPendingReconcile {
             // Never advertise ready while gap recovery or failed-frame reconcile is pending (#6793 ②)
             effectiveBackhaul = .unknown
         } else if backhaulReady == .ready {
@@ -220,7 +238,7 @@ public actor EdgeRuntime {
         }
         // Hide old approval cards whenever runtime is invalidated, disabled, retired (`partitionKey == nil`),
         // or awaiting gap reconcile so stale cards cannot linger or trigger TLS probes (#7020).
-        let hideApprovals = invalidated || disabledByMac || gapPendingReconcile || partitionKey == nil
+        let hideApprovals = isInvalidated || disabledByMac || gapPendingReconcile || partitionKey == nil
         let pending: [EdgePendingJob] = hideApprovals ? [] : state.pendingJobs.values
             .filter { job in
                 guard job.pairingEpoch == partitionKey?.pairingEpoch,
@@ -386,6 +404,15 @@ public actor EdgeRuntime {
             throw error
         }
 
+        // Verify per-node pairingEpoch binding BEFORE fetching `/pending`, persisting state, or sending `notice-ack` (#7191).
+        // If the server rotated pairingEpoch, immediately fail closed, retire active state, and invalidate this runtime.
+        if let verify = onVerifyPairingEpoch, !verify(provider.pairingEpoch) {
+            retireObsoletePartition(invalidateInFlightReconcile: true)
+            invalidated = true
+            emitSnapshot()
+            throw EdgeFailure(.edgeStaleEpoch, localDetail: "pairing epoch rotated; node disabled")
+        }
+
         // On cold start (`partitionKey == nil`), load disk state for `provider.pairingEpoch` BEFORE fetching `/pending`
         // so persisted pre-503 intents are included in `settledIntentsAtRequestStart` and cleaned on round 1 (#6880 ①).
         // If `/register` reveals a pairingEpoch rotation (P1 -> P2), IMMEDIATELY retire obsolete P1, cancel its workers,
@@ -396,6 +423,9 @@ public actor EdgeRuntime {
             retireObsoletePartition()
         }
         if partitionKey == provisionalKey && dirtyStateNeedsPersist {
+            guard !isInvalidated else {
+                throw EdgeFailure(.edgeStaleEpoch, localDetail: "runtime invalidated before dirty save")
+            }
             try store.save(state, for: provisionalKey)
             dirtyStateNeedsPersist = false
         }
@@ -435,6 +465,12 @@ public actor EdgeRuntime {
         // If this still-current reconcile observed a newer pairingEpoch from `/pending`, immediately retire obsolete P1.
         guard pending.pairingEpoch == provider.pairingEpoch else {
             if let active = partitionKey, active.pairingEpoch != pending.pairingEpoch {
+                if let verify = onVerifyPairingEpoch, !verify(pending.pairingEpoch) {
+                    retireObsoletePartition(invalidateInFlightReconcile: true)
+                    invalidated = true
+                    emitSnapshot()
+                    throw EdgeFailure(.edgeStaleEpoch, localDetail: "pairing epoch rotated during pending reconcile")
+                }
                 retireObsoletePartition(invalidateInFlightReconcile: true)
             }
             throw EdgeFailure(.edgeStaleEpoch, localDetail: "register and pending pairingEpoch mismatch")
@@ -597,8 +633,8 @@ public actor EdgeRuntime {
             nextState.pendingJobs.removeValue(forKey: rec.jobId)
         }
 
-        // Re-check invalidation & generation immediately before touching disk (#6793 ②, #6837 ①)
-        guard !invalidated, reconcileGen == gen else {
+        // Re-check invalidation & generation immediately before touching disk (#6793 ②, #6837 ①, #7239)
+        guard !isInvalidated, reconcileGen == gen else {
             throw EdgeFailure(.edgeStaleEpoch, localDetail: "runtime invalidated or superseded before save")
         }
 
@@ -696,6 +732,9 @@ public actor EdgeRuntime {
                 let events = parser.feed(chunk)
                 for ev in events {
                     await handleSSEMessage(ev)
+                    if invalidated {
+                        throw EdgeFailure(.edgeStaleEpoch, localDetail: "runtime invalidated")
+                    }
                     if disabledByMac {
                         throw EdgeFailure(.edgeDisabled, localDetail: "Edge disabled by Mac event")
                     }
@@ -1882,6 +1921,12 @@ public actor EdgeRuntime {
                     let pending = try await api.edgePendingJobs()
                     guard !invalidated, partitionKey == expectedKey else { return }
                     if pending.pairingEpoch != expectedKey.pairingEpoch {
+                        if let verify = onVerifyPairingEpoch, !verify(pending.pairingEpoch) {
+                            retireObsoletePartition(invalidateInFlightReconcile: true)
+                            invalidated = true
+                            emitSnapshot()
+                            return
+                        }
                         retireObsoletePartition(invalidateInFlightReconcile: true)
                         return
                     }
@@ -1938,7 +1983,7 @@ public actor EdgeRuntime {
     }
 
     private func commit(_ next: EdgePartitionState) throws {
-        guard !invalidated else {
+        guard !isInvalidated else {
             throw EdgeFailure(.edgeStaleEpoch, localDetail: "runtime invalidated")
         }
         guard let key = partitionKey else {
@@ -1950,7 +1995,7 @@ public actor EdgeRuntime {
     }
 
     private func emitSnapshot() {
-        guard !invalidated else { return }
+        guard !isInvalidated else { return }
         onSnapshot?(currentSnapshot)
     }
 

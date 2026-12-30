@@ -74,10 +74,17 @@ struct RootView: View {
             .sheet(item: $edge.presentedApproval) { job in
                 EdgeApprovalSheet(job: job).followsLook()
             }
+            .sheet(item: $edge.presentedRemoteLocalApproval) { item in
+                EdgeRemoteLocalApprovalSheet(
+                    item: item,
+                    nodeName: edge.remoteLocalNodeName ?? model.profile?.name ?? "Mac"
+                ).followsLook()
+            }
             .task(id: EdgeSyncKey(
                 fingerprint: model.profile?.fingerprint,
+                deviceId: model.profile?.deviceId,
                 endpoint: model.connection.endpoint,
-                enabled: edge.enabled,
+                activeNodeEnabled: edge.isNodeEnabled(model.profile),
                 pairedPorts: Set(model.macs.servers.map(\.port))
             )) {
                 edge.updateLifecycle(foreground: model.inFront, appLocked: lock.locked)
@@ -280,8 +287,9 @@ private struct PendingLink: Identifiable {
 
 private struct EdgeSyncKey: Equatable {
     let fingerprint: String?
+    let deviceId: String?
     let endpoint: APIEndpoint?
-    let enabled: Bool
+    let activeNodeEnabled: Bool
     let pairedPorts: Set<Int>
 }
 

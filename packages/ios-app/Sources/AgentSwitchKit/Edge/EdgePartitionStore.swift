@@ -412,6 +412,8 @@ public struct EdgeLeaseRequestIntent: Codable, Sendable, Equatable {
 
 /// All durable state belonging strictly to one `(fullNodeFingerprint, deviceId, pairingEpoch)` partition.
 public struct EdgePartitionState: Codable, Sendable, Equatable {
+    /// Normalized full lowercase node fingerprint that owns this partition file (used for collision-free `clearNode`, `#7239`).
+    public var ownerFingerprint: String? = nil
     /// Last durable event cursor ONLY advanced after full event parsing & atomic disk write (NEVER `SSEParser.lastId`).
     public var cursor: Int = 0
     /// Persisted pending/queued job notices (sanitized metadata only, NO raw params).
@@ -446,7 +448,7 @@ public struct EdgePartitionState: Codable, Sendable, Equatable {
     public init() {}
 
     private enum CodingKeys: String, CodingKey {
-        case cursor, pendingJobs, approvedSnapshots, inflightLeaseRequests, savedGrants, activeJobs, pendingResults, completedJobIds, canceledJobIds
+        case ownerFingerprint, cursor, pendingJobs, approvedSnapshots, inflightLeaseRequests, savedGrants, activeJobs, pendingResults, completedJobIds, canceledJobIds
         case nextScopeSeq, latestScopeSeqByKey, seenPendingApprovalJobIds, claimRejectedJobIds
     }
 
@@ -454,6 +456,8 @@ public struct EdgePartitionState: Codable, Sendable, Equatable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         // Use `try decodeIfPresent` (NEVER `try?`) so missing fields default cleanly while corrupted entries fail closed
         // instead of silently erasing healthy sibling receipts (#6793 ③).
+        ownerFingerprint = try c.decodeIfPresent(String.self, forKey: .ownerFingerprint)?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         cursor = try c.decodeIfPresent(Int.self, forKey: .cursor) ?? 0
         pendingJobs = try c.decodeIfPresent([String: EdgePendingJob].self, forKey: .pendingJobs) ?? [:]
         approvedSnapshots = try c.decodeIfPresent([String: EdgeSavedApproval].self, forKey: .approvedSnapshots) ?? [:]
@@ -509,9 +513,11 @@ public struct FileEdgePartitionStore: EdgePartitionStoring {
 
     public func save(_ state: EdgePartitionState, for key: EdgePartitionKey) throws {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        var stamped = state
+        stamped.ownerFingerprint = key.nodeFingerprint
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
-        let data = try encoder.encode(state)
+        let data = try encoder.encode(stamped)
         var options: Data.WritingOptions = [.atomic]
         #if os(iOS)
         options.insert(.completeFileProtection)
@@ -526,11 +532,24 @@ public struct FileEdgePartitionStore: EdgePartitionStoring {
         }
     }
 
+    private struct OwnerHeader: Decodable {
+        let ownerFingerprint: String?
+    }
+
     public func clearNode(fingerprint: String) throws {
-        let prefix = String(fingerprint.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().prefix(16)) + "-"
+        let targetFp = fingerprint.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !targetFp.isEmpty else { return }
+        let prefix = String(targetFp.prefix(16)) + "-"
         guard FileManager.default.fileExists(atPath: directory.path) else { return }
         let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
         for url in files where url.lastPathComponent.hasPrefix(prefix) {
+            // Check full normalized `ownerFingerprint` when present so two nodes sharing a 16-char prefix never collide (#7239).
+            if let data = try? Data(contentsOf: url),
+               let header = try? JSONDecoder().decode(OwnerHeader.self, from: data),
+               let owner = header.ownerFingerprint?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+               !owner.isEmpty {
+                guard owner == targetFp else { continue }
+            }
             try? FileManager.default.removeItem(at: url)
         }
     }
