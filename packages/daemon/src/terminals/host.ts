@@ -2670,6 +2670,8 @@ export class TerminalHost {
   async say(id: string, text: string): Promise<boolean> {
     const s = this.sessions.get(id);
     if (!s || this.stateBlockReason(s)) return false;
+    // ACP sessions are delivered exclusively via acpDriver's room waiter; never type room text into PTY stdin (#7067).
+    if (s.acp) return false;
     // Given: a list its screen puts up next is its own, not one a command of the person's opened (`byPerson`).
     if (s.companion?.say && await s.companion.say(text).catch(() => false)) { this.ownEnds(s); return true; }
     // Claude Code is woken by the program its turn's end left waiting (hookClient `wait`); typed in only when that

@@ -217,6 +217,18 @@ export class RoomDelivery {
     return true;
   }
 
+  /** Delivers a pre-formatted message to an idle terminal's live room waiter without interrupting busy turns
+   *  (used by cross-node federation wake handoff for ACP terminals so remote wakes never fall back to PTY; #7067). */
+  wakeWaiter(terminal: string, text: string): boolean {
+    const live = this.o.seat(terminal);
+    if (!live || live.state !== "idle") return false;
+    if (live.sayBlocked && !live.sayBlockedTypingOnly) return false;
+    const waiter = this.waiters.get(terminal);
+    if (!waiter) return false;
+    waiter({ text });
+    return true;
+  }
+
   /** 旁答 (user #529, #538; §13): the user's message names a member that is at work, and waits for an answer. Besides
    *  its place in the queue — unchanged: what it is told reaches it at the turn's end — the member is asked through
    *  its own `/btw`, which answers beside the turn; that answer is said in the room as the member, marked `aside`.
@@ -334,6 +346,9 @@ export class RoomDelivery {
       if (text) waiter({ text });
       return;
     }
+    // ACP sessions are driven exclusively by their room waiter; never fall back to PTY `host.say`
+    // when the waiter is disconnected, or an unseen in-driver `typed` draft would be merged into the room prompt (#7067).
+    if (live?.acp) return;
     if (!this.o.push || this.pushing.has(terminal)) return;
     // One that can be woken by its own program is left to it — while that program is there, or has only just gone.
     // (Every ask of the program's is given what waits at once: one counted as there and given nothing does not happen.)

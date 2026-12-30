@@ -105,6 +105,47 @@ describe("戳一下: a message given now (user #236)", () => {
     expect(await wait).toEqual({ text: "[Remote] urgent", poke: true });
     ac.abort();
   });
+
+  it("refuses idle ACP auto-delivery and remote wakeWaiter when waiter is absent or busy, delivering once waiter reconnects (#7067)", async () => {
+    const store = new RoomStore(mkdtempSync(join(tmpdir(), "as-acp-idle-nowaiter-")));
+    let state: SeatState = "idle";
+    const seat = (terminal: string): SeatLive | null => (terminal === "t1"
+      ? { state, acp: true, card: { agent: "agy", name: "dev", cwd: "/w", model: null, profile: null, mode: "default", node: null } }
+      : null);
+    let pushCalls = 0;
+    const delivery = new RoomDelivery({ store, seat, push: async () => { pushCalls++; return true; } });
+    const room = store.create({ name: "r" });
+    store.seat(room.id, { terminal: "t1", was: seat("t1")!.card });
+    store.post(room.id, { from: "you", text: "@dev 请看下" });
+    // Idle ACP with no waiter must NOT fall back to PTY push; receipt stays undelivered
+    delivery.look();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(pushCalls).toBe(0);
+    expect(store.get(room.id).receipts[1]?.dev).toBe("sent");
+    // Remote wakeWaiter refuses when waiter is absent or when seat is busy
+    expect(delivery.wakeWaiter("t1", "[Remote] wake")).toBe(false);
+    state = "busy";
+    const acBusy = new AbortController();
+    const busyWait = delivery.wait("t1", acBusy.signal);
+    expect(delivery.wakeWaiter("t1", "[Remote] wake")).toBe(false);
+    acBusy.abort();
+    await busyWait;
+    // Once idle and waiter reconnects, both local auto-delivery and remote wakeWaiter deliver via waiter without PTY
+    state = "idle";
+    const ac1 = new AbortController();
+    const w1 = delivery.wait("t1", ac1.signal);
+    const ans1 = await w1;
+    expect("text" in ans1 && ans1.text).toContain("请看下");
+    expect("poke" in ans1).toBe(false);
+    expect(pushCalls).toBe(0);
+    expect(store.get(room.id).receipts[1]?.dev).toBe("delivered");
+    const ac2 = new AbortController();
+    const w2 = delivery.wait("t1", ac2.signal);
+    expect(delivery.wakeWaiter("t1", "[Remote] wake")).toBe(true);
+    expect(await w2).toEqual({ text: "[Remote] wake" });
+    ac1.abort();
+    ac2.abort();
+  });
 });
 
 describe("giving a room's messages to sessions", () => {
