@@ -208,6 +208,9 @@ public struct EdgeProviderHealth: Decodable, Sendable, Equatable {
     /// Maximum age (5 minutes, aligned with daemon `0aad893c` / `#6695` / `#6709`) before cached target
     /// reachability evidence is downgraded to `unverified`.
     public static let defaultReachabilityMaxAgeMs: Double = 300_000
+    /// Maximum heartbeat age (45 seconds, aligned with daemon `0aad893c` / `#6761`) before cached `reverse_sse`
+    /// readiness is downgraded to `unknown` / `canAcceptNewJob = false` when provider polls fail.
+    public static let defaultHeartbeatMaxAgeMs: Double = 45_000
 
     public let backhaulReady: EdgeBackhaulStatus
     public let canAcceptNewJob: Bool
@@ -304,6 +307,42 @@ public struct EdgeProvider: Identifiable, Decodable, Sendable, Equatable {
         self.availability = availability
         self.capabilities = capabilities
         self.manifestHash = manifestHash
+    }
+
+    /// Downgrades stale cached `reverse_sse` readiness after `maxHeartbeatAgeMs` (45s) without touching local `inproc`
+    /// providers and while preserving `activeJobs` and `targetReachable` (#6761).
+    public func decayingStaleHeartbeat(
+        now: Date = Date(),
+        maxHeartbeatAgeMs: Double = EdgeProviderHealth.defaultHeartbeatMaxAgeMs
+    ) -> EdgeProvider {
+        guard transport == .reverseSse,
+              availability.backhaulReady == .ready,
+              let lastHeartbeatAt = availability.lastHeartbeatAt else {
+            return self
+        }
+        let nowMs = now.timeIntervalSince1970 * 1000
+        guard nowMs - lastHeartbeatAt > maxHeartbeatAgeMs else {
+            return self
+        }
+        return EdgeProvider(
+            providerId: providerId,
+            kind: kind,
+            platform: platform,
+            name: name,
+            transport: transport,
+            pairingEpoch: pairingEpoch,
+            availability: EdgeProviderHealth(
+                backhaulReady: .unknown,
+                canAcceptNewJob: false,
+                activeJobs: availability.activeJobs,
+                targetReachable: availability.targetReachable,
+                networkEpoch: availability.networkEpoch,
+                lastHeartbeatAt: availability.lastHeartbeatAt,
+                connectionEpoch: availability.connectionEpoch
+            ),
+            capabilities: capabilities,
+            manifestHash: manifestHash
+        )
     }
 }
 

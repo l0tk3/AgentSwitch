@@ -94,13 +94,20 @@ final class EdgeToolsStore {
         devices.filter { $0.isMissingRole }
     }
 
-    /// Clears `unsupported` immediately after a daemon restart/upgrade so polling resumes without waiting for backoff.
+    /// Clears `unsupported` immediately after a daemon restart/upgrade and invalidates any in-flight pre-restart reads
+    /// so a late 404 cannot re-arm the 30s backoff (`#6760`).
     func resetUnsupported() {
+        providersGen += 1
+        devicesGen += 1
+        grantsGen += 1
+        pendingGen += 1
         unsupported = false
         unsupportedAt = nil
     }
 
     /// Full refresh of providers, devices, grants, and pending approvals using per-resource generation guards.
+    /// Commits each succeeded resource independently so a transient failure on one route (e.g. `/edge/grants` 503)
+    /// never discards fresh updates from another (e.g. `/edge/providers` reporting mobile offline; `#6761`).
     func refreshAll(client: DaemonClient, silent: Bool = false, notifyPending: Bool = false) async {
         guard !isDemo else { return }
         providersGen += 1; let prGen = providersGen
@@ -118,31 +125,103 @@ final class EdgeToolsStore {
             if let myLoadGen, myLoadGen == loadingGen { loading = false }
         }
 
-        do {
-            async let providersCall = client.edgeProviders()
-            async let devicesCall = client.edgeDevices()
-            async let grantsCall = client.edgeGrants(includeRevoked: false)
-            async let pendingCall = client.edgeAdminPending()
-            let (provResp, devList, grantList, pendingList) = try await (providersCall, devicesCall, grantsCall, pendingCall)
-            unsupported = false
-            unsupportedAt = nil
-            hasLoaded = true
+        async let providersRes: Result<EdgeProvidersResponse, Error> = {
+            do { return .success(try await client.edgeProviders()) } catch { return .failure(error) }
+        }()
+        async let devicesRes: Result<[EdgeDeviceSetting], Error> = {
+            do { return .success(try await client.edgeDevices()) } catch { return .failure(error) }
+        }()
+        async let grantsRes: Result<[EdgeGrant], Error> = {
+            do { return .success(try await client.edgeGrants(includeRevoked: false)) } catch { return .failure(error) }
+        }()
+        async let pendingRes: Result<[EdgePendingApproval], Error> = {
+            do { return .success(try await client.edgeAdminPending()) } catch { return .failure(error) }
+        }()
+
+        let (pr, dv, gr, pd) = await (providersRes, devicesRes, grantsRes, pendingRes)
+
+        var anySuccess = false
+        var allNotSupported = true
+        var firstError: Error?
+
+        switch pr {
+        case .success(let provResp):
+            anySuccess = true
+            allNotSupported = false
             if prGen == providersGen {
                 enabled = provResp.enabled
                 providers = provResp.providers
             }
+        case .failure(let err):
+            if case DaemonError.notSupported = err {
+                // keep allNotSupported
+            } else {
+                allNotSupported = false
+                if !(err is CancellationError) {
+                    firstError = firstError ?? err
+                    // Decay stale cached `reverse_sse` readiness (>45s since last heartbeat) when provider poll fails (#6761).
+                    if prGen == providersGen {
+                        let now = clock()
+                        providers = providers.map { $0.decayingStaleHeartbeat(now: now) }
+                    }
+                }
+            }
+        }
+
+        switch dv {
+        case .success(let devList):
+            anySuccess = true
+            allNotSupported = false
             if dGen == devicesGen {
                 devices = devList
                 syncVersion &+= 1
             }
+        case .failure(let err):
+            if case DaemonError.notSupported = err {
+            } else {
+                allNotSupported = false
+                if !(err is CancellationError) { firstError = firstError ?? err }
+            }
+        }
+
+        switch gr {
+        case .success(let grantList):
+            anySuccess = true
+            allNotSupported = false
             if gGen == grantsGen {
                 grants = grantList
             }
+        case .failure(let err):
+            if case DaemonError.notSupported = err {
+            } else {
+                allNotSupported = false
+                if !(err is CancellationError) { firstError = firstError ?? err }
+            }
+        }
+
+        switch pd {
+        case .success(let pendingList):
+            anySuccess = true
+            allNotSupported = false
             if pGen == pendingGen {
                 applyPending(pendingList, notify: notifyPending)
             }
-            if !silent { errorMessage = nil }
-        } catch DaemonError.notSupported {
+        case .failure(let err):
+            if case DaemonError.notSupported = err {
+            } else {
+                allNotSupported = false
+                if !(err is CancellationError) { firstError = firstError ?? err }
+            }
+        }
+
+        if anySuccess {
+            unsupported = false
+            unsupportedAt = nil
+            hasLoaded = true
+            if !silent {
+                errorMessage = firstError.map(EdgeApprovalPolicy.explainError)
+            }
+        } else if allNotSupported {
             if prGen == providersGen, dGen == devicesGen, gGen == grantsGen, pGen == pendingGen {
                 unsupported = true
                 unsupportedAt = clock()
@@ -154,13 +233,9 @@ final class EdgeToolsStore {
                 if !silent { errorMessage = nil }
                 syncVersion &+= 1
             }
-        } catch is CancellationError {
-            return
-        } catch {
-            if !silent, prGen == providersGen {
-                errorMessage = EdgeApprovalPolicy.explainError(error)
-                syncVersion &+= 1
-            }
+        } else if let firstError, !silent, prGen == providersGen {
+            errorMessage = EdgeApprovalPolicy.explainError(firstError)
+            syncVersion &+= 1
         }
     }
 
@@ -336,8 +411,9 @@ final class EdgeToolsStore {
             } else {
                 statusMessage = "Denied \(current.capabilityId)."
             }
-            // Fetch fresh post-decision queue so any newly arrived sibling job B is preserved while A stays gone.
-            await pollPending(client: client, notify: false)
+            // Fetch fresh post-decision queue with `notify: true` so a brand-new sibling job B first seen here
+            // still triggers foreground notification (`knownPendingIds` / `dismissedPopupJobs` deduplicate older jobs; `#6760`).
+            await pollPending(client: client, notify: true)
             grantsGen += 1
             let gGen = grantsGen
             if let latestGrants = try? await client.edgeGrants(includeRevoked: false), gGen == grantsGen {
@@ -350,7 +426,7 @@ final class EdgeToolsStore {
             dismissedPopupJobs.remove(current.jobId)
             knownPendingIds.remove(current.jobId)
             errorMessage = EdgeApprovalPolicy.explainError(DaemonError.http(status: 409, message: msg))
-            await pollPending(client: client, notify: false)
+            await pollPending(client: client, notify: true)
         } catch DaemonError.http(status: 404, _) {
             pendingGen += 1
             pending.removeAll { $0.jobId == current.jobId }

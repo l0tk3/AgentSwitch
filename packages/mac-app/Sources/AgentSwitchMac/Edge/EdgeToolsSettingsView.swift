@@ -228,24 +228,29 @@ private struct EdgeProviderRowView: View {
     var fixedNow: Date? = nil
     @Environment(\.interfaceLook) private var look
 
+    private var displayProvider: EdgeProvider {
+        provider.decayingStaleHeartbeat(now: fixedNow ?? Date())
+    }
+
     var body: some View {
+        let p = displayProvider
         VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
-                StatusDot(level: backhaulLevel)
-                Text(provider.name)
+                StatusDot(level: backhaulLevel(p))
+                Text(p.name)
                     .font(look.isClassic ? .body.weight(.medium) : .system(size: 12, weight: .semibold, design: .monospaced))
                     .foregroundStyle(look.isClassic ? .primary : Look.ink)
-                Text("\(provider.kind.label) · \(provider.platform.label)")
+                Text("\(p.kind.label) · \(p.platform.label)")
                     .font(look.isClassic ? .caption : .system(size: 10.5, design: .monospaced))
                     .foregroundStyle(look.isClassic ? .secondary : Look.ink2)
                 Spacer(minLength: 8)
-                Text(healthSummary)
+                Text(healthSummary(p))
                     .font(look.isClassic ? .caption.monospaced() : .system(size: 10.5, design: .monospaced))
-                    .foregroundStyle(backhaulColor)
+                    .foregroundStyle(backhaulColor(p))
             }
-            if !provider.capabilities.isEmpty {
+            if !p.capabilities.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
-                    ForEach(provider.capabilities) { cap in
+                    ForEach(p.capabilities) { cap in
                         HStack(alignment: .firstTextBaseline, spacing: 8) {
                             StatusDot(level: runtimeLevel(cap.runtimeAvailability.status))
                             Text(cap.id)
@@ -268,7 +273,7 @@ private struct EdgeProviderRowView: View {
             if !sortedOrigins.isEmpty {
                 VStack(alignment: .leading, spacing: 3) {
                     ForEach(sortedOrigins, id: \.self) { origin in
-                        let status = provider.availability.effectiveReachability(for: origin, now: fixedNow ?? Date())
+                        let status = p.availability.effectiveReachability(for: origin, now: fixedNow ?? Date())
                         HStack(alignment: .firstTextBaseline, spacing: 8) {
                             StatusDot(level: reachabilityLevel(status))
                             Text(origin)
@@ -311,26 +316,26 @@ private struct EdgeProviderRowView: View {
         }
     }
 
-    private var backhaulLevel: StatusLevel {
-        switch provider.availability.backhaulReady {
-        case .ready: return provider.availability.canAcceptNewJob ? .ok : .warning
+    private func backhaulLevel(_ p: EdgeProvider) -> StatusLevel {
+        switch p.availability.backhaulReady {
+        case .ready: return p.availability.canAcceptNewJob ? .ok : .warning
         case .unknown: return .warning
         case .offline: return .off
         }
     }
 
-    private var backhaulColor: Color {
-        switch provider.availability.backhaulReady {
-        case .ready: return provider.availability.canAcceptNewJob ? Color.ok : Color.waiting
+    private func backhaulColor(_ p: EdgeProvider) -> Color {
+        switch p.availability.backhaulReady {
+        case .ready: return p.availability.canAcceptNewJob ? Color.ok : Color.waiting
         case .unknown: return Color.waiting
         case .offline: return Look.faint
         }
     }
 
-    private var healthSummary: String {
-        let bh = "backhaul \(provider.availability.backhaulReady.label.lowercased())"
-        let jobs = provider.availability.activeJobs.isEmpty ? "" : " · \(provider.availability.activeJobs.count) active"
-        let accept = provider.availability.canAcceptNewJob ? "" : " · paused"
+    private func healthSummary(_ p: EdgeProvider) -> String {
+        let bh = "backhaul \(p.availability.backhaulReady.label.lowercased())"
+        let jobs = p.availability.activeJobs.isEmpty ? "" : " · \(p.availability.activeJobs.count) active"
+        let accept = p.availability.canAcceptNewJob ? "" : " · paused"
         return bh + accept + jobs
     }
 

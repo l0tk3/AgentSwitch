@@ -560,6 +560,36 @@ final class EdgeToolsStoreTests: XCTestCase {
             XCTAssertTrue(s.popupPending.isEmpty)
             XCTAssertTrue(s.shouldCloseApprovalPanel)
         }
+
+        // ⑦ Brand-new sibling B first seen on post-decision refresh still fires onPendingArrived, and late 404 after resetUnsupported cannot re-arm backoff (#6760).
+        do {
+            let t = InterleavedTransport(samplePendingJSON(jobId: "A"))
+            let c = DaemonClient(port: 4711, transport: t)
+            let s = EdgeToolsStore()
+            var shown = 0
+            s.onPendingArrived = { shown += 1 }
+            await s.pollPending(client: c)
+            let a = try XCTUnwrap(s.pending.first)
+            await t.setNextPendingAfterPost(samplePendingJSON(jobId: "B"))
+            await s.submitDecision(for: a, approve: true, client: c)
+            XCTAssertEqual(s.popupPending.map(\.jobId), ["B"])
+            XCTAssertEqual(shown, 2)
+        }
+        do {
+            let t = InterleavedTransport(samplePendingJSON(jobId: "A"))
+            let c = DaemonClient(port: 4711, transport: t)
+            let s = EdgeToolsStore()
+            await t.setOld(true)
+            await t.hold("/edge/admin/pending")
+            let stale404 = Task { await s.pollPending(client: c) }
+            try await t.waitHeld()
+            s.resetUnsupported()
+            await t.setOld(false)
+            await t.release()
+            await stale404.value
+            await s.pollPending(client: c)
+            XCTAssertEqual(s.popupPending.map(\.jobId), ["A"])
+        }
     }
 
     func testEdgeApprovalCardAndSettingsRenderCleanlyInClassicAndPixel() async throws {

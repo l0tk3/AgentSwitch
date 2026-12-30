@@ -343,5 +343,44 @@ final class EdgeToolsTests: XCTestCase {
         XCTAssertTrue(active.isActive(now: now))
         XCTAssertFalse(expired.isActive(now: now))
         XCTAssertFalse(revoked.isActive(now: now))
+
+        // 6) Stale reverse_sse heartbeat (>45_000ms) decays to unknown/paused while preserving activeJobs; local inproc untouched (#6761).
+        let mobile = EdgeProvider(
+            providerId: "device:p1",
+            kind: .mobile,
+            platform: .android,
+            name: "Phone",
+            transport: .reverseSse,
+            pairingEpoch: "ep",
+            availability: EdgeProviderHealth(
+                backhaulReady: .ready,
+                canAcceptNewJob: true,
+                activeJobs: [EdgeActiveJobSummary(jobId: "j1", resumable: true)],
+                networkEpoch: "net-B",
+                lastHeartbeatAt: nowMs - 45_001
+            ),
+            capabilities: [],
+            manifestHash: "m"
+        )
+        let decayed = mobile.decayingStaleHeartbeat(now: now)
+        XCTAssertEqual(decayed.availability.backhaulReady, .unknown)
+        XCTAssertFalse(decayed.availability.canAcceptNewJob)
+        XCTAssertEqual(decayed.availability.activeJobs.count, 1)
+
+        let freshMobile = mobile.decayingStaleHeartbeat(now: Date(timeIntervalSince1970: (nowMs - 1) / 1000))
+        XCTAssertEqual(freshMobile.availability.backhaulReady, .ready)
+
+        let localPC = EdgeProvider(
+            providerId: "local",
+            kind: .local,
+            platform: .macos,
+            name: "Mac",
+            transport: .inproc,
+            pairingEpoch: "ep",
+            availability: EdgeProviderHealth(backhaulReady: .ready, canAcceptNewJob: true, lastHeartbeatAt: nowMs - 999_999),
+            capabilities: [],
+            manifestHash: "m"
+        )
+        XCTAssertEqual(localPC.decayingStaleHeartbeat(now: now).availability.backhaulReady, .ready)
     }
 }
