@@ -1002,6 +1002,13 @@ class EdgeCoordinator(
             }
             throw e
         }
+        // Verify outer `/approval` envelope (`ok`, `jobId`, `executionState == "accepted"`) BEFORE trusting lease (#6798/#6801).
+        if (!reply.ok || reply.jobId != jobId || reply.executionState != EdgeExecutionState.ACCEPTED.wire) {
+            mutex.withLock {
+                store.update(key) { prev -> prev.copy(savedApprovals = prev.savedApprovals - jobId) }
+            }
+            throw EdgeException(EdgeErrorCode.EDGE_CONFLICT, "approval reply not accepted for job")
+        }
         val lease = reply.lease ?: run {
             mutex.withLock {
                 store.update(key) { prev -> prev.copy(savedApprovals = prev.savedApprovals - jobId) }
@@ -1078,9 +1085,11 @@ class EdgeCoordinator(
             return
         }
 
-        // Verify local authorization BEFORE calling `/claim` so unauthorized/mismatched queued jobs NEVER consume a lease (#6771).
+        // Verify local authorization BEFORE calling `/claim` so expired/mismatched snapshots or grants NEVER consume a lease (#6771/#6801).
         val preNow = nowMs()
-        val preSavedApproval = preState.savedApprovals[job.jobId]
+        val preSavedApproval = preState.savedApprovals[job.jobId]?.takeIf {
+            savedApprovalMatchesJob(it, key, job, pinnedNetworkEpoch, requireNetwork, preNow)
+        }
         val preMatchingGrant = if (preSavedApproval == null) {
             findMatchingLocalGrant(preState.localGrants.values, key, job, pinnedNetworkEpoch, requireNetwork, preNow)
         } else {
@@ -1107,11 +1116,17 @@ class EdgeCoordinator(
         } catch (_: Exception) {
             return
         }
+        // Verify outer `/claim` envelope (`ok`, `jobId`, `executionState == "accepted"`) BEFORE trusting lease (#6798/#6801).
+        if (!reply.ok || reply.jobId != job.jobId || reply.executionState != EdgeExecutionState.ACCEPTED.wire) {
+            return
+        }
 
-        // Re-verify local authorization AFTER `/claim` suspension against current partition state & time.
+        // Re-verify local authorization AFTER `/claim` suspension against current partition state & time (#6801).
         val state = store.load(key)
         val now = nowMs()
-        val savedApproval = state.savedApprovals[job.jobId]
+        val savedApproval = state.savedApprovals[job.jobId]?.takeIf {
+            savedApprovalMatchesJob(it, key, job, pinnedNetworkEpoch, requireNetwork, now)
+        }
         val matchingGrant = if (savedApproval == null) {
             findMatchingLocalGrant(state.localGrants.values, key, job, pinnedNetworkEpoch, requireNetwork, now)
         } else {
@@ -1170,6 +1185,41 @@ class EdgeCoordinator(
                 scope = scope,
             )
         }
+    }
+
+    /** Verify a persisted per-job approval snapshot against expiry, network, scope, target, credentials, and digest (#6801). */
+    private fun savedApprovalMatchesJob(
+        saved: EdgeSavedApproval,
+        key: EdgePartitionKey,
+        job: EdgePendingJob,
+        pinnedNetworkEpoch: String?,
+        requireNetwork: Boolean,
+        now: Long,
+    ): Boolean {
+        val snap = saved.snapshot
+        if (saved.jobId != job.jobId) return false
+        if (snap.expiresAt <= 0L || now >= snap.expiresAt) return false
+        if (saved.paramsDigest.isBlank() || saved.paramsDigest != job.paramsDigest || snap.paramsDigest != job.paramsDigest) return false
+        if (snap.requesterScope != job.requesterScope) return false
+        if (snap.providerId.isNotBlank() && job.providerId.isNotBlank() && snap.providerId != job.providerId) return false
+        if (snap.pairingEpoch != key.pairingEpoch) return false
+        if (snap.capabilityId != job.capabilityId) return false
+        if (snap.manifestHash != job.manifestHash) return false
+        if (snap.targetOrigin != job.targetOrigin) return false
+        val jobCredRef = job.credentialRef.ifBlank { "none" }
+        val jobCredVer = job.credentialVersion.ifBlank { "none" }
+        if (snap.credentialRef != jobCredRef || snap.credentialVersion != jobCredVer) return false
+        if (requireNetwork) {
+            if (snap.networkEpoch.isNullOrBlank() || pinnedNetworkEpoch.isNullOrBlank() || snap.networkEpoch != pinnedNetworkEpoch) {
+                return false
+            }
+            if (!snap.targetIdentity.isNullOrBlank() && !job.targetIdentity.isNullOrBlank() &&
+                !EdgeCanonicalJson.digestEquals(snap.targetIdentity, job.targetIdentity)
+            ) {
+                return false
+            }
+        }
+        return true
     }
 
     /** Exact 1:1 mirror of Daemon `policy.ts:grantMatchesSnapshot` (§2.2, #6635, #6771). */
@@ -1249,10 +1299,11 @@ class EdgeCoordinator(
         }
         if (job.jobId in current.completedJobIds || job.jobId in current.activeLeases) return
 
+        val effectiveDeadlineMs = effectiveDeadline(lease, job, saved.snapshot)
         // Re-verify gate, foreground+dual-unlock, partition, sessionGeneration, connectionEpoch, pinned network,
         // local grant authorization (#6742), lease.networkEpoch (#6736/#6737), cancellation, and canonicalParamsJson (#6699/#6700).
         val canonicalParams: JsonObject = try {
-            verifyPinnedPreconditions(pinned, job.jobId, job.capabilityId, lease.leaseExpiresAt, requireForeground = true)
+            verifyPinnedPreconditions(pinned, job.jobId, job.capabilityId, effectiveDeadlineMs, requireForeground = true)
             if (isAutoClaim && !hasLocalAuthorization) {
                 throw EdgeException(EdgeErrorCode.EDGE_DENIED, "no matching unexpired local grant or approval for queued job")
             }
@@ -1382,6 +1433,14 @@ class EdgeCoordinator(
         return EdgeSsrfGuard.classifyIp(norm.ip, emptySet()) == EdgeSsrfGuard.IpClass.PRIVATE_LAN
     }
 
+    /** Earliest expiry across lease, job deadline, and local approval/grant snapshot so expired grants NEVER run (#6801). */
+    private fun effectiveDeadline(lease: EdgeExecLease, job: EdgePendingJob, snapshot: EdgeApprovalSnapshot): Long =
+        listOfNotNull(
+            lease.leaseExpiresAt.takeIf { it > 0L },
+            job.deadlineAt.takeIf { it > 0L },
+            snapshot.expiresAt.takeIf { it > 0L },
+        ).minOrNull() ?: lease.leaseExpiresAt
+
     private suspend fun executeJobWithLease(
         pinned: PinnedExecutionContext,
         job: EdgePendingJob,
@@ -1391,17 +1450,18 @@ class EdgeCoordinator(
     ) {
         val api = pinned.api
         val key = pinned.partition
+        val effectiveDeadlineMs = effectiveDeadline(lease, job, snapshot)
         suspend fun step(s: EdgeProgressStep) {
             runCatching { api.edgeReportProgress(job.jobId, lease.dispatchEpoch, s) }
         }
         val reportStepSync: (EdgeProgressStep) -> Unit = { _ -> /* steps reported at key boundaries below */ }
 
-        // Guarded credential provider re-verifies all preconditions right before deferred unseal (#6700).
+        // Guarded credential provider re-verifies all preconditions right before deferred unseal (#6700/#6801).
         val guardedCredentials: EdgeFieldCredentialProvider? = credentialProvider?.let { delegate ->
             object : EdgeFieldCredentialProvider {
                 override fun versionOf(credentialRef: String): String? = delegate.versionOf(credentialRef)
                 override fun revealAfterVerify(credentialRef: String, expectedVersion: String): EdgeFieldCredentialProvider.RevealedSecret {
-                    verifyPinnedPreconditions(pinned, job.jobId, job.capabilityId, lease.leaseExpiresAt, requireForeground = false)
+                    verifyPinnedPreconditions(pinned, job.jobId, job.capabilityId, effectiveDeadlineMs, requireForeground = false)
                     return delegate.revealAfterVerify(credentialRef, expectedVersion)
                 }
             }
@@ -1410,19 +1470,19 @@ class EdgeCoordinator(
         val allowPrivate = allowPrivateForTarget(snapshot.targetOrigin, snapshot.allowApprovedPrivate == true || job.allowApprovedPrivate)
 
         try {
-            verifyPinnedPreconditions(pinned, job.jobId, job.capabilityId, lease.leaseExpiresAt, requireForeground = false)
+            verifyPinnedPreconditions(pinned, job.jobId, job.capabilityId, effectiveDeadlineMs, requireForeground = false)
             step(EdgeProgressStep.STARTED)
-            verifyPinnedPreconditions(pinned, job.jobId, job.capabilityId, lease.leaseExpiresAt, requireForeground = false)
+            verifyPinnedPreconditions(pinned, job.jobId, job.capabilityId, effectiveDeadlineMs, requireForeground = false)
             step(EdgeProgressStep.EXECUTING)
-            // Mandatory check AFTER all suspension points and IMMEDIATELY BEFORE field I/O (DNS/TCP/TLS/HTTP; #6700).
-            verifyPinnedPreconditions(pinned, job.jobId, job.capabilityId, lease.leaseExpiresAt, requireForeground = false)
+            // Mandatory check AFTER all suspension points and IMMEDIATELY BEFORE field I/O (DNS/TCP/TLS/HTTP; #6700/#6801).
+            verifyPinnedPreconditions(pinned, job.jobId, job.capabilityId, effectiveDeadlineMs, requireForeground = false)
 
             // Strictly use the PINNED binding (NEVER fall back to a new default network!).
             val binding = pinned.binding
                 ?: throw EdgeException(EdgeErrorCode.EDGE_CAPABILITY_UNAVAILABLE, "no pinned network binding")
 
             val resultPair: Pair<JsonObject, EdgeTargetReachableReport?> = withContext(ioDispatcher) {
-                verifyPinnedPreconditions(pinned, job.jobId, job.capabilityId, lease.leaseExpiresAt, requireForeground = false)
+                verifyPinnedPreconditions(pinned, job.jobId, job.capabilityId, effectiveDeadlineMs, requireForeground = false)
                 when (job.capabilityId) {
                     EdgeCapabilities.MOBILE_NET_PATH -> {
                         val observed = binding.observeNetPath()
@@ -1447,7 +1507,7 @@ class EdgeCoordinator(
                                 testAllowLoopbackHosts = testAllowLoopbackHosts,
                             ),
                             timeoutMs = timeoutSec * 1000,
-                            deadlineMs = lease.leaseExpiresAt,
+                            deadlineMs = effectiveDeadlineMs,
                             expectedTlsIdentity = snapshot.targetIdentity,
                             nowMs = nowMs,
                             onStep = reportStepSync,
@@ -1489,11 +1549,11 @@ class EdgeCoordinator(
                             maxRequestBytes = 65536,
                             maxResponseBytes = EdgeConstants.MAX_EDGE_RESULT_BYTES,
                             timeoutMs = 30_000,
-                            deadlineMs = lease.leaseExpiresAt,
+                            deadlineMs = effectiveDeadlineMs,
                             nowMs = nowMs,
                             onStep = reportStepSync,
                             verifyBeforeSend = {
-                                verifyPinnedPreconditions(pinned, job.jobId, job.capabilityId, lease.leaseExpiresAt, requireForeground = false)
+                                verifyPinnedPreconditions(pinned, job.jobId, job.capabilityId, effectiveDeadlineMs, requireForeground = false)
                             },
                             customTls = customTls,
                         )

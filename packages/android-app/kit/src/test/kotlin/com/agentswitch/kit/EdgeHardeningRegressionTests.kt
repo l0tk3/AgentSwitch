@@ -6,6 +6,7 @@ import com.agentswitch.kit.api.AgentSwitchAPI
 import com.agentswitch.kit.api.EndpointKind
 import com.agentswitch.kit.api.FixedEndpoint
 import com.agentswitch.kit.edge.EdgeActiveLeaseRecord
+import com.agentswitch.kit.edge.EdgeApprovalSnapshot
 import com.agentswitch.kit.edge.EdgeCanonicalJson
 import com.agentswitch.kit.edge.EdgeCapabilities
 import com.agentswitch.kit.edge.EdgeCoordinator
@@ -24,6 +25,7 @@ import com.agentswitch.kit.edge.EdgeRedactor
 import com.agentswitch.kit.edge.EdgeResultRequest
 import com.agentswitch.kit.edge.EdgeRuntimeAvailability
 import com.agentswitch.kit.edge.EdgeRuntimeStatus
+import com.agentswitch.kit.edge.EdgeSavedApproval
 import com.agentswitch.kit.edge.EdgeSsrfGuard
 import com.agentswitch.kit.edge.EdgeStreamEvent
 import com.agentswitch.kit.edge.EdgeStreamParser
@@ -830,5 +832,89 @@ class EdgeHardeningRegressionTests {
         outboxStore.update(oKey) { it.copy(cursor = 4L) }
         outboxCo.syncAndReconcile(outboxApi, "fp", "d", this)
         assertTrue(outboxStore.load(oKey).pendingResults.isEmpty())
+
+        // 5. #6801: Outer /approval & /claim envelope checks + savedApproval expiry/net/scope checks + earliest effectiveDeadline during /progress!
+        var clock5 = 100_000L
+        val dns5 = mutableListOf<String>()
+        var failOuterClaim = true
+        val store5 = MemoryEdgePartitionStore()
+        val transport5 = FakeTransport({ req, _ ->
+            if (req.path.endsWith("/progress")) clock5 = 105_001L
+            val body = when {
+                req.path.endsWith("/register") -> """{"provider":{"providerId":"device:d","pairingEpoch":"p","manifestHash":"${f3.hash}"}}"""
+                req.path.endsWith("/pending") -> """{"snapshot":true,"cursor":3,"pairingEpoch":"p","jobs":[]}"""
+                req.path.endsWith("/approval") -> """{"ok":false,"jobId":"j-bad-outer","executionState":"accepted","dispatchEpoch":1,"grantId":"g-bad","grantExpiresAt":160000,"lease":{"jobId":"j-bad-outer","approvalDigest":"ad","pairingEpoch":"p","dispatchEpoch":1,"networkEpoch":"netA","leaseExpiresAt":160000,"canonicalParamsJson":${JsonPrimitive(statusCanon)}}}"""
+                req.path.endsWith("/claim") -> {
+                    val okFlag = !failOuterClaim
+                    """{"ok":$okFlag,"jobId":"q-ok","executionState":"accepted","dispatchEpoch":1,"lease":{"jobId":"q-ok","approvalDigest":"ad","pairingEpoch":"p","dispatchEpoch":1,"networkEpoch":"netA","leaseExpiresAt":160000,"canonicalParamsJson":${JsonPrimitive(statusCanon)}}}"""
+                }
+                req.path.endsWith("/result") -> """{"ok":true,"jobId":"q-ok","executionState":"failed","deliveryAcked":true}"""
+                else -> """{"ok":true}"""
+            }
+            body.toByteArray() to httpResponse(req.url)
+        })
+        val api5 = AgentSwitchAPI(FixedEndpoint(APIEndpoint("192.168.1.5", 4713, EndpointKind.Lan)), transport5, "fake")
+        val co5 = EdgeCoordinator(
+            store = store5,
+            networkProvider = {
+                object : EdgeNetworkBinding {
+                    override val networkEpoch = "netA"
+                    override val socketFactory: SocketFactory = SocketFactory.getDefault()
+                    override fun resolveAll(hostname: String): List<InetAddress> {
+                        dns5.add("netA")
+                        return emptyList()
+                    }
+                    override fun isLost() = false
+                    override fun observeNetPath() = JsonObject(emptyMap())
+                }
+            },
+            availabilityProvider = { EdgeRuntimeAvailability("available") to EdgeRuntimeAvailability("available") },
+            nowMs = { clock5 },
+            ioDispatcher = Dispatchers.Unconfined,
+        )
+        co5.updateGate(f3.gate)
+        val (k5, _) = co5.syncAndReconcile(api5, "fp", "d", this)
+        val badOuterJob = httpsStatusJob.copy(jobId = "j-bad-outer")
+        co5.handleStreamEvent(api5, k5, EdgeStreamEvent.JobPendingApproval(4, badOuterJob), this)
+        assertFailsWith<EdgeException> { co5.approveJob("j-bad-outer", this, grantTtlSec = 60, confirmedTargetIdentity = pin) }
+        assertTrue(store5.load(k5).localGrants.isEmpty())
+        assertTrue(dns5.isEmpty())
+
+        // Expired savedApproval MUST NOT call /claim.
+        val qJob = httpsStatusJob.copy(jobId = "q-ok", executionState = "queued", dispatchEpoch = 1)
+        val expiredSaved = EdgeSavedApproval(
+            "q-ok",
+            statusDigest,
+            EdgeApprovalSnapshot(
+                requesterScope = qJob.requesterScope,
+                providerId = qJob.providerId,
+                pairingEpoch = qJob.pairingEpoch,
+                capabilityId = qJob.capabilityId,
+                manifestHash = qJob.manifestHash,
+                targetOrigin = qJob.targetOrigin,
+                targetIdentity = pin,
+                networkEpoch = "netA",
+                paramsDigest = statusDigest,
+                credentialRef = "none",
+                credentialVersion = "none",
+                expiresAt = 99_999L,
+            ),
+            90_000L,
+        )
+        store5.update(k5) { it.copy(savedApprovals = mapOf("q-ok" to expiredSaved)) }
+        co5.handleStreamEvent(api5, k5, EdgeStreamEvent.JobQueued(5, qJob), this)
+        advanceUntilIdle()
+        assertEquals(0, transport5.paths.count { it.endsWith("/claim") })
+
+        // Valid savedApproval with short expiresAt=105000: outer ok=false refused, then ok=true expires during /progress before DNS!
+        val shortSaved = expiredSaved.copy(snapshot = expiredSaved.snapshot.copy(expiresAt = 105_000L))
+        store5.update(k5) { it.copy(savedApprovals = mapOf("q-ok" to shortSaved)) }
+        co5.handleStreamEvent(api5, k5, EdgeStreamEvent.JobQueued(6, qJob), this)
+        advanceUntilIdle()
+        assertTrue(dns5.isEmpty())
+        failOuterClaim = false
+        co5.handleStreamEvent(api5, k5, EdgeStreamEvent.JobQueued(7, qJob), this)
+        advanceUntilIdle()
+        assertTrue(dns5.isEmpty())
     }
 }
