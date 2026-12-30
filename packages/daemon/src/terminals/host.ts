@@ -477,6 +477,9 @@ export type TerminalHostOptions = {
   /** A terminal's turn ended with these words of its agent's last (Claude Code's and Codex's end of turn say them):
    *  told before `mail`, which may give it more (a room posts them for it when it posted nothing; user #586). */
   readonly turnSaid?: (id: string, said: unknown, handoff?: string) => void;
+  /** Confirms an ACP room handoff on `AcpTurnStart`; returns `{ handoff, accepted }` so `acpDriver` only runs
+   *  `session/prompt` when explicitly accepted (#7084). */
+  readonly confirmHandoff?: (id: string, handoff: string) => { readonly handoff: string; readonly accepted: boolean };
   /** Called when an ACP turn ends without relaying text, or after relaying, to clear matching handoff state (#7069). */
   readonly finishHandoff?: (id: string, handoff?: string) => void;
   /** Called when an ACP terminal discards queued room handoffs on user Esc (`stopTurn`), re-opening those receipts (#7069). */
@@ -1347,7 +1350,7 @@ export class TerminalHost {
   private readonly workListeners = new Set<(cwd: string) => void>();
   /** Each program's own commands, by its kind and path, as read off a terminal running it. */
   private readonly learned = new Map<string, readonly ListedCommand[]>();
-  private readonly o: Required<Omit<TerminalHostOptions, "launcher" | "now" | "floor" | "mail" | "turnOver" | "turnSaid" | "finishHandoff" | "droppedHandoffs" | "turnByRoom" | "mailNow" | "prompted" | "onExit" | "onRemove" | "onLeft" | "onSession" | "onTitle" | "modelNamed" | "onRename" | "customTitle" | "saidTitle" | "deviceOf" | "hold" | "failed" | "fellBack" | "agyError" | "modelGate" | "relayProbe" | "currentProgram" | "programPrint" | "holdForDraft" | "allowAsked" | "activeSubagents">> & { now: () => number };
+  private readonly o: Required<Omit<TerminalHostOptions, "launcher" | "now" | "floor" | "mail" | "turnOver" | "turnSaid" | "confirmHandoff" | "finishHandoff" | "droppedHandoffs" | "turnByRoom" | "mailNow" | "prompted" | "onExit" | "onRemove" | "onLeft" | "onSession" | "onTitle" | "modelNamed" | "onRename" | "customTitle" | "saidTitle" | "deviceOf" | "hold" | "failed" | "fellBack" | "agyError" | "modelGate" | "relayProbe" | "currentProgram" | "programPrint" | "holdForDraft" | "allowAsked" | "activeSubagents">> & { now: () => number };
   private helperChecked = false;
   /** Which build a program's path stands for, asked again at most every few seconds. */
   private readonly print: { get(file: string): string | null; fresh(file: string): string | null };
@@ -2392,14 +2395,21 @@ export class TerminalHost {
         if (s.acp && said.event === "AcpSession" && typeof p.session_id === "string" && p.session_id) s.recoverReady = true;
         return null;
       case "PiAgentStart": {
-        this.setMainStatus(s, "working");
         if (s.acp) {
           const prompt = typeof p.prompt === "string" ? p.prompt : "";
           const handoff = typeof p.handoff === "string" && p.handoff ? p.handoff : undefined;
+          if (handoff) {
+            const res = this.opts.confirmHandoff?.(s.id, handoff) ?? { handoff, accepted: false };
+            if (res.accepted) this.setMainStatus(s, "working");
+            return res;
+          }
+          this.setMainStatus(s, "working");
           const claimed = !!s.retryTicket?.claimPrompt && (prompt.trim() === "" || prompt.trim() === AUTO_RETRY_TEXT);
           if (s.retryTicket) s.retryTicket.claimPrompt = false;
-          if (!claimed && (handoff || prompt.trim())) this.opts.prompted?.(s.id, prompt, handoff);
+          if (!claimed && prompt.trim()) this.opts.prompted?.(s.id, prompt);
+          return null;
         }
+        this.setMainStatus(s, "working");
         return null;
       }
       // A run that ended on the API's error says what pi wrote of it (piExtension.ts `runError`): a failed turn.

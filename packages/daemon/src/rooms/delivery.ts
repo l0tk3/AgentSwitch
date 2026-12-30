@@ -243,26 +243,34 @@ export class RoomDelivery {
 
   /** Confirms an ACP room handoff when its `AcpTurnStart` arrives, switching turn attribution and marking receipts
    *  `"delivered"` only once the new turn actually begins so any older turn's late `AcpTurnEnd` cannot leak or clear
-   *  this delivery (#7069, #7070). Idempotent on retry (`#7078`), and verifies the original seat `(room, member,
-   *  terminal)` is still active so a leave+rejoin cannot inherit an old turn's attribution (`#7078`). */
-  beginHandoff(terminal: string, handoff: string): null {
-    if (this.activeHandoff.get(terminal) === handoff) return null;
+   *  this delivery (#7069, #7070). Idempotent on retry (`#7078`), and verifies EVERY seat in the staged batch is still
+   *  active with its original `(room, member, handle, terminal)` and pending receipt — if any entry became invalid,
+   *  rejects the whole batch and triggers `look()` so still-valid rooms re-compose cleanly (`#7084`). */
+  beginHandoff(terminal: string, handoff: string): { readonly handoff: string; readonly accepted: boolean } {
+    if (this.activeHandoff.get(terminal) === handoff) return { handoff, accepted: true };
     const staged = this.pendingHandoffs.get(handoff);
-    if (!staged || staged.terminal !== terminal) return null;
+    if (!staged || staged.terminal !== terminal) return { handoff, accepted: false };
     this.pendingHandoffs.delete(handoff);
-    const valid = staged.waiting.filter((w) => {
+    const allValid = staged.waiting.length > 0 && staged.waiting.every((w) => {
       try {
         const room = this.o.store.get(w.room.id);
-        return room.seats.some((s) => s.member === w.seat.member && s.handle === w.seat.handle && s.left === undefined && s.terminal === terminal);
+        if (room.paused) return false;
+        const seat = room.seats.find((s) => s.member === w.seat.member && s.handle === w.seat.handle && s.left === undefined && s.terminal === terminal);
+        if (!seat || seat.muted) return false;
+        const receipt = room.receipts[w.message.seq]?.[w.seat.handle];
+        return receipt === "sent" || receipt === "queued";
       } catch {
         return false;
       }
     });
-    if (!valid.length) return null;
+    if (!allValid) {
+      queueMicrotask(() => this.look());
+      return { handoff, accepted: false };
+    }
     this.activeHandoff.set(terminal, handoff);
-    for (const w of valid) this.o.store.setReceipt(w.room.id, w.message.seq, w.seat.handle, "delivered");
-    this.counted(terminal, valid, staged.text);
-    return null;
+    for (const w of staged.waiting) this.o.store.setReceipt(w.room.id, w.message.seq, w.seat.handle, "delivered");
+    this.counted(terminal, staged.waiting, staged.text);
+    return { handoff, accepted: true };
   }
 
   /** Drops staged ACP handoffs discarded by user Esc (`stopTurn`), making those messages eligible again (#7069). */

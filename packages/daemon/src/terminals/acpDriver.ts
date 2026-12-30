@@ -523,18 +523,32 @@ async function main(): Promise<void> {
   const turn = async (text: string, handoff?: string): Promise<void> => {
     running = true; prompting = false; stopping = false; activeHandoffId = handoff ?? null; said = ""; thought = ""; tools = 0; section = "";
     if (handoff) {
-      // Idempotently confirm handoff start with daemon before invoking session/prompt so a transient 503 cannot
-      // execute the model without switching room attribution/receipts (#7078).
-      let confirmed = false;
+      // Idempotently confirm handoff start with daemon before invoking session/prompt; require explicit
+      // `{ accepted: true, handoff }` echo so a rejected/stale batch never invokes the model (#7078, #7084).
+      let accepted = false;
+      let daemonRejected = false;
       while (!stopping && !exiting) {
         try {
           const r = await post("/terminals/hook", { event: "AcpTurnStart", payload: { ...(sessionId ? { session_id: sessionId } : {}), prompt: text.slice(0, 4000), handoff } }, TELL_MS);
-          if (r.status === 200) { confirmed = true; break; }
-          if (r.status === 403) break;
-        } catch { /* retry until daemon confirms or turn is stopped */ }
+          if (r.status === 200) {
+            const outObj = r.body.output && typeof r.body.output === "object" ? (r.body.output as Json) : null;
+            accepted = outObj?.accepted === true && outObj?.handoff === handoff;
+            if (!accepted) daemonRejected = true;
+            break;
+          }
+          if (r.status === 403) { daemonRejected = true; break; }
+        } catch { /* retry until daemon answers or turn is stopped */ }
         await new Promise<void>((r) => { setTimeout(r, 150).unref?.(); });
       }
-      if (!confirmed) {
+      if (!accepted) {
+        if (!daemonRejected) {
+          // Stopped/cancelled while AcpTurnStart was in-flight or 503: release any unconfirmed staged handoff AND
+          // close any already-accepted turn on the daemon so status returns to idle and receipts settle (#7084).
+          pendingDropped.add(handoff);
+          flushDropped();
+          const inputClear = !typed && queue.length === 0 && early.length === 0;
+          await tell("AcpTurnEnd", { cancelled: true, handoff, inputClear, text: "" });
+        }
         activeHandoffId = null;
         running = false;
         const more = queue.shift();
