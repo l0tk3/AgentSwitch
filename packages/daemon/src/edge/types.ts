@@ -1,0 +1,325 @@
+/** Unified Edge Capability Layer v0 types, canonical digests, and fixed safe error codes (docs/edge-tools-v0.md). */
+
+import { createHash } from "node:crypto";
+
+/** Fixed safe error codes returned on remote `/edge/*` routes (never echo URLs, hostnames, params, or secrets;
+ *  remote/app.ts:176 logs JSON `error` strings on non-GET responses). */
+export type EdgeErrorCode =
+  | "edge_denied"
+  | "edge_expired"
+  | "edge_ssrf_blocked"
+  | "edge_redirect_blocked"
+  | "edge_withheld"
+  | "approval_unavailable"
+  | "edge_disabled"
+  | "edge_unauthorized"
+  | "edge_forbidden"
+  | "edge_not_found"
+  | "edge_conflict"
+  | "edge_bad_request"
+  | "edge_capability_unavailable"
+  | "edge_stale_epoch"
+  | "edge_internal_error";
+
+export class EdgeError extends Error {
+  constructor(
+    readonly status: number,
+    readonly code: EdgeErrorCode,
+    /** Local-only human detail; remote HTTP routes MUST serialize only `code` as `error`. */
+    readonly localDetail?: string,
+  ) {
+    super(localDetail ?? code);
+    this.name = "EdgeError";
+  }
+}
+
+export type ProviderKind = "local" | "node" | "mobile" | "plugin";
+export type ProviderPlatform = "macos" | "linux" | "ios" | "android" | "plugin";
+export type ProviderTransport = "inproc" | "mesh_https" | "reverse_sse" | "local_rpc";
+export type RiskLevel = "observe" | "scoped_read" | "mutating";
+export type RuntimeAvailabilityStatus = "available" | "needs_user_action" | "unavailable";
+
+export const RISK_RANK: Readonly<Record<RiskLevel, number>> = {
+  observe: 0,
+  scoped_read: 1,
+  mutating: 2,
+};
+
+export type CapabilityRuntimeAvailability = {
+  readonly status: RuntimeAvailabilityStatus;
+  readonly reason?: string;
+};
+
+export type CapabilityTargetSpec = {
+  readonly required: boolean;
+  readonly kind: "origin" | "none";
+  readonly schemes?: readonly ("https" | "http")[];
+  readonly identityPinning?: readonly ("tls_sha256")[];
+};
+
+export type CapabilityLimits = {
+  readonly maxTimeoutSec: number;
+  readonly maxRequestBytes: number;
+  readonly maxResponseBytes: number;
+};
+
+/** Static contract fields hashed into `manifestHash` (excludes dynamic `runtimeAvailability`). */
+export type CapabilityStaticContract = {
+  readonly id: string;
+  readonly version: string;
+  readonly title: string;
+  readonly summary: string;
+  readonly riskFloor: RiskLevel;
+  readonly modes: readonly ("oneshot" | "subscribe")[];
+  readonly cancelable: boolean;
+  readonly supportsStream: boolean;
+  readonly targetSpec: CapabilityTargetSpec;
+  readonly authModes: readonly ("none" | "local_device_secret" | "vault")[];
+  readonly limits: CapabilityLimits;
+  readonly paramsSchema: Record<string, unknown>;
+  readonly resultSchema: Record<string, unknown>;
+  readonly approvalTemplate: {
+    readonly action: string;
+    readonly extraFields?: readonly string[];
+  };
+};
+
+export type CapabilityManifest = CapabilityStaticContract & {
+  readonly runtimeAvailability: CapabilityRuntimeAvailability;
+};
+
+export type TargetReachability = {
+  readonly status: "reachable" | "unreachable" | "unverified" | "not_applicable";
+  readonly networkEpoch: string | null;
+  readonly checkedAt: number;
+};
+
+export type ActiveJobSummary = {
+  readonly jobId: string;
+  readonly resumable: boolean;
+};
+
+/** Four-dimensional independent provider health (§1.3). */
+export type ProviderHealth = {
+  readonly backhaulReady: "ready" | "unknown" | "offline";
+  readonly canAcceptNewJob: boolean;
+  readonly activeJobs: readonly ActiveJobSummary[];
+  readonly targetReachable: Readonly<Record<string, TargetReachability>>;
+  readonly lastHeartbeatAt: number | null;
+  readonly connectionEpoch: string | null;
+};
+
+export type EdgeProvider = {
+  readonly providerId: string;
+  readonly kind: ProviderKind;
+  readonly platform: ProviderPlatform;
+  readonly name: string;
+  readonly transport: ProviderTransport;
+  readonly pairingEpoch: string;
+  readonly availability: ProviderHealth;
+  readonly capabilities: readonly CapabilityManifest[];
+  readonly manifestHash: string;
+};
+
+export type EdgeExecutionState =
+  | "pending_approval"
+  | "queued"
+  | "accepted"
+  | "running"
+  | "reconciling"
+  | "succeeded"
+  | "failed"
+  | "denied"
+  | "canceled"
+  | "expired"
+  | "interrupted"
+  | "unknown";
+
+export const TERMINAL_STATES: ReadonlySet<EdgeExecutionState> = new Set<EdgeExecutionState>([
+  "succeeded",
+  "failed",
+  "denied",
+  "canceled",
+  "expired",
+  "interrupted",
+  "unknown",
+]);
+
+export type EdgeDeliveryState = "pending" | "delivered" | "acked";
+
+/** Frozen approval snapshot bound into `approval_digest` and `exec_lease` (§2.2). */
+export type FrozenApprovalSnapshot = {
+  readonly requesterScope: string;
+  readonly pairingEpoch: string;
+  readonly networkEpoch: string | null;
+  readonly providerId: string;
+  readonly capabilityId: string;
+  readonly manifestHash: string;
+  readonly effectiveRisk: RiskLevel;
+  readonly targetOrigin: string | null;
+  readonly targetIdentity: string | null;
+  readonly canonicalActionPath: string;
+  readonly paramsDigest: string;
+  readonly credentialRef: string;
+  readonly credentialVersion: string;
+  readonly expiresAt: number;
+};
+
+/** Server-issued one-time execution permit (§1.1, §1.3, #6621). */
+export type ExecLease = {
+  readonly jobId: string;
+  readonly approvalDigest: string;
+  readonly pairingEpoch: string;
+  readonly dispatchEpoch: number;
+  /** Strictly `<= min(job.deadlineAt, grant.expiresAt)`. */
+  readonly leaseExpiresAt: number;
+};
+
+export type EdgeDeviceSettingRow = {
+  readonly deviceId: string;
+  readonly edgeEnabled: boolean;
+  readonly pairingEpoch: string;
+  readonly eventSeq: number;
+  readonly lastAckedEventSeq: number;
+  readonly updatedAt: number;
+};
+
+export type EdgeGrantRow = {
+  readonly id: string;
+  readonly requesterScope: string;
+  readonly providerId: string;
+  readonly pairingEpoch: string;
+  readonly networkEpoch: string | null;
+  readonly capabilityId: string;
+  readonly manifestHash: string;
+  readonly effectiveRisk: RiskLevel;
+  readonly targetOrigin: string | null;
+  readonly targetIdentity: string | null;
+  readonly allowedMethods: readonly string[] | null;
+  readonly actionPathScope: string | null;
+  readonly paramsScopeDigest: string | null;
+  readonly credentialRef: string;
+  readonly credentialVersion: string;
+  readonly createdAt: number;
+  readonly expiresAt: number;
+  readonly revokedAt: number | null;
+};
+
+export type EdgeJobRow = {
+  readonly id: string;
+  readonly requesterScope: string;
+  readonly idempotencyKey: string;
+  readonly requestDigest: string;
+  readonly approvalDigest: string | null;
+  readonly providerId: string;
+  readonly pairingEpoch: string;
+  readonly dispatchEpoch: number;
+  readonly execLeaseIssued: boolean;
+  readonly capabilityId: string;
+  readonly manifestHash: string;
+  readonly requesterTerminalId: string;
+  readonly requesterSessionEpoch: string;
+  readonly requesterRoomId: string | null;
+  readonly requesterHandle: string | null;
+  readonly targetOrigin: string | null;
+  readonly executionState: EdgeExecutionState;
+  readonly deliveryState: EdgeDeliveryState;
+  readonly cancelRequestedAt: number | null;
+  readonly lastCompletedStep: string | null;
+  readonly resultPath: string | null;
+  readonly resultExpiresAt: number | null;
+  readonly resultSummary: string | null;
+  readonly errorCode: string | null;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+  readonly deadlineAt: number;
+};
+
+export type EdgeAuditRow = {
+  readonly id: number;
+  readonly ts: number;
+  readonly jobId: string | null;
+  readonly actor: string;
+  readonly event: string;
+  readonly providerId: string;
+  readonly capabilityId: string;
+  readonly targetOrigin: string | null;
+  readonly errorCode: string | null;
+};
+
+export type EdgeEventRow = {
+  readonly seq: number;
+  readonly deviceId: string;
+  readonly pairingEpoch: string;
+  readonly eventType: string;
+  readonly jobId: string | null;
+  readonly payload: Record<string, unknown>;
+  readonly createdAt: number;
+};
+
+/** Minimal sanitized approval summary returned by `GET /edge/admin/pending` (§2.1, §1.2). */
+export type PendingApprovalSummary = {
+  readonly jobId: string;
+  readonly providerId: string;
+  readonly capabilityId: string;
+  readonly effectiveRisk: RiskLevel;
+  readonly targetOrigin: string | null;
+  readonly targetIdentity: string | null;
+  readonly method: string | null;
+  readonly canonicalActionPath: string;
+  readonly impactSummary: string;
+  readonly credentialRef: string;
+  readonly credentialVersion: string;
+  readonly requesterScope: string;
+  readonly requesterHandle: string | null;
+  readonly pairingEpoch: string;
+  readonly manifestHash: string;
+  readonly paramsDigest: string;
+  readonly createdAt: number;
+  readonly deadlineAt: number;
+  readonly readOnlyUnverified?: boolean;
+};
+
+/** Deterministic JSON stringification with recursively sorted object keys. */
+export function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map((v) => (v === undefined ? "null" : canonicalJson(v))).join(",")}]`;
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, v]) => v !== undefined)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`).join(",")}}`;
+}
+
+export function sha256Hex(input: string | Buffer): string {
+  return createHash("sha256").update(input).digest("hex");
+}
+
+/** Static-only manifest hash (§1.1, #6615): excludes dynamic `runtimeAvailability`. */
+export function computeManifestHash(capabilities: readonly CapabilityManifest[]): string {
+  const staticCaps = [...capabilities]
+    .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+    .map(({ runtimeAvailability: _dyn, ...rest }) => rest);
+  return sha256Hex(canonicalJson(staticCaps));
+}
+
+export function computeRequestDigest(input: {
+  readonly providerId: string;
+  readonly capabilityId: string;
+  readonly targetOrigin: string | null;
+  readonly params: Record<string, unknown>;
+  readonly credentialRef: string;
+}): string {
+  return sha256Hex(canonicalJson(input));
+}
+
+export function computeApprovalDigest(snapshot: FrozenApprovalSnapshot): string {
+  return sha256Hex(canonicalJson(snapshot));
+}
+
+/** Max `waitSec` allowed by `edge_invoke` (strictly below `roomKitClient.ts:25` 60s timeout). */
+export const MAX_EDGE_WAIT_SEC = 25;
+export const DEFAULT_EDGE_WAIT_SEC = 10;
+export const MAX_EDGE_RESULT_BYTES = 512 * 1024;
+export const HARD_EDGE_REDACT_CAP_BYTES = 4 * 1024 * 1024;
+export const MAX_MUTATING_GRANT_TTL_MS = 10 * 60_000;
+export const DEFAULT_RESULT_TTL_MS = 30 * 60_000;

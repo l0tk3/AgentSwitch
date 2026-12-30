@@ -82,4 +82,14 @@ export class Client {
   /** What paired nodes may do here (docs/mesh-v0.md): type into this node's terminals. */
   mesh() { return this.call<{ keyboard: boolean }>("GET", "/settings/mesh"); }
   setMesh(mesh: { keyboard: boolean }) { return this.call<{ keyboard: boolean }>("PUT", "/settings/mesh", mesh); }
+  /** Edge Capability Layer local admin & headless approval routes (docs/edge-tools-v0.md §2.1). */
+  edgeProviders() { return this.call<{ enabled: boolean; providers: unknown[] }>("GET", "/edge/providers"); }
+  edgeDevices() { return this.call<{ devices: { deviceId: string; name: string; platform: string; role: string | null; edgeEnabled: boolean; pairingEpoch: string; updatedAt: number }[] }>("GET", "/edge/devices"); }
+  setEdgeDevice(id: string, edgeEnabled: boolean) { return this.call<{ setting: unknown }>("PATCH", `/edge/devices/${encodeURIComponent(id)}`, { edgeEnabled }); }
+  edgeGrants(includeRevoked = false) { return this.call<{ grants: { id: string; providerId: string; capabilityId: string; effectiveRisk: string; targetOrigin: string | null; credentialRef: string; expiresAt: number; revokedAt: number | null }[] }>("GET", `/edge/grants${includeRevoked ? "?includeRevoked=1" : ""}`); }
+  revokeEdgeGrant(id: string) { return this.call<{ ok: true }>("DELETE", `/edge/grants/${encodeURIComponent(id)}`); }
+  edgeAdminPending() { return this.call<{ pending: { jobId: string; providerId: string; capabilityId: string; effectiveRisk: string; targetOrigin: string | null; targetIdentity: string | null; method: string | null; canonicalActionPath: string; impactSummary: string; credentialRef: string; requesterScope: string; deadlineAt: number; readOnlyUnverified?: boolean }[] }>("GET", "/edge/admin/pending"); }
+  edgeAdminDecide(jobId: string, decision: "approve" | "deny", opts: { grantTtlSec?: number; targetIdentity?: string } = {}) {
+    return this.call<{ job: unknown; grant?: unknown }>("POST", `/edge/admin/jobs/${encodeURIComponent(jobId)}/decision`, { decision, ...opts });
+  }
 }

@@ -398,8 +398,14 @@ export class RoomKit {
     readonly remoteSeat?: (seat: Seat & { readonly remote: SeatRemote }) => SeatLive | null;
     /** Unseat a cross-node federated member and notify its peer node (#6162). */
     readonly unseatRemote?: (roomId: string, handle: string, by?: string) => Promise<boolean>;
-    /** More tools every terminal has, in a room or not (the password book's, vault/passwordTools.ts, user #865). */
-    readonly extra?: { tools(): readonly KitTool[]; has(name: string): boolean; call(terminal: string, name: string, args: Record<string, unknown>): KitAnswer | Promise<KitAnswer> }; }) {}
+    /** More tools every terminal has, in a room or not (e.g., vault/passwordTools.ts, edge/tools.ts). */
+    readonly extra?: { tools(): readonly KitTool[]; has(name: string): boolean; call(terminal: string, name: string, args: Record<string, unknown>): KitAnswer | Promise<KitAnswer> };
+    /** Multiple tool extensions every terminal has (supersedes single `extra`; docs/edge-tools-v0.md §1.4). */
+    readonly extras?: readonly { tools(): readonly KitTool[]; has(name: string): boolean; call(terminal: string, name: string, args: Record<string, unknown>): KitAnswer | Promise<KitAnswer> }[]; }) {}
+
+  private extraList() {
+    return [...(this.o.extra ? [this.o.extra] : []), ...(this.o.extras ?? [])];
+  }
 
   private readonly seen = new Set<string>();
 
@@ -415,7 +421,7 @@ export class RoomKit {
     // it may be seated or made an admin long after it starts, so include `room_admin` whenever `org` is available;
     // every call still enforces `mayAdd(terminal)` at call time (#5070).
     const sits = this.o.store.roomsOf(terminal);
-    const extra = this.o.extra?.tools() ?? [];
+    const extra = this.extraList().flatMap((e) => e.tools());
     const org = this.o.org?.();
     if (!sits.length) return always ? [...TOOLS, ...(org ? ORG_TOOLS : []), ...extra] : extra;
     const own = TOOLS;
@@ -538,7 +544,8 @@ export class RoomKit {
    *  is refused whatever the agent still lists. */
   async call(terminal: string, asked: string, given: Record<string, unknown>): Promise<KitAnswer> {
     const [name, args] = ALIASES[asked]?.(given) ?? [asked, given];
-    if (this.o.extra?.has(name)) return this.o.extra.call(terminal, name, args);
+    const ext = this.extraList().find((e) => e.has(name));
+    if (ext) return ext.call(terminal, name, args);
     try {
       if (name === "room_admin") {
         const org = this.o.org?.();

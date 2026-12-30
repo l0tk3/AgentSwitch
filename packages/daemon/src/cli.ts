@@ -84,6 +84,9 @@ const { values, positionals } = parseArgs({
     force: { type: "boolean", default: false },
     // config (tui/)
     lang: { type: "string" },
+    // edge (docs/edge-tools-v0.md §2.1)
+    "grant-ttl": { type: "string" },
+    "target-identity": { type: "string" },
     // Added by `secret-gate browser` for a Playwright MCP of its own; the bridge has no files of its own to put there.
     "output-dir": { type: "string" },
   },
@@ -95,7 +98,7 @@ const here = new Client(values.server, fetch, readLocalToken(cfg.home), nodesKey
 const client = values.on ? here.on(values.on) : here;
 const out = (v: unknown) => console.log(JSON.stringify(v, null, 2));
 
-const USAGE = "usage: serve | health | engine | browser-mcp | pair | devices | nodes [add|remove] | node [run|name|restart] | service | doctor | gate | leftovers [end] | profiles [new|api|color|rm] | config [page] [--lang l] | console; --on <node>";
+const USAGE = "usage: serve | health | engine | browser-mcp | pair | devices | nodes [add|remove] | node [run|name|restart] | service | doctor | gate | leftovers [end] | profiles [new|api|color|rm] | edge [providers|pending|approve|deny|grants|revoke|devices|enable|disable] | config [page] [--lang l] | console; --on <node>";
 
 const ago = (ts: number | null): string => {
   if (ts === null) return "never";
@@ -267,6 +270,68 @@ async function main(): Promise<number> {
         },
         doctor: async () => { const lines: string[] = []; await doctor(process.env, (l) => lines.push(l), locale); return lines; },
       }, locale, a1);
+    }
+    case "edge": {
+      // Strictly local node only (§2.1): v0 forbids remote Mesh proxy approval.
+      if (values.on) throw new Error("edge admin/approval commands run locally on the target node only (--on is forbidden)");
+      switch (a1 ?? "pending") {
+        case "providers": {
+          const res = await here.edgeProviders();
+          out(res);
+          return 0;
+        }
+        case "pending": {
+          const { pending } = await here.edgeAdminPending();
+          if (values.json) { out(pending); return 0; }
+          if (!pending.length) { console.log("no pending edge approval requests"); return 0; }
+          for (const p of pending) {
+            console.log(`${p.jobId}  [${p.effectiveRisk}]  ${p.capabilityId}  ${p.targetOrigin ?? "(local)"}  action="${p.canonicalActionPath}"  cred=${p.credentialRef}  requester=${p.requesterScope}${p.readOnlyUnverified ? "  (read-only unverified)" : ""}`);
+          }
+          return 0;
+        }
+        case "approve":
+        case "deny": {
+          const decision: "approve" | "deny" = a1 === "approve" ? "approve" : "deny";
+          if (!a2) throw new Error(`edge ${decision} <jobId> [--grant-ttl <sec>] [--target-identity <tls_sha256:...>]`);
+          const grantTtlSec = values["grant-ttl"] ? Number(values["grant-ttl"]) : undefined;
+          if (grantTtlSec !== undefined && (!Number.isInteger(grantTtlSec) || grantTtlSec < 1)) {
+            throw new Error("--grant-ttl must be a positive integer number of seconds");
+          }
+          const res = await here.edgeAdminDecide(a2, decision, {
+            ...(grantTtlSec !== undefined ? { grantTtlSec } : {}),
+            ...(values["target-identity"] ? { targetIdentity: values["target-identity"] } : {}),
+          });
+          out(res);
+          return 0;
+        }
+        case "grants": {
+          const { grants } = await here.edgeGrants();
+          if (values.json) { out(grants); return 0; }
+          if (!grants.length) { console.log("no active edge grants"); return 0; }
+          for (const g of grants) console.log(`${g.id}  ${g.providerId}  ${g.capabilityId}  [${g.effectiveRisk}]  ${g.targetOrigin ?? "-"}  cred=${g.credentialRef}`);
+          return 0;
+        }
+        case "revoke": {
+          if (!a2) throw new Error("edge revoke <grantId>");
+          out(await here.revokeEdgeGrant(a2));
+          return 0;
+        }
+        case "devices": {
+          const { devices } = await here.edgeDevices();
+          if (values.json) { out(devices); return 0; }
+          for (const d of devices) console.log(`${d.deviceId}  ${d.edgeEnabled ? "enabled " : "disabled"}  ${(d.role ?? "legacy").padEnd(6)}  ${d.platform.padEnd(7)}  ${d.name}`);
+          if (!devices.length) console.log("no paired devices");
+          return 0;
+        }
+        case "enable":
+        case "disable": {
+          if (!a2) throw new Error(`edge ${a1} <deviceId>`);
+          out(await here.setEdgeDevice(a2, a1 === "enable"));
+          return 0;
+        }
+        default:
+          throw new Error("edge subcommand: providers | pending | approve <jobId> | deny <jobId> | grants | revoke <grantId> | devices | enable <deviceId> | disable <deviceId>");
+      }
     }
     case "console": {
       const { path } = await here.consoleLink();

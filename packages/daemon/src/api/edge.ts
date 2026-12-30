@@ -1,0 +1,605 @@
+/** Edge Capability Layer HTTP & SSE routes (§2.1 Route × Role × Resource Ownership matrix).
+ *
+ *  - Local-only admin routes (`/edge/providers`, `/edge/grants`, `/edge/devices`, `/edge/admin/*`):
+ *    NEVER on `REMOTE_ROUTES`, explicitly refuse any remote caller (`remoteCaller(c.env) !== null`).
+ *  - Phone-only remote routes (`/edge/providers/register`, `/edge/heartbeat`, `/edge/jobs/pending`,
+ *    `/edge/stream`, `/edge/jobs/:id/{notice-ack,approval,claim,progress,result}`):
+ *    Hard check `caller.role === "phone"` (missing `role` rejected). All errors return fixed safe codes only.
+ *  - Node-only remote routes (`/edge/mesh/*`):
+ *    Hard check `caller.role === "node"` (no `fromNode` legacy platform fallback); resolves full fingerprint
+ *    via `book.byInbound(caller.deviceId)` and `pairingEpoch` via `edge.store` keyed by authenticated `deviceId`.
+ */
+
+import type { Context, Hono } from "hono";
+import { streamSSE } from "hono/streaming";
+import { z } from "zod";
+import { remoteCaller, type RemoteCaller } from "../core/caller.js";
+import type { EdgeEngine } from "../edge/jobs.js";
+import { EdgeError, type CapabilityManifest, type EdgeErrorCode } from "../edge/types.js";
+import type { NodeBook } from "../nodes/book.js";
+
+export type EdgeDeviceRecord = {
+  readonly id: string;
+  readonly name: string;
+  readonly platform: string;
+  readonly role?: "node" | "phone";
+  readonly revokedAt: number | null;
+};
+
+export type EdgeDevicesView = {
+  getDevice(id: string): EdgeDeviceRecord | undefined;
+  listDevices(): readonly EdgeDeviceRecord[];
+};
+
+export type EdgeApiDeps = {
+  readonly engine: EdgeEngine;
+  readonly devices: EdgeDevicesView;
+  readonly nodeBook?: Pick<NodeBook, "byInbound">;
+  readonly sseHeartbeatMs?: number;
+};
+
+const RiskEnum = z.enum(["observe", "scoped_read", "mutating"]);
+const RuntimeStatusEnum = z.enum(["available", "needs_user_action", "unavailable"]);
+
+const CapabilitySchema = z.object({
+  id: z.string().min(1).max(128),
+  version: z.string().min(1).max(32),
+  title: z.string().min(1).max(120),
+  summary: z.string().min(1).max(400),
+  riskFloor: RiskEnum,
+  modes: z.array(z.enum(["oneshot", "subscribe"])).min(1),
+  cancelable: z.boolean(),
+  supportsStream: z.boolean(),
+  targetSpec: z.object({
+    required: z.boolean(),
+    kind: z.enum(["origin", "none"]),
+    schemes: z.array(z.enum(["https", "http"])).optional(),
+    identityPinning: z.array(z.literal("tls_sha256")).optional(),
+  }),
+  authModes: z.array(z.enum(["none", "local_device_secret", "vault"])).min(1),
+  limits: z.object({
+    maxTimeoutSec: z.number().int().min(1).max(300),
+    maxRequestBytes: z.number().int().min(0).max(4 * 1024 * 1024),
+    maxResponseBytes: z.number().int().min(0).max(4 * 1024 * 1024),
+  }),
+  runtimeAvailability: z.object({
+    status: RuntimeStatusEnum,
+    reason: z.string().max(200).optional(),
+  }),
+  paramsSchema: z.record(z.string(), z.unknown()),
+  resultSchema: z.record(z.string(), z.unknown()),
+  approvalTemplate: z.object({
+    action: z.string().min(1).max(300),
+    extraFields: z.array(z.string().max(64)).optional(),
+  }),
+});
+
+const RegisterSchema = z.object({
+  platform: z.enum(["ios", "android"]),
+  capabilities: z.array(CapabilitySchema).max(64),
+  canAcceptNewJob: z.boolean(),
+  activeJobs: z.array(z.object({ jobId: z.string().min(1).max(64), resumable: z.boolean() })).max(32).optional(),
+  networkEpoch: z.string().max(128).nullable().optional(),
+});
+
+const HeartbeatSchema = z.object({
+  pairingEpoch: z.string().min(1).max(128),
+  connectionEpoch: z.string().min(1).max(128),
+  canAcceptNewJob: z.boolean(),
+  activeJobs: z.array(z.object({ jobId: z.string().min(1).max(64), resumable: z.boolean() })).max(32).optional(),
+  networkEpoch: z.string().max(128).nullable().optional(),
+});
+
+const ApprovalSchema = z.object({
+  decision: z.enum(["approve", "deny"]),
+  grantTtlSec: z.number().int().min(1).max(86_400).optional(),
+  snapshot: z.object({
+    requesterScope: z.string().max(256).optional(),
+    pairingEpoch: z.string().max(128).optional(),
+    networkEpoch: z.string().max(128).nullable().optional(),
+    providerId: z.string().max(128).optional(),
+    capabilityId: z.string().max(128).optional(),
+    manifestHash: z.string().max(128).optional(),
+    targetOrigin: z.string().max(256).nullable().optional(),
+    targetIdentity: z.string().max(256).nullable().optional(),
+    paramsDigest: z.string().max(128).optional(),
+    credentialRef: z.string().max(128).optional(),
+    credentialVersion: z.string().max(128).optional(),
+    expiresAt: z.number().int().optional(),
+  }).optional(),
+});
+
+const ClaimSchema = z.object({
+  dispatchEpoch: z.number().int().min(0),
+});
+
+const ProgressSchema = z.object({
+  dispatchEpoch: z.number().int().min(0),
+  step: z.string().min(1).max(200),
+});
+
+const ResultSchema = z.object({
+  dispatchEpoch: z.number().int().min(0),
+  state: z.enum(["succeeded", "failed", "canceled", "interrupted", "unknown"]),
+  result: z.record(z.string(), z.unknown()).optional(),
+  errorCode: z.string().max(64).nullable().optional(),
+  targetReachable: z.object({
+    origin: z.string().max(256),
+    status: z.enum(["reachable", "unreachable"]),
+    networkEpoch: z.string().max(128).nullable(),
+  }).optional(),
+});
+
+const AdminDecisionSchema = z.object({
+  decision: z.enum(["approve", "deny"]),
+  grantTtlSec: z.number().int().min(1).max(86_400).optional(),
+  targetIdentity: z.string().max(256).nullable().optional(),
+});
+
+const DevicePatchSchema = z.object({
+  edgeEnabled: z.boolean(),
+});
+
+const MeshInvokeSchema = z.object({
+  capabilityId: z.string().min(1).max(128),
+  target: z.string().max(256).nullable().optional(),
+  params: z.record(z.string(), z.unknown()).default({}),
+  timeoutSec: z.number().int().min(1).max(30).optional(),
+  idempotencyKey: z.string().min(1).max(128),
+  requesterTerminalId: z.string().min(1).max(128),
+  requesterSessionEpoch: z.string().min(1).max(128),
+  requesterHandle: z.string().max(64).nullable().optional(),
+  waitSec: z.number().min(0).max(25).optional(),
+});
+
+function safeError(c: Context, err: unknown, isRemote: boolean) {
+  if (err instanceof EdgeError) {
+    // Remote routes MUST serialize ONLY the fixed safe enum code (§2.2 #4, remote/app.ts:176)
+    return c.json(
+      isRemote ? { error: err.code } : { error: err.code, ...(err.localDetail ? { detail: err.localDetail } : {}) },
+      err.status as 400 | 401 | 403 | 404 | 409 | 413 | 500 | 502 | 503 | 504,
+    );
+  }
+  const code: EdgeErrorCode = "edge_internal_error";
+  return c.json({ error: code }, 500);
+}
+
+function requireLocalOnly(c: Context): Response | null {
+  if (remoteCaller(c.env) !== null) {
+    return c.json({ error: "edge_forbidden" }, 403);
+  }
+  return null;
+}
+
+function requirePhoneCaller(c: Context, deps: EdgeApiDeps): RemoteCaller | Response {
+  const caller = remoteCaller(c.env);
+  // Strict role enforcement: legacy devices missing `role` are rejected (§2.1)
+  if (!caller || caller.role !== "phone") {
+    return c.json({ error: "edge_forbidden" }, 403);
+  }
+  const dev = deps.devices.getDevice(caller.deviceId);
+  if (!dev || dev.revokedAt !== null || dev.role !== "phone") {
+    return c.json({ error: "edge_unauthorized" }, 401);
+  }
+  return caller;
+}
+
+function requireNodeCaller(c: Context, deps: EdgeApiDeps): {
+  readonly caller: RemoteCaller;
+  readonly fingerprint: string;
+  readonly pairingEpoch: string;
+  readonly scopePrefix: string;
+} | Response {
+  const caller = remoteCaller(c.env);
+  // Hard check `role === "node"` — NEVER fall back to `fromNode` legacy platform heuristic (§2.1, #6611)
+  if (!caller || caller.role !== "node") {
+    return c.json({ error: "edge_forbidden" }, 403);
+  }
+  const dev = deps.devices.getDevice(caller.deviceId);
+  if (!dev || dev.revokedAt !== null || dev.role !== "node") {
+    return c.json({ error: "edge_unauthorized" }, 401);
+  }
+  // Resolve mutual-pairing full certificate fingerprint via `nodes/book.ts:128` `byInbound(deviceId)`
+  const peer = deps.nodeBook?.byInbound(caller.deviceId);
+  if (!peer) {
+    return c.json({ error: "edge_forbidden" }, 403);
+  }
+  // Resolve `pairingEpoch` from local `edge_device_settings` keyed by the same authenticated `deviceId` (#6621)
+  const setting = deps.engine.store.ensureDeviceSetting(caller.deviceId);
+  const scopePrefix = `node:${peer.fingerprint}:${setting.pairingEpoch}`;
+  return { caller, fingerprint: peer.fingerprint, pairingEpoch: setting.pairingEpoch, scopePrefix };
+}
+
+export function mountEdge(app: Hono, deps: EdgeApiDeps): void {
+  const { engine } = deps;
+
+  // =========================================================================
+  // 1. LOCAL-ONLY ADMIN & APPROVAL ROUTES (NEVER in REMOTE_ROUTES)
+  // =========================================================================
+
+  app.get("/edge/providers", (c) => {
+    const blocked = requireLocalOnly(c);
+    if (blocked) return blocked;
+    return c.json({ enabled: engine.enabled, providers: engine.listProviders() });
+  });
+
+  app.get("/edge/devices", (c) => {
+    const blocked = requireLocalOnly(c);
+    if (blocked) return blocked;
+    const devices = deps.devices.listDevices()
+      .filter((d) => d.revokedAt === null)
+      .map((d) => {
+        const setting = engine.store.ensureDeviceSetting(d.id);
+        return {
+          deviceId: d.id,
+          name: d.name,
+          platform: d.platform,
+          role: d.role ?? null,
+          edgeEnabled: setting.edgeEnabled,
+          pairingEpoch: setting.pairingEpoch,
+          updatedAt: setting.updatedAt,
+        };
+      });
+    return c.json({ devices });
+  });
+
+  app.patch("/edge/devices/:id", async (c) => {
+    const blocked = requireLocalOnly(c);
+    if (blocked) return blocked;
+    const id = c.req.param("id");
+    const dev = deps.devices.getDevice(id);
+    if (!dev || dev.revokedAt !== null) return c.json({ error: "edge_not_found" }, 404);
+    if (dev.role !== "phone") {
+      return c.json({ error: "edge_forbidden", detail: "only paired phones with explicit role='phone' can be toggled as edge providers" }, 403);
+    }
+    const raw = await c.req.json().catch(() => null);
+    const parsed = DevicePatchSchema.safeParse(raw);
+    if (!parsed.success) return c.json({ error: "edge_bad_request" }, 400);
+    const setting = engine.store.setDeviceEnabled(id, parsed.data.edgeEnabled);
+    if (!parsed.data.edgeEnabled) {
+      engine.registry.remove(`device:${id}`);
+    }
+    return c.json({ setting });
+  });
+
+  app.get("/edge/grants", (c) => {
+    const blocked = requireLocalOnly(c);
+    if (blocked) return blocked;
+    const includeRevoked = c.req.query("includeRevoked") === "1";
+    return c.json({ grants: engine.store.listGrants({ includeRevoked }) });
+  });
+
+  app.delete("/edge/grants/:id", (c) => {
+    const blocked = requireLocalOnly(c);
+    if (blocked) return blocked;
+    const revoked = engine.store.revokeGrant(c.req.param("id"));
+    if (!revoked) return c.json({ error: "edge_not_found" }, 404);
+    return c.json({ ok: true });
+  });
+
+  app.get("/edge/admin/pending", (c) => {
+    const blocked = requireLocalOnly(c);
+    if (blocked) return blocked;
+    return c.json({ pending: engine.listAdminPending() });
+  });
+
+  app.post("/edge/admin/jobs/:id/decision", async (c) => {
+    const blocked = requireLocalOnly(c);
+    if (blocked) return blocked;
+    const raw = await c.req.json().catch(() => null);
+    const parsed = AdminDecisionSchema.safeParse(raw);
+    if (!parsed.success) return c.json({ error: "edge_bad_request" }, 400);
+    try {
+      const out = await engine.adminDecide(c.req.param("id"), {
+        decision: parsed.data.decision,
+        ...(parsed.data.grantTtlSec !== undefined ? { grantTtlSec: parsed.data.grantTtlSec } : {}),
+        ...(parsed.data.targetIdentity !== undefined ? { targetIdentity: parsed.data.targetIdentity } : {}),
+      });
+      return c.json(out);
+    } catch (err) {
+      return safeError(c, err, false);
+    }
+  });
+
+  // =========================================================================
+  // 2. PHONE-ONLY REVERSE-SSE PROVIDER ROUTES (on REMOTE_ROUTES)
+  // =========================================================================
+
+  app.post("/edge/providers/register", async (c) => {
+    const caller = requirePhoneCaller(c, deps);
+    if (caller instanceof Response) return caller;
+    const raw = await c.req.json().catch(() => null);
+    const parsed = RegisterSchema.safeParse(raw);
+    if (!parsed.success) return c.json({ error: "edge_bad_request" }, 400);
+    const dev = deps.devices.getDevice(caller.deviceId)!;
+    try {
+      const provider = engine.registerMobileProvider({
+        deviceId: caller.deviceId,
+        deviceName: dev.name,
+        platform: parsed.data.platform,
+        capabilities: parsed.data.capabilities as CapabilityManifest[],
+        canAcceptNewJob: parsed.data.canAcceptNewJob,
+        ...(parsed.data.activeJobs ? { activeJobs: parsed.data.activeJobs } : {}),
+        ...(parsed.data.networkEpoch !== undefined ? { networkEpoch: parsed.data.networkEpoch } : {}),
+      });
+      return c.json({ provider });
+    } catch (err) {
+      return safeError(c, err, true);
+    }
+  });
+
+  app.post("/edge/heartbeat", async (c) => {
+    const caller = requirePhoneCaller(c, deps);
+    if (caller instanceof Response) return caller;
+    const raw = await c.req.json().catch(() => null);
+    const parsed = HeartbeatSchema.safeParse(raw);
+    if (!parsed.success) return c.json({ error: "edge_bad_request" }, 400);
+    try {
+      const provider = engine.heartbeatMobileProvider({
+        deviceId: caller.deviceId,
+        pairingEpoch: parsed.data.pairingEpoch,
+        connectionEpoch: parsed.data.connectionEpoch,
+        canAcceptNewJob: parsed.data.canAcceptNewJob,
+        ...(parsed.data.activeJobs ? { activeJobs: parsed.data.activeJobs } : {}),
+        ...(parsed.data.networkEpoch !== undefined ? { networkEpoch: parsed.data.networkEpoch } : {}),
+      });
+      return c.json({ ok: true, availability: provider.availability });
+    } catch (err) {
+      return safeError(c, err, true);
+    }
+  });
+
+  app.get("/edge/jobs/pending", (c) => {
+    const caller = requirePhoneCaller(c, deps);
+    if (caller instanceof Response) return caller;
+    try {
+      return c.json(engine.getPendingForDevice(caller.deviceId));
+    } catch (err) {
+      return safeError(c, err, true);
+    }
+  });
+
+  app.get("/edge/stream", (c) => {
+    const caller = requirePhoneCaller(c, deps);
+    if (caller instanceof Response) return caller;
+    const setting = engine.store.getDeviceSetting(caller.deviceId);
+    if (!setting || !setting.edgeEnabled) {
+      return c.json({ error: "edge_disabled" }, 403);
+    }
+    const afterParam = c.req.query("after");
+    const afterSeq = afterParam !== undefined && /^\d+$/.test(afterParam) ? Number(afterParam) : 0;
+    const heartbeatMs = deps.sseHeartbeatMs ?? 20_000;
+
+    return streamSSE(c, async (stream) => {
+      let closed = false;
+      const send = (event: string, data: unknown, id?: string): void => {
+        if (closed) return;
+        void stream.writeSSE({
+          event,
+          data: JSON.stringify(data),
+          ...(id !== undefined ? { id } : {}),
+        }).catch(() => { closed = true; });
+      };
+      const close = (): void => {
+        if (closed) return;
+        closed = true;
+        void stream.close();
+      };
+
+      const attached = engine.attachDeviceStream({
+        deviceId: caller.deviceId,
+        afterSeq,
+        send,
+        close,
+      });
+
+      const timer = setInterval(() => {
+        if (closed) return;
+        // Explicit authenticated `event: heartbeat` (NOT `: ping` comment which SSEParser drops; §1.1 #2)
+        send("heartbeat", {
+          deviceId: caller.deviceId,
+          pairingEpoch: attached.pairingEpoch,
+          connectionEpoch: attached.connectionEpoch,
+          ts: Date.now(),
+        });
+      }, heartbeatMs);
+      timer.unref();
+
+      await new Promise<void>((resolve) => {
+        stream.onAbort(() => {
+          closed = true;
+          clearInterval(timer);
+          attached.detach();
+          resolve();
+        });
+      });
+    });
+  });
+
+  app.post("/edge/jobs/:id/notice-ack", (c) => {
+    const caller = requirePhoneCaller(c, deps);
+    if (caller instanceof Response) return caller;
+    try {
+      const job = engine.mobileNoticeAck(caller.deviceId, c.req.param("id"));
+      return c.json({ ok: true, jobId: job.id, deliveryState: job.deliveryState });
+    } catch (err) {
+      return safeError(c, err, true);
+    }
+  });
+
+  app.post("/edge/jobs/:id/approval", async (c) => {
+    const caller = requirePhoneCaller(c, deps);
+    if (caller instanceof Response) return caller;
+    const raw = await c.req.json().catch(() => null);
+    const parsed = ApprovalSchema.safeParse(raw);
+    if (!parsed.success) return c.json({ error: "edge_bad_request" }, 400);
+    try {
+      const out = engine.mobileApproval(caller.deviceId, c.req.param("id"), {
+        decision: parsed.data.decision,
+        ...(parsed.data.grantTtlSec !== undefined ? { grantTtlSec: parsed.data.grantTtlSec } : {}),
+        ...(parsed.data.snapshot ? { snapshot: parsed.data.snapshot } : {}),
+      });
+      return c.json({
+        ok: true,
+        jobId: out.job.id,
+        executionState: out.job.executionState,
+        dispatchEpoch: out.job.dispatchEpoch,
+        ...(out.lease ? { lease: out.lease } : {}),
+        ...(out.grant ? { grantId: out.grant.id, grantExpiresAt: out.grant.expiresAt } : {}),
+      });
+    } catch (err) {
+      return safeError(c, err, true);
+    }
+  });
+
+  app.post("/edge/jobs/:id/claim", async (c) => {
+    const caller = requirePhoneCaller(c, deps);
+    if (caller instanceof Response) return caller;
+    const raw = await c.req.json().catch(() => null);
+    const parsed = ClaimSchema.safeParse(raw);
+    if (!parsed.success) return c.json({ error: "edge_bad_request" }, 400);
+    try {
+      const out = engine.mobileClaimQueued(caller.deviceId, c.req.param("id"), parsed.data.dispatchEpoch);
+      return c.json({ ok: true, jobId: out.job.id, executionState: out.job.executionState, lease: out.lease });
+    } catch (err) {
+      return safeError(c, err, true);
+    }
+  });
+
+  app.post("/edge/jobs/:id/progress", async (c) => {
+    const caller = requirePhoneCaller(c, deps);
+    if (caller instanceof Response) return caller;
+    const raw = await c.req.json().catch(() => null);
+    const parsed = ProgressSchema.safeParse(raw);
+    if (!parsed.success) return c.json({ error: "edge_bad_request" }, 400);
+    try {
+      const job = engine.mobileProgress(caller.deviceId, c.req.param("id"), parsed.data);
+      return c.json({ ok: true, jobId: job.id, executionState: job.executionState, lastCompletedStep: job.lastCompletedStep });
+    } catch (err) {
+      return safeError(c, err, true);
+    }
+  });
+
+  app.post("/edge/jobs/:id/result", async (c) => {
+    const caller = requirePhoneCaller(c, deps);
+    if (caller instanceof Response) return caller;
+    const raw = await c.req.json().catch(() => null);
+    const parsed = ResultSchema.safeParse(raw);
+    if (!parsed.success) return c.json({ error: "edge_bad_request" }, 400);
+    try {
+      const out = engine.mobileResult(caller.deviceId, c.req.param("id"), {
+        dispatchEpoch: parsed.data.dispatchEpoch,
+        state: parsed.data.state,
+        ...(parsed.data.result !== undefined ? { result: parsed.data.result } : {}),
+        ...(parsed.data.errorCode !== undefined ? { errorCode: parsed.data.errorCode } : {}),
+        ...(parsed.data.targetReachable ? { targetReachable: parsed.data.targetReachable } : {}),
+      });
+      return c.json({
+        ok: true,
+        deliveryAcked: out.deliveryAcked,
+        alreadyTerminal: out.alreadyTerminal,
+        jobId: out.job.id,
+        executionState: out.job.executionState,
+      });
+    } catch (err) {
+      return safeError(c, err, true);
+    }
+  });
+
+  // =========================================================================
+  // 3. NODE-ONLY 1-HOP MESH ROUTES (on REMOTE_ROUTES; strict role="node" + byInbound)
+  // =========================================================================
+
+  app.get("/edge/mesh/providers", (c) => {
+    const auth = requireNodeCaller(c, deps);
+    if (auth instanceof Response) return auth;
+    // Strictly 1-hop: expose ONLY this node's local PC provider (NEVER re-expose phones or other nodes; §1.1)
+    const providers = engine.listProviders({ kind: "local" });
+    return c.json({ providers });
+  });
+
+  app.post("/edge/mesh/jobs", async (c) => {
+    const auth = requireNodeCaller(c, deps);
+    if (auth instanceof Response) return auth;
+    const raw = await c.req.json().catch(() => null);
+    const parsed = MeshInvokeSchema.safeParse(raw);
+    if (!parsed.success) return c.json({ error: "edge_bad_request" }, 400);
+    try {
+      // Force trusted origin fingerprint + pairingEpoch prefix into requesterScope (§1.4, §2.1, #6611, #6621)
+      const requesterScope = `${auth.scopePrefix}:terminal:${parsed.data.requesterTerminalId}:${parsed.data.requesterSessionEpoch}`;
+      const out = await engine.invoke({
+        requesterScope,
+        requesterTerminalId: parsed.data.requesterTerminalId,
+        requesterSessionEpoch: parsed.data.requesterSessionEpoch,
+        requesterHandle: parsed.data.requesterHandle ?? null,
+        providerId: "local",
+        capabilityId: parsed.data.capabilityId,
+        target: parsed.data.target ?? null,
+        params: parsed.data.params,
+        ...(parsed.data.timeoutSec !== undefined ? { timeoutSec: parsed.data.timeoutSec } : {}),
+        idempotencyKey: parsed.data.idempotencyKey,
+        ...(parsed.data.waitSec !== undefined ? { waitSec: parsed.data.waitSec } : {}),
+      });
+      return c.json({
+        jobId: out.job.id,
+        executionState: out.job.executionState,
+        deliveryState: out.job.deliveryState,
+        cancelRequested: out.job.cancelRequestedAt !== null,
+        errorCode: out.job.errorCode,
+        ...(out.result !== undefined ? { result: out.result } : {}),
+      });
+    } catch (err) {
+      return safeError(c, err, true);
+    }
+  });
+
+  app.get("/edge/mesh/jobs/:id", (c) => {
+    const auth = requireNodeCaller(c, deps);
+    if (auth instanceof Response) return auth;
+    const job = engine.store.getJob(c.req.param("id"));
+    if (!job) return c.json({ error: "edge_not_found" }, 404);
+    if (!job.requesterScope.startsWith(`${auth.scopePrefix}:`)) {
+      return c.json({ error: "edge_forbidden" }, 403);
+    }
+    const wantResult = c.req.query("result") === "1";
+    if (wantResult) {
+      const cursor = /^\d+$/.test(c.req.query("cursor") ?? "") ? Number(c.req.query("cursor")) : 0;
+      const out = engine.readJobResultForScope(job.id, job.requesterScope, { cursor });
+      return c.json({
+        jobId: out.job.id,
+        executionState: out.job.executionState,
+        chunk: out.chunk,
+        nextCursor: out.nextCursor,
+        totalBytes: out.totalBytes,
+        errorCode: out.job.errorCode,
+      });
+    }
+    return c.json({
+      jobId: job.id,
+      executionState: job.executionState,
+      deliveryState: job.deliveryState,
+      cancelRequested: job.cancelRequestedAt !== null,
+      hasResult: job.resultPath !== null,
+      resultSummary: job.resultSummary,
+      errorCode: job.errorCode,
+      deadlineAt: job.deadlineAt,
+    });
+  });
+
+  app.post("/edge/mesh/jobs/:id/cancel", (c) => {
+    const auth = requireNodeCaller(c, deps);
+    if (auth instanceof Response) return auth;
+    const job = engine.store.getJob(c.req.param("id"));
+    if (!job) return c.json({ error: "edge_not_found" }, 404);
+    if (!job.requesterScope.startsWith(`${auth.scopePrefix}:`)) {
+      return c.json({ error: "edge_forbidden" }, 403);
+    }
+    const updated = engine.cancelJobForScope(job.id, job.requesterScope, auth.scopePrefix);
+    return c.json({
+      ok: true,
+      jobId: updated.id,
+      executionState: updated.executionState,
+      cancelRequested: updated.cancelRequestedAt !== null,
+    });
+  });
+}

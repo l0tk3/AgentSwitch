@@ -76,7 +76,7 @@ describe("read-denied paths (2026-09-24)", () => {
     expect(p.readDenied).toEqual([
       "/h/.sg", join(GATE_PUBLIC_DIR, "gate.sock"), "/h/.as/browser-profiles", "/h/.as/browser", "/h/.as/remote",
       "/h/.as/local-token", "/h/.as/nodes", "/h/.as/profiles", "/h/.as/terminals", "/h/.as/vault",
-      "/h/.as/rooms/federation", "/h/.as/clash",
+      "/h/.as/rooms/federation", "/h/.as/edge", "/h/.as/plugins", "/h/.as/clash",
       "/h/.as/agentswitch.db", "/h/.as/agentswitch.db-wal", "/h/.as/agentswitch.db-shm",
       "/h/.as/rooms.db", "/h/.as/rooms.db-wal", "/h/.as/rooms.db-shm",
       "/h/.as/assistant.db", "/h/.as/routing.db",
@@ -93,7 +93,7 @@ describe("read-denied paths (2026-09-24)", () => {
 
   it("AgentSwitch's own terminals keep only the credentials at rest closed: the gate's keys and socket (2026-09-30), the other nodes' tokens (2026-10-10), the other terminals' (2026-10-31)", () => {
     const env = { HOME: "/h", AGENTSWITCH_HOME: "/h/.as", SECRET_GATE_HOME: "/h/.sg" };
-    const closed = ["/h/.sg", join(GATE_PUBLIC_DIR, "gate.sock"), "/h/.as/nodes", "/h/.as/terminals", "/h/.as/vault", "/h/.as/rooms/federation"];
+    const closed = ["/h/.sg", join(GATE_PUBLIC_DIR, "gate.sock"), "/h/.as/nodes", "/h/.as/terminals", "/h/.as/vault", "/h/.as/rooms/federation", "/h/.as/edge", "/h/.as/plugins"];
     expect(terminalProtected(env)).toEqual({ roots: closed, exempt: [], readDenied: closed });
     const term = terminalProtected(env);
     const full = defaultProtected(env);

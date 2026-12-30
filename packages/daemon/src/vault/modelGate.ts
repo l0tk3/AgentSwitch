@@ -112,6 +112,9 @@ export class ModelGate {
   /** Whether terminals started now go through it. */
   enabled(): boolean { return this.o.store.settings().enabled && this.o.bin !== null; }
 
+  /** The loopback port currently allocated to the model traffic gateway, or 0 if not yet bound. */
+  listeningPort(): number { return this.port; }
+
   private get ca(): string { return join(this.dir, "mitmproxy-ca-cert.pem"); }
   private get bundle(): string { return join(this.dir, "trust.pem"); }
 

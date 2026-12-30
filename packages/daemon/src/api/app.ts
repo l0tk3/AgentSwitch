@@ -9,6 +9,7 @@ import { mountBrowse } from "./browse.js";
 import { mountFileChanges } from "./fileChanges.js";
 import { mountFiles } from "./files.js";
 import { mountLive } from "./live.js";
+import { mountEdge } from "./edge.js";
 import { mountSessions } from "./sessions.js";
 import { mountSettings } from "./settings.js";
 import { mountStorage } from "./storage.js";
@@ -53,5 +54,6 @@ export function createApp(deps: ApiDeps): Hono {
   mountBrowserEngine(app, deps);
   mountBrowserIdentity(app, deps);
   mountLive(app, deps);
+  if (deps.edge) mountEdge(app, deps.edge);
   return app;
 }

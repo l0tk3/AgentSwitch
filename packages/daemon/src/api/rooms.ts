@@ -1679,7 +1679,9 @@ export function mountRooms(app: Hono, deps: ApiDeps): void {
       const hasRemote = remoteBindings.length > 0;
       const askedRoom = typeof callArgs.room === "string" ? callArgs.room.trim() : "";
 
-      if (hasRemote) {
+      // Only `room_*` tools belong to cross-node room federation forwarding; extra tools (e.g., `edge_*`, `passwords`)
+      // always run locally in RoomKit (docs/edge-tools-v0.md §1.4).
+      if (hasRemote && asked.name.startsWith("room_")) {
         if (asked.name === "room_info" && callArgs.show === "rooms") {
           const localLines = localSits.map((x) => `"${x.room.name}" (local:${x.room.id}) — you are @${x.seat.handle}${x.seat.canAdd ? ", admin" : ""}`);
           const remoteLines = remoteBindings.map((b) => `"${b.roomName}" (${b.hostNodeId}/${b.roomId}) — you are @${b.handle} [remote on ${b.hostName}]`);

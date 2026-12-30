@@ -114,6 +114,8 @@ import { RedactionStore, saltKey } from "./vault/words.js";
 import { PasswordTools } from "./vault/passwordTools.js";
 import { ModelGate } from "./vault/modelGate.js";
 import { PasswordBook } from "./vault/passwords.js";
+import { EdgeEngine } from "./edge/jobs.js";
+import { EdgeTools } from "./edge/tools.js";
 import { exitLookup } from "./browser/exit.js";
 import { ExitPool } from "./browser/exits.js";
 import { claudeSignedIn, codexSignedIn } from "./terminals/signIn.js";
@@ -256,6 +258,8 @@ export type Daemon = {
   readonly terminalsTaken: { done: boolean };
   /** The model traffic gateway (vault/modelGate.ts), or null with no real terminals. */
   readonly modelGate: ModelGate | null;
+  /** Edge Capability Layer engine (docs/edge-tools-v0.md). */
+  readonly edge: EdgeEngine;
   /** What the terminals leave running after they ended (docs/terminal-v0.md §11), or null when not cleaned. */
   readonly leftovers: Leftovers | null;
   /** The Mac's own sessions as they are watched (docs/control-v0.md §3), or null when off. */
@@ -524,6 +528,47 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
     hasSession: (harness, sessionId) => (deskHasSession ? deskHasSession(harness, sessionId) : true),
     sessionProfile: (harness, sessionId) => (PROFILE_AGENTS.includes(harness as never) ? profiles.sessionProfile(harness as never, sessionId) : null),
   });
+  // Edge Capability Layer (docs/edge-tools-v0.md): unified PC/mobile/mesh provider engine.
+  let edgeNodesRef: Nodes | null = null;
+  let edgeClashPhonePort: () => number | null = () => null;
+  let edgeTerminalsRef: TerminalHost | null = null;
+  const edge = new EdgeEngine({
+    home: cfg.home,
+    nodeName: () => edgeNodesRef?.self().name ?? hostname(),
+    passwords: passwords ?? null,
+    redactionStore: vault ?? null,
+    ssrf: {
+      forbiddenPorts: () => [
+        ...ownPorts(),
+        DEFAULT_PHONE_PORT,
+        edgeClashPhonePort(),
+        modelGate?.listeningPort(),
+        ...(edgeNodesRef?.book.list().map((p) => p.port) ?? []),
+      ].filter((p): p is number => typeof p === "number" && p > 0),
+    },
+  });
+  // Startup recovery CAS runs BEFORE any HTTP/remote listener accepts traffic (#6621).
+  edge.start();
+  const edgeTools = new EdgeTools({
+    engine: edge,
+    scopeOf: (terminalId) => {
+      const info = edgeTerminalsRef?.get(terminalId);
+      const sessionEpoch = info?.agentSessionId ?? `term:${terminalId}:${info?.createdAt ?? 0}`;
+      const localRooms = rooms.roomsOf(terminalId).map((x) => ({
+        host: "local",
+        roomId: x.room.id,
+        handle: x.seat.handle,
+        leaseEpoch: "local",
+      }));
+      const remoteRooms = (federationPeer?.listBindings(terminalId) ?? []).map((b) => ({
+        host: b.hostNodeId,
+        roomId: b.roomId,
+        handle: b.handle,
+        leaseEpoch: String(b.leaseEpoch),
+      }));
+      return { sessionEpoch, rooms: [...localRooms, ...remoteRooms] };
+    },
+  });
   const roomKit: RoomKit = new RoomKit({ store: rooms, seat: (terminal) => roomSeat(terminal), delivery: roomDelivery, org: () => (roomAsk ? roomOrg(roomAsk, roomPolicy) : null), startLimit: (terminal) => dispatchDesk.limitOf(terminal),
     protected: prot,
     remoteSeat: (seat) => {
@@ -538,7 +583,7 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
     },
     unseatRemote: (roomId, handle, by) => (federationHost ? federationHost.unseatRemote(roomId, handle, by) : Promise.resolve(false)),
     stageSources: { tabsOf: (t) => terminalBrowserTabs({ ...(terminals ? { terminals } : {}), ...(profileBrowsers ? { profileBrowsers } : {}), ...(browser ? { browser } : {}) }, t) },
-    ...(passwordTools ? { extra: passwordTools } : {}) });
+    extras: [...(passwordTools ? [passwordTools] : []), edgeTools] });
   let seatRewind: SeatRewind | null = null;
   let activeSubagentsOf: ((harness: TerminalHarness, sessionId: string) => readonly { readonly id: string; readonly type: string; readonly name: string; readonly activity: { readonly tool: string; readonly target: string; readonly note?: string } | null; readonly since: number }[]) | null = null;
   const terminalHost = cfg.terminals || overrides.terminalLauncher
@@ -672,6 +717,7 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
     leftovers = new Leftovers({ url: () => `http://127.0.0.1:${localPort}`, live: () => new Set(terminalHost.list().filter((t) => t.status !== "exited").map((t) => t.id)), log: (line) => console.error(line) });
   }
   if (terminalHost) {
+    edgeTerminalsRef = terminalHost;
     roomSettle = (terminal) => terminalHost.restingOnScreen(terminal);
     roomSeat = (terminal) => seatLive(terminalHost.get(terminal), roomDelivery.waiterState(terminal));
     roomSay = (terminal, text) => fedArbiter.run(terminal, () => terminalHost.say(terminal, text));
@@ -764,6 +810,7 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
   }
   const clashStore = new ClashStore(cfg.home);
   const clashPhone: Daemon["clashPhone"] = { reach: { port: null, lan: [], tailnet: [], problem: null }, changed: null };
+  edgeClashPhonePort = () => clashPhone.reach.port;
   const clash = new ClashIntegration({ store: clashStore, reach: () => clashPhone.reach, phoneChanged: (on) => clashPhone.changed?.(on), source: new ClashSources(cfg.home, undefined, undefined, undefined, () => clashStore.settings().autoUpdateHours), base: () => `http://127.0.0.1:${localPort}`,
     // A profile's proxy server is tried on its own port by the routing check (docs/clash-v0.md §7.9).
     proxyPorts: () => new Map(Object.values(profiles.all()).flatMap((a) => a.profiles).flatMap((p) => { const place = p.proxy ? proxyPlace(p.proxy.server) : null; return place ? [[place.host.toLowerCase(), place.port] as const] : []; })) });
@@ -817,6 +864,7 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
     }),
   });
   nodesMade = nodes;
+  edgeNodesRef = nodes;
   const fedTransport = dialerTransport(nodes.dialer);
   const fedHost = new FederationHost({
     store: rooms,
@@ -886,7 +934,7 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
     if (fedPeer.hasActiveBindings() || fedTicks % 6 === 1) void fedPeer.reconcileAllHosts();
   }, 5_000);
   roomFedTick.unref();
-  const apiDeps: ApiDeps = { terminalsTaken, acp: acpAgents, seatRewind, rooms, roomKit, dispatchDesk, roomDelivery, roomPolicy, roomSettings, terminalSettings, roomFederation: { host: fedHost, peer: fedPeer, nodes }, roomsChanged: () => { roomDelivery.look(); modelGate?.changed(); }, ...(vault && modelGate ? { redaction: { store: vault, gate: modelGate } } : {}), ...(passwords ? { passwords } : {}), push: { settings: pushSettings, targets: pushTargets, deviceName: (id: string) => { const d = devices.getDevice(id); return d && d.revokedAt === null ? d.name : null; } }, ...(vaultKeys ? { seal: (value: string, use?: string) => sealValue(vaultKeys[0]!, value, use), unseal: (token: string, use: string) => openValue(vaultKeys, token, use) } : {}), callLocal: (method, path, body) => roomAsk ? roomAsk(method, path, body) : Promise.resolve({ status: 503, body: { error: "the service is not ready" } }), ...(cfg.forgetLogins ? { forgetClaudeLogin: (dir: string | null) => forgetClaudeLogin(dir, join(process.env.HOME ?? homedir(), ".claude")) } : {}), addons: new Addons({ binaries: agentBinaries }), profileHealth, sessionFolders, liveElsewhere: () => nodesMade?.lives() ?? [], nodeName: () => nodesMade?.self().name ?? hostname(), remoteKeyboard: () => loadMesh(cfg.home).keyboard, fileAccess, exits, profiles, sessionKeys, apiKeys, ...(profileBrowsers ? { profileBrowsers } : {}), clash, ...(browser ? { browser } : {}), ...(engineKit ? { engineKit } : {}), ...(sessions ? { sessions } : {}), ...(terminals ? { terminals } : {}), targets, cwdRules: defaultCwdRules(process.env, cfg.home), home: cfg.home, ...(cfg.appBundle ? { appBundle: cfg.appBundle } : {}), uploads, version: VERSION, ...(overrides.sseHeartbeatMs ? { sseHeartbeatMs: overrides.sseHeartbeatMs } : {}) };
+  const apiDeps: ApiDeps = { terminalsTaken, acp: acpAgents, seatRewind, rooms, roomKit, dispatchDesk, roomDelivery, roomPolicy, roomSettings, terminalSettings, roomFederation: { host: fedHost, peer: fedPeer, nodes }, edge: { engine: edge, devices, nodeBook: nodes.book, ...(overrides.sseHeartbeatMs ? { sseHeartbeatMs: overrides.sseHeartbeatMs } : {}) }, roomsChanged: () => { roomDelivery.look(); modelGate?.changed(); }, ...(vault && modelGate ? { redaction: { store: vault, gate: modelGate } } : {}), ...(passwords ? { passwords } : {}), push: { settings: pushSettings, targets: pushTargets, deviceName: (id: string) => { const d = devices.getDevice(id); return d && d.revokedAt === null ? d.name : null; } }, ...(vaultKeys ? { seal: (value: string, use?: string) => sealValue(vaultKeys[0]!, value, use), unseal: (token: string, use: string) => openValue(vaultKeys, token, use) } : {}), callLocal: (method, path, body) => roomAsk ? roomAsk(method, path, body) : Promise.resolve({ status: 503, body: { error: "the service is not ready" } }), ...(cfg.forgetLogins ? { forgetClaudeLogin: (dir: string | null) => forgetClaudeLogin(dir, join(process.env.HOME ?? homedir(), ".claude")) } : {}), addons: new Addons({ binaries: agentBinaries }), profileHealth, sessionFolders, liveElsewhere: () => nodesMade?.lives() ?? [], nodeName: () => nodesMade?.self().name ?? hostname(), remoteKeyboard: () => loadMesh(cfg.home).keyboard, fileAccess, exits, profiles, sessionKeys, apiKeys, ...(profileBrowsers ? { profileBrowsers } : {}), clash, ...(browser ? { browser } : {}), ...(engineKit ? { engineKit } : {}), ...(sessions ? { sessions } : {}), ...(terminals ? { terminals } : {}), targets, cwdRules: defaultCwdRules(process.env, cfg.home), home: cfg.home, ...(cfg.appBundle ? { appBundle: cfg.appBundle } : {}), uploads, version: VERSION, ...(overrides.sseHeartbeatMs ? { sseHeartbeatMs: overrides.sseHeartbeatMs } : {}) };
   apiDepsRef = apiDeps;
   const api = createApp(apiDeps);
   // What is pushed: this node's own card and notifications, as a paired phone's GET /live has them.
@@ -915,10 +963,10 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
   // The dispatch, while it is on, is kept running (resumed when it ended).
   if (terminalHost) dispatchDesk.watch();
   const fileScopes = { get: (id: string) => scopeOf(cfg.home, id), set: (id: string, scope: Parameters<typeof setScope>[2]) => setScope(cfg.home, id, scope) };
-  const app = mountNodes(mountRemoteAdmin(new Hono().route("/", api), { store: devices, remote, onRevoke: (id) => { nodes.inboundGone(id); pushTargets.forget(id); }, fileScopes }), { nodes, home: cfg.home });
-  return { app, api, remote, nodes, devices, targets, clash, clashPhone, terminals: terminalHost, terminalsTaken, modelGate, leftovers, sessions: sessions ?? null, browser: browser?.host ?? null, setLocalPort: (port) => { localPort = port; }, deviceGone: (id) => pushTargets.forget(id),
+  const app = mountNodes(mountRemoteAdmin(new Hono().route("/", api), { store: devices, remote, onRevoke: (id) => { nodes.inboundGone(id); pushTargets.forget(id); edge.onDeviceRevoked(id); }, fileScopes }), { nodes, home: cfg.home });
+  return { app, api, remote, nodes, devices, targets, clash, clashPhone, terminals: terminalHost, terminalsTaken, modelGate, edge, leftovers, sessions: sessions ?? null, browser: browser?.host ?? null, setLocalPort: (port) => { localPort = port; }, deviceGone: (id) => { pushTargets.forget(id); edge.onDeviceRevoked(id); },
     stopBrowser: async () => { await Promise.all([profileBrowsers?.stop(), browser?.shutdown()]); },
-    close: () => { clearInterval(roomLooks); clearInterval(roomEnds); clearInterval(roomFedTick); fedHost.close(); modelGate?.stop(); dispatchDesk.close(); sessionTitles.flush(); nodes.close(); thumbnails.close(); leftovers?.stop(); terminalHost?.closeAll(); void profileBrowsers?.stop(); void exits.stop(); void browser?.shutdown(); pusher.stop(); devices.close(); pushTargets.close(); } };
+    close: () => { clearInterval(roomLooks); clearInterval(roomEnds); clearInterval(roomFedTick); fedHost.close(); edge.stop(); modelGate?.stop(); dispatchDesk.close(); sessionTitles.flush(); nodes.close(); thumbnails.close(); leftovers?.stop(); terminalHost?.closeAll(); void profileBrowsers?.stop(); void exits.stop(); void browser?.shutdown(); pusher.stop(); devices.close(); pushTargets.close(); } };
 }
 
 /** The port a proxy's address names, or undefined. */

@@ -309,6 +309,22 @@ export const REMOTE_ROUTES: readonly (readonly [Method, string])[] = [
   ["POST", "/push/register"],
   // Whether the phone's app is in front: its card's pushes alert for nothing then (docs/push-v0.md §2.7).
   ["POST", "/push/front"],
+  // Edge Capability Layer (docs/edge-tools-v0.md §2.1): phone-only reverse-SSE execution routes and node-only 1-hop
+  // mesh routes. Local admin/approval routes (`/edge/providers`, `/edge/grants`, `/edge/devices`, `/edge/admin/*`)
+  // are NEVER on this allowlist.
+  ["POST", "/edge/providers/register"],
+  ["POST", "/edge/heartbeat"],
+  ["GET", "/edge/jobs/pending"],
+  ["GET", "/edge/stream"],
+  ["POST", "/edge/jobs/:id/notice-ack"],
+  ["POST", "/edge/jobs/:id/approval"],
+  ["POST", "/edge/jobs/:id/claim"],
+  ["POST", "/edge/jobs/:id/progress"],
+  ["POST", "/edge/jobs/:id/result"],
+  ["GET", "/edge/mesh/providers"],
+  ["POST", "/edge/mesh/jobs"],
+  ["GET", "/edge/mesh/jobs/:id"],
+  ["POST", "/edge/mesh/jobs/:id/cancel"],
 ];
 
 /** Routes the remote app answers itself; every other allowed route goes on to the local API unchanged. */

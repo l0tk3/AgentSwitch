@@ -48,7 +48,7 @@ export function terminalProtected(env: NodeJS.ProcessEnv = process.env): Protect
   // terminals' own folder: a held terminal's `meta.json` keeps its hook token, which answers for its profile's API key
   // (2026-10-31, review of terminal-v0 §10) — an agent's own token is in its environment, the other terminals' are not.
   // And the vault (vault/): the words the model is not to see, the key they are kept under, the gateway's logs.
-  const closed = [gate, socket, join(home, NODES_DIR), join(home, TERMINALS_DIR), join(home, VAULT_DIR), join(home, "rooms", FEDERATION_STATE_DIR)].map(canonicalPath);
+  const closed = [gate, socket, join(home, NODES_DIR), join(home, TERMINALS_DIR), join(home, VAULT_DIR), join(home, "rooms", FEDERATION_STATE_DIR), join(home, EDGE_DIR), join(home, PLUGINS_DIR)].map(canonicalPath);
   return { roots: closed, exempt: [], readDenied: closed };
 }
 
@@ -65,6 +65,7 @@ export function defaultProtected(env: NodeJS.ProcessEnv = process.env): Protecte
       join(home, BROWSER_PROFILES_DIR), join(home, BROWSER_STATE_DIR), join(home, "remote"),
       join(home, LOCAL_TOKEN_NAME), join(home, NODES_DIR), join(home, PROFILES_DIR),
       join(home, TERMINALS_DIR), join(home, VAULT_DIR), join(home, "rooms", FEDERATION_STATE_DIR),
+      join(home, EDGE_DIR), join(home, PLUGINS_DIR),
       join(home, "clash"),
       join(home, "agentswitch.db"), join(home, "agentswitch.db-wal"), join(home, "agentswitch.db-shm"),
       join(home, "rooms.db"), join(home, "rooms.db-wal"), join(home, "rooms.db-shm"),
@@ -104,6 +105,12 @@ export const NODES_DIR = "nodes";
 /** Under `$AGENTSWITCH_HOME/rooms`: cross-node room federation bindings, inbox/outbox journals and lease tombstones
  *  (#6064); no agent or terminal executor may read or modify it. */
 export const FEDERATION_STATE_DIR = "federation";
+
+/** Under `$AGENTSWITCH_HOME`: Edge Capability Layer protected results & runtime state (docs/edge-tools-v0.md §5.1). */
+export const EDGE_DIR = "edge";
+
+/** Under `$AGENTSWITCH_HOME`: Edge Plugin bundles & registry (docs/edge-tools-v0.md §2.5, §4.1). */
+export const PLUGINS_DIR = "plugins";
 
 /** Under `$AGENTSWITCH_HOME`: the profiles (profiles/store.ts keeps the same name), their folders and what they keep. */
 export const PROFILES_DIR = "profiles";

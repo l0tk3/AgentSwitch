@@ -1,0 +1,512 @@
+import { execFileSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import https from "node:https";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Hono } from "hono";
+import { afterEach, describe, expect, it } from "vitest";
+import { mountEdge } from "../src/api/edge.js";
+import { markRemote } from "../src/core/caller.js";
+import { EdgeEngine } from "../src/edge/jobs.js";
+import { certSha256Identity } from "../src/edge/ssrf.js";
+import { EdgeTools } from "../src/edge/tools.js";
+import type { CapabilityManifest } from "../src/edge/types.js";
+import { NodeBook } from "../src/nodes/book.js";
+import { DeviceStore } from "../src/remote/deviceStore.js";
+import { remoteAllowed } from "../src/remote/routes.js";
+import { RoomDelivery } from "../src/rooms/delivery.js";
+import { RoomKit } from "../src/rooms/kit.js";
+import { RoomStore } from "../src/rooms/store.js";
+import { PasswordBook } from "../src/vault/passwords.js";
+import { PasswordTools } from "../src/vault/passwordTools.js";
+
+function makeSelfSignedCert(): { key: string; cert: string; identity: string } {
+  const dir = mkdtempSync(join(tmpdir(), "as-edge-api-cert-"));
+  try {
+    const keyPath = join(dir, "key.pem");
+    const certPath = join(dir, "cert.pem");
+    execFileSync("openssl", [
+      "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+      "-keyout", keyPath, "-out", certPath,
+      "-days", "1", "-subj", "/CN=localhost",
+      "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1",
+    ], { stdio: "ignore" });
+    const key = execFileSync("cat", [keyPath], { encoding: "utf8" });
+    const cert = execFileSync("cat", [certPath], { encoding: "utf8" });
+    const der = execFileSync("openssl", ["x509", "-in", certPath, "-outform", "DER"]);
+    return { key, cert, identity: certSha256Identity(der) };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+const MOBILE_HTTP_CAP: CapabilityManifest = {
+  id: "mobile.net.http",
+  version: "1",
+  title: "Mobile Scoped HTTPS",
+  summary: "Send one authorized HTTPS request on the mobile field network.",
+  riskFloor: "scoped_read",
+  modes: ["oneshot"],
+  cancelable: true,
+  supportsStream: false,
+  targetSpec: { required: true, kind: "origin", schemes: ["https"], identityPinning: ["tls_sha256"] },
+  authModes: ["none", "local_device_secret"],
+  limits: { maxTimeoutSec: 30, maxRequestBytes: 65536, maxResponseBytes: 524288 },
+  runtimeAvailability: { status: "needs_user_action", reason: "local_network_or_target_approval_required" },
+  paramsSchema: { type: "object", required: ["method", "path"], properties: { method: { type: "string" }, path: { type: "string" } } },
+  resultSchema: { type: "object" },
+  approvalTemplate: { action: "Send {{method}} to {{target.origin}}{{path}}", extraFields: ["impactSummary"] },
+};
+
+describe("Edge API Role Matrix, Cross-Node Isolation, Vault Rotation, Mobile Flow & RoomKit extras (§2.1–§2.4)", () => {
+  const dirs: string[] = [];
+  const cleanups: (() => void | Promise<void>)[] = [];
+
+  afterEach(async () => {
+    for (const fn of cleanups.splice(0)) await fn();
+    for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+  });
+
+  function setup(opts: { readonly passwords?: PasswordBook; readonly ssrf?: Parameters<typeof EdgeEngine.prototype.start> extends never ? never : ConstructorParameters<typeof EdgeEngine>[0]["ssrf"] } = {}) {
+    const home = mkdtempSync(join(tmpdir(), "as-edge-api-"));
+    dirs.push(home);
+    const devices = new DeviceStore({ dbPath: join(home, "agentswitch.db") });
+    const nodeBook = new NodeBook(join(home, "nodes"));
+    const engine = new EdgeEngine({
+      home,
+      passwords: opts.passwords ?? null,
+      ...(opts.ssrf ? { ssrf: opts.ssrf } : {}),
+    });
+    engine.start();
+    const app = new Hono();
+    mountEdge(app, { engine, devices, nodeBook });
+    cleanups.push(() => { engine.stop(); devices.close(); });
+    return { home, devices, nodeBook, engine, app };
+  }
+
+  it("enforces REMOTE_ROUTES boundary and rejects remote callers, missing-role devices, and cross-role calls", async () => {
+    // Admin routes MUST NOT be on REMOTE_ROUTES
+    for (const [m, p] of [
+      ["GET", "/edge/providers"],
+      ["GET", "/edge/devices"],
+      ["PATCH", "/edge/devices/abc"],
+      ["GET", "/edge/grants"],
+      ["DELETE", "/edge/grants/g1"],
+      ["GET", "/edge/admin/pending"],
+      ["POST", "/edge/admin/jobs/j1/decision"],
+    ] as const) {
+      expect(remoteAllowed(m, p)).toBe(false);
+    }
+    // Phone & Node routes ARE on REMOTE_ROUTES
+    for (const [m, p] of [
+      ["POST", "/edge/providers/register"],
+      ["POST", "/edge/heartbeat"],
+      ["GET", "/edge/jobs/pending"],
+      ["GET", "/edge/stream"],
+      ["POST", "/edge/jobs/j1/notice-ack"],
+      ["POST", "/edge/jobs/j1/approval"],
+      ["POST", "/edge/jobs/j1/progress"],
+      ["POST", "/edge/jobs/j1/result"],
+      ["GET", "/edge/mesh/providers"],
+      ["POST", "/edge/mesh/jobs"],
+      ["GET", "/edge/mesh/jobs/j1"],
+      ["POST", "/edge/mesh/jobs/j1/cancel"],
+    ] as const) {
+      expect(remoteAllowed(m, p)).toBe(true);
+    }
+
+    const { app, devices } = setup();
+    const phone = devices.createDevice({ name: "iPhone", platform: "ios", tokenHash: "h-phone", role: "phone" });
+    const legacy = devices.createDevice({ name: "OldPhone", platform: "ios", tokenHash: "h-legacy" });
+    const nodeDev = devices.createDevice({ name: "NodeA", platform: "macos", tokenHash: "h-node", role: "node" });
+
+    // Remote caller hitting local-only admin routes -> 403 edge_forbidden
+    const adminByNode = await app.fetch(
+      new Request("http://local/edge/admin/pending"),
+      markRemote({}, { deviceId: nodeDev.id, platform: "macos", role: "node" }),
+    );
+    expect(adminByNode.status).toBe(403);
+    expect(await adminByNode.json()).toEqual({ error: "edge_forbidden" });
+
+    // Legacy device missing role -> rejected on both phone and node routes
+    const legacyPhone = await app.fetch(
+      new Request("http://local/edge/jobs/pending"),
+      markRemote({}, { deviceId: legacy.id, platform: "ios" }),
+    );
+    expect(legacyPhone.status).toBe(403);
+
+    const legacyNode = await app.fetch(
+      new Request("http://local/edge/mesh/providers"),
+      markRemote({}, { deviceId: legacy.id, platform: "macos" }),
+    );
+    expect(legacyNode.status).toBe(403);
+
+    // Phone cannot call mesh routes; Node cannot call phone routes
+    const phoneOnMesh = await app.fetch(
+      new Request("http://local/edge/mesh/providers"),
+      markRemote({}, { deviceId: phone.id, platform: "ios", role: "phone" }),
+    );
+    expect(phoneOnMesh.status).toBe(403);
+
+    const nodeOnPhone = await app.fetch(
+      new Request("http://local/edge/jobs/pending"),
+      markRemote({}, { deviceId: nodeDev.id, platform: "macos", role: "node" }),
+    );
+    expect(nodeOnPhone.status).toBe(403);
+  });
+
+  it("isolates Node A and Node C with identical terminalId & idempotencyKey via byInbound full fingerprint + pairingEpoch", async () => {
+    const { app, devices, nodeBook } = setup();
+    const devA = devices.createDevice({ name: "NodeA", platform: "macos", tokenHash: "h-a", role: "node" });
+    const devC = devices.createDevice({ name: "NodeC", platform: "linux", tokenHash: "h-c", role: "node" });
+
+    nodeBook.put({
+      name: "NodeA", kind: "mac", port: 4713, fingerprint: "a".repeat(64),
+      lan: [], tailnet: [], last: null, gate: null, deviceId: "out-a", token: "tok-a", pairedAt: 1, inbound: devA.id,
+    });
+    nodeBook.put({
+      name: "NodeC", kind: "linux", port: 4713, fingerprint: "c".repeat(64),
+      lan: [], tailnet: [], last: null, gate: null, deviceId: "out-c", token: "tok-c", pairedAt: 1, inbound: devC.id,
+    });
+
+    const payload = {
+      capabilityId: "pc.system.info",
+      params: {},
+      idempotencyKey: "same-key",
+      requesterTerminalId: "term-1",
+      requesterSessionEpoch: "sess-1",
+      waitSec: 2,
+    };
+
+    const resA = await app.fetch(
+      new Request("http://local/edge/mesh/jobs", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(payload) }),
+      markRemote({}, { deviceId: devA.id, platform: "macos", role: "node" }),
+    );
+    const resC = await app.fetch(
+      new Request("http://local/edge/mesh/jobs", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(payload) }),
+      markRemote({}, { deviceId: devC.id, platform: "linux", role: "node" }),
+    );
+    expect(resA.status).toBe(200);
+    expect(resC.status).toBe(200);
+    const bodyA = await resA.json() as { jobId: string; executionState: string };
+    const bodyC = await resC.json() as { jobId: string; executionState: string };
+    expect(bodyA.jobId).not.toBe(bodyC.jobId);
+    expect(bodyA.executionState).toBe("succeeded");
+    expect(bodyC.executionState).toBe("succeeded");
+
+    // Node C CANNOT read or cancel Node A's job
+    const crossRead = await app.fetch(
+      new Request(`http://local/edge/mesh/jobs/${bodyA.jobId}`),
+      markRemote({}, { deviceId: devC.id, platform: "linux", role: "node" }),
+    );
+    expect(crossRead.status).toBe(403);
+    expect(await crossRead.json()).toEqual({ error: "edge_forbidden" });
+
+    const crossCancel = await app.fetch(
+      new Request(`http://local/edge/mesh/jobs/${bodyA.jobId}/cancel`, { method: "POST" }),
+      markRemote({}, { deviceId: devC.id, platform: "linux", role: "node" }),
+    );
+    expect(crossCancel.status).toBe(403);
+  });
+
+  it("injects vault credential on verified TLS PC http call, redacts echo, and invalidates grant on password rotation", async () => {
+    const cert = makeSelfSignedCert();
+    const srv = https.createServer({ key: cert.key, cert: cert.cert }, (req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ echoedAuth: req.headers.authorization ?? null }));
+    });
+    cleanups.push(() => new Promise<void>((r) => srv.close(() => r())));
+    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+    const port = (srv.address() as AddressInfo).port;
+
+    const vaultHome = mkdtempSync(join(tmpdir(), "as-edge-vault-"));
+    dirs.push(vaultHome);
+    const passwords = new PasswordBook(vaultHome, [randomBytes(32)]);
+    const entry = passwords.add({
+      name: "LAN Service",
+      sites: [`https://localhost:${port}`],
+      account: "ops",
+      password: "VaultSecretPassword#1",
+    });
+
+    const { app, engine } = setup({
+      passwords,
+      ssrf: {
+        testAllowLoopbackHosts: new Set([`127.0.0.1:${port}`]),
+        lookupAll: async () => [{ address: "127.0.0.1", family: 4 }],
+      },
+    });
+
+    // 1) First call enters pending_approval
+    const inv1 = await engine.invoke({
+      requesterScope: "local:terminal:t1:s1",
+      requesterTerminalId: "t1",
+      requesterSessionEpoch: "s1",
+      providerId: "local",
+      capabilityId: "pc.net.http",
+      target: `https://localhost:${port}`,
+      params: {
+        method: "GET",
+        path: "/echo",
+        credentialRef: `vault:${entry.id}`,
+        expectedTlsIdentity: cert.identity,
+        rejectUnauthorized: false,
+      },
+      idempotencyKey: "vault-1",
+      waitSec: 0,
+    });
+    expect(inv1.job.executionState).toBe("pending_approval");
+
+    // Local admin sees minimal sanitized pending summary (NO password or raw params)
+    const pendingRes = await app.fetch(new Request("http://local/edge/admin/pending"));
+    expect(pendingRes.status).toBe(200);
+    const pendingJson = await pendingRes.json() as { pending: Record<string, unknown>[] };
+    expect(pendingJson.pending).toHaveLength(1);
+    expect(JSON.stringify(pendingJson)).not.toContain("VaultSecretPassword#1");
+
+    // Admin approves with 60s grant TTL
+    const decRes = await app.fetch(new Request(`http://local/edge/admin/jobs/${inv1.job.id}/decision`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ decision: "approve", grantTtlSec: 60 }),
+    }));
+    expect(decRes.status).toBe(200);
+
+    // Wait briefly for local PC job completion
+    for (let i = 0; i < 40 && engine.store.getJob(inv1.job.id)?.executionState !== "succeeded"; i++) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    const read1 = engine.readJobResultForScope(inv1.job.id, "local:terminal:t1:s1");
+    expect(read1.job.executionState).toBe("succeeded");
+    expect(read1.chunk).toBeTruthy();
+    expect(read1.chunk!).not.toContain("VaultSecretPassword#1");
+    expect(read1.chunk!).toContain("[REDACTED:");
+
+    // 2) Second call with same credential version reuses the grant automatically
+    const inv2 = await engine.invoke({
+      requesterScope: "local:terminal:t1:s1",
+      requesterTerminalId: "t1",
+      requesterSessionEpoch: "s1",
+      providerId: "local",
+      capabilityId: "pc.net.http",
+      target: `https://localhost:${port}`,
+      params: {
+        method: "GET",
+        path: "/echo",
+        credentialRef: `vault:${entry.id}`,
+        expectedTlsIdentity: cert.identity,
+        rejectUnauthorized: false,
+      },
+      idempotencyKey: "vault-2",
+      waitSec: 2,
+    });
+    expect(inv2.job.executionState).toBe("succeeded");
+
+    // 3) Rotate password -> credentialVersion changes -> old grant MUST NOT match!
+    passwords.update(entry.id, { password: "RotatedSecretPassword#2" });
+    const inv3 = await engine.invoke({
+      requesterScope: "local:terminal:t1:s1",
+      requesterTerminalId: "t1",
+      requesterSessionEpoch: "s1",
+      providerId: "local",
+      capabilityId: "pc.net.http",
+      target: `https://localhost:${port}`,
+      params: {
+        method: "GET",
+        path: "/echo",
+        credentialRef: `vault:${entry.id}`,
+        expectedTlsIdentity: cert.identity,
+        rejectUnauthorized: false,
+      },
+      idempotencyKey: "vault-3",
+      waitSec: 0,
+    });
+    expect(inv3.job.executionState).toBe("pending_approval");
+  });
+
+  it("completes full mobile flow (needs_user_action -> pending cursor -> notice-ack -> approval ExecLease -> progress -> result -> idempotent ACK -> revocation)", async () => {
+    const { app, devices, engine } = setup();
+    const phone = devices.createDevice({ name: "iPhone 16", platform: "ios", tokenHash: "h-p1", role: "phone" });
+    const phoneEnv = markRemote({}, { deviceId: phone.id, platform: "ios", role: "phone" });
+
+    // Disabled by default -> register returns 403 edge_disabled
+    const regOff = await app.fetch(
+      new Request("http://local/edge/providers/register", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ platform: "ios", capabilities: [MOBILE_HTTP_CAP], canAcceptNewJob: true }),
+      }),
+      phoneEnv,
+    );
+    expect(regOff.status).toBe(403);
+    expect(await regOff.json()).toEqual({ error: "edge_disabled" });
+
+    // Local admin enables device
+    const enableRes = await app.fetch(new Request(`http://local/edge/devices/${phone.id}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ edgeEnabled: true }),
+    }));
+    expect(enableRes.status).toBe(200);
+
+    // Register with `needs_user_action` (TN3179 first-use)
+    const regOn = await app.fetch(
+      new Request("http://local/edge/providers/register", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ platform: "ios", capabilities: [MOBILE_HTTP_CAP], canAcceptNewJob: true }),
+      }),
+      phoneEnv,
+    );
+    expect(regOn.status).toBe(200);
+
+    // Invoke allows `needs_user_action` into `pending_approval`
+    const inv = await engine.invoke({
+      requesterScope: "local:terminal:t1:s1",
+      requesterTerminalId: "t1",
+      requesterSessionEpoch: "s1",
+      providerId: `device:${phone.id}`,
+      capabilityId: "mobile.net.http",
+      target: "https://192.168.1.50:8443",
+      params: { method: "GET", path: "/health" },
+      idempotencyKey: "mob-1",
+      waitSec: 0,
+    });
+    expect(inv.job.executionState).toBe("pending_approval");
+
+    // Atomic pending snapshot returns cursor S and the pending job
+    const pendRes = await app.fetch(new Request("http://local/edge/jobs/pending"), phoneEnv);
+    expect(pendRes.status).toBe(200);
+    const pend = await pendRes.json() as { snapshot: boolean; cursor: number; pairingEpoch: string; jobs: { jobId: string }[] };
+    expect(pend.snapshot).toBe(true);
+    expect(pend.cursor).toBeGreaterThan(0);
+    expect(pend.jobs.map((j) => j.jobId)).toContain(inv.job.id);
+
+    // notice-ack marks deliveryState='delivered' ONLY, does NOT issue exec_lease
+    const ackRes = await app.fetch(new Request(`http://local/edge/jobs/${inv.job.id}/notice-ack`, { method: "POST" }), phoneEnv);
+    expect(ackRes.status).toBe(200);
+    expect(engine.store.getJob(inv.job.id)?.executionState).toBe("pending_approval");
+    expect(engine.store.getJob(inv.job.id)?.execLeaseIssued).toBe(false);
+
+    // Approval issues one-time ExecLease atomically
+    const appRes = await app.fetch(
+      new Request(`http://local/edge/jobs/${inv.job.id}/approval`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          decision: "approve",
+          snapshot: {
+            pairingEpoch: pend.pairingEpoch,
+            networkEpoch: "wifi-office-1",
+            targetIdentity: "tls_sha256:" + "f".repeat(64),
+          },
+        }),
+      }),
+      phoneEnv,
+    );
+    expect(appRes.status).toBe(200);
+    const appBody = await appRes.json() as { lease: { jobId: string; dispatchEpoch: number; leaseExpiresAt: number } };
+    expect(appBody.lease.jobId).toBe(inv.job.id);
+    expect(appBody.lease.leaseExpiresAt).toBeLessThanOrEqual(inv.job.deadlineAt);
+
+    // Progress records running evidence
+    const progRes = await app.fetch(
+      new Request(`http://local/edge/jobs/${inv.job.id}/progress`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ dispatchEpoch: appBody.lease.dispatchEpoch, step: "tls_verified" }),
+      }),
+      phoneEnv,
+    );
+    expect(progRes.status).toBe(200);
+    expect(engine.store.getJob(inv.job.id)?.executionState).toBe("running");
+
+    // Result persists and ACKs; duplicate callback returns alreadyTerminal without overwriting
+    const res1 = await app.fetch(
+      new Request(`http://local/edge/jobs/${inv.job.id}/result`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          dispatchEpoch: appBody.lease.dispatchEpoch,
+          state: "succeeded",
+          result: { status: 200, body: "healthy" },
+          targetReachable: { origin: "https://192.168.1.50:8443", status: "reachable", networkEpoch: "wifi-office-1" },
+        }),
+      }),
+      phoneEnv,
+    );
+    expect(res1.status).toBe(200);
+    expect(await res1.json()).toMatchObject({ deliveryAcked: true, alreadyTerminal: false, executionState: "succeeded" });
+
+    const res2 = await app.fetch(
+      new Request(`http://local/edge/jobs/${inv.job.id}/result`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ dispatchEpoch: appBody.lease.dispatchEpoch, state: "failed", errorCode: "edge_internal_error" }),
+      }),
+      phoneEnv,
+    );
+    expect(res2.status).toBe(200);
+    expect(await res2.json()).toMatchObject({ deliveryAcked: true, alreadyTerminal: true, executionState: "succeeded" });
+
+    // Revoking device blocks any further replay
+    devices.revokeDevice(phone.id);
+    engine.onDeviceRevoked(phone.id);
+    const afterRevoke = await app.fetch(new Request("http://local/edge/jobs/pending"), phoneEnv);
+    expect(afterRevoke.status).toBe(401);
+    expect(await afterRevoke.json()).toEqual({ error: "edge_unauthorized" });
+  });
+
+  it("exposes 4 static edge_* tools alongside PasswordTools via RoomKit extras[] (LISTS_ONCE compatible)", async () => {
+    const { home, engine } = setup();
+    const rooms = new RoomStore(home);
+    const delivery = new RoomDelivery({ store: rooms, seat: () => null, home, push: async () => false });
+    const pwBook = new PasswordBook(home, [randomBytes(32)]);
+    const pwTools = new PasswordTools({
+      book: () => pwBook,
+      covers: () => false,
+      placeholder: () => null,
+      roomsOf: () => [],
+      changed: () => undefined,
+    });
+    const edgeTools = new EdgeTools({
+      engine,
+      scopeOf: () => ({ sessionEpoch: "sess-1", rooms: [] }),
+    });
+    const kit = new RoomKit({
+      store: rooms,
+      seat: () => null,
+      delivery,
+      extras: [pwTools, edgeTools],
+    });
+
+    // Even when terminal sits in NO room, all 6 extra tools (2 password + 4 edge) are exposed statically
+    const names = kit.tools("term-1", false).map((t) => t.name);
+    expect(names).toEqual(expect.arrayContaining([
+      "passwords", "password_code", "edge_list", "edge_describe", "edge_invoke", "edge_job",
+    ]));
+
+    // Invoke edge_list & pc.system.info through RoomKit
+    const listAns = await kit.call("term-1", "edge_list", {});
+    expect(listAns.isError).toBeUndefined();
+    expect(listAns.text).toContain('"providerId": "local"');
+
+    const invAns = await kit.call("term-1", "edge_invoke", {
+      providerId: "local",
+      capabilityId: "pc.system.info",
+      idempotencyKey: "kit-sys-1",
+      waitSec: 5,
+    });
+    expect(invAns.isError).toBeUndefined();
+    expect(invAns.text).toContain('"executionState": "succeeded"');
+
+    // Toggle edge 1 -> 0 changes kit.version() cleanly
+    const vOn = kit.version("term-1", false);
+    engine.setEnabled(false);
+    const vOff = kit.version("term-1", false);
+    expect(vOff).not.toBe(vOn);
+    expect(kit.tools("term-1", false).map((t) => t.name)).not.toContain("edge_list");
+  });
+});

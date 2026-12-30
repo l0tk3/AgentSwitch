@@ -240,3 +240,11 @@
 - 看护进程（`agentswitch node run`）交给网关和 daemon 的环境是一张白名单（daemon `src/keeper/plan.ts`）：不带代理变量、不带任何密钥，`PATH` 取登录 shell 的；和 Mac 应用的 `ChildEnvironment` 同一个原则。
 - 工作目录与浏览器打开文件的禁区补上 Linux 的凭据位置：`~/.local/share/keyrings`（GNOME 钥匙串）、`~/.local/share/opencode`（OpenCode 的登录与库）、`~/.pki`（NSS 的证书和私钥）；工作目录另禁 `~/.mozilla`。Claude Code 在 Linux 上把登录放在 `~/.claude/.credentials.json`（Mac 上在钥匙串），`~/.claude` 本来就在工作目录禁区里、文件名本来就在浏览器的凭据文件名里。
 - 远程口的来源限制不变（私网、链路本地、100.64/10、IPv6 ULA）。配对载荷里的地址去掉了容器与虚拟机的网卡，不改变谁能连进来。
+
+## 端侧工具与插件抽象层（daemon `src/edge/`、`src/api/edge.ts`、`src/core/protected.ts`，docs/edge-tools-v0.md；2026-12-30）
+
+- **受保护目录**：`$AGENTSWITCH_HOME/edge/`（结果分片与状态）与 `$AGENTSWITCH_HOME/plugins/` 均纳入 `core/protected.ts` 的 `terminalProtected()` 与 `defaultProtected().readDenied`，终端与执行器不可直接读写。
+- **路由与角色隔离**：`/edge/providers`、`/edge/grants`、`/edge/devices`、`/edge/admin/*` 仅限本机 `127.0.0.1` + `localAuth` 管理通道，**永不进入 `REMOTE_ROUTES`**，且在处理器内二次拒绝任何 `remoteCaller(c.env) !== null`；手机路由强制 `caller.role === "phone"` 且 `edge_enabled === 1`；1-hop 节点路由强制 `caller.role === "node"`（不退回旧平台 `fromNode` 兜底），经 `nodes/book.ts` `byInbound(deviceId)` 取双向完整指纹并用同一已认证 `deviceId` 查本机 `edge_device_settings` 取 `pairingEpoch` 组成 `requester_scope` 前缀；所有远程错误仅返回固定枚举码，不泄露 URL、主机名或上游原文（`remote/app.ts:176`）。
+- **最终拨号防 SSRF**：`src/edge/ssrf.ts` 仅收结构化 `origin` + 相对 `path`，拒歧义 IP/userinfo，执行网络全量解析 A/AAAA，混入任意禁止地址（回环、本机接口、未指定、多播、链路本地/元数据）或动态收集的本机/配对控制端口（含 `4714` 与 `ModelGate` 动态端口）整次拒；固定已核 IP 拨号，TLS 握手 `checkServerIdentity` 同步核对 `tls_sha256` 证书身份并在发应用数据前校验对端地址/端口，禁用全部自动重定向与跨目标连接复用。
+- **凭据注入与双层脱敏**：PC 凭据仅在校验过 TLS 身份的 `https://` 连接内按单条 `vault:<id>` 解封并固定注入 `Authorization`（绝不解封整本 `PasswordBook`），换密钥/换账号使 `credentialVersion` 变更立即作废旧授权；`src/edge/redact.ts`（`EdgeRedactor`）消费 `RedactionStore` 词表/正则与当次注入值派生的多编码/大小写/4 字符片段规则，遇超限、不可检二进制或异常一律 fail-closed 扣下（`edge_withheld`）。
+- **测试覆盖**：`packages/daemon/tests/edgeSsrfRedact.test.ts`、`packages/daemon/tests/edgeStoreCas.test.ts`、`packages/daemon/tests/edgeApiTools.test.ts`（`tests/test_boundary_checklist.py` 不索引 daemon TS 单测，由 daemon `vitest` 守住）。
