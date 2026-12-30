@@ -471,11 +471,15 @@ extension DaemonClient {
     }
 
     /// `DELETE /terminals/:id`: the program ended and the terminal off the list; `deleteRecord`: the agent's own record
-    /// of its session too, for good; `wait`: await full process & companion lock release before returning (`#6312`).
-    public func closeTerminal(id: String, deleteRecord: Bool = false, wait: Bool = false) async throws {
+    /// of its session too, for good; `wait`: await full process & companion lock release before returning (`#6312`);
+    /// `expectedSessionId`: atomic pre-stop session check on Daemon (`#7339`, safely ignored by older Daemons).
+    public func closeTerminal(id: String, deleteRecord: Bool = false, wait: Bool = false, expectedSessionId: String? = nil) async throws {
         var params: [String] = []
         if deleteRecord { params.append("transcript=1") }
         if wait { params.append("wait=1") }
+        if let expected = expectedSessionId?.trimmingCharacters(in: .whitespacesAndNewlines), !expected.isEmpty {
+            params.append("expectedSessionId=\(Self.segment(expected))")
+        }
         let query = params.isEmpty ? "" : "?" + params.joined(separator: "&")
         _ = try await call("DELETE", "/terminals/\(Self.segment(id))\(query)", timeout: wait ? 20 : nil)
     }

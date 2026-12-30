@@ -148,10 +148,14 @@ final class SessionElsewhereTests: XCTestCase {
         try await client.closeTerminal(id: "t-42", deleteRecord: false, wait: true)
         try await client.closeTerminal(id: "t-42", deleteRecord: true, wait: true)
         try await client.closeTerminal(id: "t-42")
+        try await client.closeTerminal(id: "t-42", deleteRecord: false, wait: true, expectedSessionId: "019c-abc")
+        try await client.closeTerminal(id: "t-42", deleteRecord: false, wait: false, expectedSessionId: "   ")
 
         XCTAssertEqual(transport.recorded[0].url?.absoluteString, "http://127.0.0.1:1/terminals/t-42?wait=1")
         XCTAssertEqual(transport.recorded[1].url?.absoluteString, "http://127.0.0.1:1/terminals/t-42?transcript=1&wait=1")
         XCTAssertEqual(transport.recorded[2].url?.absoluteString, "http://127.0.0.1:1/terminals/t-42")
+        XCTAssertEqual(transport.recorded[3].url?.absoluteString, "http://127.0.0.1:1/terminals/t-42?wait=1&expectedSessionId=019c-abc")
+        XCTAssertEqual(transport.recorded[4].url?.absoluteString, "http://127.0.0.1:1/terminals/t-42")
     }
 
     // MARK: - ReadOnlyElsewhereState transitions
@@ -196,6 +200,13 @@ final class SessionElsewhereTests: XCTestCase {
         XCTAssertFalse(ChatGPTHandoff.isEligible(terminal: sampleTerminal(harness: "claude-code"), isRemote: false, isAppInstalled: { true }))
         // Custom isolated profile disallowed
         XCTAssertFalse(ChatGPTHandoff.isEligible(terminal: sampleTerminal(profileId: "work"), isRemote: false, isAppInstalled: { true }))
+        // Keyed default profile (`profile.keyed == true`) disallowed (#7338)
+        let keyedData = Data(#"{"id":"t-keyed","name":"Keyed","harness":"codex","cwd":"/tmp","status":"idle","createdAt":1700000000000,"agentSessionId":"019c-abc","profile":{"id":"default","name":"Default","keyed":true}}"#.utf8)
+        let keyedTerminal = try! JSONDecoder().decode(TerminalInfo.self, from: keyedData)
+        XCTAssertEqual(keyedTerminal.profileId, "default")
+        XCTAssertEqual(keyedTerminal.profileKeyed, true)
+        XCTAssertFalse(ChatGPTHandoff.isEligible(terminal: keyedTerminal, isRemote: false, isAppInstalled: { true }))
+        XCTAssertEqual(keyedTerminal.with(status: "working").profileKeyed, true)
         // Missing/blank session id disallowed
         XCTAssertFalse(ChatGPTHandoff.isEligible(terminal: sampleTerminal(agentSessionId: nil), isRemote: false, isAppInstalled: { true }))
         XCTAssertFalse(ChatGPTHandoff.isEligible(terminal: sampleTerminal(agentSessionId: "   "), isRemote: false, isAppInstalled: { true }))
@@ -246,7 +257,24 @@ final class SessionElsewhereTests: XCTestCase {
         )
         let notice = ChatGPTHandoff.failureNotice(for: verifyFail, fallbackReason: "", afterClosingTerminal: true)
         XCTAssertTrue(notice.contains(":read-only"))
-        XCTAssertTrue(notice.contains("retry"))
+        XCTAssertTrue(notice.contains("retry from session history"))
+        XCTAssertLessThan(
+            notice.range(of: "retry from session history")!.upperBound,
+            notice.range(of: "Verification failed.")!.lowerBound,
+            "critical :read-only & retry guidance must precede error detail for 2-line PageNotice (#7348)"
+        )
+
+        let timeoutNotice = ChatGPTHandoff.failureNotice(
+            for: URLError(.timedOut),
+            fallbackReason: "无法连接服务：The request timed out.",
+            afterClosingTerminal: true
+        )
+        XCTAssertTrue(timeoutNotice.contains(":read-only"))
+        XCTAssertTrue(timeoutNotice.contains("retry from session history"))
+        XCTAssertLessThan(
+            timeoutNotice.range(of: "retry from session history")!.upperBound,
+            timeoutNotice.range(of: "The request timed out.")!.lowerBound
+        )
 
         let oldDaemon = ChatGPTHandoff.failureNotice(for: CodexHandoffError.unsupportedDaemon, fallbackReason: "", afterClosingTerminal: false)
         XCTAssertTrue(oldDaemon.contains("daemon"))
@@ -307,11 +335,14 @@ final class SessionElsewhereTests: XCTestCase {
         XCTAssertEqual(okResult.profile, ":read-only")
         XCTAssertEqual(okResult.approvalPolicy, "on-request")
 
-        // 2b) 200 with ok=false, mismatched threadId, unknown status, or malformed JSON throws invalidResponse (#7315).
+        // 2b) 200 with ok=false, mismatched threadId, unknown status, contradictory converted/compatible fields, or malformed JSON throws invalidResponse (#7315, #7336).
         for badBody in [
-            #"{"ok":false,"threadId":"019c-abc","status":"converted","permissionChanged":false}"#,
-            #"{"ok":true,"threadId":"other-thread","status":"converted","permissionChanged":true}"#,
+            #"{"ok":false,"threadId":"019c-abc","status":"converted","permissionChanged":true,"profile":":read-only","approvalPolicy":"on-request"}"#,
+            #"{"ok":true,"threadId":"other-thread","status":"converted","permissionChanged":true,"profile":":read-only","approvalPolicy":"on-request"}"#,
             #"{"ok":true,"threadId":"019c-abc","status":"unexpected","permissionChanged":false}"#,
+            #"{"ok":true,"threadId":"019c-abc","status":"converted","permissionChanged":false,"profile":":workspace","approvalPolicy":"never"}"#,
+            #"{"ok":true,"threadId":"019c-abc","status":"converted","permissionChanged":true,"profile":":workspace","approvalPolicy":"on-request"}"#,
+            #"{"ok":true,"threadId":"019c-abc","status":"already_compatible","permissionChanged":true}"#,
             #"not-json"#,
         ] {
             let badTransport = StubTransport { _ in (Data(badBody.utf8), 200, "application/json") }
@@ -320,6 +351,28 @@ final class SessionElsewhereTests: XCTestCase {
                 XCTFail("Expected invalidResponse for \(badBody)")
             } catch let error as CodexHandoffError {
                 XCTAssertEqual(error, .invalidResponse)
+            }
+        }
+
+        // 2b-2) Non-2xx with missing permissionChanged or broken non-JSON body reports unknown status (:read-only warning, #7336).
+        for (body, contentType) in [
+            (#"{"error":"no reply","code":"codex_handoff_verify_failed"}"#, "application/json"),
+            ("invalid", "text/plain"),
+        ] {
+            let incompleteTransport = StubTransport { _ in (Data(body.utf8), 502, contentType) }
+            do {
+                _ = try await DaemonClient(port: 4711, transport: incompleteTransport).prepareCodexChatGPTHandoff(sessionId: "019c-abc")
+                XCTFail("Expected rejected with nil permissionChanged")
+            } catch let error as CodexHandoffError {
+                if case .rejected(let status, _, _, let permChanged) = error {
+                    XCTAssertEqual(status, 502)
+                    XCTAssertNil(permChanged)
+                } else {
+                    XCTFail("Unexpected error \(error)")
+                }
+                let notice = ChatGPTHandoff.failureNotice(for: error, fallbackReason: "", afterClosingTerminal: true)
+                XCTAssertTrue(notice.contains("status unknown"))
+                XCTAssertTrue(notice.contains(":read-only"))
             }
         }
 

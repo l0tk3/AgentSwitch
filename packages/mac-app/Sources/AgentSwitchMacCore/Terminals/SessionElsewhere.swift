@@ -167,12 +167,13 @@ public struct CodexHandoffErrorBody: Decodable, Equatable, Sendable {
     }
 }
 
-/// Typed failure for `DaemonClient.prepareCodexChatGPTHandoff(sessionId:)` preserving `code` and `permissionChanged` (`#7228`, `#7315`).
+/// Typed failure for `DaemonClient.prepareCodexChatGPTHandoff(sessionId:)` preserving `code` and tri-state
+/// `permissionChanged` (`true` = changed, `false` = explicitly unchanged, `nil` = unknown/malformed; `#7228`, `#7315`, `#7336`).
 public enum CodexHandoffError: Error, Equatable, Sendable {
     case remoteNotAllowed
     case unsupportedDaemon
     case invalidResponse
-    case rejected(status: Int, message: String, code: String?, permissionChanged: Bool)
+    case rejected(status: Int, message: String, code: String?, permissionChanged: Bool?)
 }
 
 /// Pure eligibility, confirmation copy, error messaging, & deep-link logic for "Hand off to ChatGPT" on Mac (`#6312`, `#7228`).
@@ -197,6 +198,7 @@ public enum ChatGPTHandoff {
         guard terminal.harness == "codex" else { return false }
         guard url(sessionId: terminal.agentSessionId) != nil else { return false }
         guard terminal.profileId == nil || terminal.profileId == "default" else { return false }
+        guard terminal.profileKeyed != true else { return false }
         return isAppInstalled()
     }
 
@@ -233,27 +235,41 @@ public enum ChatGPTHandoff {
         return "\(prefix)Only if the AgentSwitch permission profile is unavailable outside AgentSwitch, this switches the session to ChatGPT's read-only (:read-only, on-request) profile (existing compatible profiles stay unchanged) and opens it in ChatGPT. AgentSwitch's room-write and protected-path rules do not apply outside AgentSwitch."
     }
 
-    /// User-facing retryable notice when preparing handoff fails or ends in an unknown transport/response state (`#7228`, `#7315`).
+    /// Notice shown when `prepareCodexChatGPTHandoff` succeeded but launching `codex://` failed (`#7343`, `#7348`).
+    public static func openFailureNotice(permissionChanged: Bool) -> String {
+        if permissionChanged {
+            return "Could not open ChatGPT. Session is now :read-only; retry from session history."
+        }
+        return "Could not open ChatGPT. Your session record is preserved in history."
+    }
+
+    /// User-facing retryable notice when preparing handoff fails or ends in an unknown transport/response state (`#7228`, `#7315`, `#7348`).
+    /// Keeps `:read-only` status and history retry guidance ahead of error details so 2-line `PageNotice` never truncates them.
     public static func failureNotice(for error: Error, fallbackReason: String, afterClosingTerminal: Bool) -> String {
         switch error {
         case CodexHandoffError.remoteNotAllowed:
             return "Hand off to ChatGPT is only available for local Mac sessions."
         case CodexHandoffError.unsupportedDaemon:
-            let retryHint = afterClosingTerminal ? " Your session record is preserved in history." : ""
-            return "Hand off failed: update or restart the local AgentSwitch daemon to support per-session ChatGPT handoff.\(retryHint)"
+            if afterClosingTerminal {
+                return "Hand off failed: update or restart the local AgentSwitch daemon; retry from session history."
+            }
+            return "Hand off failed: update or restart the local AgentSwitch daemon to support per-session ChatGPT handoff."
         case CodexHandoffError.invalidResponse:
-            return "Hand off status unknown: daemon returned an unexpected handoff response. Session permissions may already have been switched to read-only (:read-only); your session record is preserved and you can retry from session history."
+            return "Hand off status unknown: session may now be :read-only; retry from session history. (Unexpected daemon response.)"
         case CodexHandoffError.rejected(_, let message, _, let permissionChanged):
-            if permissionChanged {
-                return "Hand off failed: \(message) Session permissions may already have been switched to read-only (:read-only); your session record is preserved and you can retry from session history."
+            if permissionChanged == true {
+                return "Hand off failed: session may now be :read-only; retry from session history. (\(message))"
+            }
+            if permissionChanged == nil {
+                return "Hand off status unknown: session may now be :read-only; retry from session history. (\(message))"
             }
             if afterClosingTerminal {
-                return "Hand off failed: \(message) Your session record is preserved in history so you can retry."
+                return "Hand off failed: retry from session history. (\(message))"
             }
             return "Hand off failed: \(message)"
         default:
             // Timeout, disconnect, or malformed payload: treat state as unknown, never auto-retry, and preserve history for manual retry (#7315).
-            return "Hand off status unknown (\(fallbackReason)). Session permissions may already have been switched to read-only (:read-only); your session record is preserved and you can retry from session history."
+            return "Hand off status unknown: session may now be :read-only; retry from session history. (\(fallbackReason))"
         }
     }
 }
@@ -292,7 +308,7 @@ extension DaemonClient {
                     status: status,
                     message: body.error,
                     code: body.code,
-                    permissionChanged: body.permissionChanged ?? false
+                    permissionChanged: body.permissionChanged
                 )
             }
             if status == 404, DaemonClient.jsonError(data) == nil {
@@ -302,7 +318,7 @@ extension DaemonClient {
                 status: status,
                 message: DaemonClient.errorMessage(data),
                 code: nil,
-                permissionChanged: false
+                permissionChanged: nil
             )
         }
         let result: CodexHandoffResult
@@ -311,9 +327,21 @@ extension DaemonClient {
         } catch {
             throw CodexHandoffError.invalidResponse
         }
-        guard result.ok,
-              result.threadId == cleanId,
-              result.status == "converted" || result.status == "already_compatible" else {
+        guard result.ok, result.threadId == cleanId else {
+            throw CodexHandoffError.invalidResponse
+        }
+        switch result.status {
+        case "converted":
+            guard result.permissionChanged == true,
+                  result.profile == ":read-only",
+                  result.approvalPolicy == "on-request" else {
+                throw CodexHandoffError.invalidResponse
+            }
+        case "already_compatible":
+            guard result.permissionChanged == false else {
+                throw CodexHandoffError.invalidResponse
+            }
+        default:
             throw CodexHandoffError.invalidResponse
         }
         return result

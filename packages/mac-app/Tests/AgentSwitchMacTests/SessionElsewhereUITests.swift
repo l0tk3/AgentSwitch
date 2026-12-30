@@ -308,7 +308,7 @@ final class SessionElsewhereUITests: XCTestCase {
         model.answerSheet(ok: true)
         await waitUntil { openedURLs.count == 1 }
         XCTAssertEqual(events.get(), [
-            "DELETE /terminals/t-idle?wait=1",
+            "DELETE /terminals/t-idle?wait=1&expectedSessionId=sess-idle-1",
             "POST /sessions/codex/sess-idle-1/handoff-chatgpt",
             "OPEN codex://threads/sess-idle-1",
         ])
@@ -343,12 +343,13 @@ final class SessionElsewhereUITests: XCTestCase {
         handoffStatus.set(502)
         handoffBody.set(#"{"error":"Verification failed.","code":"codex_handoff_verify_failed","permissionChanged":true}"#)
         let prepFailTerm = sampleTerminal(id: "t-prep-fail", status: "exited", sessionId: "sess-fail-prep")
+        model.take(TerminalList(terminals: [prepFailTerm], agents: ["codex"]))
         model.handOffToChatGPT(prepFailTerm)
         await waitUntil { model.sheet != nil }
         model.answerSheet(ok: true)
         await waitUntil { model.notice?.contains(":read-only") == true }
         XCTAssertEqual(events.get(), [
-            "DELETE /terminals/t-prep-fail",
+            "DELETE /terminals/t-prep-fail?expectedSessionId=sess-fail-prep",
             "POST /sessions/codex/sess-fail-prep/handoff-chatgpt",
         ])
         XCTAssertEqual(openedURLs.count, 2, "must not open deep link when prepare fails")
@@ -381,11 +382,12 @@ final class SessionElsewhereUITests: XCTestCase {
         handoffBody.set(nil)
         handoffContentType.set("application/json")
         let failed = sampleTerminal(id: "t-fail", status: "idle", sessionId: "sess-fail-1")
+        model.take(TerminalList(terminals: [failed], agents: ["codex"]))
         model.handOffToChatGPT(failed)
         await waitUntil { model.sheet != nil }
         model.answerSheet(ok: true)
         await waitUntil { model.notice?.contains("kill timeout") == true }
-        XCTAssertEqual(events.get(), ["DELETE /terminals/t-fail?wait=1"])
+        XCTAssertEqual(events.get(), ["DELETE /terminals/t-fail?wait=1&expectedSessionId=sess-fail-1"])
         XCTAssertEqual(openedURLs.count, 2)
     }
 
@@ -397,6 +399,7 @@ final class SessionElsewhereUITests: XCTestCase {
             var terminalsJSON: String
 
             init(terminalsJSON: String) { self.terminalsJSON = terminalsJSON }
+            func setTerminalsJSON(_ next: String) { terminalsJSON = next }
             func hold(_ path: String) { holdPath = path }
             func waitHeld() async throws {
                 for _ in 0..<500 {
@@ -424,7 +427,7 @@ final class SessionElsewhereUITests: XCTestCase {
                 } else if url.path == "/sessions" {
                     body = #"{"sessions":[]}"#
                 } else if url.path.hasSuffix("/handoff-chatgpt") {
-                    body = #"{"ok":true,"threadId":"sess-live-shared","status":"converted","permissionChanged":true}"#
+                    body = #"{"ok":true,"threadId":"sess-live-shared","status":"converted","permissionChanged":true,"profile":":read-only","approvalPolicy":"on-request"}"#
                 } else {
                     body = "{}"
                 }
@@ -446,9 +449,12 @@ final class SessionElsewhereUITests: XCTestCase {
             ]
         }
 
-        // 1) History session matching an open terminal routes through live-terminal close -> prepare -> openURL.
+        // 1) History session matching [exited, live] terminals skips exited and closes the live terminal -> prepare -> openURL (#7336).
         do {
-            let t = GateTransport(terminalsJSON: terminalListJSON([terminalDict(id: "t-shared", sessionId: "sess-live-shared")]))
+            let t = GateTransport(terminalsJSON: terminalListJSON([
+                terminalDict(id: "t-exited", status: "exited", sessionId: "sess-live-shared"),
+                terminalDict(id: "t-shared", status: "idle", sessionId: "sess-live-shared"),
+            ]))
             let client = DaemonClient(port: 1, transport: t)
             let model = TerminalsModel(client: { client }, defaults: nil)
             defer { model.stop() }
@@ -467,6 +473,34 @@ final class SessionElsewhereUITests: XCTestCase {
                 "DELETE /terminals/t-shared",
                 "POST /sessions/codex/sess-live-shared/handoff-chatgpt",
             ])
+        }
+
+        // 1b) If terminal rebounds to another thread or escalates idle -> working while confirmation sheet is open, abort cleanly (#7336).
+        for (newSessionId, newStatus) in [("sess-rebound-new", "working"), ("sess-live-shared", "working")] {
+            let t = GateTransport(terminalsJSON: terminalListJSON([
+                terminalDict(id: "t-guard", status: "idle", sessionId: "sess-live-shared"),
+            ]))
+            let client = DaemonClient(port: 1, transport: t)
+            let model = TerminalsModel(client: { client }, defaults: nil)
+            defer { model.stop() }
+            await model.refresh()
+            var opened: [URL] = []
+            model.isCodexAppInstalled = { true }
+            model.openExternalURL = { url in opened.append(url); return true }
+
+            let target = try XCTUnwrap(model.terminals.first)
+            model.handOffToChatGPT(target)
+            await waitUntil { model.sheet != nil }
+
+            await t.setTerminalsJSON(terminalListJSON([
+                terminalDict(id: "t-guard", status: newStatus, sessionId: newSessionId),
+            ]))
+            await model.refresh()
+            model.answerSheet(ok: true)
+            await waitUntil { !model.isHandingOff(sessionId: "sess-live-shared") }
+            let calls = await t.recorded()
+            XCTAssertTrue(calls.isEmpty, "Must abort without DELETE/POST when terminal changed during confirmation")
+            XCTAssertTrue(opened.isEmpty)
         }
 
         // 2) Switching nodes (`model.stop()`) mid-DELETE aborts before POST handoff-chatgpt and openExternalURL.
@@ -510,6 +544,57 @@ final class SessionElsewhereUITests: XCTestCase {
             await t.release()
             try? await Task.sleep(for: .milliseconds(50))
             XCTAssertTrue(opened.isEmpty, "Node switch mid-prepare must never open codex://")
+        }
+
+        // 4) Calling stop() immediately after handOffToChatGPT before Task enters ask() never presents a dangling sheet (#7337).
+        do {
+            let t = GateTransport(terminalsJSON: terminalListJSON([]))
+            let client = DaemonClient(port: 1, transport: t)
+            let model = TerminalsModel(client: { client }, defaults: nil)
+            model.isCodexAppInstalled = { true }
+            model.handOffToChatGPT(sampleSession(harness: "codex", id: "sess-stop-before-ask"))
+            model.stop()
+            for _ in 0..<20 { await Task.yield() }
+            XCTAssertNil(model.sheet, "stop() before prompt presentation must prevent dangling confirmation sheet")
+        }
+
+        // 5) Keyed default-profile terminal (`profile.keyed == true`) is ineligible directly and blocks history handoff without DELETE (#7338).
+        do {
+            var keyedDict = terminalDict(id: "t-keyed", status: "idle", sessionId: "sess-keyed")
+            keyedDict["profile"] = ["id": "default", "name": "Default", "keyed": true] as [String: Any]
+            let t = GateTransport(terminalsJSON: terminalListJSON([keyedDict]))
+            let client = DaemonClient(port: 1, transport: t)
+            let model = TerminalsModel(client: { client }, defaults: nil)
+            defer { model.stop() }
+            await model.refresh()
+            model.isCodexAppInstalled = { true }
+
+            let keyedTerm = try XCTUnwrap(model.terminals.first)
+            XCTAssertFalse(model.canHandOffToChatGPT(keyedTerm))
+            let matchingHistory = sampleSession(harness: "codex", id: "sess-keyed")
+            XCTAssertFalse(model.canHandOffToChatGPT(matchingHistory))
+            model.handOffToChatGPT(keyedTerm)
+            model.handOffToChatGPT(matchingHistory)
+            for _ in 0..<10 { await Task.yield() }
+            XCTAssertNil(model.sheet)
+            let calls = await t.recorded()
+            XCTAssertTrue(calls.isEmpty, "Keyed terminal must never trigger DELETE or POST handoff-chatgpt")
+        }
+
+        // 6) Launch failure after converted handoff preserves `:read-only` notice (#7343).
+        do {
+            let t = GateTransport(terminalsJSON: terminalListJSON([]))
+            let client = DaemonClient(port: 1, transport: t)
+            let model = TerminalsModel(client: { client }, defaults: nil)
+            defer { model.stop() }
+            model.isCodexAppInstalled = { true }
+            model.openExternalURL = { _ in false }
+
+            model.handOffToChatGPT(sampleSession(harness: "codex", id: "sess-live-shared"))
+            await waitUntil { model.sheet != nil }
+            model.answerSheet(ok: true)
+            await waitUntil { model.notice?.contains(":read-only") == true }
+            XCTAssertTrue(model.notice?.contains("Could not open ChatGPT") == true)
         }
     }
 
