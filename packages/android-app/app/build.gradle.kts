@@ -29,8 +29,8 @@ android {
         applicationId = "com.agentswitch.android"
         minSdk = 29
         targetSdk = 36
-        versionCode = 83
-        versionName = "1.8.3"
+        versionCode = 84
+        versionName = "1.8.4"
         // The libraries that carry machine code (the terminal emulator) for the phones there are —
         // 64-bit ARM — and for an emulator on an Intel machine; the 32-bit ones would only make the package larger.
         ndk {

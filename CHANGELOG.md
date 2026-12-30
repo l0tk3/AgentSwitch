@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.8.4
+
+- **CI Layer Decoupling Fix (Daemon)**: Replaces two `import type` references from `src/edge/jobs.ts` to `src/nodes/*` with structural interfaces (`EdgePeerRecord`, `EdgePeerMesh`) so `tests/layers.test.ts` passes cleanly with zero runtime change.
+- **Includes all `v1.8.3` improvements** (rolled directly into the `v1.8.4` GitHub Release):
+  - **Zero Re-Pair Legacy Device Migration & Per-Node Switch Auto-Approve (Daemon, Mac, iOS & Android)**: Automatically backfills explicit device roles (`phone` / `node`) on Daemon startup for existing pre-v1.8 paired phones and inbound peer nodes; makes per-node Edge Tools switches act as live pre-authorization without per-request approval popups across Mac (`localAutoApprove`, default ON, v1.8.2-compatible), peer PC nodes (with 1-hop MCP `edge_list`/`edge_describe`/`edge_invoke`/`edge_job`, durable SQLite scope/pairing/redaction bindings, and full-body redaction), iOS, and Android (with automatic TLS probing, SSRF hard-blocks, Vault/credentialed manual approval preservation, and persisted partition gap watermarks).
+  - **Test & CI Hardening (Mac & Android)**: Per-`AppDelegate` Keychain reader injection and deterministic single-threaded `AndroidEdgeSovereignTest`.
+
 ## v1.8.3
 
 - **Zero Re-Pair Legacy Device Migration & Per-Node Switch Auto-Approve (Daemon, Mac, iOS & Android)**:
