@@ -384,7 +384,13 @@ describe("POST /sessions/codex/:id/handoff-chatgpt route guards (#7204, #7228)",
     const tid = ((await resumedRes.json()) as { terminal: { id: string } }).terminal.id;
     const termRes = await app.request("/sessions/codex/sess-def-1/handoff-chatgpt", { method: "POST" });
     expect(termRes.status).toBe(409);
-    const closedRes = await app.request(`/terminals/${tid}?wait=1`, { method: "DELETE" });
+    // DELETE with mismatched or empty expectedSessionId refuses with 409/400 without stopping the terminal (#7336, #7337).
+    const emptyExpected = await app.request(`/terminals/${tid}?wait=1&expectedSessionId=`, { method: "DELETE" });
+    expect(emptyExpected.status).toBe(400);
+    const wrongExpected = await app.request(`/terminals/${tid}?wait=1&expectedSessionId=sess-other`, { method: "DELETE" });
+    expect(wrongExpected.status).toBe(409);
+    expect(host.get(tid)?.status).not.toBe("exited");
+    const closedRes = await app.request(`/terminals/${tid}?wait=1&expectedSessionId=sess-def-1`, { method: "DELETE" });
     expect(closedRes.status).toBe(200);
 
     // 5. Serializes concurrent handoffs and blocks DELETE while handoff is in-flight.

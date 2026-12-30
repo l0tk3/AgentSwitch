@@ -1552,7 +1552,15 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
     const id = c.req.param("id");
     const transcript = c.req.query("transcript") === "1";
     const wait = c.req.query("wait") === "1";
+    const rawExpectedSessionId = c.req.query("expectedSessionId");
+    const expectedSessionId = rawExpectedSessionId !== undefined ? rawExpectedSessionId.trim() : null;
+    if (rawExpectedSessionId !== undefined && !expectedSessionId) {
+      return c.json({ error: "无效的 expectedSessionId 参数。", code: "invalid_expected_session_id" }, 400);
+    }
     const before = host.get(id);
+    if (expectedSessionId && before && before.agentSessionId !== expectedSessionId) {
+      return c.json({ error: "终端已切换到其他会话，已取消关闭。", code: "terminal_session_changed" }, 409);
+    }
     if (transcript && before?.resumedFrom && !before.forked) return c.json({ error: "此终端写入的是原会话，关闭时不删除记录。如需删除，请在会话列表中操作。" }, 409);
     try {
       const own = transcript && before ? host.ownSession(id) : null;
