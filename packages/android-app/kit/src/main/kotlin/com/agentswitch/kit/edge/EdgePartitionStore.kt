@@ -69,6 +69,17 @@ data class EdgeLocalGrant(
     val expiresAt: Long,
 )
 
+/** Persisted in-flight `/approval` or `/claim` intent so a 503-after-commit lost reply reconciles cleanly (#6802/#6803). */
+@Serializable
+data class EdgePendingLeaseRequest(
+    val jobId: String,
+    val providerId: String,
+    val pairingEpoch: String,
+    val expectedDispatchEpoch: Int,
+    val kind: String,
+    val createdAt: Long,
+)
+
 @Serializable
 data class EdgePartitionState(
     val key: EdgePartitionKey,
@@ -76,6 +87,7 @@ data class EdgePartitionState(
     val pendingJobs: Map<String, EdgePendingJob> = emptyMap(),
     val savedApprovals: Map<String, EdgeSavedApproval> = emptyMap(),
     val localGrants: Map<String, EdgeLocalGrant> = emptyMap(),
+    val pendingLeaseRequests: Map<String, EdgePendingLeaseRequest> = emptyMap(),
     val activeLeases: Map<String, EdgeActiveLeaseRecord> = emptyMap(),
     val completedJobIds: Set<String> = emptySet(),
     val canceledJobIds: Set<String> = emptySet(),

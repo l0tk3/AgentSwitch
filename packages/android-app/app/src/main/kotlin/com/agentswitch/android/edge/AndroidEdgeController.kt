@@ -187,7 +187,8 @@ class AndroidEdgeController(
             actionBusy = true
             actionError = null
             try {
-                val id = coordinator.probeTargetIdentity(origin, allowApprovedPrivate = job.allowApprovedPrivate)
+                // Never treat remote `job.allowApprovedPrivate` as local approval; explicit LAN literals are handled locally (#6804).
+                val id = coordinator.probeTargetIdentity(origin, allowApprovedPrivate = false)
                 // Cache probed identity ONLY if session, gate, and network did not change mid-probe (#6738).
                 if (snapshot.canAcceptNewJob && isDeviceUnlocked &&
                     snapshot.networkEpoch == startedEpoch &&

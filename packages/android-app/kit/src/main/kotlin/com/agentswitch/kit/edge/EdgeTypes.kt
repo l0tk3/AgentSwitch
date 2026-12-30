@@ -260,7 +260,7 @@ data class EdgeExecLease(
 
 @Serializable
 data class EdgeApprovalReply(
-    val ok: Boolean = true,
+    val ok: Boolean = false,
     val jobId: String,
     val executionState: String,
     val dispatchEpoch: Int = 0,
@@ -277,7 +277,7 @@ data class EdgeClaimRequest(
 
 @Serializable
 data class EdgeClaimReply(
-    val ok: Boolean = true,
+    val ok: Boolean = false,
     val jobId: String,
     val executionState: String,
     val lease: EdgeExecLease,

@@ -102,7 +102,7 @@ class EdgeHardeningRegressionTests {
                 req.path.endsWith("/register") -> """{"provider":{"providerId":"device:d","pairingEpoch":"p","manifestHash":"$hash"}}"""
                 req.path.endsWith("/pending") -> """{"snapshot":true,"cursor":3,"pairingEpoch":"p","jobs":[]}"""
                 req.path.endsWith("/approval") || req.path.endsWith("/claim") ->
-                    """{"jobId":"j","executionState":"accepted","dispatchEpoch":1,"lease":{"jobId":"j","approvalDigest":"ad","pairingEpoch":"p","dispatchEpoch":1,"leaseExpiresAt":190000,"canonicalParamsJson":"{}"}}"""
+                    """{"ok":true,"jobId":"j","executionState":"accepted","dispatchEpoch":1,"lease":{"jobId":"j","approvalDigest":"ad","pairingEpoch":"p","dispatchEpoch":1,"leaseExpiresAt":190000,"canonicalParamsJson":"{}"}}"""
                 req.path.endsWith("/result") -> """{"jobId":"j","executionState":"failed","deliveryAcked":true}"""
                 else -> """{"ok":true,"jobId":"j"}"""
             }
@@ -598,7 +598,7 @@ class EdgeHardeningRegressionTests {
             val body = when {
                 req.path.endsWith("/register") -> """{"provider":{"providerId":"device:d","pairingEpoch":"p","manifestHash":"${f.hash}"}}"""
                 req.path.endsWith("/pending") -> """{"snapshot":true,"cursor":3,"pairingEpoch":"p","jobs":[]}"""
-                req.path.endsWith("/approval") -> """{"jobId":"j-rebind","executionState":"accepted","dispatchEpoch":1,"lease":{"jobId":"j-rebind","approvalDigest":"ad","pairingEpoch":"p","dispatchEpoch":1,"leaseExpiresAt":190000,"canonicalParamsJson":"{}"}}"""
+                req.path.endsWith("/approval") -> """{"ok":true,"jobId":"j-rebind","executionState":"accepted","dispatchEpoch":1,"lease":{"jobId":"j-rebind","approvalDigest":"ad","pairingEpoch":"p","dispatchEpoch":1,"leaseExpiresAt":190000,"canonicalParamsJson":"{}"}}"""
                 req.path.endsWith("/result") -> """{"jobId":"j-rebind","executionState":"failed","deliveryAcked":true}"""
                 else -> """{"ok":true}"""
             }
@@ -623,7 +623,8 @@ class EdgeHardeningRegressionTests {
         )
         rebindCo.updateGate(f.gate)
         val (rKey, _) = rebindCo.syncAndReconcile(rebindApi, "fp", "d", this)
-        val pubJob = f.job.copy(jobId = "j-rebind", targetOrigin = "http://public.example", allowApprovedPrivate = false)
+        // U2/#6804: Public DNS domain rebinding to RFC1918 private LAN is blocked even if remote job sets allowApprovedPrivate = true!
+        val pubJob = f.job.copy(jobId = "j-rebind", targetOrigin = "http://public.example", allowApprovedPrivate = true)
         rebindCo.handleStreamEvent(rebindApi, rKey, EdgeStreamEvent.JobPendingApproval(4, pubJob), this)
         rebindCo.approveJob("j-rebind", this)
         advanceUntilIdle()
@@ -669,7 +670,7 @@ class EdgeHardeningRegressionTests {
             val body = when {
                 req.path.endsWith("/register") -> """{"provider":{"providerId":"device:d","pairingEpoch":"p","manifestHash":"${f1.hash}"}}"""
                 req.path.endsWith("/pending") -> """{"snapshot":true,"cursor":3,"pairingEpoch":"p","jobs":[${KitJson.encodeToString(EdgePendingJob.serializer(), httpsJob1)}]}"""
-                req.path.endsWith("/claim") -> """{"jobId":"j","executionState":"accepted","dispatchEpoch":1,"lease":{"jobId":"j","approvalDigest":"ad","pairingEpoch":"p","dispatchEpoch":1,"networkEpoch":"netA","leaseExpiresAt":190000,"canonicalParamsJson":"{}"}}"""
+                req.path.endsWith("/claim") -> """{"ok":true,"jobId":"j","executionState":"accepted","dispatchEpoch":1,"lease":{"jobId":"j","approvalDigest":"ad","pairingEpoch":"p","dispatchEpoch":1,"networkEpoch":"netA","leaseExpiresAt":190000,"canonicalParamsJson":"{}"}}"""
                 else -> """{"ok":true,"jobId":"j"}"""
             }
             body.toByteArray() to httpResponse(req.url)
@@ -912,9 +913,71 @@ class EdgeHardeningRegressionTests {
         co5.handleStreamEvent(api5, k5, EdgeStreamEvent.JobQueued(6, qJob), this)
         advanceUntilIdle()
         assertTrue(dns5.isEmpty())
-        failOuterClaim = false
-        co5.handleStreamEvent(api5, k5, EdgeStreamEvent.JobQueued(7, qJob), this)
-        advanceUntilIdle()
-        assertTrue(dns5.isEmpty())
+        // 6. #6804: Remote `job.allowApprovedPrivate = true` on a public domain is IGNORED (still SSRF-blocked on RFC1918 rebind!).
+        //    AND #6802/#6803: Lost 503-after-commit on `/approval` or `/claim` reconciles cleanly as `interrupted` even when Daemon reboot omits `paramsDigest`, while unknown server orphans are NOT touched!
+        var dropApproval503 = true
+        var pendingLostJson = """[{"jobId":"j-lost","providerId":"device:d","pairingEpoch":"p","dispatchEpoch":0,"execLeaseIssued":false,"capabilityId":"mobile.net.path","manifestHash":"${f3.hash}","requesterScope":"local:terminal:t:se1","executionState":"pending_approval","deliveryState":"pending","paramsDigest":"${f3.digest}","deadlineAt":200000}]"""
+        val lostTransport = FakeTransport({ req, _ ->
+            var code = 200
+            val body = when {
+                req.path.endsWith("/register") -> """{"provider":{"providerId":"device:d","pairingEpoch":"p","manifestHash":"${f3.hash}"}}"""
+                req.path.endsWith("/pending") -> """{"snapshot":true,"cursor":4,"pairingEpoch":"p","jobs":$pendingLostJson}"""
+                req.path.endsWith("/approval") -> {
+                    if (dropApproval503) { code = 503; """{"error":"edge_internal_error"}""" } else """{"ok":true}"""
+                }
+                req.path.endsWith("/result") -> """{"ok":true,"jobId":"j-lost","executionState":"interrupted","deliveryAcked":true}"""
+                else -> """{"ok":true}"""
+            }
+            body.toByteArray() to httpResponse(req.url, code)
+        })
+        val lostStore = MemoryEdgePartitionStore()
+        val lostApi = AgentSwitchAPI(FixedEndpoint(APIEndpoint("192.168.1.5", 4713, EndpointKind.Lan)), lostTransport, "fake")
+        val lostCo = EdgeCoordinator(
+            store = lostStore,
+            networkProvider = {
+                object : EdgeNetworkBinding {
+                    override val networkEpoch = "netA"
+                    override val socketFactory: SocketFactory = SocketFactory.getDefault()
+                    override fun resolveAll(hostname: String) = emptyList<InetAddress>()
+                    override fun isLost() = false
+                    override fun observeNetPath() = JsonObject(emptyMap())
+                }
+            },
+            availabilityProvider = { EdgeRuntimeAvailability("available") to EdgeRuntimeAvailability("available") },
+            nowMs = { 100_000L },
+            ioDispatcher = Dispatchers.Unconfined,
+        )
+        lostCo.updateGate(f3.gate)
+        val (lKey, _) = lostCo.syncAndReconcile(lostApi, "fp", "d", this)
+        assertFailsWith<APIError> { lostCo.approveJob("j-lost", this) }
+        assertTrue("j-lost" in lostStore.load(lKey).pendingLeaseRequests)
+        // Simulate Daemon restart: `/pending` returns `j-lost` reconciling with dispatchEpoch=1, execLeaseIssued=true, and NO paramsDigest, PLUS an unrelated orphan `j-other`!
+        pendingLostJson = """[
+            {"jobId":"j-lost","providerId":"device:d","pairingEpoch":"p","dispatchEpoch":1,"execLeaseIssued":true,"capabilityId":"mobile.net.path","manifestHash":"${f3.hash}","requesterScope":"local:terminal:t:se1","executionState":"reconciling"},
+            {"jobId":"j-other","providerId":"device:d","pairingEpoch":"p","dispatchEpoch":1,"execLeaseIssued":true,"capabilityId":"mobile.net.path","manifestHash":"${f3.hash}","requesterScope":"local:terminal:t:se1","executionState":"reconciling"}
+        ]"""
+        lostCo.invalidateSession()
+        val restoredCo = EdgeCoordinator(
+            store = lostStore,
+            networkProvider = {
+                object : EdgeNetworkBinding {
+                    override val networkEpoch = "netA"
+                    override val socketFactory: SocketFactory = SocketFactory.getDefault()
+                    override fun resolveAll(hostname: String) = emptyList<InetAddress>()
+                    override fun isLost() = false
+                    override fun observeNetPath() = JsonObject(emptyMap())
+                }
+            },
+            availabilityProvider = { EdgeRuntimeAvailability("available") to EdgeRuntimeAvailability("available") },
+            nowMs = { 100_000L },
+            ioDispatcher = Dispatchers.Unconfined,
+        )
+        restoredCo.updateGate(f3.gate)
+        restoredCo.syncAndReconcile(lostApi, "fp", "d", this)
+        val lostResults = lostTransport.requests.filter { it.path.endsWith("/result") }
+        assertEquals(1, lostResults.size)
+        assertEquals("/edge/jobs/j-lost/result", lostResults.single().path)
+        assertEquals("interrupted", lostResults.single().jsonBody!!["state"]?.jsonPrimitive?.content)
+        assertTrue(lostStore.load(lKey).pendingLeaseRequests.isEmpty())
     }
 }
