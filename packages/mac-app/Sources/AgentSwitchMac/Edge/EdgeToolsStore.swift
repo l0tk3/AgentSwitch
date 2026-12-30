@@ -440,6 +440,7 @@ final class EdgeToolsStore {
                devices[idx].role == device.role,
                devices[idx].fingerprint == device.fingerprint,
                devices[idx].pairingEpoch == device.pairingEpoch,
+               updated.deviceId == device.deviceId,
                updated.pairingEpoch == device.pairingEpoch {
                 let old = devices[idx]
                 devices[idx] = EdgeDeviceSetting(
@@ -486,7 +487,9 @@ final class EdgeToolsStore {
                 grants = latestGrants
             }
             if !updated.edgeEnabled, myDaemonGen == daemonGeneration {
-                await pollPending(client: client, notify: false)
+                // Use `notify: true` so an unrelated brand-new pending approval first seen here is never swallowed
+                // into `knownPendingIds` without alerting the owner (`knownPendingIds` deduplicates older jobs; `#7256`).
+                await pollPending(client: client, notify: true)
             }
         } catch {
             guard myDaemonGen == daemonGeneration else { return }

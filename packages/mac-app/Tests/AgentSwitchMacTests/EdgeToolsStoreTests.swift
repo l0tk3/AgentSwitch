@@ -930,5 +930,20 @@ final class EdgeToolsStoreTests: XCTestCase {
             let patchesRot = await tRot.recordedPatchedPaths()
             XCTAssertTrue(patchesRot.isEmpty, "Stale pairingEpoch row callback must not send PATCH")
         }
+
+        // 9) Disabling a device must still trigger `onPendingArrived` if an unrelated new pending job B appears on post-disable poll (#7256).
+        do {
+            let tNotify = SovereignTransport()
+            let cNotify = DaemonClient(port: 4711, transport: tNotify)
+            let sNotify = EdgeToolsStore()
+            var arrived = 0
+            sNotify.onPendingArrived = { arrived += 1 }
+            await sNotify.refreshAll(client: cNotify)
+            let phone = try XCTUnwrap(sNotify.pairedPhones.first)
+            await tNotify.setPendingJSON(samplePendingJSON(jobId: "job-unrelated-B"))
+            await sNotify.setDeviceEnabled(phone, enabled: false, client: cNotify)
+            XCTAssertEqual(sNotify.pending.map(\.jobId), ["job-unrelated-B"])
+            XCTAssertEqual(arrived, 1, "Unrelated new pending job seen during post-disable poll must still notify")
+        }
     }
 }
