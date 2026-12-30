@@ -1,5 +1,17 @@
 # Changelog
 
+## v1.8.3
+
+- **Zero Re-Pair Legacy Device Migration & Per-Node Switch Auto-Approve (Daemon, Mac, iOS & Android)**:
+  - Automatically backfills explicit device roles (`phone` / `node`) on Daemon startup for existing pre-v1.8 paired phones (`ios`/`ipados`/`android`) and inbound peer nodes (`nodeBook.byInbound`), eliminating the `"Re-pair required"` blocker and `"Paused by Mac"` error on upgrade while keeping manually paused phones, revoked devices, and unrecognized devices strictly protected.
+  - Makes per-node Edge Tools switches act as live pre-authorization without per-request approval popups:
+    - **Daemon & Mac**: Adds `EdgeSettings.localAutoApprove` (default **ON**, toggleable in `Settings › Edge Tools › This Mac's Edge Tools`, backward-compatible with v1.8.2 Daemons) so local agents and explicitly enabled peer PC nodes execute non-credentialed `pc.*` requests (including LAN/private targets) immediately while keeping SSRF hard-blocks (`127.0.0.0/8`, `::1`, cloud metadata, link-local) and Vault credential approvals intact; turning off a peer node or local auto-approve immediately cancels/aborts in-flight jobs (recording `unknown` for sent mutating writes) and flushes `device_disabled` before closing SSE streams.
+    - **1-Hop Peer Node MCP Consumer (Daemon)**: Wires `edge_list`, `edge_describe`, `edge_invoke`, and `edge_job` (`status`/`result`/`cancel`) for `node:<peerId>` over mutually pinned HTTPS with durable SQLite scope/pairing/redaction bindings, hashed outbound idempotency keys, full-body structured redaction across page boundaries, and mid-flight unpair/re-pair guards.
+    - **iOS & Android**: Automatically approves and executes non-credentialed (`credentialRef == "none"`) mobile Edge jobs from explicitly enabled Macs while the app is open and unlocked (including automatic TLS identity probing for `https://` targets and `allowApprovedPrivate = true` with SSRF hard-blocks intact), suppressing approval sheets for auto-run jobs while preserving manual approval for credentialed requests, persisting partition gap watermarks across restarts/disk failures, and halting immediately on lock, background, toggle OFF, or unpair.
+- **Test & CI Hardening (Mac & Android)**:
+  - Injects the Mac Keychain `VaultKey` reader per `AppDelegate` instance instead of process-global state so unit tests never trigger macOS Keychain prompts.
+  - Eliminates a multithreaded polling race in `AndroidEdgeSovereignTest` for deterministic CI runs.
+
 ## v1.8.2
 
 - **Provider-Sovereign Per-Node Edge Permissions & Remote Phone Approvals (Daemon, Mac, iOS & Android)**:
