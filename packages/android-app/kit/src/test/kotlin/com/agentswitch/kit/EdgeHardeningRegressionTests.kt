@@ -1397,7 +1397,11 @@ class EdgeHardeningRegressionTests {
         val qDup = baseJob.copy(jobId = "q-dup", executionState = "queued", dispatchEpoch = 1, grantId = "G-dup")
         var pendingFailOnce = true
         var pendingDupJson = "[]"
+        var blockedOnDiskBeforePending = false
+        var markedIntentOnDiskBeforePending = false
         val dns5 = mutableListOf<String>()
+        val store5 = MemoryEdgePartitionStore()
+        val k5Pre = EdgePartitionKey("fp", "d", "p")
         val t5 = FakeTransport({ req, _ ->
             val jobId = req.path.split("/").dropLast(1).last()
             var code = 200
@@ -1405,6 +1409,10 @@ class EdgeHardeningRegressionTests {
                 req.path.endsWith("/register") -> """{"provider":{"providerId":"device:d","pairingEpoch":"p","manifestHash":"$hash"}}"""
                 req.path.endsWith("/pending") -> {
                     if (pendingFailOnce && pendingDupJson != "[]") {
+                        // #6965: Verify `blockedClaimKeys` + marked `pendingLeaseRequests` are ALREADY persisted BEFORE `/pending` is sent!
+                        val snapBeforePending = store5.load(k5Pre)
+                        blockedOnDiskBeforePending = "q-dup|1|G-dup" in snapBeforePending.blockedClaimKeys
+                        markedIntentOnDiskBeforePending = snapBeforePending.pendingLeaseRequests["q-dup"]?.pendingExpiredGrantId == "G-dup"
                         pendingFailOnce = false
                         code = 503
                         """{"error":"temporarily_unavailable"}"""
@@ -1418,7 +1426,6 @@ class EdgeHardeningRegressionTests {
             }
             body.toByteArray() to httpResponse(req.url, code)
         })
-        val store5 = MemoryEdgePartitionStore()
         val api5 = AgentSwitchAPI(FixedEndpoint(APIEndpoint("192.168.1.5", 4713, EndpointKind.Lan)), t5, "fake")
         val co5 = EdgeCoordinator(
             store = store5,
@@ -1438,10 +1445,12 @@ class EdgeHardeningRegressionTests {
         co5.updateGate(gate)
         val (k5, _) = co5.syncAndReconcile(api5, "fp", "d", this)
         store5.update(k5) { it.copy(localGrants = mapOf("G-dup" to seedGrant.copy(grantId = "G-dup"))) }
-        // Duplicate `/claim` gets 409 edge_expired, then immediate `/pending` fails 503 -> intent MUST stay preserved!
+        // Duplicate `/claim` gets 409 edge_expired, then immediate `/pending` fails 503 -> blockKey + intent MUST already be on disk BEFORE `/pending`!
         pendingDupJson = """[{"jobId":"q-dup","providerId":"device:d","pairingEpoch":"p","dispatchEpoch":1,"execLeaseIssued":true,"capabilityId":"mobile.net.http","manifestHash":"$hash","requesterScope":"local:terminal:t:se1","executionState":"reconciling"}]"""
         co5.handleStreamEvent(api5, k5, EdgeStreamEvent.JobQueued(11L, qDup, deviceId = "d", pairingEpoch = "p"), this)
         advanceUntilIdle()
+        assertTrue(blockedOnDiskBeforePending)
+        assertTrue(markedIntentOnDiskBeforePending)
         assertEquals(1, t5.paths.count { it.endsWith("/q-dup/claim") })
         assertTrue("q-dup" in store5.load(k5).pendingLeaseRequests)
         assertTrue("G-dup" in store5.load(k5).localGrants)

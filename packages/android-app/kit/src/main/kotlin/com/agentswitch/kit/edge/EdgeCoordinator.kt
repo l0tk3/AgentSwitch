@@ -1735,6 +1735,31 @@ class EdgeCoordinator(
         val expiredGrantId = job.grantId?.takeIf { it.isNotBlank() && it == it.trim() }
         synchronized(memoryBlockedClaimKeys) { memoryBlockedClaimKeys.add(key to blockKey) }
 
+        // Persist `blockedClaimKeys` + marked `pendingLeaseRequests` BEFORE calling `/pending` so a cold crash while
+        // `/pending` is in flight NEVER forgets 409 suppression or loses recovery evidence (#6965).
+        val markedIntent = intent.copy(
+            pendingExpiredGrantId = expiredGrantId,
+            pendingExpiredBlockKey = blockKey,
+        )
+        runCatching {
+            mutex.withLock {
+                store.update(key) { prev ->
+                    val nextIntents = if (prev.pendingLeaseRequests[job.jobId] == intent) {
+                        prev.pendingLeaseRequests + (job.jobId to markedIntent)
+                    } else {
+                        prev.pendingLeaseRequests
+                    }
+                    prev.copy(
+                        pendingJobs = prev.pendingJobs - job.jobId,
+                        savedApprovals = prev.savedApprovals - job.jobId,
+                        pendingLeaseRequests = nextIntents,
+                        blockedClaimKeys = prev.blockedClaimKeys + blockKey,
+                    )
+                }
+            }
+        }
+        publish()
+
         val authoritative = runCatching { api.edgePendingJobs() }.getOrNull()
         val currentState = runCatching { store.load(key) }.getOrNull()
         val snapshotValid = authoritative != null &&
@@ -1745,8 +1770,10 @@ class EdgeCoordinator(
             authoritative.cursor >= currentState.cursor &&
             !sessionRevoked &&
             activePartition == key
-        val serverRow = if (snapshotValid) authoritative.jobs.firstOrNull { it.jobId == job.jobId } else null
-        val leaseAlreadyIssued = snapshotValid && serverRow != null && (
+        if (!snapshotValid) return
+
+        val serverRow = authoritative.jobs.firstOrNull { it.jobId == job.jobId }
+        val leaseAlreadyIssued = serverRow != null && (
             serverRow.execLeaseIssued ||
                 serverRow.state in setOf(EdgeExecutionState.ACCEPTED, EdgeExecutionState.RUNNING, EdgeExecutionState.RECONCILING)
             )
@@ -1755,15 +1782,14 @@ class EdgeCoordinator(
             mutex.withLock {
                 store.update(key) { prev ->
                     val mergedBlocked = prev.blockedClaimKeys + blockKey
-                    if (!snapshotValid || leaseAlreadyIssued) {
-                        // Keep `pendingLeaseRequests` intact so lost/duplicate-claim lease reconciles to `interrupted` (#6952).
-                        val updatedIntent = if (prev.pendingLeaseRequests[job.jobId] == intent) {
-                            intent.copy(
-                                pendingExpiredGrantId = if (leaseAlreadyIssued) null else expiredGrantId,
-                                pendingExpiredBlockKey = blockKey,
-                            )
+                    val currentIntent = prev.pendingLeaseRequests[job.jobId]
+                    val matchesOurIntent = currentIntent == markedIntent || currentIntent == intent
+                    if (leaseAlreadyIssued) {
+                        // Confirmed lease was already issued on this epoch: keep intent for `interrupted` reconciliation and do NOT prune grant (#6952).
+                        val updatedIntent = if (matchesOurIntent) {
+                            intent.copy(pendingExpiredGrantId = null, pendingExpiredBlockKey = blockKey)
                         } else {
-                            prev.pendingLeaseRequests[job.jobId]
+                            currentIntent
                         }
                         val nextIntents = if (updatedIntent != null) {
                             prev.pendingLeaseRequests + (job.jobId to updatedIntent)
@@ -1777,11 +1803,11 @@ class EdgeCoordinator(
                             blockedClaimKeys = mergedBlocked,
                         )
                     } else {
-                        val shouldClearIntent = prev.pendingLeaseRequests[job.jobId] == intent
+                        // Authoritative fresh `/pending` confirmed no lease was issued on this epoch: clear intent and prune expired grant (#6919/#6952).
                         prev.copy(
                             pendingJobs = prev.pendingJobs - job.jobId,
                             savedApprovals = prev.savedApprovals - job.jobId,
-                            pendingLeaseRequests = if (shouldClearIntent) prev.pendingLeaseRequests - job.jobId else prev.pendingLeaseRequests,
+                            pendingLeaseRequests = if (matchesOurIntent) prev.pendingLeaseRequests - job.jobId else prev.pendingLeaseRequests,
                             localGrants = if (expiredGrantId != null) prev.localGrants - expiredGrantId else prev.localGrants,
                             blockedClaimKeys = mergedBlocked,
                         )
