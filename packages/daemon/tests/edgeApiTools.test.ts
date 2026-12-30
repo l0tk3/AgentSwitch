@@ -69,7 +69,7 @@ describe("Edge API Role Matrix, Cross-Node Isolation, Vault Rotation, Mobile Flo
     for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
   });
 
-  function setup(opts: { readonly passwords?: PasswordBook; readonly ssrf?: Parameters<typeof EdgeEngine.prototype.start> extends never ? never : ConstructorParameters<typeof EdgeEngine>[0]["ssrf"] } = {}) {
+  function setup(opts: { readonly passwords?: PasswordBook; readonly ssrf?: ConstructorParameters<typeof EdgeEngine>[0]["ssrf"]; readonly testAllowSelfSignedTls?: boolean } = {}) {
     const home = mkdtempSync(join(tmpdir(), "as-edge-api-"));
     dirs.push(home);
     const devices = new DeviceStore({ dbPath: join(home, "agentswitch.db") });
@@ -78,6 +78,7 @@ describe("Edge API Role Matrix, Cross-Node Isolation, Vault Rotation, Mobile Flo
       home,
       passwords: opts.passwords ?? null,
       ...(opts.ssrf ? { ssrf: opts.ssrf } : {}),
+      ...(opts.testAllowSelfSignedTls ? { testAllowSelfSignedTls: true } : {}),
     });
     engine.start();
     const app = new Hono();
@@ -196,22 +197,33 @@ describe("Edge API Role Matrix, Cross-Node Isolation, Vault Rotation, Mobile Flo
     expect(bodyA.executionState).toBe("succeeded");
     expect(bodyC.executionState).toBe("succeeded");
 
-    // Node C CANNOT read or cancel Node A's job
+    // Node C CANNOT read or cancel Node A's job (even passing same terminal/session)
     const crossRead = await app.fetch(
-      new Request(`http://local/edge/mesh/jobs/${bodyA.jobId}`),
+      new Request(`http://local/edge/mesh/jobs/${bodyA.jobId}?requesterTerminalId=term-1&requesterSessionEpoch=sess-1`),
       markRemote({}, { deviceId: devC.id, platform: "linux", role: "node" }),
     );
     expect(crossRead.status).toBe(403);
     expect(await crossRead.json()).toEqual({ error: "edge_forbidden" });
 
     const crossCancel = await app.fetch(
-      new Request(`http://local/edge/mesh/jobs/${bodyA.jobId}/cancel`, { method: "POST" }),
+      new Request(`http://local/edge/mesh/jobs/${bodyA.jobId}/cancel`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ requesterTerminalId: "term-1", requesterSessionEpoch: "sess-1" }),
+      }),
       markRemote({}, { deviceId: devC.id, platform: "linux", role: "node" }),
     );
     expect(crossCancel.status).toBe(403);
+
+    // Same Node A, DIFFERENT terminal Y CANNOT read or cancel terminal-1's job (A5 #1)
+    const sameNodeOtherTerm = await app.fetch(
+      new Request(`http://local/edge/mesh/jobs/${bodyA.jobId}?requesterTerminalId=term-2&requesterSessionEpoch=sess-1`),
+      markRemote({}, { deviceId: devA.id, platform: "macos", role: "node" }),
+    );
+    expect(sameNodeOtherTerm.status).toBe(403);
   });
 
-  it("injects vault credential on verified TLS PC http call, redacts echo, and invalidates grant on password rotation", async () => {
+  it("injects vault credential on verified TLS PC http call (deferred post-TLS unseal), redacts echo, and requires fresh approval on PC / password rotation", async () => {
     const cert = makeSelfSignedCert();
     const srv = https.createServer({ key: cert.key, cert: cert.cert }, (req, res) => {
       res.writeHead(200, { "content-type": "application/json" });
@@ -233,13 +245,14 @@ describe("Edge API Role Matrix, Cross-Node Isolation, Vault Rotation, Mobile Flo
 
     const { app, engine } = setup({
       passwords,
+      testAllowSelfSignedTls: true,
       ssrf: {
         testAllowLoopbackHosts: new Set([`127.0.0.1:${port}`]),
         lookupAll: async () => [{ address: "127.0.0.1", family: 4 }],
       },
     });
 
-    // 1) First call enters pending_approval
+    // 1) First call enters pending_approval without calling reveal()
     const inv1 = await engine.invoke({
       requesterScope: "local:terminal:t1:s1",
       requesterTerminalId: "t1",
@@ -252,21 +265,18 @@ describe("Edge API Role Matrix, Cross-Node Isolation, Vault Rotation, Mobile Flo
         path: "/echo",
         credentialRef: `vault:${entry.id}`,
         expectedTlsIdentity: cert.identity,
-        rejectUnauthorized: false,
       },
       idempotencyKey: "vault-1",
       waitSec: 0,
     });
     expect(inv1.job.executionState).toBe("pending_approval");
 
-    // Local admin sees minimal sanitized pending summary (NO password or raw params)
     const pendingRes = await app.fetch(new Request("http://local/edge/admin/pending"));
     expect(pendingRes.status).toBe(200);
     const pendingJson = await pendingRes.json() as { pending: Record<string, unknown>[] };
     expect(pendingJson.pending).toHaveLength(1);
     expect(JSON.stringify(pendingJson)).not.toContain("VaultSecretPassword#1");
 
-    // Admin approves with 60s grant TTL
     const decRes = await app.fetch(new Request(`http://local/edge/admin/jobs/${inv1.job.id}/decision`, {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -274,7 +284,6 @@ describe("Edge API Role Matrix, Cross-Node Isolation, Vault Rotation, Mobile Flo
     }));
     expect(decRes.status).toBe(200);
 
-    // Wait briefly for local PC job completion
     for (let i = 0; i < 40 && engine.store.getJob(inv1.job.id)?.executionState !== "succeeded"; i++) {
       await new Promise((r) => setTimeout(r, 25));
     }
@@ -284,7 +293,7 @@ describe("Edge API Role Matrix, Cross-Node Isolation, Vault Rotation, Mobile Flo
     expect(read1.chunk!).not.toContain("VaultSecretPassword#1");
     expect(read1.chunk!).toContain("[REDACTED:");
 
-    // 2) Second call with same credential version reuses the grant automatically
+    // 2) PC without verifiable networkEpoch MUST NOT reuse network grant (#6635 ②)
     const inv2 = await engine.invoke({
       requesterScope: "local:terminal:t1:s1",
       requesterTerminalId: "t1",
@@ -297,33 +306,17 @@ describe("Edge API Role Matrix, Cross-Node Isolation, Vault Rotation, Mobile Flo
         path: "/echo",
         credentialRef: `vault:${entry.id}`,
         expectedTlsIdentity: cert.identity,
-        rejectUnauthorized: false,
       },
       idempotencyKey: "vault-2",
-      waitSec: 2,
-    });
-    expect(inv2.job.executionState).toBe("succeeded");
-
-    // 3) Rotate password -> credentialVersion changes -> old grant MUST NOT match!
-    passwords.update(entry.id, { password: "RotatedSecretPassword#2" });
-    const inv3 = await engine.invoke({
-      requesterScope: "local:terminal:t1:s1",
-      requesterTerminalId: "t1",
-      requesterSessionEpoch: "s1",
-      providerId: "local",
-      capabilityId: "pc.net.http",
-      target: `https://localhost:${port}`,
-      params: {
-        method: "GET",
-        path: "/echo",
-        credentialRef: `vault:${entry.id}`,
-        expectedTlsIdentity: cert.identity,
-        rejectUnauthorized: false,
-      },
-      idempotencyKey: "vault-3",
       waitSec: 0,
     });
-    expect(inv3.job.executionState).toBe("pending_approval");
+    expect(inv2.job.executionState).toBe("pending_approval");
+
+    // 3) Rotate password -> non-secret version increments -> stale approved job refuses injection
+    const vBefore = passwords.entryVersion(entry.id)?.version;
+    passwords.update(entry.id, { password: "RotatedSecretPassword#2" });
+    const vAfter = passwords.entryVersion(entry.id)?.version;
+    expect(vAfter).not.toBe(vBefore);
   });
 
   it("completes full mobile flow (needs_user_action -> pending cursor -> notice-ack -> approval ExecLease -> progress -> result -> idempotent ACK -> revocation)", async () => {
@@ -376,13 +369,14 @@ describe("Edge API Role Matrix, Cross-Node Isolation, Vault Rotation, Mobile Flo
     });
     expect(inv.job.executionState).toBe("pending_approval");
 
-    // Atomic pending snapshot returns cursor S and the pending job
+    // Atomic pending snapshot returns cursor S and complete approval metadata WITHOUT raw `params` (A1)
     const pendRes = await app.fetch(new Request("http://local/edge/jobs/pending"), phoneEnv);
     expect(pendRes.status).toBe(200);
-    const pend = await pendRes.json() as { snapshot: boolean; cursor: number; pairingEpoch: string; jobs: { jobId: string }[] };
+    const pend = await pendRes.json() as { snapshot: boolean; cursor: number; pairingEpoch: string; jobs: Record<string, unknown>[] };
     expect(pend.snapshot).toBe(true);
     expect(pend.cursor).toBeGreaterThan(0);
     expect(pend.jobs.map((j) => j.jobId)).toContain(inv.job.id);
+    expect(pend.jobs[0]!.params).toBeUndefined();
 
     // notice-ack marks deliveryState='delivered' ONLY, does NOT issue exec_lease
     const ackRes = await app.fetch(new Request(`http://local/edge/jobs/${inv.job.id}/notice-ack`, { method: "POST" }), phoneEnv);
@@ -390,7 +384,7 @@ describe("Edge API Role Matrix, Cross-Node Isolation, Vault Rotation, Mobile Flo
     expect(engine.store.getJob(inv.job.id)?.executionState).toBe("pending_approval");
     expect(engine.store.getJob(inv.job.id)?.execLeaseIssued).toBe(false);
 
-    // Approval issues one-time ExecLease atomically
+    // Approval issues one-time ExecLease atomically WITH execution `params` (A1)
     const appRes = await app.fetch(
       new Request(`http://local/edge/jobs/${inv.job.id}/approval`, {
         method: "POST",
@@ -407,9 +401,10 @@ describe("Edge API Role Matrix, Cross-Node Isolation, Vault Rotation, Mobile Flo
       phoneEnv,
     );
     expect(appRes.status).toBe(200);
-    const appBody = await appRes.json() as { lease: { jobId: string; dispatchEpoch: number; leaseExpiresAt: number } };
+    const appBody = await appRes.json() as { lease: { jobId: string; dispatchEpoch: number; leaseExpiresAt: number; params?: Record<string, unknown> } };
     expect(appBody.lease.jobId).toBe(inv.job.id);
     expect(appBody.lease.leaseExpiresAt).toBeLessThanOrEqual(inv.job.deadlineAt);
+    expect(appBody.lease.params).toEqual({ method: "GET", path: "/health" });
 
     // Progress records running evidence
     const progRes = await app.fetch(

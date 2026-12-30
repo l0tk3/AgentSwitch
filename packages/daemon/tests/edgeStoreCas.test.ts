@@ -138,7 +138,7 @@ describe("EdgeStore SQLite DDL, Split CAS & Snapshot/Stream Interleavings (§1.3
       // At t=100, j3 cannot be claimed, j2 & j3 expire, j1 (leased!) does NOT expire
       clock = 100;
       expect(s1.claimQueued(j3.id, { dispatchEpoch: j3.dispatchEpoch, pairingEpoch: "pe1", now: 100 })).toBeNull();
-      expect(s1.expireTimedOut(100)).toBe(2);
+      expect(s1.expireTimedOut(100).count).toBe(2);
       expect(s1.getJob(j2.id)?.executionState).toBe("expired");
       expect(s1.getJob(j3.id)?.executionState).toBe("expired");
       expect(s1.getJob(j1.id)?.executionState).toBe("running");

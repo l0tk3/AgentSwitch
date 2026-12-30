@@ -1,4 +1,4 @@
-/** EdgeEngine: unified job orchestrator, local PC executor, protected result store, and mobile SSE event hub (§1–§5). */
+/** EdgeEngine: unified job orchestrator, local PC executor, protected result store, and mobile SSE event hub (§1–§5, #6635–#6639). */
 
 import { randomBytes } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
@@ -17,11 +17,13 @@ import { PC_CAPABILITIES, PcProvider, pcPlatform, resolveVaultCredentialMeta } f
 import { EdgeRedactor } from "./redact.js";
 import { EdgeRegistry } from "./registry.js";
 import { parseStructuredTarget, type SsrfPolicyOptions } from "./ssrf.js";
-import { deviceIdFromProvider, EdgeStore } from "./store.js";
+import { deviceIdFromProvider, EdgeStore, type GrantInsertInput } from "./store.js";
 import {
+  ALLOWED_PROGRESS_STEP_SET,
   computeRequestDigest,
   DEFAULT_EDGE_WAIT_SEC,
   DEFAULT_RESULT_TTL_MS,
+  EDGE_ERROR_CODE_SET,
   EdgeError,
   MAX_EDGE_RESULT_BYTES,
   MAX_EDGE_WAIT_SEC,
@@ -47,6 +49,7 @@ type PendingJobContext = {
   readonly requesterScope: string;
   readonly providerId: string;
   readonly pairingEpoch: string;
+  readonly networkEpoch: string | null;
   readonly capabilityId: string;
   readonly manifestHash: string;
   readonly effectiveRisk: RiskLevel;
@@ -60,7 +63,9 @@ type PendingJobContext = {
   readonly paramsDigest: string;
   readonly credentialRef: string;
   readonly credentialVersion: string;
-  readonly rooms: readonly string[];
+  readonly allowApprovedPrivate: boolean;
+  readonly credentialRooms: readonly string[];
+  readonly redactionRooms: readonly string[];
   readonly timeoutMs: number;
 };
 
@@ -68,6 +73,7 @@ type StreamListener = {
   readonly deviceId: string;
   readonly pairingEpoch: string;
   readonly connectionEpoch: string;
+  lastSentSeq: number;
   readonly send: (event: string, data: unknown, id?: string) => void;
   readonly close: () => void;
 };
@@ -78,7 +84,12 @@ export type EdgeInvokeRequest = {
   readonly requesterSessionEpoch: string;
   readonly requesterRoomId?: string | null;
   readonly requesterHandle?: string | null;
+  readonly originDeviceId?: string | null;
+  readonly originPairingEpoch?: string | null;
+  /** Strictly explicitly-approved local room(s) allowed for vault credential lookup (never unqualified multi-room or remote rooms; #6636 ②). */
   readonly rooms?: readonly string[];
+  /** All local rooms the terminal sits in for defense-in-depth redaction. */
+  readonly redactionRooms?: readonly string[];
   readonly providerId: string;
   readonly capabilityId: string;
   readonly target?: string | null;
@@ -96,11 +107,28 @@ export type EdgeEngineDeps = {
   readonly passwords?: PasswordBook | null;
   readonly redactionStore?: Pick<RedactionStore, "words"> | null;
   readonly now?: () => number;
-  /** Default true; can be toggled to test 0↔1 MCP exposure changes. */
   readonly enabled?: boolean;
   readonly heartbeatTtlMs?: number;
   readonly onEnabledChanged?: () => void;
+  /** Tests only: allow self-signed TLS certs on local mock servers. */
+  readonly testAllowSelfSignedTls?: boolean;
 };
+
+/** Extract peer pairingEpoch from `node:<fp>:<pairingEpoch>:...` scope when caller did not pass explicit `originPairingEpoch`. */
+function extractOriginPairingEpoch(requesterScope: string): string | null {
+  const m = /^node:[^:]+:([^:]+):/.exec(requesterScope);
+  return m ? m[1]! : null;
+}
+
+/** Step back from `end` over UTF-8 continuation bytes (`10xxxxxx`) so chunks never bisect a multi-byte character (#6637 ③). */
+function utf8SafeEnd(buf: Buffer, start: number, maxBytes: number): number {
+  let end = Math.min(buf.byteLength, start + maxBytes);
+  if (end >= buf.byteLength) return buf.byteLength;
+  while (end > start && (buf[end]! & 0xc0) === 0x80) {
+    end--;
+  }
+  return end > start ? end : Math.min(buf.byteLength, start + maxBytes);
+}
 
 export class EdgeEngine {
   readonly store: EdgeStore;
@@ -124,7 +152,7 @@ export class EdgeEngine {
     const edgeDir = join(deps.home, "edge");
     this.resultsDir = join(edgeDir, "results");
     mkdirSync(this.resultsDir, { recursive: true, mode: 0o700 });
-    try { chmodSync(edgeDir, 0o700); chmodSync(this.resultsDir, 0o700); } catch { /* ignore on special fs */ }
+    try { chmodSync(edgeDir, 0o700); chmodSync(this.resultsDir, 0o700); } catch { /* ignore */ }
 
     this.store = new EdgeStore({ dbPath: deps.dbPath ?? join(deps.home, "agentswitch.db"), now: this.now });
     this.registry = new EdgeRegistry({
@@ -136,6 +164,7 @@ export class EdgeEngine {
       ...(deps.ssrf ? { ssrf: deps.ssrf } : {}),
       passwords: deps.passwords ?? null,
       redactionStore: deps.redactionStore ?? null,
+      ...(deps.testAllowSelfSignedTls ? { testAllowSelfSignedTls: true } : {}),
     });
   }
 
@@ -149,8 +178,6 @@ export class EdgeEngine {
     this.deps.onEnabledChanged?.();
   }
 
-  /** MUST run before HTTP/remote listeners accept traffic (#6621): expires unleased pre-restart jobs,
-   *  moves leased jobs to `reconciling`, and registers the local PC provider. */
   start(): { readonly expiredCount: number; readonly reconcilingCount: number } {
     const recovered = this.store.startupRecover(this.now());
     this.registry.register({
@@ -182,16 +209,17 @@ export class EdgeEngine {
     this.store.close();
   }
 
-  /** Periodic maintenance: expire timed-out unleased jobs & sweep expired result files. */
+  /** Periodic maintenance: expire timed-out unleased jobs, push `job_expired` to connected streams (#6638 ②), and sweep expired results (#6637 ①). */
   tick(now = this.now()): void {
-    const expired = this.store.expireTimedOut(now);
-    if (expired > 0) {
-      // Wake any wait loops whose jobs expired
+    const { count, affectedDevices } = this.store.expireTimedOut(now);
+    if (count > 0) {
+      for (const dev of affectedDevices) {
+        this.pushDeviceEvents(dev.deviceId, dev.pairingEpoch);
+      }
       for (const jobId of [...this.waiters.keys()]) {
         const j = this.store.getJob(jobId);
         if (!j || TERMINAL_STATES.has(j.executionState)) this.notifyJob(jobId);
       }
-      // Remove expired pending contexts
       for (const jobId of [...this.pendingContexts.keys()]) {
         const j = this.store.getJob(jobId);
         if (!j || TERMINAL_STATES.has(j.executionState)) this.pendingContexts.delete(jobId);
@@ -204,7 +232,31 @@ export class EdgeEngine {
     }
   }
 
-  /** Disconnect and invalidate a device on revocation or unpairing (§2.1). */
+  /** Toggle edge enablement for a paired phone; disabling immediately closes live SSE streams & cancels unleased jobs (A5 #2). */
+  setDeviceEnabled(deviceId: string, enabled: boolean) {
+    const setting = this.store.setDeviceEnabled(deviceId, enabled);
+    if (!enabled) {
+      this.registry.remove(`device:${deviceId}`);
+      for (const s of [...this.streams]) {
+        if (s.deviceId === deviceId) {
+          s.close();
+          this.streams.delete(s);
+        }
+      }
+      for (const [jobId, ctx] of [...this.pendingContexts.entries()]) {
+        if (ctx.providerId === `device:${deviceId}`) {
+          const j = this.store.getJob(jobId);
+          if (!j || TERMINAL_STATES.has(j.executionState)) {
+            this.pendingContexts.delete(jobId);
+            this.notifyJob(jobId);
+          }
+        }
+      }
+    }
+    return setting;
+  }
+
+  /** Disconnect and invalidate a device or peer node on revocation/unpairing (§2.1, #6636 ②). */
   onDeviceRevoked(deviceId: string): void {
     this.store.revokeOrRotateDevice(deviceId, { disable: true });
     this.registry.remove(`device:${deviceId}`);
@@ -212,6 +264,14 @@ export class EdgeEngine {
       if (s.deviceId === deviceId) {
         s.close();
         this.streams.delete(s);
+      }
+    }
+    // Prune pendingContexts whose underlying SQLite job was expired by revocation
+    for (const jobId of [...this.pendingContexts.keys()]) {
+      const j = this.store.getJob(jobId);
+      if (!j || TERMINAL_STATES.has(j.executionState)) {
+        this.pendingContexts.delete(jobId);
+        this.notifyJob(jobId);
       }
     }
   }
@@ -247,7 +307,6 @@ export class EdgeEngine {
       throw new EdgeError(409, "edge_capability_unavailable", capability.runtimeAvailability.reason ?? "capability unavailable");
     }
 
-    // Validate structured target origin if required or supplied (§2.3)
     let targetOrigin: string | null = null;
     if (capability.targetSpec.required) {
       if (!req.target) throw new EdgeError(400, "edge_bad_request", `${capability.id} requires target origin`);
@@ -268,10 +327,15 @@ export class EdgeEngine {
     const targetIdentity = typeof req.params.expectedTlsIdentity === "string" && req.params.expectedTlsIdentity.trim()
       ? req.params.expectedTlsIdentity.trim()
       : null;
+    const allowApprovedPrivate = req.params.allowApprovedPrivate === true;
+
+    const credentialRooms = req.rooms ?? [];
+    const redactionRooms = req.redactionRooms ?? credentialRooms;
 
     let credentialVersion = "none";
     if (provider.kind === "local" && credentialRef !== "none") {
-      const meta = resolveVaultCredentialMeta(this.deps.passwords, credentialRef, targetOrigin, req.rooms ?? []);
+      // Uses non-secret metadata version ONLY — never unseals plaintext before approval & TLS (#6635 ③)
+      const meta = resolveVaultCredentialMeta(this.deps.passwords, credentialRef, targetOrigin, credentialRooms);
       credentialVersion = meta.version;
     } else if (credentialRef !== "none") {
       credentialVersion = typeof req.params.credentialVersion === "string" && req.params.credentialVersion.trim()
@@ -279,7 +343,6 @@ export class EdgeEngine {
         : "pending_device";
     }
 
-    // Plaintext HTTP cannot attach credentials (§2.2 #2)
     if (targetOrigin?.startsWith("http://") && credentialRef !== "none") {
       throw new EdgeError(403, "edge_denied", "plaintext http targets cannot use credentials");
     }
@@ -288,6 +351,7 @@ export class EdgeEngine {
     const timeoutSec = Math.min(Math.max(req.timeoutSec ?? capability.limits.maxTimeoutSec, 1), capability.limits.maxTimeoutSec);
     const timeoutMs = timeoutSec * 1000;
     const deadlineAt = now + Math.max(timeoutMs, 60_000);
+    const currentNetworkEpoch = provider.availability.networkEpoch;
 
     const requestDigest = computeRequestDigest({
       providerId: provider.providerId,
@@ -301,7 +365,7 @@ export class EdgeEngine {
     const { snapshot, approvalDigest, paramsDigest } = buildFrozenSnapshot({
       requesterScope: req.requesterScope,
       pairingEpoch: provider.pairingEpoch,
-      networkEpoch: null,
+      networkEpoch: currentNetworkEpoch,
       providerId: provider.providerId,
       capabilityId: capability.id,
       manifestHash: provider.manifestHash,
@@ -315,9 +379,10 @@ export class EdgeEngine {
       expiresAt: deadlineAt,
     });
 
-    // Determine whether an existing active grant (or auto-approved local `observe`) authorizes immediate queuing
     let initialState: "pending_approval" | "queued" = "pending_approval";
     let initialApprovalDigest: string | null = null;
+    let matchedGrantId: string | null = null;
+    let matchedGrantExpiresAt: number | null = null;
 
     if (capability.runtimeAvailability.status === "available") {
       if (provider.kind === "local" && effectiveRisk === "observe" && targetOrigin === null && credentialRef === "none") {
@@ -336,10 +401,13 @@ export class EdgeEngine {
         if (matched) {
           initialState = "queued";
           initialApprovalDigest = approvalDigest;
+          matchedGrantId = matched.id;
+          matchedGrantExpiresAt = matched.expiresAt;
         }
       }
     }
 
+    const originPairingEpoch = req.originPairingEpoch ?? extractOriginPairingEpoch(req.requesterScope);
     const { job, created } = this.store.createJob({
       requesterScope: req.requesterScope,
       idempotencyKey: req.idempotencyKey,
@@ -353,16 +421,28 @@ export class EdgeEngine {
       requesterSessionEpoch: req.requesterSessionEpoch,
       requesterRoomId: req.requesterRoomId ?? null,
       requesterHandle: req.requesterHandle ?? null,
+      originDeviceId: req.originDeviceId ?? null,
+      originPairingEpoch,
+      grantId: matchedGrantId,
+      grantExpiresAt: matchedGrantExpiresAt,
       targetOrigin,
       executionState: initialState,
       deadlineAt,
+      // Complete sanitized approval/status metadata on SSE notice — NO raw execution `params` (A1)
       eventPayload: {
         capabilityId: capability.id,
+        manifestHash: provider.manifestHash,
+        requesterScope: req.requesterScope,
+        requesterHandle: req.requesterHandle ?? null,
         effectiveRisk,
+        method,
         targetOrigin,
+        targetIdentity,
         canonicalActionPath,
         impactSummary,
+        paramsDigest,
         credentialRef,
+        credentialVersion,
         readOnlyUnverified,
       },
     });
@@ -373,6 +453,7 @@ export class EdgeEngine {
         requesterScope: req.requesterScope,
         providerId: provider.providerId,
         pairingEpoch: provider.pairingEpoch,
+        networkEpoch: currentNetworkEpoch,
         capabilityId: capability.id,
         manifestHash: provider.manifestHash,
         effectiveRisk,
@@ -386,7 +467,9 @@ export class EdgeEngine {
         paramsDigest,
         credentialRef,
         credentialVersion,
-        rooms: req.rooms ?? [],
+        allowApprovedPrivate,
+        credentialRooms,
+        redactionRooms,
         timeoutMs,
       });
 
@@ -404,7 +487,9 @@ export class EdgeEngine {
     }
 
     const latest = this.store.getJob(job.id) ?? job;
-    if (latest.executionState === "succeeded" && latest.resultPath) {
+    // Enforce resultExpiresAt TTL on idempotent invoke replay too (#6637 ①)
+    const resultValid = latest.resultExpiresAt === null || latest.resultExpiresAt > this.now();
+    if (latest.executionState === "succeeded" && latest.resultPath && resultValid) {
       const data = this.loadResultJson(latest.resultPath);
       if (data) return { job: latest, result: data };
     }
@@ -426,7 +511,6 @@ export class EdgeEngine {
     for (const job of rows) {
       const ctx = this.pendingContexts.get(job.id);
       if (!ctx) continue;
-      // Only local-node jobs are approved on this node's admin surface (mobile jobs are approved on the phone itself)
       if (job.providerId !== "local") continue;
       out.push({
         jobId: job.id,
@@ -457,6 +541,7 @@ export class EdgeEngine {
     readonly decision: "approve" | "deny";
     readonly grantTtlSec?: number;
     readonly targetIdentity?: string | null;
+    readonly allowApprovedPrivate?: boolean;
     readonly actor?: string;
   }): Promise<{ readonly job: EdgeJobRow; readonly grant?: EdgeGrantRow }> {
     const job = this.store.getJob(jobId);
@@ -495,7 +580,8 @@ export class EdgeEngine {
       expiresAt: job.deadlineAt,
     });
 
-    let grant: EdgeGrantRow | undefined;
+    // Build optional grantInput and pass into atomic SQLite CAS transaction (#6635 ①): 0 grants on CAS failure!
+    let grantInput: GrantInsertInput | undefined;
     if (input.grantTtlSec && input.grantTtlSec > 0) {
       const ttlMs = validateGrantPolicy({
         effectiveRisk: ctx.effectiveRisk,
@@ -504,7 +590,7 @@ export class EdgeEngine {
         credentialRef: ctx.credentialRef,
         ttlMs: input.grantTtlSec * 1000,
       });
-      grant = this.store.createGrant({
+      grantInput = {
         requesterScope: snapshot.requesterScope,
         providerId: snapshot.providerId,
         pairingEpoch: snapshot.pairingEpoch,
@@ -516,26 +602,34 @@ export class EdgeEngine {
         targetIdentity: snapshot.targetIdentity,
         allowedMethods: ctx.method ? [ctx.method] : null,
         actionPathScope: snapshot.canonicalActionPath,
-        paramsScopeDigest: null,
+        paramsScopeDigest: snapshot.paramsDigest,
         credentialRef: snapshot.credentialRef,
         credentialVersion: snapshot.credentialVersion,
         expiresAt: now + ttlMs,
-      });
+      };
     }
 
-    if (effectiveTargetIdentity !== ctx.targetIdentity) {
-      this.pendingContexts.set(jobId, { ...ctx, targetIdentity: effectiveTargetIdentity });
-    }
+    const updatedCtx: PendingJobContext = {
+      ...ctx,
+      targetIdentity: effectiveTargetIdentity,
+      allowApprovedPrivate: input.allowApprovedPrivate ?? ctx.allowApprovedPrivate,
+    };
+    this.pendingContexts.set(jobId, updatedCtx);
 
-    const queued = this.store.approveToQueued(jobId, {
+    const approved = this.store.approveToQueued(jobId, {
       approvalDigest,
       pairingEpoch: job.pairingEpoch,
       actor,
+      ...(grantInput ? { grantInput } : {}),
       now,
     });
-    if (!queued) throw new EdgeError(409, "edge_expired", "job could not be approved (expired, canceled, or stale)");
-    void this.dispatchLocalJob(queued);
-    return { job: queued, ...(grant ? { grant } : {}) };
+    if (!approved) throw new EdgeError(409, "edge_expired", "job could not be approved (expired, canceled, or stale)");
+
+    const execPromise = this.dispatchLocalJob(approved.job);
+    // Let fast/synchronous local executions settle briefly without blocking slow network calls
+    await Promise.race([execPromise, new Promise<void>((r) => { setTimeout(r, 50).unref(); })]);
+    const latest = this.store.getJob(jobId) ?? approved.job;
+    return { job: latest, ...(approved.grant ? { grant: approved.grant } : {}) };
   }
 
   private async dispatchLocalJob(job: EdgeJobRow): Promise<void> {
@@ -570,14 +664,16 @@ export class EdgeEngine {
         params: ctx.params,
         credentialRef: ctx.credentialRef,
         expectedCredentialVersion: ctx.credentialVersion,
-        rooms: ctx.rooms,
+        allowApprovedPrivate: ctx.allowApprovedPrivate,
+        credentialRooms: ctx.credentialRooms,
+        redactionRooms: ctx.redactionRooms,
         timeoutMs: ctx.timeoutMs,
         signal: ac.signal,
       });
 
       const relPath = this.writeResultFile(job.id, output);
       const summary = JSON.stringify(output).slice(0, 240);
-      this.store.completeTerminal(job.id, {
+      const done = this.store.completeTerminal(job.id, {
         state: "succeeded",
         dispatchEpoch: claimed.lease.dispatchEpoch,
         pairingEpoch: claimed.lease.pairingEpoch,
@@ -587,6 +683,10 @@ export class EdgeEngine {
         resultSummary: summary,
         actor: "local-provider",
       });
+      if (!done.applied) {
+        const safe = this.resolveResultPath(relPath);
+        if (safe) { try { rmSync(safe, { force: true }); } catch { /* ignore */ } }
+      }
     } catch (err) {
       const canceled = ac.signal.aborted || this.store.getJob(job.id)?.cancelRequestedAt !== null;
       const code = err instanceof EdgeError ? err.code : "edge_internal_error";
@@ -606,7 +706,7 @@ export class EdgeEngine {
   }
 
   // ---------------------------------------------------------------------------
-  // Mobile Reverse-SSE Provider Endpoints (§1.1, §2.1)
+  // Mobile Reverse-SSE Provider Endpoints (§1.1, §2.1, A1, #6636, #6638)
   // ---------------------------------------------------------------------------
 
   registerMobileProvider(input: {
@@ -619,7 +719,6 @@ export class EdgeEngine {
     readonly networkEpoch?: string | null;
   }): EdgeProvider {
     const setting = this.requireEnabledDevice(input.deviceId);
-    // Reject plugin/pc namespace spoofing from mobile clients (§1.2)
     for (const c of input.capabilities) {
       if (!c.id.startsWith("mobile.")) {
         throw new EdgeError(400, "edge_bad_request", `mobile provider may only declare mobile.* capabilities (got ${c.id})`);
@@ -639,10 +738,11 @@ export class EdgeEngine {
       capabilities: input.capabilities,
       canAcceptNewJob: input.canAcceptNewJob,
       ...(input.activeJobs ? { activeJobs: input.activeJobs } : {}),
-      online: true,
+      ...(input.networkEpoch !== undefined ? { networkEpoch: input.networkEpoch } : {}),
     });
   }
 
+  /** Validate active `(pairingEpoch, connectionEpoch)` BEFORE mutating grants or network epoch (#6636 ③, #6638 ①). */
   heartbeatMobileProvider(input: {
     readonly deviceId: string;
     readonly pairingEpoch: string;
@@ -655,23 +755,26 @@ export class EdgeEngine {
     if (setting.pairingEpoch !== input.pairingEpoch) {
       throw new EdgeError(409, "edge_stale_epoch", "pairingEpoch mismatch");
     }
-    if (input.networkEpoch) {
-      this.store.revokeGrantsByNetworkChange(`device:${input.deviceId}`, input.networkEpoch);
-      this.registry.invalidateNetworkEpoch(`device:${input.deviceId}`, input.networkEpoch);
-    }
     const updated = this.registry.recordHeartbeat({
       providerId: `device:${input.deviceId}`,
       pairingEpoch: input.pairingEpoch,
       connectionEpoch: input.connectionEpoch,
       canAcceptNewJob: input.canAcceptNewJob,
       ...(input.activeJobs ? { activeJobs: input.activeJobs } : {}),
+      ...(input.networkEpoch !== undefined ? { networkEpoch: input.networkEpoch } : {}),
       now: this.now(),
     });
     if (!updated) throw new EdgeError(409, "edge_stale_epoch", "provider not registered or stale connectionEpoch");
-    return updated;
+    // Only revoke grants AFTER active connectionEpoch heartbeat succeeded (#6636 ③)
+    if (input.networkEpoch) {
+      this.store.revokeGrantsByNetworkChange(`device:${input.deviceId}`, input.networkEpoch);
+      this.registry.invalidateNetworkEpoch(`device:${input.deviceId}`, input.networkEpoch);
+    }
+    return this.registry.get(`device:${input.deviceId}`) ?? updated;
   }
 
-  /** Atomic same-snapshot `{ snapshot: true, cursor: S, pairingEpoch, jobs }` for `GET /edge/jobs/pending`. */
+  /** Atomic same-snapshot `{ snapshot: true, cursor: S, pairingEpoch, jobs }` for `GET /edge/jobs/pending`.
+   *  Carries complete sanitized approval metadata and NO raw execution `params` (A1). */
   getPendingForDevice(deviceId: string): {
     readonly snapshot: true;
     readonly cursor: number;
@@ -701,20 +804,20 @@ export class EdgeEngine {
         ...(ctx ? {
           effectiveRisk: ctx.effectiveRisk,
           method: ctx.method,
+          targetIdentity: ctx.targetIdentity,
           canonicalActionPath: ctx.canonicalActionPath,
           impactSummary: ctx.impactSummary,
           credentialRef: ctx.credentialRef,
           credentialVersion: ctx.credentialVersion,
           paramsDigest: ctx.paramsDigest,
           readOnlyUnverified: ctx.readOnlyUnverified,
-          params: ctx.params,
         } : {}),
       };
     });
     return { snapshot: true, cursor: snap.cursor, pairingEpoch: setting.pairingEpoch, jobs };
   }
 
-  /** Attach an authenticated mobile SSE stream starting strictly after cursor `S` (§1.1 #1–#2). */
+  /** Attach an authenticated mobile SSE stream starting strictly after cursor `S` (§1.1 #1–#2, #6636 ③, #6638 ①–②). */
   attachDeviceStream(input: {
     readonly deviceId: string;
     readonly afterSeq: number;
@@ -725,7 +828,6 @@ export class EdgeEngine {
     const providerId = `device:${input.deviceId}`;
     const connectionEpoch = `conn-${randomBytes(8).toString("hex")}`;
 
-    // Close any older stream for this device before binding the new connection epoch
     for (const prev of [...this.streams]) {
       if (prev.deviceId === input.deviceId) {
         prev.close();
@@ -733,15 +835,6 @@ export class EdgeEngine {
       }
     }
     this.registry.bindConnectionEpoch(providerId, setting.pairingEpoch, connectionEpoch);
-
-    const listener: StreamListener = {
-      deviceId: input.deviceId,
-      pairingEpoch: setting.pairingEpoch,
-      connectionEpoch,
-      send: input.send,
-      close: input.close,
-    };
-    this.streams.add(listener);
 
     // Emit initial authenticated heartbeat challenge with `(pairingEpoch, connectionEpoch)`
     input.send("heartbeat", {
@@ -751,37 +844,59 @@ export class EdgeEngine {
       ts: this.now(),
     });
 
-    // Replay events strictly after cursor `S` or signal `gap` for full reconciliation
     const replay = this.store.listEventsAfter(input.deviceId, setting.pairingEpoch, input.afterSeq);
+    let lastSentSeq = replay.cursor;
     if (replay.gap) {
       input.send("gap", { cursor: replay.cursor, pairingEpoch: setting.pairingEpoch, requireFullReconcile: true });
     } else {
       for (const ev of replay.events) {
         input.send(ev.eventType, ev, String(ev.seq));
+        lastSentSeq = ev.seq;
       }
     }
+
+    const listener: StreamListener = {
+      deviceId: input.deviceId,
+      pairingEpoch: setting.pairingEpoch,
+      connectionEpoch,
+      lastSentSeq,
+      send: input.send,
+      close: input.close,
+    };
+    this.streams.add(listener);
 
     return {
       connectionEpoch,
       pairingEpoch: setting.pairingEpoch,
       detach: () => {
         this.streams.delete(listener);
-        this.registry.disconnectConnectionEpoch(providerId, connectionEpoch);
-        // Move any running jobs on this device into `reconciling` on stream drop (never falsely `interrupted`)
-        const active = this.store.listJobs({ providerId, states: ["accepted", "running"] });
-        for (const j of active) {
-          this.store.markReconciling(j.id, { dispatchEpoch: j.dispatchEpoch, now: this.now() });
+        // Only mark jobs `reconciling` if THIS stream was the currently active connection (never on stale replaced detach; #6636 ③)
+        const wasActive = this.registry.disconnectConnectionEpoch(providerId, connectionEpoch);
+        if (wasActive) {
+          const active = this.store.listJobs({ providerId, states: ["accepted", "running"] });
+          for (const j of active) {
+            this.store.markReconciling(j.id, { dispatchEpoch: j.dispatchEpoch, now: this.now() });
+          }
         }
       },
     };
   }
 
+  /** Push every event after each listener's own `lastSentSeq` in strict order (#6638 ②). */
   private pushDeviceEvents(deviceId: string, pairingEpoch: string): void {
     const active = [...this.streams].filter((s) => s.deviceId === deviceId && s.pairingEpoch === pairingEpoch);
     if (!active.length) return;
-    const latest = this.store.listEventsAfter(deviceId, pairingEpoch, Math.max(0, (this.store.getDeviceSetting(deviceId)?.eventSeq ?? 1) - 1));
-    for (const ev of latest.events) {
-      for (const s of active) s.send(ev.eventType, ev, String(ev.seq));
+    for (const s of active) {
+      const replay = this.store.listEventsAfter(deviceId, pairingEpoch, s.lastSentSeq);
+      if (replay.gap) {
+        s.send("gap", { cursor: replay.cursor, pairingEpoch, requireFullReconcile: true });
+        s.lastSentSeq = replay.cursor;
+      } else {
+        for (const ev of replay.events) {
+          s.send(ev.eventType, ev, String(ev.seq));
+          s.lastSentSeq = ev.seq;
+        }
+      }
     }
   }
 
@@ -792,7 +907,8 @@ export class EdgeEngine {
     return updated;
   }
 
-  /** Mobile foreground approval submission: verifies frozen snapshot & atomically issues one-time `ExecLease`. */
+  /** Mobile foreground approval submission: enforces complete frozen snapshot + current provider manifest/network epoch,
+   *  atomically inserts optional grant + issues one-time `ExecLease` carrying `params` (A1, #6635 ①, #6636 ①). */
   mobileApproval(deviceId: string, jobId: string, input: {
     readonly decision: "approve" | "deny";
     readonly snapshot?: PartialApprovalSnapshot;
@@ -819,8 +935,38 @@ export class EdgeEngine {
     const ctx = this.pendingContexts.get(jobId);
     if (!ctx) throw new EdgeError(409, "edge_expired");
 
-    const s = input.snapshot ?? {};
-    // Verify client did not tamper with immutable server-side snapshot fields
+    // Require approval snapshot (mandatory for network operations; #6636 ①)
+    if (!input.snapshot) {
+      throw new EdgeError(400, "edge_bad_request", "approval snapshot is required");
+    }
+    const s = input.snapshot;
+
+    // Cross-check against CURRENT registered provider manifestHash & networkEpoch (#6636 ①)
+    const currentProvider = this.registry.get(providerId);
+    if (!currentProvider || currentProvider.pairingEpoch !== setting.pairingEpoch) {
+      throw new EdgeError(409, "edge_stale_epoch");
+    }
+    if (currentProvider.manifestHash !== ctx.manifestHash) {
+      throw new EdgeError(409, "edge_stale_epoch", "provider manifest changed since job creation");
+    }
+    const currentNet = currentProvider.availability.networkEpoch;
+
+    if (ctx.targetOrigin !== null) {
+      if (!s.networkEpoch || !s.networkEpoch.trim()) {
+        throw new EdgeError(400, "edge_bad_request", "networkEpoch is required in approval snapshot for network capabilities");
+      }
+      if (ctx.targetOrigin.startsWith("https://") && (!s.targetIdentity || !s.targetIdentity.startsWith("tls_sha256:"))) {
+        throw new EdgeError(400, "edge_bad_request", "tls_sha256 targetIdentity is required in approval snapshot for https targets");
+      }
+      if (currentNet && s.networkEpoch !== currentNet) {
+        throw new EdgeError(409, "edge_stale_epoch", "approval snapshot networkEpoch does not match current device network");
+      }
+      if (ctx.networkEpoch && currentNet && ctx.networkEpoch !== currentNet) {
+        throw new EdgeError(409, "edge_stale_epoch", "device network changed since job creation");
+      }
+    }
+
+    // Verify client did not tamper with any immutable server-side snapshot field
     if (s.requesterScope && s.requesterScope !== ctx.requesterScope) throw new EdgeError(409, "edge_conflict");
     if (s.providerId && s.providerId !== providerId) throw new EdgeError(409, "edge_conflict");
     if (s.pairingEpoch && s.pairingEpoch !== setting.pairingEpoch) throw new EdgeError(409, "edge_stale_epoch");
@@ -828,13 +974,15 @@ export class EdgeEngine {
     if (s.manifestHash && s.manifestHash !== ctx.manifestHash) throw new EdgeError(409, "edge_conflict");
     if (s.paramsDigest && s.paramsDigest !== ctx.paramsDigest) throw new EdgeError(409, "edge_conflict");
     if (s.targetOrigin !== undefined && s.targetOrigin !== ctx.targetOrigin) throw new EdgeError(409, "edge_conflict");
+    if (ctx.targetIdentity && s.targetIdentity && s.targetIdentity !== ctx.targetIdentity) throw new EdgeError(409, "edge_conflict");
 
     const now = this.now();
-    const networkEpoch = s.networkEpoch ?? null;
+    const networkEpoch = s.networkEpoch ?? currentNet ?? null;
     const targetIdentity = s.targetIdentity ?? ctx.targetIdentity;
     const credentialRef = s.credentialRef ?? ctx.credentialRef;
     const credentialVersion = s.credentialVersion ?? ctx.credentialVersion;
     const effectiveExpiresAt = Math.min(job.deadlineAt, s.expiresAt ?? job.deadlineAt);
+    if (effectiveExpiresAt <= now) throw new EdgeError(409, "edge_expired");
 
     const { snapshot, approvalDigest } = buildFrozenSnapshot({
       requesterScope: ctx.requesterScope,
@@ -853,8 +1001,8 @@ export class EdgeEngine {
       expiresAt: effectiveExpiresAt,
     });
 
-    let grant: EdgeGrantRow | undefined;
-    let grantExpiresAt = job.deadlineAt;
+    let grantInput: GrantInsertInput | undefined;
+    let grantExpiresAt = effectiveExpiresAt;
     if (input.grantTtlSec && input.grantTtlSec > 0) {
       const ttlMs = validateGrantPolicy({
         effectiveRisk: ctx.effectiveRisk,
@@ -864,7 +1012,7 @@ export class EdgeEngine {
         ttlMs: input.grantTtlSec * 1000,
       });
       grantExpiresAt = now + ttlMs;
-      grant = this.store.createGrant({
+      grantInput = {
         requesterScope: snapshot.requesterScope,
         providerId: snapshot.providerId,
         pairingEpoch: snapshot.pairingEpoch,
@@ -876,34 +1024,48 @@ export class EdgeEngine {
         targetIdentity: snapshot.targetIdentity,
         allowedMethods: ctx.method ? [ctx.method] : null,
         actionPathScope: snapshot.canonicalActionPath,
-        paramsScopeDigest: null,
+        paramsScopeDigest: snapshot.paramsDigest,
         credentialRef: snapshot.credentialRef,
         credentialVersion: snapshot.credentialVersion,
         expiresAt: grantExpiresAt,
-      });
+      };
     }
 
+    // Atomic CAS + optional grant insert + ExecLease carrying `params` (A1, #6635 ①)
     const issued = this.store.approveAndIssueLease(jobId, {
       providerId,
       pairingEpoch: setting.pairingEpoch,
       approvalDigest,
       grantExpiresAt: Math.min(effectiveExpiresAt, grantExpiresAt),
+      ...(grantInput ? { grantInput } : {}),
+      params: ctx.params,
       actor: providerId,
       now,
     });
     if (!issued) throw new EdgeError(409, "edge_expired");
     this.notifyJob(jobId);
-    return { job: issued.job, lease: issued.lease, ...(grant ? { grant } : {}) };
+    return { job: issued.job, lease: issued.lease, ...(issued.grant ? { grant: issued.grant } : {}) };
   }
 
-  /** Mobile claim for a pre-approved `queued` job: returns one-time `ExecLease` (atomic `[1, 0]`). */
+  /** Mobile claim for a pre-approved `queued` job: returns one-time `ExecLease` carrying `params` (A1). */
   mobileClaimQueued(deviceId: string, jobId: string, dispatchEpoch: number): { readonly job: EdgeJobRow; readonly lease: ExecLease } {
     const setting = this.requireEnabledDevice(deviceId);
     const job = this.store.getJob(jobId);
     if (!job || job.providerId !== `device:${deviceId}`) throw new EdgeError(404, "edge_not_found");
+    const ctx = this.pendingContexts.get(jobId);
+    if (!ctx) throw new EdgeError(409, "edge_expired");
+    const currentProvider = this.registry.get(`device:${deviceId}`);
+    if (!currentProvider || currentProvider.manifestHash !== ctx.manifestHash) {
+      throw new EdgeError(409, "edge_stale_epoch");
+    }
+    if (ctx.networkEpoch && currentProvider.availability.networkEpoch && ctx.networkEpoch !== currentProvider.availability.networkEpoch) {
+      throw new EdgeError(409, "edge_stale_epoch");
+    }
+
     const claimed = this.store.claimQueued(jobId, {
       dispatchEpoch,
       pairingEpoch: setting.pairingEpoch,
+      params: ctx.params,
       now: this.now(),
     });
     if (!claimed) throw new EdgeError(409, "edge_expired");
@@ -916,6 +1078,9 @@ export class EdgeEngine {
     readonly step: string;
   }): EdgeJobRow {
     const setting = this.requireEnabledDevice(deviceId);
+    if (!ALLOWED_PROGRESS_STEP_SET.has(input.step)) {
+      throw new EdgeError(400, "edge_bad_request", "invalid progress step code");
+    }
     const updated = this.store.updateProgress(jobId, {
       providerId: `device:${deviceId}`,
       dispatchEpoch: input.dispatchEpoch,
@@ -927,7 +1092,9 @@ export class EdgeEngine {
     return updated;
   }
 
-  /** Mobile terminal result submission (defense-in-depth `EdgeRedactor`, allows late post-deadline evidence, idempotent ACK). */
+  /** Mobile terminal result submission (#6636 ③, #6637 ①–②):
+   *  - Validates fixed errorCode enum, active lease, state, and `(dispatchEpoch, pairingEpoch)` BEFORE writing any file.
+   *  - Cleans up file if CAS fails; duplicate terminal callback ACKs ONLY for matching `(dispatchEpoch, pairingEpoch)`. */
   mobileResult(deviceId: string, jobId: string, input: {
     readonly dispatchEpoch: number;
     readonly state: "succeeded" | "failed" | "canceled" | "interrupted" | "unknown";
@@ -936,13 +1103,23 @@ export class EdgeEngine {
     readonly targetReachable?: { readonly origin: string; readonly status: "reachable" | "unreachable"; readonly networkEpoch: string | null };
   }): { readonly deliveryAcked: true; readonly alreadyTerminal: boolean; readonly job: EdgeJobRow } {
     const setting = this.requireEnabledDevice(deviceId);
+    if (input.errorCode !== undefined && input.errorCode !== null && !EDGE_ERROR_CODE_SET.has(input.errorCode)) {
+      throw new EdgeError(400, "edge_bad_request", "invalid errorCode enum");
+    }
+
     const providerId = `device:${deviceId}`;
     const existing = this.store.getJob(jobId);
     if (!existing || existing.providerId !== providerId) throw new EdgeError(404, "edge_not_found");
+
+    // Epoch check MUST run BEFORE terminal idempotent ACK (#6636 ③)
+    if (existing.pairingEpoch !== setting.pairingEpoch || existing.dispatchEpoch !== input.dispatchEpoch) {
+      throw new EdgeError(409, "edge_stale_epoch");
+    }
     if (TERMINAL_STATES.has(existing.executionState)) {
       return { deliveryAcked: true, alreadyTerminal: true, job: existing };
     }
-    if (existing.pairingEpoch !== setting.pairingEpoch || existing.dispatchEpoch !== input.dispatchEpoch) {
+    // Reject unleased or non-executing jobs BEFORE writing any file to disk (#6637 ①)
+    if (!existing.execLeaseIssued || !["accepted", "running", "reconciling"].includes(existing.executionState)) {
       throw new EdgeError(409, "edge_stale_epoch");
     }
 
@@ -955,7 +1132,7 @@ export class EdgeEngine {
       const ctx = this.pendingContexts.get(jobId);
       const redactor = new EdgeRedactor({
         store: this.deps.redactionStore ?? null,
-        rooms: ctx?.rooms ?? [],
+        rooms: ctx?.redactionRooms ?? [],
         maxBytes: MAX_EDGE_RESULT_BYTES,
       });
       const scrubbed = redactor.redactUnknown(input.result);
@@ -966,14 +1143,6 @@ export class EdgeEngine {
         resultPath = this.writeResultFile(jobId, scrubbed.value as Record<string, unknown>);
         resultSummary = JSON.stringify(scrubbed.value).slice(0, 240);
       }
-    }
-
-    if (input.targetReachable) {
-      this.registry.noteTargetReachability(providerId, input.targetReachable.origin, {
-        status: input.targetReachable.status,
-        networkEpoch: input.targetReachable.networkEpoch,
-        checkedAt: this.now(),
-      });
     }
 
     const done = this.store.completeTerminal(jobId, {
@@ -988,15 +1157,28 @@ export class EdgeEngine {
       actor: providerId,
       now: this.now(),
     });
+    if (!done.applied && resultPath) {
+      const safe = this.resolveResultPath(resultPath);
+      if (safe) { try { rmSync(safe, { force: true }); } catch { /* ignore */ } }
+    }
     if (!done.job) throw new EdgeError(404, "edge_not_found");
     if (!done.applied && !done.alreadyTerminal) throw new EdgeError(409, "edge_stale_epoch");
+
+    if (done.applied && input.targetReachable) {
+      this.registry.noteTargetReachability(providerId, input.targetReachable.origin, {
+        status: input.targetReachable.status,
+        networkEpoch: input.targetReachable.networkEpoch,
+        checkedAt: this.now(),
+      });
+    }
+
     this.pendingContexts.delete(jobId);
     this.notifyJob(jobId);
     return { deliveryAcked: true, alreadyTerminal: done.alreadyTerminal, job: done.job };
   }
 
   // ---------------------------------------------------------------------------
-  // Job Inspection, Paginated Result Read & Cancellation (`edge_job` + Mesh)
+  // Job Inspection, UTF-8 Safe Paginated Result Read & Cancellation (`edge_job` + Mesh)
   // ---------------------------------------------------------------------------
 
   getJobForScope(jobId: string, requesterScope: string | null): EdgeJobRow {
@@ -1027,9 +1209,13 @@ export class EdgeEngine {
     }
     const raw = readFileSync(fullPath);
     const start = Math.max(0, Math.floor(opts.cursor ?? 0));
-    const maxBytes = Math.min(Math.max(Math.floor(opts.maxBytes ?? 65_536), 256), MAX_EDGE_RESULT_BYTES);
-    const slice = raw.subarray(start, start + maxBytes);
-    const nextCursor = start + slice.byteLength < raw.byteLength ? start + slice.byteLength : null;
+    if (start >= raw.byteLength) {
+      return { job, chunk: "", nextCursor: null, totalBytes: raw.byteLength };
+    }
+    const maxBytes = Math.min(Math.max(Math.floor(opts.maxBytes ?? 65_536), 4), MAX_EDGE_RESULT_BYTES);
+    const end = utf8SafeEnd(raw, start, maxBytes);
+    const slice = raw.subarray(start, end);
+    const nextCursor = end < raw.byteLength ? end : null;
     return { job, chunk: slice.toString("utf8"), nextCursor, totalBytes: raw.byteLength };
   }
 
@@ -1069,7 +1255,7 @@ export class EdgeEngine {
   }
 
   private writeResultFile(jobId: string, data: Record<string, unknown>): string {
-    const safeName = `${jobId.replace(/[^A-Za-z0-9_-]/g, "_")}.json`;
+    const safeName = `${jobId.replace(/[^A-Za-z0-9_-]/g, "_")}-${randomBytes(4).toString("hex")}.json`;
     const fullPath = join(this.resultsDir, safeName);
     const tmp = `${fullPath}.${process.pid}.tmp`;
     writeFileSync(tmp, `${JSON.stringify(data)}\n`, { mode: 0o600 });

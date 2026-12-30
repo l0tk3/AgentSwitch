@@ -549,16 +549,33 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
   });
   // Startup recovery CAS runs BEFORE any HTTP/remote listener accepts traffic (#6621).
   edge.start();
+  // Stable per-terminal session epoch tracker (A5 #4): does NOT drift when a new terminal backfills its first
+  // `agentSessionId`, and rotates ONLY when `agentSessionId` genuinely switches to a different session.
+  const edgeTerminalEpochs = new Map<string, { epoch: string; lastAgentSessionId: string | null }>();
   const edgeTools = new EdgeTools({
     engine: edge,
     scopeOf: (terminalId) => {
       const info = edgeTerminalsRef?.get(terminalId);
-      const sessionEpoch = info?.agentSessionId ?? `term:${terminalId}:${info?.createdAt ?? 0}`;
+      const curSid = info?.agentSessionId ?? null;
+      let tracked = edgeTerminalEpochs.get(terminalId);
+      if (!tracked) {
+        tracked = { epoch: curSid ?? `term:${terminalId}:${info?.createdAt ?? 0}`, lastAgentSessionId: curSid };
+        edgeTerminalEpochs.set(terminalId, tracked);
+      } else if (curSid !== null) {
+        if (tracked.lastAgentSessionId === null) {
+          // First backfill of agentSessionId on the same live terminal: record without drifting epoch
+          tracked.lastAgentSessionId = curSid;
+        } else if (tracked.lastAgentSessionId !== curSid) {
+          // Genuine session switch / reset: rotate epoch to invalidate prior session scope
+          tracked = { epoch: curSid, lastAgentSessionId: curSid };
+          edgeTerminalEpochs.set(terminalId, tracked);
+        }
+      }
       const localRooms = rooms.roomsOf(terminalId).map((x) => ({
         host: "local",
         roomId: x.room.id,
         handle: x.seat.handle,
-        leaseEpoch: "local",
+        leaseEpoch: `seat:${x.seat.joinedAt}`,
       }));
       const remoteRooms = (federationPeer?.listBindings(terminalId) ?? []).map((b) => ({
         host: b.hostNodeId,
@@ -566,7 +583,7 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
         handle: b.handle,
         leaseEpoch: String(b.leaseEpoch),
       }));
-      return { sessionEpoch, rooms: [...localRooms, ...remoteRooms] };
+      return { sessionEpoch: tracked.epoch, rooms: [...localRooms, ...remoteRooms] };
     },
   });
   const roomKit: RoomKit = new RoomKit({ store: rooms, seat: (terminal) => roomSeat(terminal), delivery: roomDelivery, org: () => (roomAsk ? roomOrg(roomAsk, roomPolicy) : null), startLimit: (terminal) => dispatchDesk.limitOf(terminal),

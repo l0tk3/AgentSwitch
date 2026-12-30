@@ -15,7 +15,13 @@ import { streamSSE } from "hono/streaming";
 import { z } from "zod";
 import { remoteCaller, type RemoteCaller } from "../core/caller.js";
 import type { EdgeEngine } from "../edge/jobs.js";
-import { EdgeError, type CapabilityManifest, type EdgeErrorCode } from "../edge/types.js";
+import {
+  ALLOWED_PROGRESS_STEPS,
+  EDGE_ERROR_CODES,
+  EdgeError,
+  type CapabilityManifest,
+  type EdgeErrorCode,
+} from "../edge/types.js";
 import type { NodeBook } from "../nodes/book.js";
 
 export type EdgeDeviceRecord = {
@@ -115,14 +121,14 @@ const ClaimSchema = z.object({
 
 const ProgressSchema = z.object({
   dispatchEpoch: z.number().int().min(0),
-  step: z.string().min(1).max(200),
+  step: z.enum(ALLOWED_PROGRESS_STEPS),
 });
 
 const ResultSchema = z.object({
   dispatchEpoch: z.number().int().min(0),
   state: z.enum(["succeeded", "failed", "canceled", "interrupted", "unknown"]),
   result: z.record(z.string(), z.unknown()).optional(),
-  errorCode: z.string().max(64).nullable().optional(),
+  errorCode: z.enum(EDGE_ERROR_CODES).nullable().optional(),
   targetReachable: z.object({
     origin: z.string().max(256),
     status: z.enum(["reachable", "unreachable"]),
@@ -134,6 +140,7 @@ const AdminDecisionSchema = z.object({
   decision: z.enum(["approve", "deny"]),
   grantTtlSec: z.number().int().min(1).max(86_400).optional(),
   targetIdentity: z.string().max(256).nullable().optional(),
+  allowApprovedPrivate: z.boolean().optional(),
 });
 
 const DevicePatchSchema = z.object({
@@ -255,10 +262,7 @@ export function mountEdge(app: Hono, deps: EdgeApiDeps): void {
     const raw = await c.req.json().catch(() => null);
     const parsed = DevicePatchSchema.safeParse(raw);
     if (!parsed.success) return c.json({ error: "edge_bad_request" }, 400);
-    const setting = engine.store.setDeviceEnabled(id, parsed.data.edgeEnabled);
-    if (!parsed.data.edgeEnabled) {
-      engine.registry.remove(`device:${id}`);
-    }
+    const setting = engine.setDeviceEnabled(id, parsed.data.edgeEnabled);
     return c.json({ setting });
   });
 
@@ -294,6 +298,7 @@ export function mountEdge(app: Hono, deps: EdgeApiDeps): void {
         decision: parsed.data.decision,
         ...(parsed.data.grantTtlSec !== undefined ? { grantTtlSec: parsed.data.grantTtlSec } : {}),
         ...(parsed.data.targetIdentity !== undefined ? { targetIdentity: parsed.data.targetIdentity } : {}),
+        ...(parsed.data.allowApprovedPrivate !== undefined ? { allowApprovedPrivate: parsed.data.allowApprovedPrivate } : {}),
       });
       return c.json(out);
     } catch (err) {
@@ -532,6 +537,8 @@ export function mountEdge(app: Hono, deps: EdgeApiDeps): void {
         requesterTerminalId: parsed.data.requesterTerminalId,
         requesterSessionEpoch: parsed.data.requesterSessionEpoch,
         requesterHandle: parsed.data.requesterHandle ?? null,
+        originDeviceId: auth.caller.deviceId,
+        originPairingEpoch: auth.pairingEpoch,
         providerId: "local",
         capabilityId: parsed.data.capabilityId,
         target: parsed.data.target ?? null,
@@ -556,50 +563,58 @@ export function mountEdge(app: Hono, deps: EdgeApiDeps): void {
   app.get("/edge/mesh/jobs/:id", (c) => {
     const auth = requireNodeCaller(c, deps);
     if (auth instanceof Response) return auth;
-    const job = engine.store.getJob(c.req.param("id"));
-    if (!job) return c.json({ error: "edge_not_found" }, 404);
-    if (!job.requesterScope.startsWith(`${auth.scopePrefix}:`)) {
-      return c.json({ error: "edge_forbidden" }, 403);
-    }
-    const wantResult = c.req.query("result") === "1";
-    if (wantResult) {
-      const cursor = /^\d+$/.test(c.req.query("cursor") ?? "") ? Number(c.req.query("cursor")) : 0;
-      const out = engine.readJobResultForScope(job.id, job.requesterScope, { cursor });
+    try {
+      const tid = (c.req.query("requesterTerminalId") ?? c.req.header("x-edge-terminal") ?? "").trim();
+      const se = (c.req.query("requesterSessionEpoch") ?? c.req.header("x-edge-session") ?? "").trim();
+      if (!tid || !se) return c.json({ error: "edge_bad_request" }, 400);
+      const expectedScope = `${auth.scopePrefix}:terminal:${tid}:${se}`;
+      const job = engine.getJobForScope(c.req.param("id"), expectedScope);
+      const wantResult = c.req.query("result") === "1";
+      if (wantResult) {
+        const cursor = /^\d+$/.test(c.req.query("cursor") ?? "") ? Number(c.req.query("cursor")) : 0;
+        const out = engine.readJobResultForScope(job.id, expectedScope, { cursor });
+        return c.json({
+          jobId: out.job.id,
+          executionState: out.job.executionState,
+          chunk: out.chunk,
+          nextCursor: out.nextCursor,
+          totalBytes: out.totalBytes,
+          errorCode: out.job.errorCode,
+        });
+      }
       return c.json({
-        jobId: out.job.id,
-        executionState: out.job.executionState,
-        chunk: out.chunk,
-        nextCursor: out.nextCursor,
-        totalBytes: out.totalBytes,
-        errorCode: out.job.errorCode,
+        jobId: job.id,
+        executionState: job.executionState,
+        deliveryState: job.deliveryState,
+        cancelRequested: job.cancelRequestedAt !== null,
+        hasResult: job.resultPath !== null,
+        resultSummary: job.resultSummary,
+        errorCode: job.errorCode,
+        deadlineAt: job.deadlineAt,
       });
+    } catch (err) {
+      return safeError(c, err, true);
     }
-    return c.json({
-      jobId: job.id,
-      executionState: job.executionState,
-      deliveryState: job.deliveryState,
-      cancelRequested: job.cancelRequestedAt !== null,
-      hasResult: job.resultPath !== null,
-      resultSummary: job.resultSummary,
-      errorCode: job.errorCode,
-      deadlineAt: job.deadlineAt,
-    });
   });
 
-  app.post("/edge/mesh/jobs/:id/cancel", (c) => {
+  app.post("/edge/mesh/jobs/:id/cancel", async (c) => {
     const auth = requireNodeCaller(c, deps);
     if (auth instanceof Response) return auth;
-    const job = engine.store.getJob(c.req.param("id"));
-    if (!job) return c.json({ error: "edge_not_found" }, 404);
-    if (!job.requesterScope.startsWith(`${auth.scopePrefix}:`)) {
-      return c.json({ error: "edge_forbidden" }, 403);
+    try {
+      const raw = await c.req.json().catch(() => ({})) as Record<string, unknown>;
+      const tid = (typeof raw?.requesterTerminalId === "string" ? raw.requesterTerminalId : (c.req.query("requesterTerminalId") ?? c.req.header("x-edge-terminal") ?? "")).trim();
+      const se = (typeof raw?.requesterSessionEpoch === "string" ? raw.requesterSessionEpoch : (c.req.query("requesterSessionEpoch") ?? c.req.header("x-edge-session") ?? "")).trim();
+      if (!tid || !se) return c.json({ error: "edge_bad_request" }, 400);
+      const expectedScope = `${auth.scopePrefix}:terminal:${tid}:${se}`;
+      const updated = engine.cancelJobForScope(c.req.param("id"), expectedScope, expectedScope);
+      return c.json({
+        ok: true,
+        jobId: updated.id,
+        executionState: updated.executionState,
+        cancelRequested: updated.cancelRequestedAt !== null,
+      });
+    } catch (err) {
+      return safeError(c, err, true);
     }
-    const updated = engine.cancelJobForScope(job.id, job.requesterScope, auth.scopePrefix);
-    return c.json({
-      ok: true,
-      jobId: updated.id,
-      executionState: updated.executionState,
-      cancelRequested: updated.cancelRequestedAt !== null,
-    });
   });
 }

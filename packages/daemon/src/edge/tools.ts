@@ -90,8 +90,10 @@ export type TerminalScopeInfo = {
   readonly rooms: readonly { readonly host: string; readonly roomId: string; readonly handle: string; readonly leaseEpoch: string }[];
 };
 
-/** Resolve strict `requester_scope` (§1.4): ALWAYS bound to `local:terminal:<tid>:<sessionEpoch>`,
- *  with optional verified room attribution appended ONLY when explicitly requested and unambiguous. */
+/** Resolve strict `requester_scope` (§1.4, #6636 ②): ALWAYS bound to `local:terminal:<tid>:<sessionEpoch>`,
+ *  with optional verified room attribution appended ONLY when explicitly requested and unambiguous.
+ *  Splits `roomIds` (credential scope: ONLY explicitly verified LOCAL room; empty when unqualified or remote!)
+ *  from `redactionRoomIds` (all local rooms the terminal sits in, for defense-in-depth redaction). */
 export function buildLocalRequesterScope(
   terminalId: string,
   info: TerminalScopeInfo,
@@ -101,11 +103,13 @@ export function buildLocalRequesterScope(
   readonly roomId: string | null;
   readonly handle: string | null;
   readonly roomIds: readonly string[];
+  readonly redactionRoomIds: readonly string[];
 } {
   const base = `local:terminal:${terminalId}:${info.sessionEpoch}`;
-  const roomIds = info.rooms.map((r) => r.roomId);
+  const localRedactionRoomIds = info.rooms.filter((r) => r.host === "local").map((r) => r.roomId);
   if (!askedRoom || !askedRoom.trim()) {
-    return { scope: base, roomId: null, handle: null, roomIds };
+    // Unqualified invocation NEVER borrows any room's credential scope (#6636 ②)
+    return { scope: base, roomId: null, handle: null, roomIds: [], redactionRoomIds: localRedactionRoomIds };
   }
   const q = askedRoom.trim();
   const matches = info.rooms.filter((r) => r.roomId === q || `${r.host}/${r.roomId}` === q);
@@ -113,11 +117,14 @@ export function buildLocalRequesterScope(
     throw new EdgeError(400, "edge_bad_request", "ambiguous or unknown room attribution");
   }
   const r = matches[0]!;
+  // Remote federated room IDs may NEVER query local PasswordBook room credentials (#6636 ②)
+  const credentialRoomIds = r.host === "local" ? [r.roomId] : [];
   return {
     scope: `${base}+room:${r.host}:${r.roomId}:${r.handle}:${r.leaseEpoch}`,
     roomId: r.roomId,
     handle: r.handle,
-    roomIds: [r.roomId],
+    roomIds: credentialRoomIds,
+    redactionRoomIds: localRedactionRoomIds,
   };
 }
 
@@ -204,6 +211,7 @@ export class EdgeTools {
             requesterRoomId: scoped.roomId,
             requesterHandle: scoped.handle,
             rooms: scoped.roomIds,
+            redactionRooms: scoped.redactionRoomIds,
             providerId,
             capabilityId,
             target,

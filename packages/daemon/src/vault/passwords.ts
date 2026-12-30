@@ -26,6 +26,8 @@ export type PasswordEntry = {
   readonly note?: string;
   readonly tags: readonly string[];
   readonly updatedAt: number;
+  /** Non-secret monotonic revision counter incremented on every update (used for Edge credentialVersion). */
+  readonly rev?: number;
   /** The room whose own book it is in (user #416: 每个room里应该还有个私有的密码本); none: the book of everything. */
   readonly room?: string;
 };
@@ -233,6 +235,14 @@ export class PasswordBook {
     return e;
   }
 
+  /** Non-secret monotonic version identifier for a single entry in caller scope (never returns plaintext; edge-tools-v0 §2.4). */
+  entryVersion(id: string, rooms: readonly string[] = []): { readonly id: string; readonly sites: readonly string[]; readonly account: string; readonly version: string } | null {
+    const e = this.entries.find((x) => x.id === id && (x.room === undefined || rooms.includes(x.room)));
+    if (!e) return null;
+    const rev = `${e.rev ?? 0}:${e.updatedAt}:${e.account}:${e.sites.join(",")}`;
+    return { id: e.id, sites: e.sites, account: e.account, version: `v:${e.id}:${rev}` };
+  }
+
   /** What only the user sees, after the Mac asked for Touch ID. */
   reveal(id: string): { password: string; note?: string; totp?: { code: string; left: number } } {
     const e = this.must(id);
@@ -252,7 +262,7 @@ export class PasswordBook {
     return {
       id: was?.id ?? randomUUID().slice(0, 12), name, sites, account: (input.account ?? was?.account ?? "").trim().slice(0, 300), password,
       ...(totp ? { totp } : {}), ...(note ? { note } : {}),
-      tags: (input.tags ?? was?.tags ?? []).map((t) => t.trim()).filter(Boolean).slice(0, 20), updatedAt: this.now(),
+      tags: (input.tags ?? was?.tags ?? []).map((t) => t.trim()).filter(Boolean).slice(0, 20), updatedAt: this.now(), rev: (was?.rev ?? 0) + 1,
       ...(room ? { room } : {}),
     };
   }

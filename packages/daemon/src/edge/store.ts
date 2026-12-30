@@ -1,4 +1,4 @@
-/** SQLite persistence & split CAS state machine for Edge Capability Layer (§1.3, §5.2, #6621). */
+/** SQLite persistence & split CAS state machine for Edge Capability Layer (§1.3, §5.2, #6621, #6635–#6639). */
 
 import { randomBytes, randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
@@ -25,6 +25,7 @@ CREATE TABLE IF NOT EXISTS edge_device_settings (
   pairing_epoch TEXT NOT NULL,
   event_seq INTEGER NOT NULL DEFAULT 0,
   last_acked_event_seq INTEGER NOT NULL DEFAULT 0,
+  trimmed_through_seq INTEGER NOT NULL DEFAULT 0,
   updated_at INTEGER NOT NULL
 );
 
@@ -65,6 +66,10 @@ CREATE TABLE IF NOT EXISTS edge_jobs (
   requester_session_epoch TEXT NOT NULL,
   requester_room_id TEXT,
   requester_handle TEXT,
+  origin_device_id TEXT,
+  origin_pairing_epoch TEXT,
+  grant_id TEXT,
+  grant_expires_at INTEGER,
   target_origin TEXT,
   execution_state TEXT NOT NULL,
   delivery_state TEXT NOT NULL,
@@ -92,23 +97,36 @@ CREATE TABLE IF NOT EXISTS edge_audit (
   error_code TEXT
 );
 
-CREATE TABLE IF NOT EXISTS edge_events (
-  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+CREATE TABLE IF NOT EXISTS edge_event_watermarks (
   device_id TEXT NOT NULL,
   pairing_epoch TEXT NOT NULL,
+  last_seq INTEGER NOT NULL DEFAULT 0,
+  trimmed_through_seq INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (device_id, pairing_epoch)
+);
+
+CREATE TABLE IF NOT EXISTS edge_events (
+  device_id TEXT NOT NULL,
+  pairing_epoch TEXT NOT NULL,
+  seq INTEGER NOT NULL,
   event_type TEXT NOT NULL,
   job_id TEXT,
   payload TEXT NOT NULL,
-  created_at INTEGER NOT NULL
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (device_id, pairing_epoch, seq)
 );
 
 CREATE INDEX IF NOT EXISTS idx_edge_jobs_provider_state ON edge_jobs (provider_id, execution_state);
 CREATE INDEX IF NOT EXISTS idx_edge_grants_scope_provider ON edge_grants (requester_scope, provider_id, capability_id);
-CREATE INDEX IF NOT EXISTS idx_edge_events_device_seq ON edge_events (device_id, pairing_epoch, seq);
 `;
 
 type RawRow = Record<string, unknown>;
-const MAX_EVENTS_PER_DEVICE = 1000;
+export const MAX_EVENTS_PER_DEVICE = 1000;
+
+export type GrantInsertInput = Omit<EdgeGrantRow, "id" | "createdAt" | "revokedAt"> & {
+  readonly id?: string;
+  readonly createdAt?: number;
+};
 
 function newEpoch(): string {
   return randomBytes(12).toString("hex");
@@ -121,6 +139,7 @@ function toDeviceSetting(r: RawRow): EdgeDeviceSettingRow {
     pairingEpoch: String(r.pairing_epoch),
     eventSeq: Number(r.event_seq),
     lastAckedEventSeq: Number(r.last_acked_event_seq),
+    trimmedThroughSeq: Number(r.trimmed_through_seq ?? 0),
     updatedAt: Number(r.updated_at),
   };
 }
@@ -131,7 +150,7 @@ function toGrant(r: RawRow): EdgeGrantRow {
     try {
       const parsed = JSON.parse(r.allowed_methods);
       if (Array.isArray(parsed)) allowedMethods = parsed.map(String);
-    } catch { /* ignore malformed */ }
+    } catch { /* ignore */ }
   }
   return {
     id: String(r.id),
@@ -172,6 +191,10 @@ function toJob(r: RawRow): EdgeJobRow {
     requesterSessionEpoch: String(r.requester_session_epoch),
     requesterRoomId: r.requester_room_id == null ? null : String(r.requester_room_id),
     requesterHandle: r.requester_handle == null ? null : String(r.requester_handle),
+    originDeviceId: r.origin_device_id == null ? null : String(r.origin_device_id),
+    originPairingEpoch: r.origin_pairing_epoch == null ? null : String(r.origin_pairing_epoch),
+    grantId: r.grant_id == null ? null : String(r.grant_id),
+    grantExpiresAt: r.grant_expires_at == null ? null : Number(r.grant_expires_at),
     targetOrigin: r.target_origin == null ? null : String(r.target_origin),
     executionState: String(r.execution_state) as EdgeExecutionState,
     deliveryState: String(r.delivery_state) as EdgeDeliveryState,
@@ -227,10 +250,23 @@ export class EdgeStore {
     this.db = new DatabaseSync(opts.dbPath);
     this.db.exec("PRAGMA busy_timeout = 5000");
     if (opts.dbPath !== ":memory:") {
-      try { this.db.exec("PRAGMA journal_mode = WAL"); } catch { /* ignore in readonly/special fs */ }
+      try { this.db.exec("PRAGMA journal_mode = WAL"); } catch { /* ignore */ }
     }
     this.db.exec(SCHEMA);
+    this.migrateColumns();
     this.now = opts.now ?? Date.now;
+  }
+
+  private migrateColumns(): void {
+    const devCols = new Set((this.db.prepare("PRAGMA table_info(edge_device_settings)").all() as RawRow[]).map((r) => String(r.name)));
+    if (!devCols.has("trimmed_through_seq")) {
+      this.db.exec("ALTER TABLE edge_device_settings ADD COLUMN trimmed_through_seq INTEGER NOT NULL DEFAULT 0");
+    }
+    const jobCols = new Set((this.db.prepare("PRAGMA table_info(edge_jobs)").all() as RawRow[]).map((r) => String(r.name)));
+    if (!jobCols.has("origin_device_id")) this.db.exec("ALTER TABLE edge_jobs ADD COLUMN origin_device_id TEXT");
+    if (!jobCols.has("origin_pairing_epoch")) this.db.exec("ALTER TABLE edge_jobs ADD COLUMN origin_pairing_epoch TEXT");
+    if (!jobCols.has("grant_id")) this.db.exec("ALTER TABLE edge_jobs ADD COLUMN grant_id TEXT");
+    if (!jobCols.has("grant_expires_at")) this.db.exec("ALTER TABLE edge_jobs ADD COLUMN grant_expires_at INTEGER");
   }
 
   close(): void {
@@ -253,8 +289,6 @@ export class EdgeStore {
   // Startup recovery CAS (#6621, #6623) — MUST run BEFORE opening listeners
   // ---------------------------------------------------------------------------
 
-  /** Expire unleased `pending_approval`/`queued` jobs regardless of `deadline_at`, and move leased
-   *  `accepted`/`running` jobs to `reconciling`. */
   startupRecover(now = this.now()): { readonly expiredCount: number; readonly reconcilingCount: number } {
     return this.tx(() => {
       const exp = this.db.prepare(`
@@ -281,8 +315,8 @@ export class EdgeStore {
     const now = this.now();
     const epoch = opts.pairingEpoch ?? newEpoch();
     this.db.prepare(`
-      INSERT OR IGNORE INTO edge_device_settings (device_id, edge_enabled, pairing_epoch, event_seq, last_acked_event_seq, updated_at)
-      VALUES (?, ?, ?, 0, 0, ?)
+      INSERT OR IGNORE INTO edge_device_settings (device_id, edge_enabled, pairing_epoch, event_seq, last_acked_event_seq, trimmed_through_seq, updated_at)
+      VALUES (?, ?, ?, 0, 0, 0, ?)
     `).run(deviceId, opts.edgeEnabled ? 1 : 0, epoch, now);
     return this.getDeviceSetting(deviceId)!;
   }
@@ -302,7 +336,6 @@ export class EdgeStore {
       const now = this.now();
       this.db.prepare("UPDATE edge_device_settings SET edge_enabled = ?, updated_at = ? WHERE device_id = ?").run(enabled ? 1 : 0, now, deviceId);
       if (!enabled) {
-        // Turning off edge on a device expires unleased jobs and revokes grants for that device
         const providerId = `device:${deviceId}`;
         this.db.prepare("UPDATE edge_grants SET revoked_at = ? WHERE provider_id = ? AND revoked_at IS NULL").run(now, providerId);
         this.db.prepare(`
@@ -316,7 +349,7 @@ export class EdgeStore {
     });
   }
 
-  /** Rotate pairing epoch on re-pair or revocation; isolates all old grants, events, and jobs. */
+  /** Rotate pairing epoch on re-pair or revocation; invalidates grants AND unleased jobs (both as provider AND as peer requester; #6636 ②). */
   revokeOrRotateDevice(deviceId: string, opts: { readonly disable?: boolean } = {}): EdgeDeviceSettingRow {
     return this.tx(() => {
       const prev = this.getDeviceSetting(deviceId);
@@ -324,38 +357,67 @@ export class EdgeStore {
       const nextEpoch = newEpoch();
       const providerId = `device:${deviceId}`;
       if (prev) {
-        this.db.prepare("UPDATE edge_device_settings SET edge_enabled = ?, pairing_epoch = ?, updated_at = ? WHERE device_id = ?")
+        this.db.prepare("UPDATE edge_device_settings SET edge_enabled = ?, pairing_epoch = ?, event_seq = 0, trimmed_through_seq = 0, updated_at = ? WHERE device_id = ?")
           .run(opts.disable === false ? (prev.edgeEnabled ? 1 : 0) : 0, nextEpoch, now, deviceId);
       } else {
         this.db.prepare(`
-          INSERT INTO edge_device_settings (device_id, edge_enabled, pairing_epoch, event_seq, last_acked_event_seq, updated_at)
-          VALUES (?, 0, ?, 0, 0, ?)
+          INSERT INTO edge_device_settings (device_id, edge_enabled, pairing_epoch, event_seq, last_acked_event_seq, trimmed_through_seq, updated_at)
+          VALUES (?, 0, ?, 0, 0, 0, ?)
         `).run(deviceId, nextEpoch, now);
       }
       this.db.prepare("UPDATE edge_grants SET revoked_at = ? WHERE provider_id = ? AND revoked_at IS NULL").run(now, providerId);
       if (prev) {
-        // Also revoke any grants scoped to an inbound node's old pairingEpoch
-        this.db.prepare("UPDATE edge_grants SET revoked_at = ? WHERE pairing_epoch = ? AND revoked_at IS NULL").run(now, prev.pairingEpoch);
+        const oldPe = prev.pairingEpoch;
+        this.db.prepare("UPDATE edge_grants SET revoked_at = ? WHERE (pairing_epoch = ? OR requester_scope LIKE ?) AND revoked_at IS NULL")
+          .run(now, oldPe, `node:%:${oldPe}:%`);
         this.db.prepare(`
           UPDATE edge_jobs
           SET execution_state = 'expired', error_code = 'edge_stale_epoch', updated_at = ?
-          WHERE (provider_id = ? OR pairing_epoch = ?) AND execution_state IN ('pending_approval', 'queued') AND exec_lease_issued = 0
-        `).run(now, providerId, prev.pairingEpoch);
+          WHERE (provider_id = ? OR pairing_epoch = ? OR origin_device_id = ? OR origin_pairing_epoch = ?)
+            AND execution_state IN ('pending_approval', 'queued') AND exec_lease_issued = 0
+        `).run(now, providerId, oldPe, deviceId, oldPe);
         this.db.prepare(`
           UPDATE edge_jobs
           SET execution_state = 'reconciling', updated_at = ?
-          WHERE (provider_id = ? OR pairing_epoch = ?) AND execution_state IN ('accepted', 'running') AND exec_lease_issued = 1
-        `).run(now, providerId, prev.pairingEpoch);
+          WHERE (provider_id = ? OR pairing_epoch = ? OR origin_device_id = ? OR origin_pairing_epoch = ?)
+            AND execution_state IN ('accepted', 'running') AND exec_lease_issued = 1
+        `).run(now, providerId, oldPe, deviceId, oldPe);
+      } else {
+        this.db.prepare(`
+          UPDATE edge_jobs
+          SET execution_state = 'expired', error_code = 'edge_stale_epoch', updated_at = ?
+          WHERE (provider_id = ? OR origin_device_id = ?) AND execution_state IN ('pending_approval', 'queued') AND exec_lease_issued = 0
+        `).run(now, providerId, deviceId);
       }
       return this.getDeviceSetting(deviceId)!;
     });
+  }
+
+  /** True iff an origin peer's pairing epoch is still active (used inside approval/claim CAS; #6636 ②). */
+  private isOriginStillValidInTx(job: EdgeJobRow): boolean {
+    if (job.originDeviceId) {
+      const s = this.getDeviceSetting(job.originDeviceId);
+      if (!s || (job.originPairingEpoch && s.pairingEpoch !== job.originPairingEpoch)) return false;
+    } else if (job.originPairingEpoch) {
+      const row = this.db.prepare("SELECT device_id FROM edge_device_settings WHERE pairing_epoch = ?").get(job.originPairingEpoch) as RawRow | undefined;
+      if (!row) return false;
+    }
+    return true;
+  }
+
+  /** True iff an attached grant (when present) is still unrevoked and unexpired (#6635 ②). */
+  private isGrantStillValidInTx(grantId: string | null, now: number): { readonly ok: boolean; readonly expiresAt: number | null } {
+    if (!grantId) return { ok: true, expiresAt: null };
+    const r = this.db.prepare("SELECT expires_at, revoked_at FROM edge_grants WHERE id = ?").get(grantId) as RawRow | undefined;
+    if (!r || r.revoked_at !== null || Number(r.expires_at) <= now) return { ok: false, expiresAt: null };
+    return { ok: true, expiresAt: Number(r.expires_at) };
   }
 
   // ---------------------------------------------------------------------------
   // Grants (`edge_grants`)
   // ---------------------------------------------------------------------------
 
-  createGrant(input: Omit<EdgeGrantRow, "id" | "createdAt" | "revokedAt"> & { readonly id?: string; readonly createdAt?: number }): EdgeGrantRow {
+  private insertGrantInTx(input: GrantInsertInput): EdgeGrantRow {
     const id = input.id ?? `egr_${randomUUID().slice(0, 12)}`;
     const createdAt = input.createdAt ?? this.now();
     this.db.prepare(`
@@ -384,6 +446,10 @@ export class EdgeStore {
       input.expiresAt,
     );
     return this.getGrant(id)!;
+  }
+
+  createGrant(input: GrantInsertInput): EdgeGrantRow {
+    return this.tx(() => this.insertGrantInTx(input));
   }
 
   getGrant(id: string): EdgeGrantRow | null {
@@ -461,6 +527,10 @@ export class EdgeStore {
     readonly requesterSessionEpoch: string;
     readonly requesterRoomId?: string | null;
     readonly requesterHandle?: string | null;
+    readonly originDeviceId?: string | null;
+    readonly originPairingEpoch?: string | null;
+    readonly grantId?: string | null;
+    readonly grantExpiresAt?: number | null;
     readonly targetOrigin?: string | null;
     readonly executionState: "pending_approval" | "queued";
     readonly deadlineAt: number;
@@ -487,11 +557,12 @@ export class EdgeStore {
           id, requester_scope, idempotency_key, request_digest, approval_digest,
           provider_id, pairing_epoch, dispatch_epoch, exec_lease_issued,
           capability_id, manifest_hash, requester_terminal_id, requester_session_epoch,
-          requester_room_id, requester_handle, target_origin,
+          requester_room_id, requester_handle, origin_device_id, origin_pairing_epoch,
+          grant_id, grant_expires_at, target_origin,
           execution_state, delivery_state, cancel_requested_at,
           last_completed_step, result_path, result_expires_at, result_summary, error_code,
           created_at, updated_at, deadline_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, NULL, NULL, NULL, NULL, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, NULL, NULL, NULL, NULL, ?, ?, ?)
       `).run(
         id,
         input.requesterScope,
@@ -507,6 +578,10 @@ export class EdgeStore {
         input.requesterSessionEpoch,
         input.requesterRoomId ?? null,
         input.requesterHandle ?? null,
+        input.originDeviceId ?? null,
+        input.originPairingEpoch ?? null,
+        input.grantId ?? null,
+        input.grantExpiresAt ?? null,
         input.targetOrigin ?? null,
         input.executionState,
         now,
@@ -521,7 +596,16 @@ export class EdgeStore {
           input.pairingEpoch,
           input.executionState === "pending_approval" ? "job_pending_approval" : "job_queued",
           id,
-          { jobId: id, executionState: input.executionState, dispatchEpoch, deadlineAt: input.deadlineAt, ...(input.eventPayload ?? {}) },
+          {
+            jobId: id,
+            providerId: input.providerId,
+            pairingEpoch: input.pairingEpoch,
+            executionState: input.executionState,
+            dispatchEpoch,
+            deadlineAt: input.deadlineAt,
+            createdAt: now,
+            ...(input.eventPayload ?? {}),
+          },
           now,
         );
       }
@@ -548,7 +632,6 @@ export class EdgeStore {
     return (this.db.prepare(`SELECT * FROM edge_jobs ${where} ORDER BY created_at DESC LIMIT ?`).all(...args, limit) as RawRow[]).map(toJob);
   }
 
-  /** `notice-ack`: mobile persisted pending notification. Grants NO execution authority (§1.1 #3). */
   markNoticeAcked(jobId: string, providerId: string, pairingEpoch: string): EdgeJobRow | null {
     return this.tx(() => {
       const now = this.now();
@@ -563,15 +646,19 @@ export class EdgeStore {
     });
   }
 
-  /** CAS 1: `pending_approval → queued` (admin/PC approval; `exec_lease_issued` stays 0). */
+  /** CAS 1 (atomic with optional grant insert; #6635 ①, #6636 ②): `pending_approval → queued`. */
   approveToQueued(jobId: string, opts: {
     readonly approvalDigest: string;
     readonly pairingEpoch: string;
     readonly actor: string;
+    readonly grantInput?: GrantInsertInput;
     readonly now?: number;
-  }): EdgeJobRow | null {
+  }): { readonly job: EdgeJobRow; readonly grant?: EdgeGrantRow } | null {
     return this.tx(() => {
       const now = opts.now ?? this.now();
+      const existing = this.getJob(jobId);
+      if (!existing || !this.isOriginStillValidInTx(existing)) return null;
+
       const res = this.db.prepare(`
         UPDATE edge_jobs
         SET execution_state = 'queued',
@@ -585,6 +672,14 @@ export class EdgeStore {
           AND pairing_epoch = ?
       `).run(opts.approvalDigest, now, jobId, now, opts.pairingEpoch);
       if (Number(res.changes) !== 1) return null;
+
+      let grant: EdgeGrantRow | undefined;
+      if (opts.grantInput) {
+        grant = this.insertGrantInTx(opts.grantInput);
+        this.db.prepare("UPDATE edge_jobs SET grant_id = ?, grant_expires_at = ? WHERE id = ?")
+          .run(grant.id, grant.expiresAt, jobId);
+      }
+
       const job = this.getJob(jobId)!;
       const deviceId = deviceIdFromProvider(job.providerId);
       if (deviceId) {
@@ -596,21 +691,28 @@ export class EdgeStore {
         }, now);
       }
       this.auditInTx(now, job.id, opts.actor, "job_approved_queued", job.providerId, job.capabilityId, job.targetOrigin, null);
-      return job;
+      return { job, ...(grant ? { grant } : {}) };
     });
   }
 
-  /** CAS 2a (atomic mobile self-approval): `pending_approval → accepted` + issues one-time `ExecLease`. */
+  /** CAS 2a (atomic mobile self-approval + optional grant insert; #6635 ①): `pending_approval → accepted` + `ExecLease`. */
   approveAndIssueLease(jobId: string, opts: {
     readonly providerId: string;
     readonly pairingEpoch: string;
     readonly approvalDigest: string;
     readonly grantExpiresAt: number;
+    readonly grantInput?: GrantInsertInput;
+    readonly params?: Record<string, unknown>;
     readonly actor: string;
     readonly now?: number;
-  }): { readonly job: EdgeJobRow; readonly lease: ExecLease } | null {
+  }): { readonly job: EdgeJobRow; readonly lease: ExecLease; readonly grant?: EdgeGrantRow } | null {
     return this.tx(() => {
       const now = opts.now ?? this.now();
+      const existing = this.getJob(jobId);
+      if (!existing || !this.isOriginStillValidInTx(existing)) return null;
+      const leaseExpiresAt = Math.min(existing.deadlineAt, opts.grantExpiresAt);
+      if (leaseExpiresAt <= now) return null;
+
       const res = this.db.prepare(`
         UPDATE edge_jobs
         SET execution_state = 'accepted',
@@ -628,33 +730,51 @@ export class EdgeStore {
           AND pairing_epoch = ?
       `).run(opts.approvalDigest, now, jobId, opts.providerId, now, opts.pairingEpoch);
       if (Number(res.changes) !== 1) return null;
-      const job = this.getJob(jobId)!;
-      const leaseExpiresAt = Math.min(job.deadlineAt, opts.grantExpiresAt);
-      if (leaseExpiresAt <= now) {
-        // Roll back via throw so lease never issues already-expired
-        throw new EdgeError(409, "edge_expired", "approval or job deadline already expired");
+
+      let grant: EdgeGrantRow | undefined;
+      if (opts.grantInput) {
+        grant = this.insertGrantInTx(opts.grantInput);
+        this.db.prepare("UPDATE edge_jobs SET grant_id = ?, grant_expires_at = ? WHERE id = ?")
+          .run(grant.id, grant.expiresAt, jobId);
       }
+
+      const job = this.getJob(jobId)!;
       const lease: ExecLease = {
         jobId: job.id,
         approvalDigest: opts.approvalDigest,
         pairingEpoch: job.pairingEpoch,
         dispatchEpoch: job.dispatchEpoch,
-        leaseExpiresAt,
+        leaseExpiresAt: Math.min(job.deadlineAt, grant?.expiresAt ?? opts.grantExpiresAt),
+        ...(opts.params ? { params: opts.params } : {}),
       };
       this.auditInTx(now, job.id, opts.actor, "job_lease_issued", job.providerId, job.capabilityId, job.targetOrigin, null);
-      return { job, lease };
+      return { job, lease, ...(grant ? { grant } : {}) };
     });
   }
 
-  /** CAS 2b: `queued → accepted` (concurrent claim yields `[1, 0]`; sets `exec_lease_issued = 1`). */
+  /** CAS 2b: `queued → accepted` (re-checks active origin & unrevoked grant before issuing `ExecLease`; #6635 ②). */
   claimQueued(jobId: string, opts: {
     readonly dispatchEpoch: number;
     readonly pairingEpoch: string;
     readonly grantExpiresAt?: number;
+    readonly params?: Record<string, unknown>;
     readonly now?: number;
   }): { readonly job: EdgeJobRow; readonly lease: ExecLease } | null {
     return this.tx(() => {
       const now = opts.now ?? this.now();
+      const existing = this.getJob(jobId);
+      if (!existing || !this.isOriginStillValidInTx(existing)) return null;
+      const grantCheck = this.isGrantStillValidInTx(existing.grantId, now);
+      if (!grantCheck.ok) return null;
+
+      const capExpires = Math.min(
+        existing.deadlineAt,
+        existing.grantExpiresAt ?? existing.deadlineAt,
+        grantCheck.expiresAt ?? existing.deadlineAt,
+        opts.grantExpiresAt ?? existing.deadlineAt,
+      );
+      if (capExpires <= now) return null;
+
       const res = this.db.prepare(`
         UPDATE edge_jobs
         SET execution_state = 'accepted',
@@ -672,13 +792,13 @@ export class EdgeStore {
       `).run(now, jobId, now, opts.dispatchEpoch, opts.pairingEpoch);
       if (Number(res.changes) !== 1) return null;
       const job = this.getJob(jobId)!;
-      const leaseExpiresAt = Math.min(job.deadlineAt, opts.grantExpiresAt ?? job.deadlineAt);
       const lease: ExecLease = {
         jobId: job.id,
         approvalDigest: job.approvalDigest!,
         pairingEpoch: job.pairingEpoch,
         dispatchEpoch: job.dispatchEpoch,
-        leaseExpiresAt,
+        leaseExpiresAt: capExpires,
+        ...(opts.params ? { params: opts.params } : {}),
       };
       return { job, lease };
     });
@@ -708,7 +828,6 @@ export class EdgeStore {
     });
   }
 
-  /** Update progress step on a running job (does NOT extend deadline). */
   updateProgress(jobId: string, opts: {
     readonly providerId: string;
     readonly dispatchEpoch: number;
@@ -729,13 +848,13 @@ export class EdgeStore {
           AND exec_lease_issued = 1
           AND dispatch_epoch = ?
           AND pairing_epoch = ?
-      `).run(opts.step.slice(0, 200), now, jobId, opts.providerId, opts.dispatchEpoch, opts.pairingEpoch);
+      `).run(opts.step, now, jobId, opts.providerId, opts.dispatchEpoch, opts.pairingEpoch);
       return Number(res.changes) === 1 ? this.getJob(jobId) : null;
     });
   }
 
-  /** CAS 4: Normal timeout expiry for unstarted jobs (`deadline_at <= now AND exec_lease_issued = 0`). */
-  expireTimedOut(now = this.now()): number {
+  /** CAS 4: Normal timeout expiry for unstarted jobs; returns affected `(deviceId, pairingEpoch)` pairs for SSE push (#6638 ②). */
+  expireTimedOut(now = this.now()): { readonly count: number; readonly affectedDevices: readonly { readonly deviceId: string; readonly pairingEpoch: string }[] } {
     return this.tx(() => {
       const rows = this.db.prepare(`
         SELECT id, provider_id, pairing_epoch, capability_id, target_origin
@@ -744,7 +863,7 @@ export class EdgeStore {
           AND deadline_at <= ?
           AND exec_lease_issued = 0
       `).all(now) as RawRow[];
-      if (!rows.length) return 0;
+      if (!rows.length) return { count: 0, affectedDevices: [] };
 
       const res = this.db.prepare(`
         UPDATE edge_jobs
@@ -756,18 +875,21 @@ export class EdgeStore {
           AND exec_lease_issued = 0
       `).run(now, now);
 
+      const seen = new Map<string, { readonly deviceId: string; readonly pairingEpoch: string }>();
       for (const r of rows) {
         const providerId = String(r.provider_id);
+        const pairingEpoch = String(r.pairing_epoch);
         const deviceId = deviceIdFromProvider(providerId);
         if (deviceId) {
-          this.appendEventInTx(deviceId, String(r.pairing_epoch), "job_expired", String(r.id), {
+          this.appendEventInTx(deviceId, pairingEpoch, "job_expired", String(r.id), {
             jobId: String(r.id),
             executionState: "expired",
           }, now);
+          seen.set(`${deviceId}:${pairingEpoch}`, { deviceId, pairingEpoch });
         }
         this.auditInTx(now, String(r.id), "system", "job_expired", providerId, String(r.capability_id), r.target_origin == null ? null : String(r.target_origin), "edge_expired");
       }
-      return Number(res.changes);
+      return { count: Number(res.changes), affectedDevices: [...seen.values()] };
     });
   }
 
@@ -787,7 +909,7 @@ export class EdgeStore {
   }
 
   /** CAS 6: Terminal convergence (`accepted / running / reconciling → terminal`, NO `deadline_at > now` check!).
-   *  Duplicate callbacks on already-terminal jobs return idempotent `alreadyTerminal: true` without overwriting. */
+   *  Requires matching `(dispatchEpoch, pairingEpoch)` even on duplicate terminal ACK (#6636 ③). */
   completeTerminal(jobId: string, opts: {
     readonly state: "succeeded" | "failed" | "canceled" | "interrupted" | "unknown";
     readonly dispatchEpoch: number;
@@ -806,9 +928,15 @@ export class EdgeStore {
       if (opts.providerId && existing.providerId !== opts.providerId) {
         return { applied: false, alreadyTerminal: false, job: null };
       }
+      // Enforce epoch match BEFORE idempotent terminal ACK (#6636 ③)
+      if (existing.dispatchEpoch !== opts.dispatchEpoch || existing.pairingEpoch !== opts.pairingEpoch) {
+        return { applied: false, alreadyTerminal: false, job: existing };
+      }
       if (TERMINAL_STATES.has(existing.executionState)) {
-        // Idempotent ACK: never overwrite terminal state or result
         return { applied: false, alreadyTerminal: true, job: existing };
+      }
+      if (!existing.execLeaseIssued) {
+        return { applied: false, alreadyTerminal: false, job: existing };
       }
       const now = opts.now ?? this.now();
       const res = this.db.prepare(`
@@ -822,6 +950,7 @@ export class EdgeStore {
             updated_at = ?
         WHERE id = ?
           AND execution_state IN ('accepted', 'running', 'reconciling')
+          AND exec_lease_issued = 1
           AND dispatch_epoch = ?
           AND pairing_epoch = ?
       `).run(
@@ -842,7 +971,6 @@ export class EdgeStore {
     });
   }
 
-  /** Deny a `pending_approval` job. */
   denyPending(jobId: string, opts: {
     readonly providerId?: string;
     readonly pairingEpoch: string;
@@ -866,7 +994,6 @@ export class EdgeStore {
     });
   }
 
-  /** Persist `cancel_requested_at` (orthogonal to `execution_state`); immediately cancels unleased jobs. */
   requestCancel(jobId: string, opts: { readonly actor: string; readonly now?: number }): EdgeJobRow | null {
     return this.tx(() => {
       const existing = this.getJob(jobId);
@@ -898,8 +1025,21 @@ export class EdgeStore {
   }
 
   // ---------------------------------------------------------------------------
-  // Atomic Snapshot + Event Cursor for `pending` → `stream?after=S` (§1.1 #1)
+  // Per-(device_id, pairing_epoch) Monotonic Event Cursor + Watermark (#6638 ②, A5 #3)
   // ---------------------------------------------------------------------------
+
+  private ensureWatermarkInTx(deviceId: string, pairingEpoch: string): { readonly lastSeq: number; readonly trimmedThroughSeq: number } {
+    const row = this.db.prepare(`
+      SELECT last_seq, trimmed_through_seq FROM edge_event_watermarks
+      WHERE device_id = ? AND pairing_epoch = ?
+    `).get(deviceId, pairingEpoch) as RawRow | undefined;
+    if (row) return { lastSeq: Number(row.last_seq), trimmedThroughSeq: Number(row.trimmed_through_seq) };
+    this.db.prepare(`
+      INSERT INTO edge_event_watermarks (device_id, pairing_epoch, last_seq, trimmed_through_seq)
+      VALUES (?, ?, 0, 0)
+    `).run(deviceId, pairingEpoch);
+    return { lastSeq: 0, trimmedThroughSeq: 0 };
+  }
 
   private appendEventInTx(
     deviceId: string,
@@ -909,33 +1049,37 @@ export class EdgeStore {
     payload: Record<string, unknown>,
     now: number,
   ): number {
-    const res = this.db.prepare(`
-      INSERT INTO edge_events (device_id, pairing_epoch, event_type, job_id, payload, created_at)
-      VALUES (?, ?, ?, ?, ?, ?)
-    `).run(deviceId, pairingEpoch, eventType, jobId, JSON.stringify(payload), now);
-    const seq = Number(res.lastInsertRowid);
-    this.db.prepare("UPDATE edge_device_settings SET event_seq = ?, updated_at = ? WHERE device_id = ?").run(seq, now, deviceId);
-    // Bound retained event log per device to prevent unbounded growth
+    const wm = this.ensureWatermarkInTx(deviceId, pairingEpoch);
+    const nextSeq = wm.lastSeq + 1;
     this.db.prepare(`
-      DELETE FROM edge_events
-      WHERE device_id = ? AND pairing_epoch = ? AND seq <= (
-        SELECT seq FROM edge_events
-        WHERE device_id = ? AND pairing_epoch = ?
-        ORDER BY seq DESC LIMIT 1 OFFSET ?
-      )
-    `).run(deviceId, pairingEpoch, deviceId, pairingEpoch, MAX_EVENTS_PER_DEVICE);
-    return seq;
+      INSERT INTO edge_events (device_id, pairing_epoch, seq, event_type, job_id, payload, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `).run(deviceId, pairingEpoch, nextSeq, eventType, jobId, JSON.stringify(payload), now);
+
+    let nextTrimmed = wm.trimmedThroughSeq;
+    const cutoff = nextSeq - MAX_EVENTS_PER_DEVICE;
+    if (cutoff > nextTrimmed) {
+      this.db.prepare(`
+        DELETE FROM edge_events WHERE device_id = ? AND pairing_epoch = ? AND seq <= ?
+      `).run(deviceId, pairingEpoch, cutoff);
+      nextTrimmed = cutoff;
+    }
+
+    this.db.prepare(`
+      UPDATE edge_event_watermarks SET last_seq = ?, trimmed_through_seq = ?
+      WHERE device_id = ? AND pairing_epoch = ?
+    `).run(nextSeq, nextTrimmed, deviceId, pairingEpoch);
+    this.db.prepare(`
+      UPDATE edge_device_settings SET event_seq = ?, trimmed_through_seq = ?, updated_at = ?
+      WHERE device_id = ? AND pairing_epoch = ?
+    `).run(nextSeq, nextTrimmed, now, deviceId, pairingEpoch);
+    return nextSeq;
   }
 
   /** Atomic same-snapshot read of `{ cursor: S, jobs }` for `GET /edge/jobs/pending`. */
   getPendingSnapshot(deviceId: string, pairingEpoch: string): { readonly cursor: number; readonly jobs: EdgeJobRow[] } {
     return this.tx(() => {
-      const maxRow = this.db.prepare(`
-        SELECT COALESCE(MAX(seq), 0) AS max_seq
-        FROM edge_events
-        WHERE device_id = ? AND pairing_epoch = ?
-      `).get(deviceId, pairingEpoch) as RawRow;
-      const cursor = Number(maxRow.max_seq ?? 0);
+      const wm = this.ensureWatermarkInTx(deviceId, pairingEpoch);
       const jobs = (this.db.prepare(`
         SELECT * FROM edge_jobs
         WHERE provider_id = ?
@@ -943,43 +1087,33 @@ export class EdgeStore {
           AND execution_state NOT IN ('succeeded','failed','denied','canceled','expired','interrupted','unknown')
         ORDER BY created_at ASC
       `).all(`device:${deviceId}`, pairingEpoch) as RawRow[]).map(toJob);
-      return { cursor, jobs };
+      return { cursor: wm.lastSeq, jobs };
     });
   }
 
-  /** Replay events strictly after cursor `S` (`GET /edge/stream?after=S`); reports `gap: true` if cursor fell behind. */
+  /** Replay events strictly after cursor `S` (`GET /edge/stream?after=S`).
+   *  Accurately detects truncation even from `afterSeq = 0` AND isolates per `(deviceId, pairingEpoch)` (#6638 ②, A5 #3). */
   listEventsAfter(deviceId: string, pairingEpoch: string, afterSeq: number): {
     readonly gap: boolean;
     readonly cursor: number;
     readonly events: EdgeEventRow[];
   } {
     return this.tx(() => {
-      const bounds = this.db.prepare(`
-        SELECT MIN(seq) AS min_seq, COALESCE(MAX(seq), 0) AS max_seq, COUNT(*) AS cnt
-        FROM edge_events
-        WHERE device_id = ? AND pairing_epoch = ?
-      `).get(deviceId, pairingEpoch) as RawRow;
-      const cnt = Number(bounds.cnt ?? 0);
-      const maxSeq = Number(bounds.max_seq ?? 0);
-      const minSeq = bounds.min_seq == null ? null : Number(bounds.min_seq);
-
-      if (afterSeq > maxSeq) {
-        return { gap: true, cursor: maxSeq, events: [] };
-      }
-      if (cnt > 0 && minSeq !== null && afterSeq > 0 && afterSeq < minSeq - 1) {
-        return { gap: true, cursor: maxSeq, events: [] };
+      const wm = this.ensureWatermarkInTx(deviceId, pairingEpoch);
+      if (afterSeq > wm.lastSeq || afterSeq < wm.trimmedThroughSeq) {
+        return { gap: true, cursor: wm.lastSeq, events: [] };
       }
       const events = (this.db.prepare(`
         SELECT * FROM edge_events
         WHERE device_id = ? AND pairing_epoch = ? AND seq > ?
         ORDER BY seq ASC
       `).all(deviceId, pairingEpoch, afterSeq) as RawRow[]).map(toEvent);
-      return { gap: false, cursor: maxSeq, events };
+      return { gap: false, cursor: wm.lastSeq, events };
     });
   }
 
   // ---------------------------------------------------------------------------
-  // Audit (`edge_audit`)
+  // Audit & Result Expiry Sweep (#6637 ①)
   // ---------------------------------------------------------------------------
 
   audit(entry: Omit<EdgeAuditRow, "id" | "ts"> & { readonly ts?: number }): void {
@@ -1006,19 +1140,21 @@ export class EdgeStore {
     return (this.db.prepare("SELECT * FROM edge_audit ORDER BY id DESC LIMIT ?").all(Math.min(Math.max(limit, 1), 500)) as RawRow[]).map(toAudit);
   }
 
-  /** Sweep expired result_path references whose `result_expires_at <= now`. */
+  /** Sweep expired result_path AND result_summary where `result_expires_at <= now` (#6637 ①). */
   takeExpiredResultPaths(now = this.now()): string[] {
     return this.tx(() => {
       const rows = this.db.prepare(`
         SELECT id, result_path FROM edge_jobs
-        WHERE result_path IS NOT NULL AND result_expires_at IS NOT NULL AND result_expires_at <= ?
+        WHERE (result_path IS NOT NULL OR result_summary IS NOT NULL)
+          AND result_expires_at IS NOT NULL AND result_expires_at <= ?
       `).all(now) as RawRow[];
       if (!rows.length) return [];
       this.db.prepare(`
-        UPDATE edge_jobs SET result_path = NULL
-        WHERE result_path IS NOT NULL AND result_expires_at IS NOT NULL AND result_expires_at <= ?
+        UPDATE edge_jobs SET result_path = NULL, result_summary = NULL
+        WHERE (result_path IS NOT NULL OR result_summary IS NOT NULL)
+          AND result_expires_at IS NOT NULL AND result_expires_at <= ?
       `).run(now);
-      return rows.map((r) => String(r.result_path));
+      return rows.map((r) => (r.result_path == null ? "" : String(r.result_path))).filter(Boolean);
     });
   }
 }

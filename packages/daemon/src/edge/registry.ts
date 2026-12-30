@@ -1,4 +1,4 @@
-/** Unified EdgeProvider Registry & 4D Independent Health Tracker (§1.1, §1.3). */
+/** Unified EdgeProvider Registry & 4D Independent Health Tracker (§1.1, §1.3, #6638 ①). */
 
 import {
   computeManifestHash,
@@ -26,6 +26,7 @@ type RegisteredEntry = {
   canAcceptNewJob: boolean;
   activeJobs: readonly ActiveJobSummary[];
   targetReachable: Record<string, TargetReachability>;
+  networkEpoch: string | null;
   connectionEpoch: string | null;
   lastHeartbeatAt: number | null;
   online: boolean;
@@ -52,12 +53,15 @@ export class EdgeRegistry {
     readonly capabilities: readonly CapabilityManifest[];
     readonly canAcceptNewJob: boolean;
     readonly activeJobs?: readonly ActiveJobSummary[];
+    readonly networkEpoch?: string | null;
     readonly connectionEpoch?: string | null;
     readonly online?: boolean;
   }): EdgeProvider {
     const prev = this.providers.get(input.providerId);
     const samePairing = prev?.pairingEpoch === input.pairingEpoch;
     const manifestHash = computeManifestHash(input.capabilities);
+    const nextConn = input.connectionEpoch !== undefined ? input.connectionEpoch : (samePairing ? prev?.connectionEpoch ?? null : null);
+    const connChanged = nextConn !== prev?.connectionEpoch;
     const entry: RegisteredEntry = {
       providerId: input.providerId,
       kind: input.kind,
@@ -70,51 +74,64 @@ export class EdgeRegistry {
       canAcceptNewJob: input.canAcceptNewJob,
       activeJobs: input.activeJobs ?? [],
       targetReachable: samePairing ? { ...(prev?.targetReachable ?? {}) } : {},
-      connectionEpoch: input.connectionEpoch ?? (samePairing ? prev?.connectionEpoch ?? null : null),
-      lastHeartbeatAt: input.transport === "inproc" ? this.now() : (samePairing ? prev?.lastHeartbeatAt ?? null : null),
-      online: input.online ?? (input.transport === "inproc"),
+      networkEpoch: input.networkEpoch !== undefined ? input.networkEpoch : (samePairing ? prev?.networkEpoch ?? null : null),
+      connectionEpoch: nextConn,
+      lastHeartbeatAt: input.transport === "inproc"
+        ? this.now()
+        : (samePairing && !connChanged ? prev?.lastHeartbeatAt ?? null : null),
+      online: input.online ?? (input.transport === "inproc" || (samePairing && Boolean(prev?.online))),
     };
     this.providers.set(input.providerId, entry);
     return this.snapshot(entry);
   }
 
-  /** Record an authenticated heartbeat round-trip bound to `(providerId, pairingEpoch, connectionEpoch)` (§1.1 #2). */
+  /** Record an authenticated heartbeat round-trip bound to the CURRENT active `(providerId, pairingEpoch, connectionEpoch)`.
+   *  Rejects stale, disconnected, or replaced connection epochs (#6638 ①). */
   recordHeartbeat(input: {
     readonly providerId: string;
     readonly pairingEpoch: string;
     readonly connectionEpoch: string;
     readonly canAcceptNewJob: boolean;
     readonly activeJobs?: readonly ActiveJobSummary[];
+    readonly networkEpoch?: string | null;
     readonly now?: number;
   }): EdgeProvider | null {
     const entry = this.providers.get(input.providerId);
     if (!entry) return null;
     if (entry.pairingEpoch !== input.pairingEpoch) return null;
-    // Reject stale connection epochs if a newer stream connection has already been registered
-    if (entry.connectionEpoch && entry.connectionEpoch !== input.connectionEpoch) return null;
-    entry.connectionEpoch = input.connectionEpoch;
+    if (!entry.online || !entry.connectionEpoch || entry.connectionEpoch !== input.connectionEpoch) return null;
     entry.lastHeartbeatAt = input.now ?? this.now();
     entry.canAcceptNewJob = input.canAcceptNewJob;
     if (input.activeJobs) entry.activeJobs = input.activeJobs;
-    entry.online = true;
+    if (input.networkEpoch !== undefined) entry.networkEpoch = input.networkEpoch;
     return this.snapshot(entry);
   }
 
-  /** Attach a new SSE connection epoch (immediately supersedes any older connection epoch). */
+  /** Attach a new SSE connection epoch: clears `lastHeartbeatAt` so the replacement stream MUST prove its own round-trip (#6638 ①). */
   bindConnectionEpoch(providerId: string, pairingEpoch: string, connectionEpoch: string): boolean {
     const entry = this.providers.get(providerId);
     if (!entry || entry.pairingEpoch !== pairingEpoch) return false;
     entry.connectionEpoch = connectionEpoch;
+    entry.lastHeartbeatAt = null;
     entry.online = true;
     return true;
   }
 
-  /** Disconnect a stream matching `connectionEpoch` (stale disconnect does not tear down a newer stream). */
-  disconnectConnectionEpoch(providerId: string, connectionEpoch: string): void {
+  /** True iff `connectionEpoch` is the currently active online stream epoch for `providerId`. */
+  isActiveConnection(providerId: string, connectionEpoch: string): boolean {
     const entry = this.providers.get(providerId);
-    if (!entry || entry.connectionEpoch !== connectionEpoch) return;
+    return Boolean(entry && entry.online && entry.connectionEpoch === connectionEpoch);
+  }
+
+  /** Disconnect a stream matching `connectionEpoch`; invalidates its epoch and clears heartbeat so late heartbeats cannot revive it (#6638 ①). */
+  disconnectConnectionEpoch(providerId: string, connectionEpoch: string): boolean {
+    const entry = this.providers.get(providerId);
+    if (!entry || entry.connectionEpoch !== connectionEpoch) return false;
     entry.online = false;
     entry.canAcceptNewJob = false;
+    entry.connectionEpoch = null;
+    entry.lastHeartbeatAt = null;
+    return true;
   }
 
   /** Record target-scoped reachability for `(providerId, targetOrigin, networkEpoch)` (§1.3). */
@@ -132,6 +149,7 @@ export class EdgeRegistry {
   invalidateNetworkEpoch(providerId: string, newNetworkEpoch: string): void {
     const entry = this.providers.get(providerId);
     if (!entry) return;
+    entry.networkEpoch = newNetworkEpoch;
     const now = this.now();
     for (const [origin, prev] of Object.entries(entry.targetReachable)) {
       if (prev.networkEpoch !== newNetworkEpoch) {
@@ -189,6 +207,7 @@ export class EdgeRegistry {
       canAcceptNewJob: entry.transport === "inproc" ? true : (backhaulReady === "ready" && entry.canAcceptNewJob),
       activeJobs: [...entry.activeJobs],
       targetReachable: { ...entry.targetReachable },
+      networkEpoch: entry.networkEpoch,
       lastHeartbeatAt: entry.lastHeartbeatAt,
       connectionEpoch: entry.connectionEpoch,
     };
@@ -200,9 +219,9 @@ export class EdgeRegistry {
       name: entry.name,
       transport: entry.transport,
       pairingEpoch: entry.pairingEpoch,
-      availability,
       capabilities: [...entry.capabilities],
       manifestHash: entry.manifestHash,
+      availability,
     };
   }
 }

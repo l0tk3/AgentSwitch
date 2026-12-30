@@ -1,13 +1,17 @@
-/** Edge Policy Engine (§1.2, §2.2): 3-tier risk evaluation, frozen approval snapshot construction & verification,
- *  and scoped grant matching. */
+/** Edge Policy Engine (§1.2, §2.2, #6635, #6637, A4):
+ *  - Unknown-semantics HTTP GET/HEAD escalates to `mutating` with `readOnlyUnverified: true`.
+ *  - Exact canonical action path (traversal rejected, never `startsWith` prefix match).
+ *  - Network grants require explicit non-null `networkEpoch` match, exact path match, and exact `paramsScopeDigest` match.
+ */
 
+import { assertSafeRelativePath } from "./ssrf.js";
 import {
+  canonicalJson,
   computeApprovalDigest,
   EdgeError,
   MAX_MUTATING_GRANT_TTL_MS,
   RISK_RANK,
   sha256Hex,
-  canonicalJson,
   type CapabilityManifest,
   type EdgeGrantRow,
   type FrozenApprovalSnapshot,
@@ -30,7 +34,7 @@ export function evaluateEffectiveRisk(
     if (!READONLY_HTTP_METHODS.has(method)) {
       effective = escalateRisk(effective, "mutating");
     } else if (cap.id.endsWith(".net.http")) {
-      // Unknown service GET/HEAD must be explicitly flagged as unverified read-only (§2.2)
+      effective = escalateRisk(effective, "mutating");
       readOnlyUnverified = true;
     }
   }
@@ -42,12 +46,12 @@ export function escalateRisk(a: RiskLevel, b: RiskLevel): RiskLevel {
   return RISK_RANK[a] >= RISK_RANK[b] ? a : b;
 }
 
-/** Build a canonical, sanitized action path for approval display and snapshot binding. */
+/** Build a canonical, traversal-safe action path for approval display and exact snapshot binding (A4). */
 export function canonicalActionPathOf(cap: CapabilityManifest, params: Record<string, unknown>): string {
   if (typeof params.path === "string" && params.path.trim()) {
-    const raw = params.path.trim();
-    const qIdx = raw.indexOf("?");
-    const pathname = qIdx >= 0 ? raw.slice(0, qIdx) : raw;
+    const safeRel = assertSafeRelativePath(params.path.trim());
+    const qIdx = safeRel.indexOf("?");
+    const pathname = qIdx >= 0 ? safeRel.slice(0, qIdx) : safeRel;
     const method = typeof params.method === "string" ? params.method.trim().toUpperCase() : "";
     return method ? `${method} ${pathname}` : pathname;
   }
@@ -106,7 +110,7 @@ export function buildFrozenSnapshot(input: {
   return { snapshot, approvalDigest: computeApprovalDigest(snapshot), paramsDigest };
 }
 
-/** Check whether an existing active grant authorizes this exact frozen snapshot (§2.2). */
+/** Check whether an existing active grant authorizes this exact frozen snapshot (§2.2, #6635 ②, #6637 ②). */
 export function grantMatchesSnapshot(grant: EdgeGrantRow, snapshot: FrozenApprovalSnapshot, method: string | null, now: number): boolean {
   if (grant.revokedAt !== null) return false;
   if (grant.expiresAt <= now) return false;
@@ -117,24 +121,30 @@ export function grantMatchesSnapshot(grant: EdgeGrantRow, snapshot: FrozenApprov
   if (grant.manifestHash !== snapshot.manifestHash) return false;
   if (RISK_RANK[grant.effectiveRisk] < RISK_RANK[snapshot.effectiveRisk]) return false;
 
-  // For `observe` capability without target or credentials, capability-level grant suffices
   if (snapshot.effectiveRisk === "observe" && snapshot.targetOrigin === null && snapshot.credentialRef === "none") {
     return grant.credentialRef === "none";
   }
 
-  // Plaintext HTTP without identity pinning may NEVER reuse persistent grants or inject credentials (§2.2 #2)
   if (snapshot.targetOrigin?.startsWith("http://")) return false;
   if (snapshot.credentialRef !== "none" && !snapshot.targetIdentity) return false;
 
-  if (grant.networkEpoch !== snapshot.networkEpoch) return false;
+  // Network-target grant reuse REQUIRES a verifiable non-null networkEpoch (disables PC network grant reuse when null; #6635 ②)
+  if (snapshot.targetOrigin !== null) {
+    if (!grant.networkEpoch || !snapshot.networkEpoch || grant.networkEpoch !== snapshot.networkEpoch) return false;
+    if (!grant.targetIdentity || !snapshot.targetIdentity || grant.targetIdentity !== snapshot.targetIdentity) return false;
+  } else if (grant.networkEpoch !== snapshot.networkEpoch) {
+    return false;
+  }
+
   if (grant.targetOrigin !== snapshot.targetOrigin) return false;
-  if (grant.targetIdentity !== snapshot.targetIdentity) return false;
   if (grant.credentialRef !== snapshot.credentialRef) return false;
   if (grant.credentialVersion !== snapshot.credentialVersion) return false;
 
   if (method && grant.allowedMethods && !grant.allowedMethods.includes(method)) return false;
-  if (grant.actionPathScope && !snapshot.canonicalActionPath.startsWith(grant.actionPathScope)) return false;
-  if (grant.paramsScopeDigest && grant.paramsScopeDigest !== snapshot.paramsDigest) return false;
+  // Exact canonical action path match — NEVER `startsWith` (#6635 ②)
+  if (!grant.actionPathScope || grant.actionPathScope !== snapshot.canonicalActionPath) return false;
+  // Exact parameter digest match — query/header/body changes ALWAYS require fresh approval (#6635 ②, #6637 ②)
+  if (!grant.paramsScopeDigest || grant.paramsScopeDigest !== snapshot.paramsDigest) return false;
 
   return true;
 }

@@ -1,4 +1,4 @@
-/** Built-in PC EdgeProvider (Mac & Linux, Phase 1): `pc.system.info`, `pc.net.diag`, `pc.net.http` (§3.1). */
+/** Built-in PC EdgeProvider (Mac & Linux, Phase 1): `pc.system.info`, `pc.net.diag`, `pc.net.http` (§3.1, #6635 ③, A2, A4). */
 
 import { statfsSync } from "node:fs";
 import { arch, networkInterfaces, platform, release, uptime } from "node:os";
@@ -15,7 +15,6 @@ import {
 import {
   EdgeError,
   MAX_EDGE_RESULT_BYTES,
-  sha256Hex,
   type CapabilityManifest,
   type ProviderPlatform,
 } from "./types.js";
@@ -78,7 +77,7 @@ export const PC_CAPABILITIES: readonly CapabilityManifest[] = [
       type: "object",
       properties: {
         timeoutSec: { type: "number", minimum: 1, maximum: 30 },
-        rejectUnauthorized: { type: "boolean" },
+        allowApprovedPrivate: { type: "boolean" },
       },
       additionalProperties: false,
     },
@@ -129,7 +128,7 @@ export const PC_CAPABILITIES: readonly CapabilityManifest[] = [
         expectedTlsIdentity: { type: "string" },
         credentialRef: { type: "string" },
         authScheme: { type: "string", enum: ["bearer", "basic"] },
-        rejectUnauthorized: { type: "boolean" },
+        allowApprovedPrivate: { type: "boolean" },
       },
       additionalProperties: false,
     },
@@ -157,23 +156,52 @@ export type PcProviderDeps = {
   readonly ssrf?: SsrfPolicyOptions;
   readonly passwords?: PasswordBook | null;
   readonly redactionStore?: Pick<RedactionStore, "words"> | null;
+  /** Tests only: allow self-signed TLS certs against local test servers (NEVER controllable by model params; #6635 ③). */
+  readonly testAllowSelfSignedTls?: boolean;
 };
 
 export function pcPlatform(): ProviderPlatform {
   return process.platform === "darwin" ? "macos" : "linux";
 }
 
-/** Resolve single-entry vault credential version without exposing plaintext (for frozen approval snapshots). */
+/** Strict normalized `(scheme, hostname, effectivePort)` match for PasswordBook sites (#6635 ③).
+ *  A missing port in a PasswordBook site defaults strictly to 443 (https) / 80 (http), NEVER matching arbitrary ports! */
+export function siteStrictlyMatchesTarget(rawSite: string, targetOrigin: string): boolean {
+  const clean = rawSite.trim().toLowerCase();
+  if (!clean) return false;
+  try {
+    const target = new URL(targetOrigin);
+    const targetScheme = target.protocol.toLowerCase();
+    const targetHost = target.hostname.toLowerCase();
+    const targetPort = target.port ? Number(target.port) : (targetScheme === "https:" ? 443 : 80);
+
+    const hasExplicitScheme = /^[a-z][a-z0-9+.-]*:\/\//.test(clean);
+    const site = new URL(hasExplicitScheme ? clean : `https://${clean}`);
+    const siteScheme = site.protocol.toLowerCase();
+    const siteHost = site.hostname.toLowerCase();
+    const sitePort = site.port ? Number(site.port) : (siteScheme === "https:" ? 443 : 80);
+
+    return siteScheme === targetScheme && siteHost === targetHost && sitePort === targetPort;
+  } catch {
+    return false;
+  }
+}
+
+/** Resolve non-secret vault credential metadata WITHOUT unsealing plaintext (#6635 ③).
+ *  Plaintext is unsealed ONLY inside `revealSecretAfterVerify()` after DNS + peer IP/port + TLS cert verification succeed. */
 export function resolveVaultCredentialMeta(
   passwords: PasswordBook | null | undefined,
   credentialRef: string,
   targetOrigin: string | null,
-  rooms: readonly string[] = [],
-): { readonly version: string; readonly revealSecret: () => InjectedSecret & { readonly authHeader: string } } {
+  credentialRooms: readonly string[] = [],
+): {
+  readonly version: string;
+  readonly revealSecretAfterVerify: (expectedVersion: string) => InjectedSecret & { readonly authHeader: string };
+} {
   if (credentialRef === "none") {
     return {
       version: "none",
-      revealSecret: () => { throw new EdgeError(400, "edge_bad_request", "no credential configured"); },
+      revealSecretAfterVerify: () => { throw new EdgeError(400, "edge_bad_request", "no credential configured"); },
     };
   }
   if (!credentialRef.startsWith("vault:")) {
@@ -186,49 +214,34 @@ export function resolveVaultCredentialMeta(
     throw new EdgeError(403, "edge_denied", "vault credentials require an https target origin");
   }
   const entryId = credentialRef.slice("vault:".length).trim();
-  const shown = [
-    ...passwords.list(undefined),
-    ...rooms.flatMap((r) => passwords.list(r)),
-  ].find((e) => e.id === entryId);
-  if (!shown) {
+  const meta = passwords.entryVersion(entryId, credentialRooms);
+  if (!meta) {
     throw new EdgeError(404, "edge_not_found", "vault credential entry not found in caller scope");
   }
-
-  // Enforce site binding: entry must explicitly list the target hostname or origin
-  const parsed = new URL(targetOrigin);
-  const targetHost = parsed.hostname.toLowerCase();
-  const targetPort = parsed.port ? Number(parsed.port) : 443;
-  const siteMatches = shown.sites.some((s) => {
-    const clean = s.trim().toLowerCase();
-    if (!clean) return false;
-    try {
-      const u = new URL(/^[a-z][a-z0-9+.-]*:\/\//.test(clean) ? clean : `https://${clean}`);
-      if (u.hostname.toLowerCase() !== targetHost) return false;
-      const p = u.port ? Number(u.port) : (u.protocol === "http:" ? 80 : 443);
-      return !u.port || p === targetPort;
-    } catch {
-      return false;
-    }
-  });
-  if (!siteMatches) {
-    throw new EdgeError(403, "edge_denied", "vault credential site does not match target origin");
+  if (!meta.sites.some((s) => siteStrictlyMatchesTarget(s, targetOrigin))) {
+    throw new EdgeError(403, "edge_denied", "vault credential site (scheme/host/port) does not match target origin");
   }
 
-  const revealed = passwords.reveal(entryId);
-  const version = `v:${sha256Hex(`${shown.updatedAt}:${shown.account}:${revealed.password}`).slice(0, 16)}`;
-
   return {
-    version,
-    revealSecret: () => {
+    version: meta.version,
+    revealSecretAfterVerify: (expectedVersion: string) => {
+      // Re-check current entry, scope, site binding, and non-secret version right before deferred unseal (#6635 ③)
+      const current = passwords.entryVersion(entryId, credentialRooms);
+      if (!current) throw new EdgeError(404, "edge_not_found", "vault credential entry removed before injection");
+      if (!current.sites.some((s) => siteStrictlyMatchesTarget(s, targetOrigin))) {
+        throw new EdgeError(403, "edge_denied", "vault credential site changed before injection");
+      }
+      if (current.version !== expectedVersion) {
+        throw new EdgeError(409, "edge_stale_epoch", "credential version rotated since approval");
+      }
       const fresh = passwords.reveal(entryId);
-      const scheme = shown.account ? "basic" : "bearer";
-      const authHeader = scheme === "basic"
-        ? `Basic ${Buffer.from(`${shown.account}:${fresh.password}`, "utf8").toString("base64")}`
+      const authHeader = current.account
+        ? `Basic ${Buffer.from(`${current.account}:${fresh.password}`, "utf8").toString("base64")}`
         : `Bearer ${fresh.password}`;
       return {
         label: `vault:${entryId}`,
         value: fresh.password,
-        ...(shown.account ? { account: shown.account } : {}),
+        ...(current.account ? { account: current.account } : {}),
         authHeader,
       };
     },
@@ -245,15 +258,17 @@ export class PcProvider {
     readonly params: Record<string, unknown>;
     readonly credentialRef: string;
     readonly expectedCredentialVersion: string;
-    readonly rooms?: readonly string[];
+    readonly allowApprovedPrivate: boolean;
+    readonly credentialRooms?: readonly string[];
+    readonly redactionRooms?: readonly string[];
     readonly timeoutMs: number;
     readonly signal?: AbortSignal;
   }): Promise<Record<string, unknown>> {
     switch (input.capabilityId) {
       case "pc.system.info":
-        return this.runSystemInfo(input.rooms ?? []);
+        return this.runSystemInfo(input.redactionRooms ?? []);
       case "pc.net.diag":
-        return this.runNetDiag(input.targetOrigin, input.params, input.timeoutMs);
+        return this.runNetDiag(input.targetOrigin, input.params, input.allowApprovedPrivate, input.timeoutMs);
       case "pc.net.http":
         return this.runNetHttp(input);
       default:
@@ -261,7 +276,7 @@ export class PcProvider {
     }
   }
 
-  private runSystemInfo(rooms: readonly string[]): Record<string, unknown> {
+  private runSystemInfo(redactionRooms: readonly string[]): Record<string, unknown> {
     const localIps = collectLocalInterfaceIps();
     const rawIfaces = networkInterfaces();
     const interfaces: { name: string; family: string; cidr: string | null; scope: string }[] = [];
@@ -298,7 +313,7 @@ export class PcProvider {
       disk,
     };
 
-    const redactor = new EdgeRedactor({ store: this.deps.redactionStore ?? null, rooms });
+    const redactor = new EdgeRedactor({ store: this.deps.redactionStore ?? null, rooms: redactionRooms });
     const res = redactor.redactUnknown(raw);
     if (!res.ok) throw new EdgeError(502, res.errorCode);
     return res.value as Record<string, unknown>;
@@ -307,17 +322,17 @@ export class PcProvider {
   private async runNetDiag(
     targetOrigin: string | null,
     params: Record<string, unknown>,
+    allowApprovedPrivate: boolean,
     timeoutMs: number,
   ): Promise<Record<string, unknown>> {
     if (!targetOrigin) throw new EdgeError(400, "edge_bad_request", "pc.net.diag requires target origin");
     const reqTimeout = typeof params.timeoutSec === "number" ? Math.min(params.timeoutSec * 1000, timeoutMs) : timeoutMs;
-    const rejectUnauthorized = params.rejectUnauthorized !== false;
     const result = await pinnedNetDiag(targetOrigin, {
       ...(this.deps.ssrf ?? {}),
-      allowApprovedPrivate: true,
+      allowApprovedPrivate,
       allowHttp: true,
       timeoutMs: reqTimeout,
-      rejectUnauthorized,
+      rejectUnauthorized: !this.deps.testAllowSelfSignedTls,
     });
     return { ...result };
   }
@@ -328,7 +343,9 @@ export class PcProvider {
     readonly params: Record<string, unknown>;
     readonly credentialRef: string;
     readonly expectedCredentialVersion: string;
-    readonly rooms?: readonly string[];
+    readonly allowApprovedPrivate: boolean;
+    readonly credentialRooms?: readonly string[];
+    readonly redactionRooms?: readonly string[];
     readonly timeoutMs: number;
     readonly signal?: AbortSignal;
   }): Promise<Record<string, unknown>> {
@@ -340,19 +357,20 @@ export class PcProvider {
     const path = typeof input.params.path === "string" ? input.params.path : "/";
     const body = typeof input.params.body === "string" ? input.params.body : undefined;
     const expectedTlsIdentity = input.targetIdentity ?? (typeof input.params.expectedTlsIdentity === "string" ? input.params.expectedTlsIdentity : null);
-    const rejectUnauthorized = input.params.rejectUnauthorized !== false;
 
     const reqHeaders: Record<string, string> = {};
     if (input.params.headers && typeof input.params.headers === "object" && !Array.isArray(input.params.headers)) {
       for (const [k, v] of Object.entries(input.params.headers as Record<string, unknown>)) {
         const lk = k.toLowerCase();
-        // Fixed-slot credential injection only: block caller-supplied Authorization / Cookie / Host overrides (§2.4)
-        if (lk === "authorization" || lk === "cookie" || lk === "host" || lk === "proxy-authorization") continue;
+        // Fixed-slot credential injection only + strip Accept-Encoding (A2, §2.4)
+        if (lk === "authorization" || lk === "cookie" || lk === "host" || lk === "proxy-authorization" || lk === "accept-encoding") continue;
         if (typeof v === "string") reqHeaders[k] = v;
       }
     }
 
+    // Prepare deferred credential unseal (ONLY invoked AFTER TCP + TLS + cert pinning succeed; #6635 ③)
     const injectedSecrets: InjectedSecret[] = [];
+    let resolveAuthorizationAfterVerify: (() => string | null) | undefined;
     if (input.credentialRef !== "none") {
       if (!input.targetOrigin.startsWith("https://")) {
         throw new EdgeError(403, "edge_denied", "plaintext http cannot inject credentials");
@@ -360,25 +378,23 @@ export class PcProvider {
       if (!expectedTlsIdentity || !expectedTlsIdentity.startsWith("tls_sha256:")) {
         throw new EdgeError(403, "edge_denied", "credential injection requires tls_sha256 identity pinning");
       }
-      const meta = resolveVaultCredentialMeta(this.deps.passwords, input.credentialRef, input.targetOrigin, input.rooms ?? []);
-      // Re-verify credential version right before injection (§2.2 #3, #6613)
-      if (meta.version !== input.expectedCredentialVersion) {
-        throw new EdgeError(409, "edge_stale_epoch", "credential version rotated since approval");
-      }
-      const secret = meta.revealSecret();
+      const meta = resolveVaultCredentialMeta(this.deps.passwords, input.credentialRef, input.targetOrigin, input.credentialRooms ?? []);
       const authScheme = input.params.authScheme === "bearer" ? "bearer" : input.params.authScheme === "basic" ? "basic" : null;
-      reqHeaders["Authorization"] = authScheme === "bearer"
-        ? `Bearer ${secret.value}`
-        : authScheme === "basic"
-          ? `Basic ${Buffer.from(`${secret.account ?? ""}:${secret.value}`, "utf8").toString("base64")}`
-          : secret.authHeader;
-      injectedSecrets.push({ label: secret.label, value: secret.value, ...(secret.account ? { account: secret.account } : {}) });
+      resolveAuthorizationAfterVerify = () => {
+        const secret = meta.revealSecretAfterVerify(input.expectedCredentialVersion);
+        injectedSecrets.push({ label: secret.label, value: secret.value, ...(secret.account ? { account: secret.account } : {}) });
+        return authScheme === "bearer"
+          ? `Bearer ${secret.value}`
+          : authScheme === "basic"
+            ? `Basic ${Buffer.from(`${secret.account ?? ""}:${secret.value}`, "utf8").toString("base64")}`
+            : secret.authHeader;
+      };
     }
 
-    const redactor = new EdgeRedactor({
+    const buildRedactor = () => new EdgeRedactor({
       secrets: injectedSecrets,
       store: this.deps.redactionStore ?? null,
-      rooms: input.rooms ?? [],
+      rooms: input.redactionRooms ?? [],
       maxBytes: MAX_EDGE_RESULT_BYTES,
     });
 
@@ -393,22 +409,22 @@ export class PcProvider {
           timeoutMs: input.timeoutMs,
           maxResponseBytes: MAX_EDGE_RESULT_BYTES,
           expectedTlsIdentity,
-          rejectUnauthorized,
+          rejectUnauthorized: !this.deps.testAllowSelfSignedTls,
           ...(input.signal ? { signal: input.signal } : {}),
+          ...(resolveAuthorizationAfterVerify ? { resolveAuthorizationAfterVerify } : {}),
         },
         {
           ...(this.deps.ssrf ?? {}),
-          allowApprovedPrivate: true,
-          // Plaintext HTTP allowed only when no credentials are attached (§2.2 #2)
+          allowApprovedPrivate: input.allowApprovedPrivate,
           allowHttp: input.credentialRef === "none",
         },
       );
 
+      const redactor = buildRedactor();
       const redactedHeaders = redactor.redactHeaders(resp.headers);
       if (!redactedHeaders.ok) throw new EdgeError(502, redactedHeaders.errorCode);
 
       if (resp.redirectBlocked) {
-        // Strip Location header on blocked redirect so no unapproved destination leaks
         delete redactedHeaders.value["location"];
         return {
           status: resp.status,
@@ -424,9 +440,18 @@ export class PcProvider {
       const ct = typeof resp.headers["content-type"] === "string"
         ? resp.headers["content-type"]
         : Array.isArray(resp.headers["content-type"]) ? resp.headers["content-type"][0] : undefined;
+      const ce = typeof resp.headers["content-encoding"] === "string"
+        ? resp.headers["content-encoding"]
+        : Array.isArray(resp.headers["content-encoding"]) ? resp.headers["content-encoding"][0] : undefined;
+
+      // Reject any non-identity Content-Encoding even on empty body (A2)
+      if (ce && ce.trim().toLowerCase() !== "identity") {
+        throw new EdgeError(502, "edge_withheld");
+      }
+
       const redactedBody = resp.body.byteLength === 0
         ? { ok: true as const, value: "", redactedCount: 0 }
-        : redactor.redactBuffer(resp.body, ct);
+        : redactor.redactBuffer(resp.body, ct, ce);
       if (!redactedBody.ok) throw new EdgeError(502, redactedBody.errorCode);
 
       return {
@@ -440,7 +465,7 @@ export class PcProvider {
       };
     } catch (err) {
       if (err instanceof EdgeError) throw err;
-      // Redact any unexpected transport error message so secrets never leak in exceptions (§2.4)
+      const redactor = buildRedactor();
       const msg = err instanceof Error ? err.message : String(err);
       const safe = redactor.redactText(msg);
       throw new EdgeError(502, "edge_internal_error", safe.ok ? safe.value : "edge_withheld");

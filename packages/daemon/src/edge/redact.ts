@@ -1,6 +1,11 @@
 /** Daemon TS EdgeRedactor (§2.4): consumes RedactionStore words/regex plus rules derived ONLY from the current job's
- *  injected credential value inside the trusted boundary (never unsealing whole PasswordBook). Fail-closed on oversize,
- *  uninspectable binary with credentials, or internal redaction error. */
+ *  injected credential value inside the trusted boundary (never unsealing whole PasswordBook).
+ *
+ *  Hardening (#6638, A2, A3):
+ *  - Single-pass span collection + overlap merge on the original string (zero placeholder self-corruption).
+ *  - Structured recursive `redactUnknown` (never corrupts JSON quotes or key structure).
+ *  - Rejects non-identity `Content-Encoding` and invalid UTF-8 bytes fail-closed (`edge_withheld`).
+ */
 
 import type { RedactionStore } from "../vault/words.js";
 import { HARD_EDGE_REDACT_CAP_BYTES, type EdgeErrorCode } from "./types.js";
@@ -18,11 +23,12 @@ export type RedactOutcome<T> =
 
 type LiteralRule = { readonly needleLower: string; readonly replacement: string };
 type RegexRule = { readonly regex: RegExp; readonly replacement: string };
+type Span = { readonly start: number; readonly end: number; readonly replacement: string };
 
 const BASE64_TOKEN = /[A-Za-z0-9+/_-]{8,}={0,2}/g;
 const MIN_FRAGMENT_LEN = 4;
+const STRICT_UTF8 = new TextDecoder("utf-8", { fatal: true });
 
-/** Derive all encoded/fragment variants from a single injected secret value inside the trusted boundary. */
 function buildSecretRules(secrets: readonly InjectedSecret[]): {
   readonly literals: readonly LiteralRule[];
   readonly rawLowerSecrets: readonly { readonly lower: string; readonly replacement: string }[];
@@ -42,17 +48,14 @@ function buildSecretRules(secrets: readonly InjectedSecret[]): {
     rawLowerSecrets.push({ lower: s.value.toLowerCase(), replacement: tag });
     add(s.value, tag);
 
-    // URL / form encodings
     const pct = encodeURIComponent(s.value);
     if (pct !== s.value) add(pct, tag);
     const form = pct.replace(/%20/g, "+");
     if (form !== pct && form !== s.value) add(form, tag);
 
-    // Hex encoding
     const hex = Buffer.from(s.value, "utf8").toString("hex");
     if (hex.length >= 6) add(hex, tag);
 
-    // Base64 (standard, URL-safe, unpadded) for raw value and optional `account:value`
     const b64Inputs = s.account ? [s.value, `${s.account}:${s.value}`] : [s.value];
     for (const raw of b64Inputs) {
       const std = Buffer.from(raw, "utf8").toString("base64");
@@ -60,7 +63,6 @@ function buildSecretRules(secrets: readonly InjectedSecret[]): {
       add(std, tag);
       add(std.replace(/=+$/, ""), tag);
       add(url, tag);
-      // Alignment-independent inner base64 core (bytes 0, 1, 2 prefix shifts) when long enough
       if (raw.length >= 6) {
         for (const prefix of ["A", "AA"]) {
           const shifted = Buffer.from(prefix + raw, "utf8").toString("base64");
@@ -73,7 +75,6 @@ function buildSecretRules(secrets: readonly InjectedSecret[]): {
       }
     }
 
-    // Sliding 4-char fragments (case-insensitive) so partial echoes leave at most 3 chars
     if (s.value.length >= 6) {
       const lowerVal = s.value.toLowerCase();
       for (let i = 0; i <= lowerVal.length - MIN_FRAGMENT_LEN; i++) {
@@ -82,7 +83,6 @@ function buildSecretRules(secrets: readonly InjectedSecret[]): {
     }
   }
 
-  // Longest needles first so whole values match before fragments
   const literals = [...seen.entries()]
     .sort((a, b) => b[0].length - a[0].length)
     .map(([needleLower, replacement]) => ({ needleLower, replacement }));
@@ -137,9 +137,7 @@ export class EdgeRedactor {
         if (w.regex) {
           try {
             regexes.push({ regex: new RegExp(w.value, "gu"), replacement });
-          } catch {
-            // Skip invalid user regex defensively; fail-closed only on runtime error below
-          }
+          } catch { /* skip malformed */ }
         } else {
           const lower = w.value.toLowerCase();
           if (!literalMap.has(lower)) literalMap.set(lower, replacement);
@@ -153,62 +151,74 @@ export class EdgeRedactor {
     this.regexes = regexes;
   }
 
-  /** Redact a single text payload; fail-closed (`edge_withheld`) on oversize or error. */
+  /** Single-pass span-based redaction on original `input`: never re-scans generated `[REDACTED:...]` placeholders (A3). */
   redactText(input: string): RedactOutcome<string> {
     try {
       if (Buffer.byteLength(input, "utf8") > this.maxBytes) {
         return { ok: false, withheld: true, errorCode: "edge_withheld" };
       }
-      let out = input;
-      let count = 0;
+      if (!input) return { ok: true, value: "", redactedCount: 0 };
 
-      // 1) Base64 token decode check (catches arbitrary-alignment base64 containing injected secret)
+      const spans: Span[] = [];
+
       if (this.rawLowerSecrets.length > 0) {
-        out = out.replace(BASE64_TOKEN, (match) => {
-          const decoded = tryDecodeBase64(match);
-          if (!decoded) return match;
+        BASE64_TOKEN.lastIndex = 0;
+        let m: RegExpExecArray | null;
+        while ((m = BASE64_TOKEN.exec(input)) !== null) {
+          const decoded = tryDecodeBase64(m[0]);
+          if (!decoded) continue;
           const decodedLower = decoded.toLowerCase();
           for (const sec of this.rawLowerSecrets) {
             if (decodedLower.includes(sec.lower)) {
-              count++;
-              return sec.replacement;
+              spans.push({ start: m.index, end: m.index + m[0].length, replacement: sec.replacement });
+              break;
             }
           }
-          return match;
-        });
+        }
       }
 
-      // 2) User regex rules
       for (const r of this.regexes) {
         r.regex.lastIndex = 0;
-        const next = out.replace(r.regex, () => {
-          count++;
-          return r.replacement;
-        });
-        out = next;
-      }
-
-      // 3) Case-insensitive literal rules (longest-first, single pass per rule)
-      for (const rule of this.literals) {
-        if (!out) break;
-        const needle = rule.needleLower;
-        let lower = out.toLowerCase();
-        let idx = lower.indexOf(needle);
-        if (idx < 0) continue;
-        let rebuilt = "";
-        let pos = 0;
-        while (idx >= 0) {
-          rebuilt += out.slice(pos, idx) + rule.replacement;
-          pos = idx + needle.length;
-          count++;
-          idx = lower.indexOf(needle, pos);
+        let m: RegExpExecArray | null;
+        while ((m = r.regex.exec(input)) !== null) {
+          if (m[0].length === 0) { r.regex.lastIndex++; continue; }
+          spans.push({ start: m.index, end: m.index + m[0].length, replacement: r.replacement });
         }
-        rebuilt += out.slice(pos);
-        out = rebuilt;
-        lower = "";
       }
 
-      return { ok: true, value: out, redactedCount: count };
+      if (this.literals.length > 0) {
+        const lower = input.toLowerCase();
+        for (const rule of this.literals) {
+          const needle = rule.needleLower;
+          let pos = lower.indexOf(needle);
+          while (pos >= 0) {
+            spans.push({ start: pos, end: pos + needle.length, replacement: rule.replacement });
+            pos = lower.indexOf(needle, pos + 1);
+          }
+        }
+      }
+
+      if (spans.length === 0) return { ok: true, value: input, redactedCount: 0 };
+
+      spans.sort((a, b) => a.start - b.start || (b.end - b.start) - (a.end - a.start));
+      const merged: Span[] = [];
+      for (const sp of spans) {
+        const prev = merged[merged.length - 1];
+        if (!prev || sp.start >= prev.end) {
+          merged.push(sp);
+        } else if (sp.end > prev.end) {
+          merged[merged.length - 1] = { start: prev.start, end: sp.end, replacement: prev.replacement };
+        }
+      }
+
+      let out = "";
+      let cursor = 0;
+      for (const sp of merged) {
+        out += input.slice(cursor, sp.start) + sp.replacement;
+        cursor = sp.end;
+      }
+      out += input.slice(cursor);
+      return { ok: true, value: out, redactedCount: merged.length };
     } catch {
       return { ok: false, withheld: true, errorCode: "edge_withheld" };
     }
@@ -226,9 +236,15 @@ export class EdgeRedactor {
     return this.redactText(chunks.join(""));
   }
 
-  /** Inspect and redact raw response buffer; uninspectable binary with credentials is withheld fail-closed (§2.4). */
-  redactBuffer(buf: Buffer, contentType: string | undefined): RedactOutcome<string> {
+  /** Inspect and redact raw HTTP response buffer (A2, #6638 ③):
+   *  - Any non-identity `Content-Encoding` fails closed (`edge_withheld`).
+   *  - Non-text `Content-Type`, null bytes, or invalid UTF-8 bytes fail closed (`edge_withheld`). */
+  redactBuffer(buf: Buffer, contentType: string | undefined, contentEncoding?: string | undefined): RedactOutcome<string> {
     if (buf.byteLength > this.maxBytes) {
+      return { ok: false, withheld: true, errorCode: "edge_withheld" };
+    }
+    const enc = (contentEncoding ?? "").trim().toLowerCase();
+    if (enc && enc !== "identity") {
       return { ok: false, withheld: true, errorCode: "edge_withheld" };
     }
     const ct = (contentType ?? "").toLowerCase();
@@ -240,14 +256,16 @@ export class EdgeRedactor {
       ct.includes("yaml") ||
       ct.includes("javascript") ||
       ct.includes("x-www-form-urlencoded");
-    const hasNullByte = buf.includes(0);
-    if ((!isInspectableText || hasNullByte) && this.hasInjectedSecrets) {
+    if (!isInspectableText || buf.includes(0)) {
       return { ok: false, withheld: true, errorCode: "edge_withheld" };
     }
-    if (!isInspectableText || hasNullByte) {
+    let decoded: string;
+    try {
+      decoded = STRICT_UTF8.decode(buf);
+    } catch {
       return { ok: false, withheld: true, errorCode: "edge_withheld" };
     }
-    return this.redactText(buf.toString("utf8"));
+    return this.redactText(decoded);
   }
 
   /** Redact response headers; drops any header whose name itself matches a secret. */
@@ -261,7 +279,7 @@ export class EdgeRedactor {
         if (!keyCheck.ok) return keyCheck;
         if (keyCheck.redactedCount > 0) {
           count += keyCheck.redactedCount;
-          continue; // drop header whose name contained a secret
+          continue;
         }
         const joined = Array.isArray(v) ? v.join(", ") : String(v);
         const valCheck = this.redactText(joined);
@@ -275,14 +293,41 @@ export class EdgeRedactor {
     }
   }
 
-  /** Deeply redact JSON-serializable values. */
+  /** Structurally redact JSON-compatible values without breaking JSON syntax or corrupting unrelated object keys (A3). */
   redactUnknown(value: unknown): RedactOutcome<unknown> {
     try {
-      const json = JSON.stringify(value);
-      if (json === undefined) return { ok: true, value: null, redactedCount: 0 };
-      const res = this.redactText(json);
-      if (!res.ok) return res;
-      return { ok: true, value: JSON.parse(res.value), redactedCount: res.redactedCount };
+      const rawJson = JSON.stringify(value);
+      if (rawJson === undefined) return { ok: true, value: null, redactedCount: 0 };
+      if (Buffer.byteLength(rawJson, "utf8") > this.maxBytes) {
+        return { ok: false, withheld: true, errorCode: "edge_withheld" };
+      }
+
+      let count = 0;
+      const walk = (node: unknown, depth: number): unknown => {
+        if (depth > 64) throw new Error("max_depth");
+        if (node === null || node === undefined || typeof node === "number" || typeof node === "boolean") return node;
+        if (typeof node === "string") {
+          const r = this.redactText(node);
+          if (!r.ok) throw new Error("withheld");
+          count += r.redactedCount;
+          return r.value;
+        }
+        if (Array.isArray(node)) {
+          return node.map((item) => walk(item, depth + 1));
+        }
+        if (typeof node === "object") {
+          const out: Record<string, unknown> = {};
+          for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+            if (v === undefined) continue;
+            out[k] = walk(v, depth + 1);
+          }
+          return out;
+        }
+        return String(node);
+      };
+
+      const scrubbed = walk(value, 0);
+      return { ok: true, value: scrubbed, redactedCount: count };
     } catch {
       return { ok: false, withheld: true, errorCode: "edge_withheld" };
     }

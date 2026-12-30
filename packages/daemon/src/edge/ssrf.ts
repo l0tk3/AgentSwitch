@@ -1,12 +1,15 @@
-/** Final-dialer SSRF protection for Edge network capabilities (§2.3).
+/** Final-dialer SSRF protection for Edge network capabilities (§2.3, #6635, A2, A4).
  *
  *  Enforces:
- *  - Structured origin + relative path only; rejects ambiguous IP spellings and userinfo.
+ *  - Structured origin + relative path only; rejects ambiguous IP spellings, userinfo, and path traversal (`..`/`%2e`).
  *  - Full A/AAAA DNS lookup on the execution network; ANY forbidden address rejects the whole request.
  *  - Blocks loopback, all active local interface IPs, unspecified, multicast, link-local, cloud metadata,
+ *    IPv6 transition/reserved blocks (NAT64, 6to4, Teredo, IPv4-translated, Discard, Benchmark/Doc),
  *    and dynamically collected AgentSwitch control ports.
- *  - Pinned-IP dialing with preserved hostname SNI/Host, pre-write peer address/port re-verification,
- *    NO automatic redirects (same-origin or cross-origin), NO transparent proxy, NO cross-target reuse.
+ *  - Pinned-IP dialing with pre-write peer address/port verification AND synchronous `tls.checkServerIdentity`
+ *    (for BOTH DNS names and IP literals) + `tls_sha256` identity pinning BEFORE deferred credential unseal.
+ *  - Forces `Accept-Encoding: identity`, NO automatic redirects (same-origin or cross-origin), NO transparent proxy,
+ *    and NO cross-target connection reuse.
  */
 
 import { createHash } from "node:crypto";
@@ -32,11 +35,11 @@ export type ParsedTarget = {
 export type SsrfPolicyOptions = {
   /** Dynamically collected local/peer AgentSwitch control ports (always blocked). */
   readonly forbiddenPorts?: () => readonly number[];
-  /** Explicit allowlist of private LAN IPs/CIDRs approved for this specific request/grant. */
+  /** Explicit opt-in ONLY when the user explicitly approved a private/LAN destination (A4; default false). */
   readonly allowApprovedPrivate?: boolean;
   /** Allow plain `http://` (only for explicit single-shot no-credential diagnostics). */
   readonly allowHttp?: boolean;
-  /** Injectable DNS resolver for deterministic testing (default: `dns.promises.lookup(..., { all: true })`). */
+  /** Injectable DNS resolver for deterministic testing. */
   readonly lookupAll?: LookupAllFn;
   /** Injectable local active interface IPs (default: `os.networkInterfaces()`). */
   readonly localInterfaceIps?: () => ReadonlySet<string>;
@@ -50,28 +53,57 @@ const AMBIGUOUS_NUMERIC_HOST = /^(?:0x[0-9a-f]+|0[0-7]+|\d+)$/i;
 export function hasAmbiguousIpSpelling(rawHost: string): boolean {
   const h = rawHost.trim().toLowerCase();
   if (!h) return true;
-  if (h.startsWith("[") && h.endsWith("]")) return false; // IPv6 bracket literal handled by net.isIPv6
+  if (h.startsWith("[") && h.endsWith("]")) return false;
   if (AMBIGUOUS_NUMERIC_HOST.test(h)) return true;
   const parts = h.split(".");
   if (parts.length >= 2 && parts.length <= 4 && parts.every((p) => /^(?:0x[0-9a-f]+|\d+)$/i.test(p))) {
-    if (parts.length !== 4) return true; // shorthand like 127.1 or 10.0.1
-    if (parts.some((p) => /^0x/i.test(p) || (p.length > 1 && p.startsWith("0")))) return true; // hex or octal octet
+    if (parts.length !== 4) return true;
+    if (parts.some((p) => /^0x/i.test(p) || (p.length > 1 && p.startsWith("0")))) return true;
   }
   return false;
 }
 
-/** Expand IPv4-mapped IPv6 (`::ffff:127.0.0.1` or `::ffff:7f00:1`) to its normalized IPv4 string, or lowercase IPv6. */
+/** Reject path traversal segments (`.`, `..`, `%2e`, `%5c`, backslashes) in URL path portion (A4). */
+export function assertSafeRelativePath(relativePath: string): string {
+  const rel = relativePath || "/";
+  if (!rel.startsWith("/") || rel.startsWith("//") || /[\r\n\0\\]/.test(rel) || /^[a-z][a-z0-9+.-]*:\/\//i.test(rel)) {
+    throw new EdgeError(400, "edge_ssrf_blocked", "path must be a relative path starting with single /");
+  }
+  const qIdx = rel.indexOf("?");
+  const hashIdx = rel.indexOf("#");
+  if (hashIdx >= 0) {
+    throw new EdgeError(400, "edge_ssrf_blocked", "fragment is not allowed in relative path");
+  }
+  const pathname = qIdx >= 0 ? rel.slice(0, qIdx) : rel;
+  if (/%2e|%5c|%00/i.test(pathname)) {
+    throw new EdgeError(400, "edge_ssrf_blocked", "encoded traversal or null bytes in path are forbidden");
+  }
+  const segments = pathname.split("/");
+  for (const seg of segments) {
+    if (seg === "." || seg === "..") {
+      throw new EdgeError(400, "edge_ssrf_blocked", "dot-segment traversal in path is forbidden");
+    }
+    let decoded: string;
+    try { decoded = decodeURIComponent(seg); } catch {
+      throw new EdgeError(400, "edge_ssrf_blocked", "malformed percent encoding in path");
+    }
+    if (decoded === "." || decoded === ".." || decoded.includes("/") || decoded.includes("\\")) {
+      throw new EdgeError(400, "edge_ssrf_blocked", "decoded path traversal is forbidden");
+    }
+  }
+  return rel;
+}
+
+/** Expand IPv4-mapped IPv6 (`::ffff:127.0.0.1` or `::ffff:7f00:1`) to its normalized IPv4 string, or 8-group IPv6. */
 export function normalizeIp(raw: string): { readonly ip: string; readonly family: 4 | 6 } | null {
   const trimmed = raw.trim().replace(/^\[|\]$/g, "").replace(/%.*$/, "").toLowerCase();
   const ver = net.isIP(trimmed);
   if (ver === 4) return { ip: trimmed, family: 4 };
   if (ver !== 6) return null;
 
-  // ::ffff:a.b.c.d
   const v4Dotted = /^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/.exec(trimmed);
   if (v4Dotted && net.isIPv4(v4Dotted[1]!)) return { ip: v4Dotted[1]!, family: 4 };
 
-  // Expand full 8 hextets to detect ::ffff:xxxx:yyyy or ::0:ffff:xxxx:yyyy
   const groups = expandIpv6(trimmed);
   if (!groups) return null;
   if (groups[0] === 0 && groups[1] === 0 && groups[2] === 0 && groups[3] === 0 && groups[4] === 0 && groups[5] === 0xffff) {
@@ -86,7 +118,6 @@ export function normalizeIp(raw: string): { readonly ip: string; readonly family
 
 function expandIpv6(addr: string): number[] | null {
   let work = addr;
-  // Handle embedded dotted IPv4 at tail
   const lastColon = work.lastIndexOf(":");
   if (lastColon >= 0 && work.slice(lastColon + 1).includes(".")) {
     const v4 = work.slice(lastColon + 1);
@@ -129,7 +160,7 @@ export function collectLocalInterfaceIps(): Set<string> {
 
 export type IpClassification = "forbidden" | "private_lan" | "public";
 
-/** Classify a normalized IP against SSRF safety rules (§2.3). */
+/** Classify a normalized IP against SSRF safety rules (§2.3, A4). */
 export function classifyIp(rawIp: string, localIps: ReadonlySet<string>): IpClassification {
   const norm = normalizeIp(rawIp);
   if (!norm) return "forbidden";
@@ -137,19 +168,21 @@ export function classifyIp(rawIp: string, localIps: ReadonlySet<string>): IpClas
 
   if (norm.family === 4) {
     const n = ipv4ToInt(norm.ip);
-    // Unspecified 0.0.0.0/8, loopback 127.0.0.0/8, link-local & cloud metadata 169.254.0.0/16,
-    // Alibaba metadata 100.100.100.200/32, multicast 224.0.0.0/4, reserved 240.0.0.0/4
     if (
       inCidr4(n, "0.0.0.0", 8) ||
       inCidr4(n, "127.0.0.0", 8) ||
       inCidr4(n, "169.254.0.0", 16) ||
       norm.ip === "100.100.100.200" ||
+      inCidr4(n, "192.0.0.0", 24) ||
+      inCidr4(n, "192.0.2.0", 24) ||
+      inCidr4(n, "198.18.0.0", 15) ||
+      inCidr4(n, "198.51.100.0", 24) ||
+      inCidr4(n, "203.0.113.0", 24) ||
       inCidr4(n, "224.0.0.0", 4) ||
       inCidr4(n, "240.0.0.0", 4)
     ) {
       return "forbidden";
     }
-    // RFC 1918 + CGNAT/Tailscale 100.64.0.0/10
     if (
       inCidr4(n, "10.0.0.0", 8) ||
       inCidr4(n, "172.16.0.0", 12) ||
@@ -161,21 +194,32 @@ export function classifyIp(rawIp: string, localIps: ReadonlySet<string>): IpClas
     return "public";
   }
 
-  // IPv6 (8 padded 4-hex-digit groups)
   const g = norm.ip.split(":").map((x) => parseInt(x, 16));
   const isAllZero = g.every((x) => x === 0);
   const isLoopback = g.slice(0, 7).every((x) => x === 0) && g[7] === 1;
-  const isMulticast = (g[0]! & 0xff00) === 0xff00; // ff00::/8
-  const isLinkLocal = (g[0]! & 0xffc0) === 0xfe80; // fe80::/10
-  // AWS IPv6 IMDS fd00:ec2::254
+  const isMulticast = (g[0]! & 0xff00) === 0xff00;
+  const isLinkLocal = (g[0]! & 0xffc0) === 0xfe80;
+  const isSiteLocalDeprecated = (g[0]! & 0xffc0) === 0xfec0;
   const isAwsImds6 = g[0] === 0xfd00 && g[1] === 0x0ec2 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0 && g[6] === 0 && g[7] === 0x0254;
-  if (isAllZero || isLoopback || isMulticast || isLinkLocal || isAwsImds6) return "forbidden";
-  // ULA fc00::/7
+  const isNat64 = g[0] === 0x0064 && g[1] === 0xff9b && ((g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) || g[2] === 0x0001);
+  const is6to4 = g[0] === 0x2002;
+  const isTeredo = g[0] === 0x2001 && g[1] === 0x0000;
+  const isIpv4Translated = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0xffff && g[5] === 0;
+  const isIpv4Compat = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0;
+  const isDiscard = g[0] === 0x0100 && g[1] === 0 && g[2] === 0 && g[3] === 0;
+  const isDoc6 = g[0] === 0x2001 && g[1] === 0x0db8;
+
+  if (
+    isAllZero || isLoopback || isMulticast || isLinkLocal || isSiteLocalDeprecated || isAwsImds6 ||
+    isNat64 || is6to4 || isTeredo || isIpv4Translated || isIpv4Compat || isDiscard || isDoc6
+  ) {
+    return "forbidden";
+  }
   if ((g[0]! & 0xfe00) === 0xfc00) return "private_lan";
   return "public";
 }
 
-/** Parse and strictly validate structured `origin` + relative `path` (§2.3). */
+/** Parse and strictly validate structured `origin` + relative `path` (§2.3, A4). */
 export function parseStructuredTarget(origin: string, relativePath = "/", opts: { readonly allowHttp?: boolean } = {}): ParsedTarget {
   const rawOrigin = origin.trim();
   if (!rawOrigin || /[\s\r\n\0]/.test(rawOrigin)) {
@@ -214,11 +258,7 @@ export function parseStructuredTarget(origin: string, relativePath = "/", opts: 
     throw new EdgeError(400, "edge_ssrf_blocked", "invalid port");
   }
 
-  const rel = relativePath || "/";
-  if (!rel.startsWith("/") || rel.startsWith("//") || /[\r\n\0]/.test(rel) || /^[a-z][a-z0-9+.-]*:\/\//i.test(rel)) {
-    throw new EdgeError(400, "edge_ssrf_blocked", "path must be a relative path starting with single /");
-  }
-
+  const rel = assertSafeRelativePath(relativePath);
   const hostname = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
   const normOrigin = `${scheme}://${parsed.hostname.toLowerCase()}${parsed.port ? `:${port}` : ""}`;
   return { scheme, hostname, port, origin: normOrigin, relativePath: rel };
@@ -285,6 +325,86 @@ export function certSha256Identity(rawDer: Buffer): string {
   return `tls_sha256:${createHash("sha256").update(rawDer).digest("hex")}`;
 }
 
+/** Establish a verified TCP (and for HTTPS, TLS + cert identity + hostname/IP SAN) socket BEFORE sending any app bytes. */
+async function connectVerifiedSocket(
+  plan: VerifiedDialPlan,
+  opts: {
+    readonly timeoutMs: number;
+    readonly expectedTlsIdentity?: string | null;
+    readonly rejectUnauthorized?: boolean;
+  },
+): Promise<{ readonly socket: net.Socket; readonly tcpMs: number; readonly tlsMs: number | null; readonly tlsIdentity: string | null }> {
+  const tTcp0 = Date.now();
+  const raw = await new Promise<net.Socket>((resolve, reject) => {
+    const s = net.connect({ host: plan.pinnedIp, port: plan.target.port, family: plan.family });
+    s.setTimeout(opts.timeoutMs);
+    const fail = (err: Error) => { s.destroy(); reject(err); };
+    s.once("error", fail);
+    s.once("timeout", () => fail(new EdgeError(504, "edge_expired", "tcp_timeout")));
+    s.once("connect", () => {
+      const peerNorm = normalizeIp(s.remoteAddress ?? "");
+      if (!peerNorm || peerNorm.ip !== plan.pinnedIp || s.remotePort !== plan.target.port) {
+        fail(new EdgeError(403, "edge_ssrf_blocked", "connected peer did not match pinned IP/port"));
+        return;
+      }
+      s.off("error", fail);
+      resolve(s);
+    });
+  });
+  const tcpMs = Math.max(0, Date.now() - tTcp0);
+
+  if (plan.target.scheme !== "https") {
+    return { socket: raw, tcpMs, tlsMs: null, tlsIdentity: null };
+  }
+
+  const tTls0 = Date.now();
+  const isIpHost = net.isIP(plan.target.hostname) !== 0;
+  const verifyCa = opts.rejectUnauthorized ?? true;
+  let verifiedTlsId: string | null = null;
+
+  const tlsSock = await new Promise<tls.TLSSocket>((resolve, reject) => {
+    const s = tls.connect({
+      socket: raw,
+      ...(isIpHost ? {} : { servername: plan.target.hostname }),
+      rejectUnauthorized: verifyCa,
+      checkServerIdentity: (_host, cert) => {
+        if (verifyCa) {
+          const stdErr = tls.checkServerIdentity(plan.target.hostname, cert);
+          if (stdErr) return stdErr;
+        }
+        const der = cert && "raw" in cert && Buffer.isBuffer(cert.raw) ? cert.raw : null;
+        if (!der) return new EdgeError(403, "edge_ssrf_blocked", "missing peer certificate");
+        verifiedTlsId = certSha256Identity(der);
+        if (opts.expectedTlsIdentity && verifiedTlsId !== opts.expectedTlsIdentity) {
+          return new EdgeError(403, "edge_ssrf_blocked", "TLS certificate identity mismatch");
+        }
+        return undefined;
+      },
+    });
+    s.setTimeout(opts.timeoutMs);
+    const fail = (err: Error) => { s.destroy(); reject(err); };
+    s.once("error", fail);
+    s.once("timeout", () => fail(new EdgeError(504, "edge_expired", "tls_timeout")));
+    s.once("secureConnect", () => {
+      if (!verifiedTlsId) {
+        const cert = s.getPeerCertificate(false);
+        const der = cert && "raw" in cert && Buffer.isBuffer(cert.raw) ? cert.raw : null;
+        if (!der) { fail(new EdgeError(403, "edge_ssrf_blocked", "missing peer certificate")); return; }
+        verifiedTlsId = certSha256Identity(der);
+        if (opts.expectedTlsIdentity && verifiedTlsId !== opts.expectedTlsIdentity) {
+          fail(new EdgeError(403, "edge_ssrf_blocked", "TLS certificate identity mismatch"));
+          return;
+        }
+      }
+      s.off("error", fail);
+      resolve(s);
+    });
+  });
+
+  const tlsMs = Math.max(0, Date.now() - tTls0);
+  return { socket: tlsSock, tcpMs, tlsMs, tlsIdentity: verifiedTlsId };
+}
+
 export type PinnedDiagResult = {
   readonly origin: string;
   readonly resolvedIps: readonly string[];
@@ -306,60 +426,11 @@ export async function pinnedNetDiag(
   const plan = await resolveAndVerifyTarget(origin, "/", { ...opts, allowHttp: true });
   const dnsMs = Math.max(0, Date.now() - t0);
 
-  const tTcp0 = Date.now();
-  const sock = await new Promise<net.Socket>((resolve, reject) => {
-    const s = net.connect({ host: plan.pinnedIp, port: plan.target.port, family: plan.family });
-    s.setTimeout(timeoutMs);
-    const fail = (err: Error) => { s.destroy(); reject(err); };
-    s.once("error", fail);
-    s.once("timeout", () => fail(new Error("tcp_timeout")));
-    s.once("connect", () => {
-      const peerNorm = normalizeIp(s.remoteAddress ?? "");
-      if (!peerNorm || peerNorm.ip !== plan.pinnedIp || s.remotePort !== plan.target.port) {
-        fail(new EdgeError(403, "edge_ssrf_blocked", "connected peer did not match pinned IP/port"));
-        return;
-      }
-      s.off("error", fail);
-      resolve(s);
-    });
+  const conn = await connectVerifiedSocket(plan, {
+    timeoutMs,
+    ...(opts.rejectUnauthorized !== undefined ? { rejectUnauthorized: opts.rejectUnauthorized } : {}),
   });
-  const tcpMs = Math.max(0, Date.now() - tTcp0);
-
-  if (plan.target.scheme !== "https") {
-    sock.destroy();
-    return {
-      origin: plan.target.origin,
-      resolvedIps: plan.allResolved.map((r) => r.address),
-      connectedIp: plan.pinnedIp,
-      port: plan.target.port,
-      dnsMs,
-      tcpMs,
-      tlsMs: null,
-      tlsIdentity: null,
-    };
-  }
-
-  const tTls0 = Date.now();
-  const tlsIdentity = await new Promise<string>((resolve, reject) => {
-    const isIpHost = net.isIP(plan.target.hostname) !== 0;
-    const tlsSock = tls.connect({
-      socket: sock,
-      ...(isIpHost ? {} : { servername: plan.target.hostname }),
-      rejectUnauthorized: opts.rejectUnauthorized ?? true,
-    });
-    tlsSock.setTimeout(timeoutMs);
-    const fail = (err: Error) => { tlsSock.destroy(); reject(err); };
-    tlsSock.once("error", fail);
-    tlsSock.once("timeout", () => fail(new Error("tls_timeout")));
-    tlsSock.once("secureConnect", () => {
-      const cert = tlsSock.getPeerCertificate(false);
-      const raw = cert && "raw" in cert && Buffer.isBuffer(cert.raw) ? cert.raw : null;
-      tlsSock.destroy();
-      if (!raw) { reject(new EdgeError(502, "edge_ssrf_blocked", "missing peer certificate")); return; }
-      resolve(certSha256Identity(raw));
-    });
-  });
-  const tlsMs = Math.max(0, Date.now() - tTls0);
+  conn.socket.destroy();
 
   return {
     origin: plan.target.origin,
@@ -367,9 +438,9 @@ export async function pinnedNetDiag(
     connectedIp: plan.pinnedIp,
     port: plan.target.port,
     dnsMs,
-    tcpMs,
-    tlsMs,
-    tlsIdentity,
+    tcpMs: conn.tcpMs,
+    tlsMs: conn.tlsMs,
+    tlsIdentity: conn.tlsIdentity,
   };
 }
 
@@ -381,10 +452,13 @@ export type PinnedHttpRequest = {
   readonly body?: string;
   readonly timeoutMs?: number;
   readonly maxResponseBytes?: number;
-  /** Expected `tls_sha256:<hex>` identity; if set, verified before sending any application bytes. */
+  /** Expected `tls_sha256:<hex>` identity; verified BEFORE deferred credential unseal and BEFORE any app bytes. */
   readonly expectedTlsIdentity?: string | null;
+  /** Test-only TLS CA override (never exposed to model params). */
   readonly rejectUnauthorized?: boolean;
   readonly signal?: AbortSignal;
+  /** Deferred credential hook invoked ONLY AFTER DNS + peer IP/port + TLS cert verification succeed (#6635 ③). */
+  readonly resolveAuthorizationAfterVerify?: () => string | null;
 };
 
 export type PinnedHttpResponse = {
@@ -396,7 +470,8 @@ export type PinnedHttpResponse = {
   readonly redirectBlocked: boolean;
 };
 
-/** Perform a pinned-IP HTTP(S) request with NO auto redirects, NO transparent proxy, and NO cross-target reuse (§2.3). */
+/** Perform a pinned-IP HTTP(S) request with pre-verified socket, forced `Accept-Encoding: identity`,
+ *  deferred post-TLS credential injection, NO auto redirects, and NO cross-target reuse (§2.3). */
 export async function pinnedHttpRequest(
   req: PinnedHttpRequest,
   opts: SsrfPolicyOptions = {},
@@ -409,11 +484,16 @@ export async function pinnedHttpRequest(
     throw new EdgeError(403, "edge_ssrf_blocked", "TLS identity pinning requires https");
   }
 
-  // Strip hop-by-hop / override Host headers; pin exact Host from structured target
+  const conn = await connectVerifiedSocket(plan, {
+    timeoutMs,
+    ...(req.expectedTlsIdentity !== undefined ? { expectedTlsIdentity: req.expectedTlsIdentity } : {}),
+    ...(req.rejectUnauthorized !== undefined ? { rejectUnauthorized: req.rejectUnauthorized } : {}),
+  });
+
   const outHeaders: Record<string, string> = {};
   for (const [k, v] of Object.entries(req.headers ?? {})) {
     const lk = k.toLowerCase();
-    if (lk === "host" || lk === "proxy-authorization" || lk === "cookie") continue;
+    if (lk === "host" || lk === "proxy-authorization" || lk === "cookie" || lk === "accept-encoding") continue;
     outHeaders[k] = v;
   }
   const defaultPort = plan.target.scheme === "https" ? 443 : 80;
@@ -421,22 +501,21 @@ export async function pinnedHttpRequest(
     ? `[${plan.target.hostname}]${plan.target.port !== defaultPort ? `:${plan.target.port}` : ""}`
     : `${plan.target.hostname}${plan.target.port !== defaultPort ? `:${plan.target.port}` : ""}`;
   outHeaders["Host"] = hostHeader;
+  outHeaders["Accept-Encoding"] = "identity";
   outHeaders["Connection"] = "close";
+
+  if (req.resolveAuthorizationAfterVerify) {
+    try {
+      const authVal = req.resolveAuthorizationAfterVerify();
+      if (authVal) outHeaders["Authorization"] = authVal;
+    } catch (err) {
+      conn.socket.destroy();
+      throw err;
+    }
+  }
 
   const bodyBuf = req.body !== undefined ? Buffer.from(req.body, "utf8") : undefined;
   if (bodyBuf) outHeaders["Content-Length"] = String(bodyBuf.byteLength);
-
-  // Single-use non-pooled agent with pinned lookup (zero DNS re-resolution, zero connection reuse)
-  const pinnedLookup = (_host: string, options: unknown, cb: (err: NodeJS.ErrnoException | null, address: string | { address: string; family: number }[], family?: number) => void): void => {
-    const wantAll = typeof options === "object" && options !== null && (options as { all?: boolean }).all === true;
-    if (wantAll) {
-      cb(null, [{ address: plan.pinnedIp, family: plan.family }]);
-    } else {
-      cb(null, plan.pinnedIp, plan.family);
-    }
-  };
-
-  let verifiedTlsId: string | null = null;
 
   return await new Promise<PinnedHttpResponse>((resolve, reject) => {
     let settled = false;
@@ -447,57 +526,15 @@ export async function pinnedHttpRequest(
     };
 
     const isHttps = plan.target.scheme === "https";
-    const isIpHost = net.isIP(plan.target.hostname) !== 0;
-
-    // Pre-connect raw socket so we verify peer IP/port & TLS cert BEFORE writing any HTTP request bytes
-    const createConnection = (): net.Socket => {
-      const raw = net.connect({ host: plan.pinnedIp, port: plan.target.port, family: plan.family });
-      raw.prependOnceListener("connect", () => {
-        const peerNorm = normalizeIp(raw.remoteAddress ?? "");
-        if (!peerNorm || peerNorm.ip !== plan.pinnedIp || raw.remotePort !== plan.target.port) {
-          raw.destroy(new EdgeError(403, "edge_ssrf_blocked", "connected peer mismatch"));
-        }
-      });
-      if (!isHttps) return raw;
-      const tlsSock = tls.connect({
-        socket: raw,
-        ...(isIpHost ? {} : { servername: plan.target.hostname }),
-        rejectUnauthorized: req.rejectUnauthorized ?? true,
-        checkServerIdentity: (host, cert) => {
-          if (!isIpHost && (req.rejectUnauthorized ?? true)) {
-            const stdErr = tls.checkServerIdentity(host, cert);
-            if (stdErr) return stdErr;
-          }
-          const der = cert && "raw" in cert && Buffer.isBuffer(cert.raw) ? cert.raw : null;
-          if (!der) return new EdgeError(403, "edge_ssrf_blocked", "missing peer certificate");
-          verifiedTlsId = certSha256Identity(der);
-          if (req.expectedTlsIdentity && verifiedTlsId !== req.expectedTlsIdentity) {
-            return new EdgeError(403, "edge_ssrf_blocked", "TLS certificate identity mismatch");
-          }
-          return undefined;
-        },
-      });
-      tlsSock.prependOnceListener("secureConnect", () => {
-        if (!verifiedTlsId) {
-          const cert = tlsSock.getPeerCertificate(false);
-          const der = cert && "raw" in cert && Buffer.isBuffer(cert.raw) ? cert.raw : null;
-          if (!der) {
-            tlsSock.destroy(new EdgeError(403, "edge_ssrf_blocked", "missing peer certificate"));
-            return;
-          }
-          verifiedTlsId = certSha256Identity(der);
-          if (req.expectedTlsIdentity && verifiedTlsId !== req.expectedTlsIdentity) {
-            tlsSock.destroy(new EdgeError(403, "edge_ssrf_blocked", "TLS certificate identity mismatch"));
-          }
-        }
-      });
-      return tlsSock;
-    };
-
     const agent = isHttps
       ? new https.Agent({ keepAlive: false, maxSockets: 1 })
       : new http.Agent({ keepAlive: false, maxSockets: 1 });
-    (agent as unknown as { createConnection: () => net.Socket }).createConnection = createConnection;
+    let used = false;
+    (agent as unknown as { createConnection: () => net.Socket }).createConnection = () => {
+      if (used) throw new EdgeError(403, "edge_ssrf_blocked", "connection reuse forbidden");
+      used = true;
+      return conn.socket;
+    };
 
     const reqOpts: http.RequestOptions = {
       protocol: `${plan.target.scheme}:`,
@@ -507,23 +544,22 @@ export async function pinnedHttpRequest(
       method: req.method,
       headers: outHeaders,
       agent,
-      lookup: pinnedLookup as never,
       timeout: timeoutMs,
       ...(req.signal ? { signal: req.signal } : {}),
     };
 
     const clientReq = (isHttps ? https.request : http.request)(reqOpts, (res) => {
       const status = res.statusCode ?? 0;
-      // Explicitly forbid ALL automatic redirects (same-origin and cross-origin): destroy immediately and report 0 target requests
       if (status >= 300 && status < 400 && res.headers.location) {
         res.destroy();
+        conn.socket.destroy();
         agent.destroy();
         done(() => resolve({
           status,
           headers: res.headers,
           body: Buffer.alloc(0),
           connectedIp: plan.pinnedIp,
-          tlsIdentity: verifiedTlsId,
+          tlsIdentity: conn.tlsIdentity,
           redirectBlocked: true,
         }));
         return;
@@ -535,6 +571,7 @@ export async function pinnedHttpRequest(
         total += chunk.byteLength;
         if (total > maxBytes) {
           res.destroy();
+          conn.socket.destroy();
           agent.destroy();
           done(() => reject(new EdgeError(413, "edge_withheld", "response exceeded maxResponseBytes")));
           return;
@@ -542,17 +579,19 @@ export async function pinnedHttpRequest(
         chunks.push(chunk);
       });
       res.on("end", () => {
+        conn.socket.destroy();
         agent.destroy();
         done(() => resolve({
           status,
           headers: res.headers,
           body: Buffer.concat(chunks),
           connectedIp: plan.pinnedIp,
-          tlsIdentity: verifiedTlsId,
+          tlsIdentity: conn.tlsIdentity,
           redirectBlocked: false,
         }));
       });
       res.on("error", (err) => {
+        conn.socket.destroy();
         agent.destroy();
         done(() => reject(err));
       });
@@ -562,6 +601,7 @@ export async function pinnedHttpRequest(
       clientReq.destroy(new EdgeError(504, "edge_expired", "request timeout"));
     });
     clientReq.on("error", (err) => {
+      conn.socket.destroy();
       agent.destroy();
       done(() => reject(err));
     });

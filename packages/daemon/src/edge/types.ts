@@ -4,22 +4,43 @@ import { createHash } from "node:crypto";
 
 /** Fixed safe error codes returned on remote `/edge/*` routes (never echo URLs, hostnames, params, or secrets;
  *  remote/app.ts:176 logs JSON `error` strings on non-GET responses). */
-export type EdgeErrorCode =
-  | "edge_denied"
-  | "edge_expired"
-  | "edge_ssrf_blocked"
-  | "edge_redirect_blocked"
-  | "edge_withheld"
-  | "approval_unavailable"
-  | "edge_disabled"
-  | "edge_unauthorized"
-  | "edge_forbidden"
-  | "edge_not_found"
-  | "edge_conflict"
-  | "edge_bad_request"
-  | "edge_capability_unavailable"
-  | "edge_stale_epoch"
-  | "edge_internal_error";
+export const EDGE_ERROR_CODES = [
+  "edge_denied",
+  "edge_expired",
+  "edge_ssrf_blocked",
+  "edge_redirect_blocked",
+  "edge_withheld",
+  "approval_unavailable",
+  "edge_disabled",
+  "edge_unauthorized",
+  "edge_forbidden",
+  "edge_not_found",
+  "edge_conflict",
+  "edge_bad_request",
+  "edge_capability_unavailable",
+  "edge_stale_epoch",
+  "edge_internal_error",
+] as const;
+
+export type EdgeErrorCode = (typeof EDGE_ERROR_CODES)[number];
+export const EDGE_ERROR_CODE_SET: ReadonlySet<string> = new Set(EDGE_ERROR_CODES);
+
+/** Fixed safe progress step codes (§1.3, #6637): arbitrary free-form step text is rejected. */
+export const ALLOWED_PROGRESS_STEPS = [
+  "started",
+  "executing",
+  "dns_resolved",
+  "tcp_connected",
+  "tls_verified",
+  "request_sent",
+  "response_received",
+  "redacting",
+  "uploading",
+  "reconciling",
+] as const;
+
+export type EdgeProgressStep = (typeof ALLOWED_PROGRESS_STEPS)[number];
+export const ALLOWED_PROGRESS_STEP_SET: ReadonlySet<string> = new Set(ALLOWED_PROGRESS_STEPS);
 
 export class EdgeError extends Error {
   constructor(
@@ -105,6 +126,7 @@ export type ProviderHealth = {
   readonly canAcceptNewJob: boolean;
   readonly activeJobs: readonly ActiveJobSummary[];
   readonly targetReachable: Readonly<Record<string, TargetReachability>>;
+  readonly networkEpoch: string | null;
   readonly lastHeartbeatAt: number | null;
   readonly connectionEpoch: string | null;
 };
@@ -165,7 +187,8 @@ export type FrozenApprovalSnapshot = {
   readonly expiresAt: number;
 };
 
-/** Server-issued one-time execution permit (§1.1, §1.3, #6621). */
+/** Server-issued one-time execution permit (§1.1, §1.3, #6621, A1).
+ *  Execution `params` are delivered ONLY inside an issued `ExecLease`, never in `/edge/jobs/pending` or SSE notices. */
 export type ExecLease = {
   readonly jobId: string;
   readonly approvalDigest: string;
@@ -173,6 +196,7 @@ export type ExecLease = {
   readonly dispatchEpoch: number;
   /** Strictly `<= min(job.deadlineAt, grant.expiresAt)`. */
   readonly leaseExpiresAt: number;
+  readonly params?: Record<string, unknown>;
 };
 
 export type EdgeDeviceSettingRow = {
@@ -181,6 +205,7 @@ export type EdgeDeviceSettingRow = {
   readonly pairingEpoch: string;
   readonly eventSeq: number;
   readonly lastAckedEventSeq: number;
+  readonly trimmedThroughSeq: number;
   readonly updatedAt: number;
 };
 
@@ -221,6 +246,10 @@ export type EdgeJobRow = {
   readonly requesterSessionEpoch: string;
   readonly requesterRoomId: string | null;
   readonly requesterHandle: string | null;
+  readonly originDeviceId: string | null;
+  readonly originPairingEpoch: string | null;
+  readonly grantId: string | null;
+  readonly grantExpiresAt: number | null;
   readonly targetOrigin: string | null;
   readonly executionState: EdgeExecutionState;
   readonly deliveryState: EdgeDeliveryState;
