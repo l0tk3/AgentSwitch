@@ -1082,7 +1082,15 @@ class EdgeCoordinator(
             kind = "approval",
             createdAt = now,
         )
+        val approvedJobForPrune = job.copy(
+            providerId = snapshot.providerId,
+            targetIdentity = snapshot.targetIdentity,
+            credentialRef = snapshot.credentialRef,
+            credentialVersion = snapshot.credentialVersion,
+        )
         // Persist local approval snapshot AND expected lease request intent BEFORE sending approval POST (#6802/#6803/#6818).
+        // Also prune any stale same-scope local grant BEFORE POST: arriving as `pending_approval` proves old grants for this
+        // scope are already revoked on Daemon, so even a lost 503 reply on G2 cannot leave revoked G1 behind (#6890/#6893).
         mutex.withLock {
             val latest = store.load(key)
             if (jobId in latest.pendingLeaseRequests || !inFlightLeaseRequests.add(key to jobId)) {
@@ -1090,9 +1098,14 @@ class EdgeCoordinator(
             }
             try {
                 store.update(key) { prev ->
+                    val prunedGrants = prev.localGrants.filterValues { existing ->
+                        now < existing.expiresAt &&
+                            !grantMatchesJob(existing, key, approvedJobForPrune, snapshot.networkEpoch, requireNetwork, now)
+                    }
                     prev.copy(
                         savedApprovals = prev.savedApprovals + (jobId to saved),
                         pendingLeaseRequests = prev.pendingLeaseRequests + (jobId to leaseIntent),
+                        localGrants = prunedGrants,
                     )
                 }
             } catch (e: Exception) {
@@ -1158,18 +1171,19 @@ class EdgeCoordinator(
             }
         }
 
-        // Persist scoped local grant ONLY AFTER lease verification succeeds AND ONLY when server confirmed BOTH grantId & grantExpiresAt (#6771/#6773).
+        // Re-approving a pending job proves any older local grant matching this exact scope is stale/revoked on Daemon (#6889/#6890):
+        // atomically prune expired + same-scope old grants, and insert the new server-confirmed grant (if granted) in ONE `store.update`!
         val requestedGrantTtl = grantTtlSec?.takeIf { it > 0 }
         val serverGrantId = reply.grantId?.takeIf { it.isNotBlank() }
         val serverGrantExpiresAt = reply.grantExpiresAt?.takeIf { it > now }
         val grantAllowedForTarget = snapshot.targetOrigin?.startsWith("http://") != true &&
             (snapshot.targetOrigin == null || (!snapshot.networkEpoch.isNullOrBlank() && snapshot.targetIdentity?.startsWith("tls_sha256:") == true)) &&
             (snapshot.credentialRef == "none" || snapshot.targetIdentity?.startsWith("tls_sha256:") == true)
-        if (grantAllowedForTarget && requestedGrantTtl != null && serverGrantId != null && serverGrantExpiresAt != null) {
+        val newLocalGrant = if (grantAllowedForTarget && requestedGrantTtl != null && serverGrantId != null && serverGrantExpiresAt != null) {
             val maxTtlSec = if (job.risk == EdgeRiskLevel.MUTATING) EdgeConstants.MAX_MUTATING_GRANT_TTL_SEC else 24 * 3600
             val boundedTtlSec = requestedGrantTtl.coerceIn(1, maxTtlSec)
             val grantExpiresAt = minOf(serverGrantExpiresAt, now + boundedTtlSec * 1000L)
-            val localGrant = EdgeLocalGrant(
+            EdgeLocalGrant(
                 grantId = serverGrantId,
                 requesterScope = snapshot.requesterScope,
                 providerId = snapshot.providerId,
@@ -1188,10 +1202,17 @@ class EdgeCoordinator(
                 allowApprovedPrivate = snapshot.allowApprovedPrivate == true,
                 expiresAt = grantExpiresAt,
             )
+        } else {
+            null
+        }
+        if (newLocalGrant != null) {
             mutex.withLock {
                 store.update(key) { prev ->
-                    val pruned = prev.localGrants.filterValues { now < it.expiresAt }
-                    prev.copy(localGrants = pruned + (serverGrantId to localGrant))
+                    val pruned = prev.localGrants.filterValues { existing ->
+                        now < existing.expiresAt &&
+                            !grantMatchesJob(existing, key, approvedJobForPrune, snapshot.networkEpoch, requireNetwork, now)
+                    }
+                    prev.copy(localGrants = pruned + (newLocalGrant.grantId to newLocalGrant))
                 }
             }
         }
@@ -1407,7 +1428,7 @@ class EdgeCoordinator(
         return true
     }
 
-    /** Exact 1:1 mirror of Daemon `policy.ts:grantMatchesSnapshot` (§2.2, #6635, #6771). */
+    /** Exact 1:1 mirror of Daemon `policy.ts:grantMatchesSnapshot` (§2.2, #6635, #6771, #6889/#6890). */
     private fun findMatchingLocalGrant(
         grants: Collection<EdgeLocalGrant>,
         key: EdgePartitionKey,
@@ -1416,54 +1437,80 @@ class EdgeCoordinator(
         requireNetwork: Boolean,
         now: Long,
     ): EdgeLocalGrant? {
+        // When server echoes an explicit matched `grantId`, resolve ONLY that exact local grant (#6889/#6890).
+        val requestedGrantId = job.grantId?.takeIf { it.isNotBlank() }
+        if (requestedGrantId != null) {
+            val exact = grants.firstOrNull { it.grantId == requestedGrantId } ?: return null
+            return exact.takeIf { grantMatchesJob(it, key, job, pinnedNetworkEpoch, requireNetwork, now) }
+        }
+        val matches = grants.filter { grantMatchesJob(it, key, job, pinnedNetworkEpoch, requireNetwork, now) }
+        if (matches.isEmpty()) return null
+        // Fail closed when multiple historical local grants match with conflicting permissions (e.g. allowApprovedPrivate; #6890).
+        if (matches.size > 1) {
+            val distinctPrivate = matches.map { it.allowApprovedPrivate }.distinct()
+            val distinctRisk = matches.map { it.effectiveRisk }.distinct()
+            val distinctPin = matches.map { it.targetIdentity }.distinct()
+            if (distinctPrivate.size > 1 || distinctRisk.size > 1 || distinctPin.size > 1) {
+                return null
+            }
+        }
+        return matches.maxByOrNull { it.expiresAt }
+    }
+
+    private fun grantMatchesJob(
+        g: EdgeLocalGrant,
+        key: EdgePartitionKey,
+        job: EdgePendingJob,
+        pinnedNetworkEpoch: String?,
+        requireNetwork: Boolean,
+        now: Long,
+    ): Boolean {
         val jobCredRef = job.credentialRef.ifBlank { "none" }
         val jobCredVer = job.credentialVersion.ifBlank { "none" }
         val jobMethod = job.method?.uppercase()
-        return grants.firstOrNull { g ->
-            if (now >= g.expiresAt) return@firstOrNull false
-            if (g.requesterScope != job.requesterScope) return@firstOrNull false
-            if (g.providerId.isNotBlank() && job.providerId.isNotBlank() && g.providerId != job.providerId) return@firstOrNull false
-            if (g.pairingEpoch.isNotBlank() && g.pairingEpoch != key.pairingEpoch) return@firstOrNull false
-            if (g.capabilityId != job.capabilityId) return@firstOrNull false
-            if (g.manifestHash != job.manifestHash) return@firstOrNull false
-            if (EdgeRiskLevel.fromWire(g.effectiveRisk).rank < job.risk.rank) return@firstOrNull false
+        if (now >= g.expiresAt) return false
+        if (g.requesterScope != job.requesterScope) return false
+        if (g.providerId.isNotBlank() && job.providerId.isNotBlank() && g.providerId != job.providerId) return false
+        if (g.pairingEpoch.isNotBlank() && g.pairingEpoch != key.pairingEpoch) return false
+        if (g.capabilityId != job.capabilityId) return false
+        if (g.manifestHash != job.manifestHash) return false
+        if (EdgeRiskLevel.fromWire(g.effectiveRisk).rank < job.risk.rank) return false
 
-            // Pure observation without target or credentials (e.g. `mobile.net.path`).
-            if (job.risk == EdgeRiskLevel.OBSERVE && job.targetOrigin == null && jobCredRef == "none") {
-                return@firstOrNull g.credentialRef == "none" && g.targetOrigin == null
-            }
-
-            // Plaintext http:// targets NEVER qualify for persistent grant reuse.
-            if (job.targetOrigin?.startsWith("http://") == true) return@firstOrNull false
-            if (jobCredRef != "none" && (g.targetIdentity.isNullOrBlank() || !g.targetIdentity.startsWith("tls_sha256:"))) {
-                return@firstOrNull false
-            }
-
-            if (requireNetwork) {
-                if (g.networkEpoch.isNullOrBlank() || pinnedNetworkEpoch.isNullOrBlank() || g.networkEpoch != pinnedNetworkEpoch) {
-                    return@firstOrNull false
-                }
-                if (g.targetIdentity.isNullOrBlank() || !g.targetIdentity.startsWith("tls_sha256:")) {
-                    return@firstOrNull false
-                }
-                if (job.targetIdentity.isNullOrBlank() || !EdgeCanonicalJson.digestEquals(g.targetIdentity, job.targetIdentity)) {
-                    return@firstOrNull false
-                }
-            } else if (g.targetOrigin != null) {
-                return@firstOrNull false
-            }
-
-            if (g.targetOrigin != job.targetOrigin) return@firstOrNull false
-            if (g.credentialRef != jobCredRef) return@firstOrNull false
-            if (g.credentialVersion != jobCredVer) return@firstOrNull false
-            if (jobMethod != null || g.method != null) {
-                if (jobMethod != g.method?.uppercase()) return@firstOrNull false
-            }
-            // Exact canonical action path & exact paramsDigest match — NEVER `startsWith` or wildcard (#6771).
-            if (g.canonicalActionPath.isBlank() || g.canonicalActionPath != job.canonicalActionPath) return@firstOrNull false
-            if (g.paramsDigest.isBlank() || g.paramsDigest != job.paramsDigest) return@firstOrNull false
-            true
+        // Pure observation without target or credentials (e.g. `mobile.net.path`).
+        if (job.risk == EdgeRiskLevel.OBSERVE && job.targetOrigin == null && jobCredRef == "none") {
+            return g.credentialRef == "none" && g.targetOrigin == null
         }
+
+        // Plaintext http:// targets NEVER qualify for persistent grant reuse.
+        if (job.targetOrigin?.startsWith("http://") == true) return false
+        if (jobCredRef != "none" && (g.targetIdentity.isNullOrBlank() || !g.targetIdentity.startsWith("tls_sha256:"))) {
+            return false
+        }
+
+        if (requireNetwork) {
+            if (g.networkEpoch.isNullOrBlank() || pinnedNetworkEpoch.isNullOrBlank() || g.networkEpoch != pinnedNetworkEpoch) {
+                return false
+            }
+            if (g.targetIdentity.isNullOrBlank() || !g.targetIdentity.startsWith("tls_sha256:")) {
+                return false
+            }
+            if (job.targetIdentity.isNullOrBlank() || !EdgeCanonicalJson.digestEquals(g.targetIdentity, job.targetIdentity)) {
+                return false
+            }
+        } else if (g.targetOrigin != null) {
+            return false
+        }
+
+        if (g.targetOrigin != job.targetOrigin) return false
+        if (g.credentialRef != jobCredRef) return false
+        if (g.credentialVersion != jobCredVer) return false
+        if (jobMethod != null || g.method != null) {
+            if (jobMethod != g.method?.uppercase()) return false
+        }
+        // Exact canonical action path & exact paramsDigest match — NEVER `startsWith` or wildcard (#6771).
+        if (g.canonicalActionPath.isBlank() || g.canonicalActionPath != job.canonicalActionPath) return false
+        if (g.paramsDigest.isBlank() || g.paramsDigest != job.paramsDigest) return false
+        return true
     }
 
     private suspend fun launchVerifiedLease(

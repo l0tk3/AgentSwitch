@@ -1038,5 +1038,82 @@ class EdgeHardeningRegressionTests {
         assertEquals(7L, liveStore.load(liveKey).cursor)
         assertTrue("j-new" in liveStore.load(liveKey).pendingJobs)
         assertTrue(liveTransport.paths.any { it.endsWith("/j-new/notice-ack") })
+
+        // 8. #6889/#6890: Re-approving same scope atomically replaces revoked G1 (allowApprovedPrivate=true) with G2 (false),
+        //    and conflicting legacy localGrants fail closed (no /claim), while explicit job.grantId picks exact grant!
+        val g1Private = EdgeLocalGrant(
+            grantId = "G1",
+            requesterScope = httpsStatusJob.requesterScope,
+            providerId = httpsStatusJob.providerId,
+            pairingEpoch = "p",
+            capabilityId = httpsStatusJob.capabilityId,
+            manifestHash = f3.hash,
+            effectiveRisk = httpsStatusJob.effectiveRisk,
+            method = httpsStatusJob.method,
+            canonicalActionPath = httpsStatusJob.canonicalActionPath,
+            paramsDigest = statusDigest,
+            targetOrigin = httpsStatusJob.targetOrigin,
+            targetIdentity = pin,
+            networkEpoch = "netA",
+            allowApprovedPrivate = true,
+            expiresAt = 250_000L,
+        )
+        val g2NoPrivate = g1Private.copy(grantId = "G2", allowApprovedPrivate = false)
+        val scopeStore = MemoryEdgePartitionStore()
+        val scopeTransport = FakeTransport({ req, _ ->
+            val body = when {
+                req.path.endsWith("/register") -> """{"provider":{"providerId":"device:d","pairingEpoch":"p","manifestHash":"${f3.hash}"}}"""
+                req.path.endsWith("/pending") -> """{"snapshot":true,"cursor":3,"pairingEpoch":"p","jobs":[]}"""
+                req.path.endsWith("/approval") -> """{"ok":true,"jobId":"j-reapprove","executionState":"accepted","dispatchEpoch":1,"grantId":"G2","grantExpiresAt":200000,"lease":{"jobId":"j-reapprove","approvalDigest":"ad","pairingEpoch":"p","dispatchEpoch":1,"networkEpoch":"netA","leaseExpiresAt":190000,"canonicalParamsJson":${JsonPrimitive(statusCanon)}}}"""
+                req.path.endsWith("/claim") -> """{"ok":true,"jobId":"${req.path.split("/")[3]}","executionState":"accepted","dispatchEpoch":1,"lease":{"jobId":"${req.path.split("/")[3]}","approvalDigest":"ad","pairingEpoch":"p","dispatchEpoch":1,"networkEpoch":"netA","leaseExpiresAt":190000,"canonicalParamsJson":${JsonPrimitive(statusCanon)}}}"""
+                req.path.endsWith("/result") -> """{"ok":true,"jobId":"${req.path.split("/")[3]}","executionState":"failed","deliveryAcked":true}"""
+                else -> """{"ok":true}"""
+            }
+            body.toByteArray() to httpResponse(req.url)
+        })
+        val scopeApi = AgentSwitchAPI(FixedEndpoint(APIEndpoint("192.168.1.5", 4713, EndpointKind.Lan)), scopeTransport, "fake")
+        val scopeCo = EdgeCoordinator(
+            store = scopeStore,
+            networkProvider = {
+                object : EdgeNetworkBinding {
+                    override val networkEpoch = "netA"
+                    override val socketFactory: SocketFactory = SocketFactory.getDefault()
+                    override fun resolveAll(hostname: String) = listOf(InetAddress.getByName("192.168.1.42"))
+                    override fun isLost() = false
+                    override fun localInterfaceIps(): Set<String> = emptySet()
+                    override fun observeNetPath() = JsonObject(emptyMap())
+                }
+            },
+            availabilityProvider = { EdgeRuntimeAvailability("available") to EdgeRuntimeAvailability("available") },
+            nowMs = { 100_000L },
+            ioDispatcher = Dispatchers.Unconfined,
+        )
+        scopeCo.updateGate(f3.gate)
+        val (sKey, _) = scopeCo.syncAndReconcile(scopeApi, "fp", "d", this)
+        // Seed stale revoked G1 (allowApprovedPrivate=true), then re-approve same scope with G2 (allowApprovedPrivate=false).
+        scopeStore.update(sKey) { it.copy(localGrants = mapOf("G1" to g1Private)) }
+        scopeCo.handleStreamEvent(scopeApi, sKey, EdgeStreamEvent.JobPendingApproval(4L, httpsStatusJob.copy(jobId = "j-reapprove"), "d", "p"), this)
+        scopeCo.approveJob("j-reapprove", this, grantTtlSec = 60, confirmedTargetIdentity = pin)
+        advanceUntilIdle()
+        // G1 MUST be atomically replaced by G2!
+        assertEquals(setOf("G2"), scopeStore.load(sKey).localGrants.keys)
+        assertFalse(scopeStore.load(sKey).localGrants["G2"]!!.allowApprovedPrivate)
+        // Queued job 3 runs under G2 (allowApprovedPrivate=false) -> RFC1918 rebind is SSRF-blocked!
+        scopeCo.handleStreamEvent(scopeApi, sKey, EdgeStreamEvent.JobQueued(5L, httpsStatusJob.copy(jobId = "j-q3", executionState = "queued", dispatchEpoch = 1), deviceId = "d", pairingEpoch = "p"), this)
+        advanceUntilIdle()
+        val q3Result = scopeTransport.requests.last { it.path.endsWith("/j-q3/result") }.jsonBody!!
+        assertEquals("edge_ssrf_blocked", q3Result["errorCode"]?.jsonPrimitive?.content)
+
+        // Historical conflict: both G1 (true) and G2 (false) present -> without job.grantId, fails closed (0 /claim)!
+        scopeStore.update(sKey) { it.copy(localGrants = mapOf("G1" to g1Private, "G2" to g2NoPrivate)) }
+        val claimsBeforeConflict = scopeTransport.paths.count { it.endsWith("/claim") }
+        scopeCo.handleStreamEvent(scopeApi, sKey, EdgeStreamEvent.JobQueued(6L, httpsStatusJob.copy(jobId = "j-conflict", executionState = "queued", dispatchEpoch = 1), deviceId = "d", pairingEpoch = "p"), this)
+        advanceUntilIdle()
+        assertEquals(claimsBeforeConflict, scopeTransport.paths.count { it.endsWith("/claim") })
+        // With explicit job.grantId="G2", resolves ONLY G2 (allowApprovedPrivate=false) -> SSRF-blocked, never G1!
+        scopeCo.handleStreamEvent(scopeApi, sKey, EdgeStreamEvent.JobQueued(7L, httpsStatusJob.copy(jobId = "j-exact", executionState = "queued", dispatchEpoch = 1, grantId = "G2"), deviceId = "d", pairingEpoch = "p"), this)
+        advanceUntilIdle()
+        val exactResult = scopeTransport.requests.last { it.path.endsWith("/j-exact/result") }.jsonBody!!
+        assertEquals("edge_ssrf_blocked", exactResult["errorCode"]?.jsonPrimitive?.content)
     }
 }

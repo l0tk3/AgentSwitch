@@ -203,6 +203,7 @@ data class EdgePendingJob(
     val paramsDigest: String = "",
     val readOnlyUnverified: Boolean = false,
     val allowApprovedPrivate: Boolean = false,
+    val grantId: String? = null,
 ) {
     val state: EdgeExecutionState get() = EdgeExecutionState.fromWire(executionState)
     val risk: EdgeRiskLevel get() = EdgeRiskLevel.fromWire(effectiveRisk)
