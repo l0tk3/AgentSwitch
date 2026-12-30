@@ -37,6 +37,19 @@ CREATE TABLE IF NOT EXISTS edge_settings (
   updated_at INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS edge_peer_bindings (
+  peer_id TEXT NOT NULL,
+  peer_pairing_key TEXT NOT NULL,
+  requester_scope TEXT NOT NULL,
+  idempotency_key_hash TEXT NOT NULL,
+  full_job_id TEXT,
+  redaction_rooms_json TEXT NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (peer_id, peer_pairing_key, requester_scope, idempotency_key_hash)
+);
+
+CREATE INDEX IF NOT EXISTS idx_edge_peer_bindings_job ON edge_peer_bindings(full_job_id);
+
 CREATE TABLE IF NOT EXISTS edge_grants (
   id TEXT PRIMARY KEY,
   requester_scope TEXT NOT NULL,
@@ -1272,6 +1285,72 @@ export class EdgeStore {
     return (this.db.prepare("SELECT * FROM edge_audit ORDER BY id DESC LIMIT ?").all(Math.min(Math.max(limit, 1), 500)) as RawRow[]).map(toAudit);
   }
 
+  /** Persist & monotonically union local redaction rooms for a 1-hop peer invocation BEFORE dialing the peer (#7445 ②, #7446 ①). */
+  upsertPeerBinding(input: {
+    readonly peerId: string;
+    readonly peerPairingKey: string;
+    readonly requesterScope: string;
+    readonly idempotencyKeyHash: string;
+    readonly redactionRooms: readonly string[];
+  }): readonly string[] {
+    return this.tx(() => {
+      const existing = this.db.prepare(`
+        SELECT redaction_rooms_json FROM edge_peer_bindings
+        WHERE peer_id = ? AND peer_pairing_key = ? AND requester_scope = ? AND idempotency_key_hash = ?
+      `).get(input.peerId, input.peerPairingKey, input.requesterScope, input.idempotencyKeyHash) as RawRow | undefined;
+      let merged: string[];
+      if (existing) {
+        const prevRooms = parseRedactionRoomsJson(existing.redaction_rooms_json);
+        if (prevRooms === null) {
+          throw new EdgeError(500, "edge_withheld", "corrupted peer redaction binding");
+        }
+        merged = [...new Set([...prevRooms, ...input.redactionRooms])];
+        this.db.prepare(`
+          UPDATE edge_peer_bindings SET redaction_rooms_json = ?, updated_at = ?
+          WHERE peer_id = ? AND peer_pairing_key = ? AND requester_scope = ? AND idempotency_key_hash = ?
+        `).run(JSON.stringify(merged), this.now(), input.peerId, input.peerPairingKey, input.requesterScope, input.idempotencyKeyHash);
+      } else {
+        merged = [...new Set(input.redactionRooms)];
+        this.db.prepare(`
+          INSERT INTO edge_peer_bindings (
+            peer_id, peer_pairing_key, requester_scope, idempotency_key_hash, full_job_id, redaction_rooms_json, updated_at
+          ) VALUES (?, ?, ?, ?, NULL, ?, ?)
+        `).run(input.peerId, input.peerPairingKey, input.requesterScope, input.idempotencyKeyHash, JSON.stringify(merged), this.now());
+      }
+      return merged;
+    });
+  }
+
+  /** Link the peer's returned `fullJobId` (`node:<peerId>:<remoteJobId>`) onto its durable binding row. */
+  bindPeerJobId(input: {
+    readonly peerId: string;
+    readonly peerPairingKey: string;
+    readonly requesterScope: string;
+    readonly idempotencyKeyHash: string;
+    readonly fullJobId: string;
+  }): void {
+    this.tx(() => {
+      this.db.prepare(`
+        UPDATE edge_peer_bindings SET full_job_id = ?, updated_at = ?
+        WHERE peer_id = ? AND peer_pairing_key = ? AND requester_scope = ? AND idempotency_key_hash = ?
+      `).run(input.fullJobId, this.now(), input.peerId, input.peerPairingKey, input.requesterScope, input.idempotencyKeyHash);
+    });
+  }
+
+  getPeerBindingByJobId(fullJobId: string): EdgePeerBindingRow | undefined {
+    const r = this.db.prepare("SELECT * FROM edge_peer_bindings WHERE full_job_id = ? LIMIT 1").get(fullJobId) as RawRow | undefined;
+    if (!r) return undefined;
+    return {
+      peerId: String(r.peer_id),
+      peerPairingKey: String(r.peer_pairing_key),
+      requesterScope: String(r.requester_scope),
+      idempotencyKeyHash: String(r.idempotency_key_hash),
+      fullJobId: r.full_job_id == null ? null : String(r.full_job_id),
+      redactionRooms: parseRedactionRoomsJson(r.redaction_rooms_json),
+      updatedAt: Number(r.updated_at),
+    };
+  }
+
   /** Sweep expired result_path AND result_summary where `result_expires_at <= now` (#6637 ①). */
   takeExpiredResultPaths(now = this.now()): string[] {
     return this.tx(() => {
@@ -1288,6 +1367,29 @@ export class EdgeStore {
       `).run(now);
       return rows.map((r) => (r.result_path == null ? "" : String(r.result_path))).filter(Boolean);
     });
+  }
+}
+
+export type EdgePeerBindingRow = {
+  readonly peerId: string;
+  readonly peerPairingKey: string;
+  readonly requesterScope: string;
+  readonly idempotencyKeyHash: string;
+  readonly fullJobId: string | null;
+  readonly redactionRooms: readonly string[] | null;
+  readonly updatedAt: number;
+};
+
+function parseRedactionRoomsJson(raw: unknown): readonly string[] | null {
+  if (typeof raw !== "string") return null;
+  try {
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed) && parsed.every((x) => typeof x === "string")) {
+      return parsed as string[];
+    }
+    return null;
+  } catch {
+    return null;
   }
 }
 

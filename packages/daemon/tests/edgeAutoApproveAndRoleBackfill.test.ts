@@ -685,5 +685,60 @@ describe("Edge Auto-Approve (#7393) & Legacy Device Role Backfill (#7397)", () =
       room: "r1", providerId: `node:${peer.id}`, capabilityId: "pc.system.info", params: {}, idempotencyKey: "room-k", waitSec: 2,
     })).text) as { jobId: string };
     expect(rInv2.jobId).not.toBe(rInv.jobId);
+
+    // 3. #7446: persisted monotonic union redaction survives room-leave + consumer restart + lost-reply retry,
+    //    and idempotencyKey containing a room word is hashed before reaching peer B
+    activeRooms = [seat1];
+    const dial = a.d.nodes.dialer;
+    const realDialJson = dial.json.bind(dial);
+    let droppedOnce = false;
+    vi.spyOn(dial, "json").mockImplementation(async (...args) => {
+      const res = await realDialJson(...args);
+      if (!droppedOnce && args[1] === "POST" && args[2] === "/edge/mesh/jobs" && res.status === 200) {
+        droppedOnce = true;
+        throw new Error("simulated lost reply");
+      }
+      return res;
+    });
+    const lostRes = await tools.call("T1", "edge_invoke", {
+      providerId: `node:${peer.id}`, capabilityId: "pc.system.info", params: {}, idempotencyKey: `idem-${canary}`, waitSec: 2,
+    });
+    expect(droppedOnce).toBe(true);
+    expect(lostRes.isError).toBe(true);
+    // Raw canary inside idempotencyKey must NEVER appear in peer B's SQLite edge_jobs
+    expect(JSON.stringify(b.d.edge.store.listJobs({ limit: 10 }))).not.toContain(canary);
+
+    // Leave room & restart consumer EdgeEngine, then replay same idempotencyKey -> still redacted via durable binding!
+    activeRooms = [];
+    eng.stop();
+    const eng2 = new EdgeEngine({
+      home: eHome,
+      redactionStore: {
+        words: (r?: string) => (r === "r1" ? [{ id: "w1", value: canary, restore: false, addedAt: 1 }] : []),
+      },
+      peerMesh: () => a.d.nodes,
+    });
+    eng2.start();
+    cleanups.push(() => eng2.stop());
+    const tools2 = new EdgeTools({ engine: eng2, scopeOf: () => ({ sessionEpoch: "S1", rooms: activeRooms }) });
+    const replayed = JSON.parse((await tools2.call("T1", "edge_invoke", {
+      providerId: `node:${peer.id}`, capabilityId: "pc.system.info", params: {}, idempotencyKey: `idem-${canary}`, waitSec: 2,
+    })).text) as { jobId: string; result?: unknown };
+    expect(JSON.stringify(replayed)).not.toContain(canary);
+    const replayedRes = JSON.parse((await tools2.call("T1", "edge_job", {
+      jobId: replayed.jobId, action: "result", cursor: 0, maxBytes: 256,
+    })).text) as Record<string, unknown>;
+    expect(JSON.stringify(replayedRes)).not.toContain(canary);
+
+    // 4. #7445: re-pairing same-fingerprint peer invalidates old job handles locally without dialing new pairing
+    const repaired = a.d.nodes.book.put({
+      fingerprint: peer.fingerprint, name: peer.name, kind: peer.kind, lan: peer.lan, tailnet: peer.tailnet,
+      port: peer.port, last: peer.last, gate: peer.gate, pairedAt: peer.pairedAt + 1,
+      inbound: "in-new", deviceId: "out-new", token: "tok-new",
+    });
+    expect(repaired.id).toBe(peer.id);
+    const staleCall = await tools2.call("T1", "edge_job", { jobId: replayed.jobId, action: "status" });
+    expect(staleCall.isError).toBe(true);
+    expect(JSON.parse(staleCall.text)).toMatchObject({ error: "edge_stale_epoch" });
   });
 });

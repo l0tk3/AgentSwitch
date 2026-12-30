@@ -149,6 +149,11 @@ function utf8SafeEnd(buf: Buffer, start: number, maxBytes: number): number {
   return end > start ? end : Math.min(buf.byteLength, start + maxBytes);
 }
 
+/** Stable pairing identity for a peer node (full cert fingerprint + outbound deviceId + pairedAt + token; never mutable display `name`; #7445). */
+function peerPairingKeyOf(peer: Peer): string {
+  return sha256Hex(`${peer.fingerprint}\0${peer.deviceId}\0${peer.pairedAt}\0${peer.token}`);
+}
+
 export class EdgeEngine {
   readonly store: EdgeStore;
   readonly registry: EdgeRegistry;
@@ -163,8 +168,6 @@ export class EdgeEngine {
   private readonly waiters = new Map<string, Set<() => void>>();
   private readonly runningAborts = new Map<string, AbortController>();
   private readonly streams = new Set<StreamListener>();
-  /** Local immutable scope & redaction binding for 1-hop peer jobs (`node:<peerId>:<remoteJobId>`; #7432 ③). */
-  private readonly peerJobBindings = new Map<string, { readonly requesterScope: string; readonly redactionRooms: readonly string[] }>();
   private sweepTimer: ReturnType<typeof setInterval> | null = null;
   private stopped = false;
   private _enabled: boolean;
@@ -237,7 +240,6 @@ export class EdgeEngine {
     this.waiters.clear();
     for (const s of [...this.streams]) s.close();
     this.streams.clear();
-    this.peerJobBindings.clear();
     this.store.close();
   }
 
@@ -1644,6 +1646,16 @@ export class EdgeEngine {
     return { mesh, peer };
   }
 
+  private assertPeerStillPaired(mesh: EdgePeerMesh, peerId: string, expectedPairingKey: string): void {
+    if (this.stopped) {
+      throw new EdgeError(503, "edge_disabled", "Edge engine is stopped");
+    }
+    const cur = mesh.book.getById(peerId);
+    if (!cur || peerPairingKeyOf(cur) !== expectedPairingKey) {
+      throw new EdgeError(409, "edge_stale_epoch", `peer node ${peerId} was removed or re-paired`);
+    }
+  }
+
   private async dialPeerJson(
     mesh: EdgePeerMesh,
     peer: Peer,
@@ -1651,6 +1663,8 @@ export class EdgeEngine {
     path: string,
     opts: { readonly json?: unknown; readonly timeoutMs?: number } = {},
   ): Promise<{ readonly status: number; readonly body: Record<string, unknown> }> {
+    const expectedPairingKey = peerPairingKeyOf(peer);
+    this.assertPeerStillPaired(mesh, peer.id, expectedPairingKey);
     const host = await mesh.dialer.reach({
       fingerprint: peer.fingerprint,
       port: peer.port,
@@ -1658,11 +1672,14 @@ export class EdgeEngine {
       lan: peer.lan,
       tailnet: peer.tailnet,
     });
+    // Re-verify !stopped & pairing identity AFTER async reach() and BEFORE sending any request (#7445 ①).
+    this.assertPeerStillPaired(mesh, peer.id, expectedPairingKey);
     if (!host) {
       throw new EdgeError(503, "edge_capability_unavailable", `peer node ${peer.id} is unreachable`);
     }
+    let res: { readonly status: number; readonly body: Record<string, unknown> };
     try {
-      return await mesh.dialer.json(
+      res = await mesh.dialer.json(
         { host, port: peer.port, fingerprint: peer.fingerprint },
         method,
         path,
@@ -1673,8 +1690,12 @@ export class EdgeEngine {
         },
       );
     } catch {
+      this.assertPeerStillPaired(mesh, peer.id, expectedPairingKey);
       throw new EdgeError(503, "edge_capability_unavailable", `peer node ${peer.id} request failed`);
     }
+    // Re-verify !stopped & pairing identity AFTER async response so stale/removed peer replies are never exposed or stored (#7445 ①).
+    this.assertPeerStillPaired(mesh, peer.id, expectedPairingKey);
+    return res;
   }
 
   private throwPeerHttpError(status: number, body: Record<string, unknown>): never {
@@ -1813,9 +1834,19 @@ export class EdgeEngine {
       throw new EdgeError(400, "edge_bad_request", "idempotencyKey must be 1..128 chars");
     }
     const { mesh, peer } = this.requirePeer(req.providerId.slice("node:".length));
-    const redactionRooms = [...(req.redactionRooms ?? [])];
-    // Always enforce global + local-room redaction rules on outgoing peer requests, even when `redactionRooms` is empty (#7432 ①).
-    const redactor = new EdgeRedactor({ store: this.deps.redactionStore ?? null, rooms: redactionRooms, maxBytes: MAX_EDGE_RESULT_BYTES });
+    const peerPairingKey = peerPairingKeyOf(peer);
+    const idempotencyKeyHash = sha256Hex(req.idempotencyKey);
+    const rawRedactionRooms = [...(req.redactionRooms ?? [])];
+    // Persist & monotonically union local redaction rooms BEFORE sending the first POST so retries/restarts/lost replies NEVER shrink redaction (#7446 ①).
+    const effectiveRedactionRooms = this.store.upsertPeerBinding({
+      peerId: peer.id,
+      peerPairingKey,
+      requesterScope: req.requesterScope,
+      idempotencyKeyHash,
+      redactionRooms: rawRedactionRooms,
+    });
+    // Always enforce global + persisted union local-room redaction rules on outgoing peer requests (#7432 ①, #7446 ①).
+    const redactor = new EdgeRedactor({ store: this.deps.redactionStore ?? null, rooms: effectiveRedactionRooms, maxBytes: MAX_EDGE_RESULT_BYTES });
     for (const [label, val] of [
       ["target", req.target],
       ["path", typeof req.params.path === "string" ? req.params.path : null],
@@ -1833,7 +1864,8 @@ export class EdgeEngine {
       throw new EdgeError(400, "edge_withheld", "request params contain redacted term");
     }
 
-    // Bind peer-side scope & idempotency strictly to the full immutable local `requesterScope` (including room/member/leaseEpoch; #7432 ③).
+    // Bind peer-side scope & idempotency strictly to the full immutable local `requesterScope` (opaque SHA-256)
+    // and send deterministic opaque `idempotencyKeyHash` so raw key strings never leak room words to the peer (#7432 ③, #7446 ②).
     const peerSessionEpoch = sha256Hex(req.requesterScope);
     const waitSec = Math.min(Math.max(req.waitSec ?? DEFAULT_EDGE_WAIT_SEC, 0), MAX_EDGE_WAIT_SEC);
     const dialTimeoutMs = Math.max((waitSec + 10) * 1000, 15_000);
@@ -1843,7 +1875,7 @@ export class EdgeEngine {
         target: req.target,
         params: req.params,
         ...(req.timeoutSec !== undefined ? { timeoutSec: req.timeoutSec } : {}),
-        idempotencyKey: req.idempotencyKey,
+        idempotencyKey: idempotencyKeyHash,
         requesterTerminalId: req.requesterTerminalId,
         requesterSessionEpoch: peerSessionEpoch,
         requesterHandle: req.requesterHandle ?? null,
@@ -1857,11 +1889,13 @@ export class EdgeEngine {
       throw new EdgeError(502, "edge_internal_error", "peer returned invalid jobId");
     }
     const fullJobId = `node:${peer.id}:${remoteJobId}`;
-    if (this.peerJobBindings.size >= 2000 && !this.peerJobBindings.has(fullJobId)) {
-      const oldest = this.peerJobBindings.keys().next().value;
-      if (oldest !== undefined) this.peerJobBindings.delete(oldest);
-    }
-    this.peerJobBindings.set(fullJobId, { requesterScope: req.requesterScope, redactionRooms });
+    this.store.bindPeerJobId({
+      peerId: peer.id,
+      peerPairingKey,
+      requesterScope: req.requesterScope,
+      idempotencyKeyHash,
+      fullJobId,
+    });
 
     let result = res.body.result !== undefined && typeof res.body.result === "object" && res.body.result !== null
       ? (res.body.result as Record<string, unknown>)
@@ -1978,12 +2012,18 @@ export class EdgeEngine {
     if (!/^[A-Za-z0-9_.-]+$/.test(remoteJobId)) {
       throw new EdgeError(400, "edge_bad_request", "invalid remote jobId");
     }
-    // Fail closed if local immutable scope binding is missing or belongs to another seat/scope (#7432 ③).
-    const binding = this.peerJobBindings.get(req.jobId);
+    // Fail closed if durable local binding is missing, corrupted, belongs to another scope, or peer was re-paired (#7432 ③, #7445 ②, #7446 ①).
+    const binding = this.store.getPeerBindingByJobId(req.jobId);
     if (!binding || binding.requesterScope !== req.requesterScope) {
       throw new EdgeError(403, "edge_forbidden", "job belongs to another requester scope");
     }
+    if (binding.redactionRooms === null) {
+      throw new EdgeError(500, "edge_withheld", "corrupted peer redaction binding");
+    }
     const { mesh, peer } = this.requirePeer(peerId);
+    if (peerPairingKeyOf(peer) !== binding.peerPairingKey) {
+      throw new EdgeError(409, "edge_stale_epoch", `peer node ${peerId} was re-paired since this job was created`);
+    }
     const peerSessionEpoch = sha256Hex(binding.requesterScope);
     const effectiveRedactionRooms = [...new Set([...binding.redactionRooms, ...(req.redactionRooms ?? [])])];
 
