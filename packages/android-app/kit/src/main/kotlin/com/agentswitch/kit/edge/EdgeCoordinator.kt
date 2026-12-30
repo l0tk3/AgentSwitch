@@ -94,10 +94,14 @@ class EdgeCoordinator(
     private val onStateChanged: (EdgeUiSnapshot) -> Unit = {},
 ) {
     private val mutex = Mutex()
-    // Monotonic session/sync/gate generations invalidate stale syncs, queued launches, probes, and auto-approved jobs (#6733/#7433).
+    // Monotonic session/sync/reconcile/gate/network generations invalidate stale syncs, queued launches, probes, and auto-approved jobs (#6733/#7433/#7458/#7462).
     private val sessionGeneration = AtomicLong(0L)
     private val syncGeneration = AtomicLong(0L)
+    private val reconcileGeneration = AtomicLong(0L)
+    private val committedReconcileGeneration = AtomicLong(0L)
     private val gateGeneration = AtomicLong(0L)
+    private val networkGeneration = AtomicLong(0L)
+    private val autoAttemptSeq = AtomicLong(0L)
     // Monotonic per-scope foreground approval sequence prevents late `/approval` replies from overwriting newer grants (#6912).
     private val approvalSeqCounter = AtomicLong(0L)
     private val latestScopeApprovalSeq = HashMap<Pair<EdgePartitionKey, String>, Long>()
@@ -106,10 +110,15 @@ class EdgeCoordinator(
     private val runningJobs = LinkedHashMap<Pair<EdgePartitionKey, String>, Job>()
     // Keys inside `runningJobs` that were launched via auto-approve and must abort immediately on background/lock (#7433).
     private val autoApprovedRunningKeys = HashSet<Pair<EdgePartitionKey, String>>()
-    // Partition-scoped in-flight auto-approval coroutines (cancelled immediately on lock/disable/cancel/forget; #7393).
-    private val autoApproveJobs = LinkedHashMap<Pair<EdgePartitionKey, String>, Job>()
-    // Bounded per-(partition, jobId, dispatchEpoch) auto-approval attempt memory to prevent retry storms (#7393).
-    private val autoApprovalAttempted = LinkedHashSet<Pair<EdgePartitionKey, String>>()
+    private data class TrackedAutoApprove(
+        val job: Job,
+        val attemptKey: Pair<EdgePartitionKey, String>,
+        val attemptToken: Long,
+    )
+    // Partition-scoped in-flight auto-approval coroutines (cancelled immediately on lock/disable/cancel/forget/reconcile/net-change; #7393/#7458/#7462).
+    private val autoApproveJobs = LinkedHashMap<Pair<EdgePartitionKey, String>, TrackedAutoApprove>()
+    // Bounded per-(partition, jobId, dispatchEpoch) auto-approval attempt ownership map to prevent retry storms and cross-attempt release races (#7393/#7458).
+    private val autoApprovalAttempted = LinkedHashMap<Pair<EdgePartitionKey, String>, Long>()
     // Tracks `/approval` and `/claim` HTTP calls currently in-flight in THIS process so reconciliation never interrupts them (#6802).
     private val inFlightLeaseRequests = HashSet<Pair<EdgePartitionKey, String>>()
     // In-memory partition-scoped claim suppression fallback if disk save fails on `409 edge_expired` (#6943/#6952).
@@ -135,9 +144,13 @@ class EdgeCoordinator(
     private var backhaulReady: String = "offline"
     private var lastHeartbeatAt: Long? = null
     private var lastErrorCode: String? = null
+    @Volatile
     private var reconciling: Boolean = false
     private val gapBuffer = ArrayList<EdgeStreamEvent>()
     private val nodePurgeCounters = java.util.concurrent.ConcurrentHashMap<String, AtomicLong>()
+
+    private fun isReconciliationSettled(): Boolean =
+        !reconciling && reconcileGeneration.get() == committedReconcileGeneration.get()
 
     private fun nodePurgeCount(nodeFingerprint: String): Long =
         nodePurgeCounters[EdgeNodeAllowList.normalizeFingerprint(nodeFingerprint)]?.get() ?: 0L
@@ -150,13 +163,23 @@ class EdgeCoordinator(
 
     private fun clearAutoApprovalAttemptedForNode(normFp: String) {
         synchronized(autoApprovalAttempted) {
-            autoApprovalAttempted.removeAll { EdgeNodeAllowList.normalizeFingerprint(it.first.nodeFingerprint) == normFp }
+            val iter = autoApprovalAttempted.entries.iterator()
+            while (iter.hasNext()) {
+                if (EdgeNodeAllowList.normalizeFingerprint(iter.next().key.first.nodeFingerprint) == normFp) {
+                    iter.remove()
+                }
+            }
         }
     }
 
     private fun clearAutoApprovalAttemptedForPartition(key: EdgePartitionKey) {
         synchronized(autoApprovalAttempted) {
-            autoApprovalAttempted.removeAll { it.first == key }
+            val iter = autoApprovalAttempted.entries.iterator()
+            while (iter.hasNext()) {
+                if (iter.next().key.first == key) {
+                    iter.remove()
+                }
+            }
         }
     }
 
@@ -164,6 +187,56 @@ class EdgeCoordinator(
         synchronized(autoApprovalAttempted) {
             autoApprovalAttempted.clear()
         }
+    }
+
+    private fun releaseOwnedAutoAttemptIfNotSubmitted(
+        key: EdgePartitionKey,
+        jobId: String,
+        attemptKey: Pair<EdgePartitionKey, String>,
+        attemptToken: Long,
+    ): Boolean {
+        val st = runCatching { store.load(key) }.getOrNull() ?: return false
+        if (jobId in st.pendingLeaseRequests ||
+            jobId in st.activeLeases ||
+            jobId in st.completedJobIds ||
+            jobId in st.canceledJobIds
+        ) {
+            return false
+        }
+        return synchronized(autoApprovalAttempted) {
+            if (autoApprovalAttempted[attemptKey] == attemptToken) {
+                autoApprovalAttempted.remove(attemptKey)
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    private fun cancelAutoApproveJobsLocked(
+        onlyPartition: EdgePartitionKey? = null,
+        includeInFlight: Boolean = false,
+        releaseUncommittedAttempts: Boolean = true,
+    ): List<Job> {
+        val cancelled = ArrayList<Job>()
+        val iter = autoApproveJobs.entries.iterator()
+        while (iter.hasNext()) {
+            val entry = iter.next()
+            if (onlyPartition != null && entry.key.first != onlyPartition) continue
+            if (!includeInFlight && entry.key in inFlightLeaseRequests) continue
+            val tracked = entry.value
+            cancelled.add(tracked.job)
+            iter.remove()
+            if (releaseUncommittedAttempts && entry.key !in inFlightLeaseRequests) {
+                releaseOwnedAutoAttemptIfNotSubmitted(
+                    key = entry.key.first,
+                    jobId = entry.key.second,
+                    attemptKey = tracked.attemptKey,
+                    attemptToken = tracked.attemptToken,
+                )
+            }
+        }
+        return cancelled
     }
 
     /**
@@ -207,7 +280,7 @@ class EdgeCoordinator(
             while (autoIter.hasNext()) {
                 val entry = autoIter.next()
                 if (EdgeNodeAllowList.normalizeFingerprint(entry.key.first.nodeFingerprint) == norm) {
-                    toCancel.add(entry.value)
+                    toCancel.add(entry.value.job)
                     autoIter.remove()
                 }
             }
@@ -277,7 +350,7 @@ class EdgeCoordinator(
             toCancel.addAll(runningJobs.values)
             runningJobs.clear()
             autoApprovedRunningKeys.clear()
-            toCancel.addAll(autoApproveJobs.values)
+            autoApproveJobs.values.forEach { toCancel.add(it.job) }
             autoApproveJobs.clear()
         }
         for (j in toCancel) j.cancel()
@@ -336,7 +409,7 @@ class EdgeCoordinator(
                     if (excludeJobId != null && entry.key.first == key && entry.key.second == excludeJobId) {
                         continue
                     }
-                    toCancel.add(entry.value)
+                    toCancel.add(entry.value.job)
                     autoIter.remove()
                 }
                 true
@@ -406,7 +479,7 @@ class EdgeCoordinator(
                 while (autoIter.hasNext()) {
                     val entry = autoIter.next()
                     if (entry.key.first == cur) {
-                        toCancel.add(entry.value)
+                        toCancel.add(entry.value.job)
                         autoIter.remove()
                     }
                 }
@@ -549,8 +622,7 @@ class EdgeCoordinator(
             resumeScope = sessionScope
             if (!next.canAcceptNewJob) {
                 gateGeneration.incrementAndGet()
-                autoToCancel.addAll(autoApproveJobs.values)
-                autoApproveJobs.clear()
+                autoToCancel.addAll(cancelAutoApproveJobsLocked(includeInFlight = true, releaseUncommittedAttempts = true))
                 val autoRunIter = autoApprovedRunningKeys.iterator()
                 while (autoRunIter.hasNext()) {
                     val rk = autoRunIter.next()
@@ -607,8 +679,10 @@ class EdgeCoordinator(
         scope: CoroutineScope,
     ): Pair<EdgePartitionKey, Long> {
         sessionScope = scope
-        // Pin a monotonic sync generation so an older slow `/pending` NEVER overwrites a newer Mac switch (#6733).
+        // Pin monotonic sync + reconcile generations and immediately freeze uncommitted auto-approvals so an older
+        // queued auto-approval NEVER posts `/approval` during `/register` or `/pending` reconciliation (#6733/#7458).
         val mySyncGen = syncGeneration.incrementAndGet()
+        val myReconcileGen = reconcileGeneration.incrementAndGet()
         val myNodePurgeGen = nodePurgeCount(nodeFingerprint)
         val (pathAvail, localAvail) = availabilityProvider()
         val caps = EdgeCapabilities.phase1Manifests(
@@ -618,7 +692,11 @@ class EdgeCoordinator(
         )
         val netEpoch = networkProvider()?.networkEpoch
         // Never send another Mac's running jobIds during registration before pairingEpoch is confirmed (#6701).
+        val preSyncAutoToCancel = ArrayList<Job>()
         val (registerActiveJobs, preKnownCorrupted) = mutex.withLock {
+            if (syncGeneration.get() == mySyncGen) {
+                preSyncAutoToCancel.addAll(cancelAutoApproveJobsLocked(includeInFlight = false, releaseUncommittedAttempts = true))
+            }
             val cur = activePartition
             if (cur != null && cur.nodeFingerprint == nodeFingerprint && cur.deviceId == deviceId) {
                 currentActiveJobSummaries(cur) to store.load(cur).corrupted
@@ -626,6 +704,7 @@ class EdgeCoordinator(
                 emptyList<EdgeActiveJobSummary>() to false
             }
         }
+        for (j in preSyncAutoToCancel) j.cancel()
 
         val preSessionGen = sessionGeneration.get()
         val registerReply = callEdgeControl(
@@ -688,7 +767,7 @@ class EdgeCoordinator(
                     while (autoIter.hasNext()) {
                         val entry = autoIter.next()
                         if (entry.key.first == cur) {
-                            staleP1Jobs.add(entry.value)
+                            staleP1Jobs.add(entry.value.job)
                             autoIter.remove()
                         }
                     }
@@ -787,7 +866,7 @@ class EdgeCoordinator(
                     while (autoIter.hasNext()) {
                         val entry = autoIter.next()
                         if (entry.key.first == oldKey) {
-                            oldJobsToCancel.add(entry.value)
+                            oldJobsToCancel.add(entry.value.job)
                             autoIter.remove()
                         }
                     }
@@ -922,6 +1001,12 @@ class EdgeCoordinator(
                             localGrants = prev.localGrants.filter { (gid, g) -> now < g.expiresAt && gid !in prunedGrantsFromExpiredClaims },
                         )
                     }
+                }.also {
+                    if (reconcileGeneration.get() == myReconcileGen) {
+                        committedReconcileGeneration.set(myReconcileGen)
+                        reconciling = false
+                        gapBuffer.clear()
+                    }
                 }
             }
         }
@@ -1044,11 +1129,22 @@ class EdgeCoordinator(
                 }
                 val mySyncGen = syncGeneration.get()
                 val mySessionGen = sessionGeneration.get()
-                // Freeze ONLY already-finished (non-inFlight) intents BEFORE `/pending` (#6852/#6853).
+                var myReconcileGen = 0L
+                val gapAutoToCancel = ArrayList<Job>()
+                // Freeze ONLY already-finished (non-inFlight) intents BEFORE `/pending` (#6852/#6853),
+                // and cancel any uncommitted auto-approval coroutines so nothing sends `/approval` during Gap (#7458).
                 val preGapFinishedIntents = mutex.withLock {
+                    if (syncGeneration.get() != mySyncGen || sessionGeneration.get() != mySessionGen ||
+                        sessionRevoked || activeApi !== api || activePartition != key
+                    ) {
+                        return false
+                    }
                     reconciling = true
+                    myReconcileGen = reconcileGeneration.incrementAndGet()
+                    gapAutoToCancel.addAll(cancelAutoApproveJobsLocked(onlyPartition = key, includeInFlight = false, releaseUncommittedAttempts = true))
                     store.load(key).pendingLeaseRequests.filterKeys { (key to it) !in inFlightLeaseRequests }
                 }
+                for (j in gapAutoToCancel) j.cancel()
                 try {
                     val snap = try {
                         callEdgeControl(api, key, expectedSessionGen = mySessionGen, onlyIfSyncGen = mySyncGen) {
@@ -1079,13 +1175,17 @@ class EdgeCoordinator(
                         if (syncGeneration.get() != mySyncGen || sessionGeneration.get() != mySessionGen ||
                             sessionRevoked || activeApi !== api || activePartition != key
                         ) {
-                            reconciling = false
-                            gapBuffer.clear()
+                            if (reconcileGeneration.get() == myReconcileGen) {
+                                reconciling = false
+                                gapBuffer.clear()
+                            }
                             return false
                         }
                         if (store.load(key).corrupted) {
-                            reconciling = false
-                            gapBuffer.clear()
+                            if (reconcileGeneration.get() == myReconcileGen) {
+                                reconciling = false
+                                gapBuffer.clear()
+                            }
                             return@withLock false
                         }
                         val expectedProviderId = activeProviderId ?: "device:${key.deviceId}"
@@ -1196,7 +1296,10 @@ class EdgeCoordinator(
                                 )
                             }
                         }
-                        reconciling = false
+                        if (reconcileGeneration.get() == myReconcileGen) {
+                            committedReconcileGeneration.set(myReconcileGen)
+                            reconciling = false
+                        }
                         buffered = gapBuffer.toList()
                         gapBuffer.clear()
                         true
@@ -1211,7 +1314,7 @@ class EdgeCoordinator(
                         }
                     }
                     flushPendingResults(api, key)
-                    if (gate.canAcceptNewJob && !sessionRevoked) {
+                    if (gate.canAcceptNewJob && !sessionRevoked && isReconciliationSettled()) {
                         for (j in toClaim) claimAndExecuteQueued(api, key, j, scope)
                         autoApproveEligiblePendingJobs(api, key, scope)
                     }
@@ -1219,7 +1322,11 @@ class EdgeCoordinator(
                         handleStreamEvent(api, key, b, scope)
                     }
                 } finally {
-                    mutex.withLock { reconciling = false }
+                    mutex.withLock {
+                        if (reconcileGeneration.get() == myReconcileGen) {
+                            reconciling = false
+                        }
+                    }
                 }
                 return true
             }
@@ -1267,7 +1374,7 @@ class EdgeCoordinator(
                         while (autoIter.hasNext()) {
                             val entry = autoIter.next()
                             if (entry.key.first == key) {
-                                toCancel.add(entry.value)
+                                toCancel.add(entry.value.job)
                                 autoIter.remove()
                             }
                         }
@@ -1387,7 +1494,7 @@ class EdgeCoordinator(
                     }
                     if (ok) {
                         running = runningJobs.remove(key to event.jobId)
-                        autoJob = autoApproveJobs.remove(key to event.jobId)
+                        autoJob = autoApproveJobs.remove(key to event.jobId)?.job
                     }
                     ok
                 }
@@ -1422,7 +1529,7 @@ class EdgeCoordinator(
                     }
                     if (ok) {
                         running = runningJobs.remove(key to event.jobId)
-                        autoJob = autoApproveJobs.remove(key to event.jobId)
+                        autoJob = autoApproveJobs.remove(key to event.jobId)?.job
                     }
                     ok
                 }
@@ -1596,12 +1703,32 @@ class EdgeCoordinator(
         confirmedTargetIdentity: String? = null,
         allowApprovedPrivate: Boolean = false,
         autoApproved: Boolean = false,
+        expectedSyncGen: Long? = null,
+        expectedReconcileGen: Long? = null,
+        expectedDispatchEpoch: Int? = null,
+        expectedGateGen: Long? = null,
+        expectedNetworkGen: Long? = null,
+        onPreSubmitStoreFailure: (() -> Unit)? = null,
     ): EdgeApprovalReply {
         val (api, key) = requireActiveSession()
         val myPurgeGen = nodePurgeCount(key.nodeFingerprint)
-        val myGateGen = gateGeneration.get()
+        val myGateGen = expectedGateGen ?: gateGeneration.get()
         if (!gate.canAcceptNewJob) {
             throw EdgeException(EdgeErrorCode.EDGE_DENIED, "device and app must be unlocked in foreground to approve")
+        }
+        if (autoApproved) {
+            if (gateGeneration.get() != myGateGen) {
+                throw EdgeException(EdgeErrorCode.EDGE_DENIED, "gate changed before auto-approval")
+            }
+            if (!isReconciliationSettled() ||
+                (expectedSyncGen != null && syncGeneration.get() != expectedSyncGen) ||
+                (expectedReconcileGen != null && reconcileGeneration.get() != expectedReconcileGen)
+            ) {
+                throw EdgeException(EdgeErrorCode.EDGE_STALE_EPOCH, "reconciliation active or superseded before auto-approval")
+            }
+            if (expectedNetworkGen != null && networkGeneration.get() != expectedNetworkGen) {
+                throw EdgeException(EdgeErrorCode.EDGE_STALE_EPOCH, "network changed before auto-approval")
+            }
         }
         val state = store.load(key)
         if (state.corrupted) {
@@ -1613,6 +1740,14 @@ class EdgeCoordinator(
         }
         val job = state.pendingJobs[jobId]
             ?: throw EdgeException(EdgeErrorCode.EDGE_NOT_FOUND, "pending job not found")
+        if (autoApproved) {
+            if (job.state != EdgeExecutionState.PENDING_APPROVAL || !isAutoApproveEligibleCredential(job)) {
+                throw EdgeException(EdgeErrorCode.EDGE_DENIED, "job no longer eligible for auto-approval")
+            }
+            if (expectedDispatchEpoch != null && job.dispatchEpoch != expectedDispatchEpoch) {
+                throw EdgeException(EdgeErrorCode.EDGE_STALE_EPOCH, "job dispatchEpoch changed before auto-approval")
+            }
+        }
         if (jobId in state.canceledJobIds || job.cancelRequestedAt != null) {
             throw EdgeException(EdgeErrorCode.EDGE_DENIED, "job already canceled")
         }
@@ -1720,7 +1855,45 @@ class EdgeCoordinator(
             if (nodePurgeCount(key.nodeFingerprint) != myPurgeGen) {
                 throw EdgeException(EdgeErrorCode.EDGE_STALE_EPOCH, "node forgotten before approval")
             }
+            if (sessionRevoked || sessionGeneration.get() != pinned.sessionGeneration || activeApi !== api || activePartition != key) {
+                throw EdgeException(EdgeErrorCode.EDGE_STALE_EPOCH, "session changed before approval")
+            }
+            if (autoApproved) {
+                if (!gate.canAcceptNewJob || gateGeneration.get() != pinned.gateGeneration) {
+                    throw EdgeException(EdgeErrorCode.EDGE_DENIED, "gate changed before auto-approval commit")
+                }
+                if (!isReconciliationSettled() ||
+                    (expectedSyncGen != null && syncGeneration.get() != expectedSyncGen) ||
+                    (expectedReconcileGen != null && reconcileGeneration.get() != expectedReconcileGen)
+                ) {
+                    throw EdgeException(EdgeErrorCode.EDGE_STALE_EPOCH, "reconciliation active or superseded before auto-approval commit")
+                }
+                if (expectedNetworkGen != null && networkGeneration.get() != expectedNetworkGen) {
+                    throw EdgeException(EdgeErrorCode.EDGE_STALE_EPOCH, "network changed before auto-approval commit")
+                }
+            }
             val latest = store.load(key)
+            if (latest.corrupted) {
+                throw EdgeException(EdgeErrorCode.EDGE_INTERNAL_ERROR, "edge partition storage corrupted")
+            }
+            if (autoApproved) {
+                val currentJob = latest.pendingJobs[jobId]
+                val nowCommit = nowMs()
+                if (currentJob == null ||
+                    currentJob.state != EdgeExecutionState.PENDING_APPROVAL ||
+                    currentJob.cancelRequestedAt != null ||
+                    jobId in latest.canceledJobIds ||
+                    jobId in latest.completedJobIds ||
+                    jobId in latest.activeLeases ||
+                    jobId in latest.pendingResults ||
+                    currentJob.dispatchEpoch != job.dispatchEpoch ||
+                    currentJob.paramsDigest != job.paramsDigest ||
+                    !isAutoApproveEligibleCredential(currentJob) ||
+                    (currentJob.deadlineAt > 0L && nowCommit >= currentJob.deadlineAt)
+                ) {
+                    throw EdgeException(EdgeErrorCode.EDGE_STALE_EPOCH, "pending job changed before auto-approval commit")
+                }
+            }
             if (jobId in latest.pendingLeaseRequests || !inFlightLeaseRequests.add(key to jobId)) {
                 throw EdgeException(EdgeErrorCode.EDGE_CONFLICT, "approval request already in flight or awaiting reconciliation")
             }
@@ -1767,6 +1940,7 @@ class EdgeCoordinator(
                 if (prevScopeSeq == null) latestScopeApprovalSeq.remove(scopeKey) else latestScopeApprovalSeq[scopeKey] = prevScopeSeq
                 if (prevScopePreexisting == null) scopePreexistingPendingIds.remove(scopeKey) else scopePreexistingPendingIds[scopeKey] = prevScopePreexisting
                 inFlightLeaseRequests.remove(key to jobId)
+                onPreSubmitStoreFailure?.invoke()
                 throw e
             }
         }
@@ -3096,16 +3270,30 @@ class EdgeCoordinator(
         scope: CoroutineScope,
     ) {
         if (!autoApproveNonCredentialed) return
-        if (!gate.canAcceptNewJob || sessionRevoked || reconciling) return
+        if (!gate.canAcceptNewJob || sessionRevoked || !isReconciliationSettled()) return
         val binding = networkProvider()
         val netAvailable = binding != null && !binding.isLost() && !binding.networkEpoch.isNullOrBlank()
         val (pathAvail, localAvail) = availabilityProvider()
-        val eligible = ArrayList<Pair<EdgePendingJob, Pair<EdgePartitionKey, String>>>()
+        val eligible = ArrayList<Triple<EdgePendingJob, Pair<EdgePartitionKey, String>, Long>>()
         val toStart = ArrayList<Job>()
         val mySessionGen = sessionGeneration.get()
+        val mySyncGen = syncGeneration.get()
+        val myReconcileGen = reconcileGeneration.get()
+        val myGateGen = gateGeneration.get()
+        val myNetworkGen = networkGeneration.get()
         val myPurgeGen = nodePurgeCount(key.nodeFingerprint)
         mutex.withLock {
-            if (sessionRevoked || reconciling || !gate.canAcceptNewJob || activeApi !== api || activePartition != key) {
+            if (sessionRevoked ||
+                !isReconciliationSettled() ||
+                !gate.canAcceptNewJob ||
+                activeApi !== api ||
+                activePartition != key ||
+                sessionGeneration.get() != mySessionGen ||
+                syncGeneration.get() != mySyncGen ||
+                reconcileGeneration.get() != myReconcileGen ||
+                gateGeneration.get() != myGateGen ||
+                networkGeneration.get() != myNetworkGen
+            ) {
                 return
             }
             val state = store.load(key)
@@ -3137,34 +3325,54 @@ class EdgeCoordinator(
                     if (pathAvail.status != EdgeRuntimeStatus.AVAILABLE.wire) continue
                 }
                 val attemptKey = autoAttemptKey(key, job)
-                val inserted = synchronized(autoApprovalAttempted) { autoApprovalAttempted.add(attemptKey) }
-                if (!inserted) continue
-                eligible.add(job to attemptKey)
+                val attemptToken = synchronized(autoApprovalAttempted) {
+                    if (attemptKey in autoApprovalAttempted) {
+                        null
+                    } else {
+                        val tok = autoAttemptSeq.incrementAndGet()
+                        autoApprovalAttempted[attemptKey] = tok
+                        tok
+                    }
+                } ?: continue
+                eligible.add(Triple(job, attemptKey, attemptToken))
             }
-            for ((job, attemptKey) in eligible) {
-                fun releaseAttemptIfNotSubmitted() {
-                    val st = runCatching { store.load(key) }.getOrNull()
-                    if (st != null &&
-                        job.jobId !in st.pendingLeaseRequests &&
-                        job.jobId !in st.activeLeases &&
-                        job.jobId !in st.completedJobIds &&
-                        job.jobId !in st.canceledJobIds
+            for ((job, attemptKey, attemptToken) in eligible) {
+                fun releaseAndMaybeRescan(allowRescan: Boolean) {
+                    val released = releaseOwnedAutoAttemptIfNotSubmitted(key, job.jobId, attemptKey, attemptToken)
+                    if (released &&
+                        allowRescan &&
+                        !sessionRevoked &&
+                        isReconciliationSettled() &&
+                        gate.canAcceptNewJob &&
+                        activeApi === api &&
+                        activePartition == key &&
+                        nodePurgeCount(key.nodeFingerprint) == myPurgeGen
                     ) {
-                        synchronized(autoApprovalAttempted) { autoApprovalAttempted.remove(attemptKey) }
+                        val rescanScope = sessionScope ?: scope
+                        rescanScope.launch {
+                            autoApproveEligiblePendingJobs(api, key, rescanScope)
+                        }
                     }
                 }
                 val launcher = scope.launch(start = CoroutineStart.LAZY) {
                     val myJob = currentCoroutineContext()[Job]
                     try {
-                        if (sessionGeneration.get() != mySessionGen ||
+                        val superseded =
+                            sessionGeneration.get() != mySessionGen ||
+                                syncGeneration.get() != mySyncGen ||
+                                reconcileGeneration.get() != myReconcileGen ||
+                                gateGeneration.get() != myGateGen ||
+                                networkGeneration.get() != myNetworkGen
+                        if (superseded ||
+                            !isReconciliationSettled() ||
                             nodePurgeCount(key.nodeFingerprint) != myPurgeGen ||
                             !gate.canAcceptNewJob ||
                             sessionRevoked ||
                             activeApi !== api ||
                             activePartition != key
                         ) {
-                            // Never orphan a hidden auto-eligible job if gate closed before /approval was sent (#7435).
-                            releaseAttemptIfNotSubmitted()
+                            // Never orphan a hidden auto-eligible job if gate/reconcile/network changed before `/approval` (#7435/#7458/#7462).
+                            releaseAndMaybeRescan(allowRescan = superseded)
                             return@launch
                         }
                         approveJob(
@@ -3174,40 +3382,57 @@ class EdgeCoordinator(
                             confirmedTargetIdentity = job.targetIdentity,
                             allowApprovedPrivate = true,
                             autoApproved = true,
+                            expectedSyncGen = mySyncGen,
+                            expectedReconcileGen = myReconcileGen,
+                            expectedDispatchEpoch = job.dispatchEpoch,
+                            expectedGateGen = myGateGen,
+                            expectedNetworkGen = myNetworkGen,
+                            onPreSubmitStoreFailure = {
+                                // Only reclaim this unsubmitted auto-approval slot when persisting `pendingLeaseRequests`
+                                // fails BEFORE `/approval` is sent; do NOT spin-retry immediately — wait for next healthy trigger (#7481).
+                                releaseOwnedAutoAttemptIfNotSubmitted(key, job.jobId, attemptKey, attemptToken)
+                            },
                         )
                     } catch (e: CancellationException) {
-                        // If cancelled BEFORE posting `/approval` (e.g. phone locked mid-probe), allow retry on unlock (#7393/#7435).
-                        releaseAttemptIfNotSubmitted()
+                        // If cancelled BEFORE posting `/approval` (e.g. lock/reconcile/network switch), release owned token and rescan when ready (#7393/#7435/#7458/#7462).
+                        releaseAndMaybeRescan(allowRescan = true)
                         throw e
                     } catch (e: EdgeException) {
-                        // Recoverable pre-/approval gate, capability, or network-epoch transitions must not orphan hidden jobs (#7435);
-                        // SSRF blocks, target probe failures, expiry, and HTTP 4xx keep `attemptKey` to prevent retry storms.
-                        if (!e.targetUnreachable &&
-                            (e.code == EdgeErrorCode.EDGE_DENIED ||
-                                e.code == EdgeErrorCode.EDGE_CAPABILITY_UNAVAILABLE ||
-                                e.code == EdgeErrorCode.EDGE_STALE_EPOCH)
+                        // Recoverable pre-/approval transitions must not orphan hidden jobs (#7435/#7458/#7462);
+                        // same-epoch SSRF blocks, unreachable probes, expiry, and HTTP 4xx keep `attemptKey` to prevent retry storms.
+                        val superseded =
+                            sessionGeneration.get() != mySessionGen ||
+                                syncGeneration.get() != mySyncGen ||
+                                reconcileGeneration.get() != myReconcileGen ||
+                                gateGeneration.get() != myGateGen ||
+                                networkGeneration.get() != myNetworkGen
+                        if (superseded ||
+                            (!e.targetUnreachable &&
+                                (e.code == EdgeErrorCode.EDGE_DENIED ||
+                                    e.code == EdgeErrorCode.EDGE_CAPABILITY_UNAVAILABLE ||
+                                    e.code == EdgeErrorCode.EDGE_STALE_EPOCH))
                         ) {
-                            releaseAttemptIfNotSubmitted()
+                            releaseAndMaybeRescan(allowRescan = superseded)
                         }
                     } catch (_: Exception) {
                         // Keep `attemptKey` in `autoApprovalAttempted` so 400/403/409/probe/SSRF failures never storm.
                     } finally {
                         withContext(NonCancellable) {
                             mutex.withLock {
-                                if (autoApproveJobs[key to job.jobId] === myJob) {
+                                if (autoApproveJobs[key to job.jobId]?.job === myJob) {
                                     autoApproveJobs.remove(key to job.jobId)
                                 }
                             }
                         }
                     }
                 }
-                // Also fires when cancelled BEFORE the coroutine body starts executing (#7435).
+                // Also fires when cancelled BEFORE the coroutine body starts executing (#7435/#7458).
                 launcher.invokeOnCompletion { cause ->
                     if (cause is CancellationException) {
-                        releaseAttemptIfNotSubmitted()
+                        releaseAndMaybeRescan(allowRescan = true)
                     }
                 }
-                autoApproveJobs[key to job.jobId] = launcher
+                autoApproveJobs[key to job.jobId] = TrackedAutoApprove(launcher, attemptKey, attemptToken)
                 toStart.add(launcher)
             }
         }
@@ -3216,11 +3441,17 @@ class EdgeCoordinator(
 
     suspend fun onNetworkChanged() {
         val avail = availabilityProvider()
+        networkGeneration.incrementAndGet()
+        val autoToCancel = ArrayList<Job>()
         val (api, key, connEpoch, needRegister) = mutex.withLock {
             val k = activePartition
+            if (k != null) {
+                autoToCancel.addAll(cancelAutoApproveJobsLocked(onlyPartition = k, includeInFlight = false, releaseUncommittedAttempts = true))
+            }
             val changed = k != null && (lastRegisteredKey != k || lastRegisteredAvailability != avail)
             Quad(activeApi, k, activeConnectionEpoch, changed)
         }
+        for (j in autoToCancel) j.cancel()
         publish()
         if (needRegister && api != null && key != null && !sessionRevoked) {
             onCapabilitiesChanged()
@@ -3229,7 +3460,7 @@ class EdgeCoordinator(
             sendHeartbeatSafe(api, key, connEpoch)
         }
         val scope = sessionScope
-        if (api != null && key != null && scope != null && !sessionRevoked && !reconciling && gate.canAcceptNewJob) {
+        if (api != null && key != null && scope != null && !sessionRevoked && isReconciliationSettled() && gate.canAcceptNewJob) {
             autoApproveEligiblePendingJobs(api, key, scope)
         }
     }

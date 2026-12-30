@@ -8,10 +8,13 @@ import com.agentswitch.kit.edge.EdgeCanonicalJson
 import com.agentswitch.kit.edge.EdgeCapabilities
 import com.agentswitch.kit.edge.EdgeCoordinator
 import com.agentswitch.kit.edge.EdgeFieldTransport
+import com.agentswitch.kit.edge.EdgeGapNotice
 import com.agentswitch.kit.edge.EdgeGateState
 import com.agentswitch.kit.edge.EdgeHeartbeatChallenge
 import com.agentswitch.kit.edge.EdgeNetworkBinding
 import com.agentswitch.kit.edge.EdgePartitionKey
+import com.agentswitch.kit.edge.EdgePartitionState
+import com.agentswitch.kit.edge.EdgePartitionStore
 import com.agentswitch.kit.edge.EdgePendingJob
 import com.agentswitch.kit.edge.EdgeRuntimeAvailability
 import com.agentswitch.kit.edge.EdgeRuntimeStatus
@@ -22,11 +25,20 @@ import java.io.File
 import java.net.InetAddress
 import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import javax.net.SocketFactory
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -618,5 +630,316 @@ class EdgeAutoApproveTests {
         advanceUntilIdle()
         assertEquals(1, approvals.get(), "unlock must recover unsubmitted auto job without orphaning")
         assertEquals(1, succeeded.get())
+    }
+
+    @Test
+    fun reconciliationAndFastLockUnlockNeverOverlapOrOrphanAutoApprove() {
+        val modes = listOf("slow", "fast", "retrigger", "gap", "register", "after", "failedRegister")
+        for (mode in modes) {
+            runTest {
+                val release = CompletableDeferred<Unit>()
+                val entered = CompletableDeferred<Unit>()
+                val registers = AtomicInteger(0)
+                val reads = AtomicInteger(0)
+                val mh = EdgeCanonicalJson.computeManifestHash(EdgeCapabilities.phase1Manifests())
+                val digest = EdgeCanonicalJson.sha256Hex("{}")
+                val approvals = AtomicInteger(0)
+                val succeeded = AtomicInteger(0)
+                val transport = FakeTransport({ req, _ ->
+                    if ((req.path == "/edge/providers/register" && registers.incrementAndGet() == 2 && (mode == "register" || mode == "failedRegister")) ||
+                        (req.path == "/edge/jobs/pending" && reads.incrementAndGet() == 2 && mode == "gap")
+                    ) {
+                        entered.complete(Unit)
+                        release.await()
+                        if (mode == "failedRegister") {
+                            return@FakeTransport """{"error":"unavailable"}""".toByteArray() to httpResponse(req.url, 503)
+                        }
+                    }
+                    val data = when (req.path) {
+                        "/edge/providers/register" ->
+                            """{"provider":{"providerId":"device:dev-1","pairingEpoch":"pe-1","manifestHash":"$mh"}}"""
+                        "/edge/jobs/pending" -> """
+                            {"snapshot":true,"cursor":${if (reads.get() > 1) 3 else 2},"pairingEpoch":"pe-1","jobs":[{
+                              "jobId":"auto-overlap","providerId":"device:dev-1","pairingEpoch":"pe-1","dispatchEpoch":0,
+                              "capabilityId":"mobile.net.path","manifestHash":"$mh","requesterScope":"local:terminal:t1:s1",
+                              "executionState":"pending_approval","createdAt":99000,"deadlineAt":200000,"effectiveRisk":"observe",
+                              "credentialRef":"none","credentialVersion":"none","paramsDigest":"$digest"}]}
+                        """.trimIndent()
+                        "/edge/jobs/auto-overlap/approval" -> {
+                            approvals.incrementAndGet()
+                            """
+                            {"ok":true,"jobId":"auto-overlap","executionState":"accepted","dispatchEpoch":1,
+                             "lease":{"jobId":"auto-overlap","approvalDigest":"ad-1","pairingEpoch":"pe-1","dispatchEpoch":1,
+                             "leaseExpiresAt":190000,"canonicalParamsJson":"{}"}}
+                            """.trimIndent()
+                        }
+                        "/edge/jobs/auto-overlap/result" -> {
+                            if (req.jsonBody?.get("state")?.jsonPrimitive?.content == "succeeded") succeeded.incrementAndGet()
+                            """{"ok":true,"deliveryAcked":true,"jobId":"auto-overlap","executionState":"succeeded"}"""
+                        }
+                        else -> """{"ok":true}"""
+                    }
+                    data.toByteArray() to httpResponse(req.url, 200)
+                })
+                val api = AgentSwitchAPI(FixedEndpoint(lan), transport, token = "tok")
+                val coordinator = EdgeCoordinator(
+                    store = MemoryEdgePartitionStore(),
+                    networkProvider = { fakeBinding() },
+                    availabilityProvider = { avail to avail },
+                    nowMs = { 100_000L },
+                    ioDispatcher = Dispatchers.Unconfined,
+                    autoApproveNonCredentialed = true,
+                )
+                val open = EdgeGateState(enabled = true, isForeground = true, isDeviceUnlocked = true, isAppUnlocked = true)
+                coordinator.updateGate(open)
+
+                val outer = this
+                val (key, _) = coordinator.syncAndReconcile(api, "fp-mac", "dev-1", outer)
+                val gap = EdgeStreamEvent.Gap(EdgeGapNotice(3L, "pe-1"))
+                when (mode) {
+                    "slow", "fast", "retrigger" -> {
+                        coordinator.updateGate(open.copy(isDeviceUnlocked = false))
+                        if (mode == "slow") advanceUntilIdle()
+                        coordinator.updateGate(open)
+                    }
+                    "after" -> coordinator.handleStreamEvent(api, key, gap, outer)
+                    "gap", "register", "failedRegister" -> {
+                        val sync = async(start = CoroutineStart.UNDISPATCHED) {
+                            when (mode) {
+                                "gap" -> coordinator.handleStreamEvent(api, key, gap, outer)
+                                "failedRegister" -> runCatching { coordinator.syncAndReconcile(api, "fp-mac", "dev-1", outer) }
+                                else -> coordinator.syncAndReconcile(api, "fp-mac", "dev-1", outer)
+                            }
+                        }
+                        try {
+                            assertTrue(entered.isCompleted, "$mode did not enter reconciliation")
+                            runCurrent()
+                            assertEquals(0, approvals.get(), "$mode must not post /approval before reconciliation commits")
+                        } finally {
+                            release.complete(Unit)
+                        }
+                        sync.await()
+                    }
+                }
+                advanceUntilIdle()
+                if (mode == "retrigger") {
+                    coordinator.onNetworkChanged()
+                    advanceUntilIdle()
+                }
+                if (mode == "failedRegister") {
+                    assertEquals(0, approvals.get(), "failed sync must not resume stale pre-sync auto-approval")
+                } else {
+                    assertEquals(1, approvals.get(), "expected exactly 1 approval after $mode")
+                    assertEquals(1, succeeded.get(), "expected exactly 1 success after $mode")
+                }
+            }
+        }
+    }
+
+    @Test
+    fun networkChangeDuringTlsProbeCancelsOldProbeAndApprovesOnNewNetwork() = runBlocking {
+        val heldCert = HeldCertificate.Builder()
+            .commonName("127.0.0.1")
+            .addSubjectAlternativeName("127.0.0.1")
+            .build()
+        val serverCerts = HandshakeCertificates.Builder().heldCertificate(heldCert).build()
+        val clientCerts = HandshakeCertificates.Builder().addTrustedCertificate(heldCert.certificate).build()
+        val server = MockWebServer()
+        server.useHttps(serverCerts.sslSocketFactory())
+        server.enqueue(MockResponse(code = 200, body = """{"ok":true}"""))
+        server.enqueue(MockResponse(code = 200, body = """{"ok":true}"""))
+        server.start(InetAddress.getByName("127.0.0.1"), 0)
+        try {
+            val origin = "https://127.0.0.1:${server.port}"
+            val canonicalParams = """{"method":"GET","origin":"$origin","path":"/health"}"""
+            val digest = EdgeCanonicalJson.sha256Hex(canonicalParams)
+            val mh = EdgeCanonicalJson.computeManifestHash(EdgeCapabilities.phase1Manifests())
+            val oldProbeEntered = CountDownLatch(1)
+            val releaseOldProbe = CountDownLatch(1)
+            val approvedEpochs = CopyOnWriteArrayList<String>()
+            val resultDone = CompletableDeferred<String>()
+
+            val oldBinding = object : EdgeNetworkBinding {
+                override val networkEpoch: String = "net:wifi:old"
+                override val socketFactory: SocketFactory = SocketFactory.getDefault()
+                override fun resolveAll(hostname: String): List<InetAddress> {
+                    oldProbeEntered.countDown()
+                    releaseOldProbe.await(5, TimeUnit.SECONDS)
+                    return listOf(InetAddress.getByName("127.0.0.1"))
+                }
+                override fun isLost(): Boolean = releaseOldProbe.count == 0L
+                override fun observeNetPath(): JsonObject = buildJsonObject {
+                    put("transport", JsonPrimitive("wifi"))
+                    put("networkEpoch", JsonPrimitive("net:wifi:old"))
+                }
+            }
+            val newBinding = fakeBinding(
+                epoch = "net:wifi:new",
+                resolve = { listOf(InetAddress.getByName("127.0.0.1")) },
+            )
+            val currentBinding = AtomicReference<EdgeNetworkBinding>(oldBinding)
+
+            val transport = FakeTransport({ req, _ ->
+                val data = when (req.path) {
+                    "/edge/providers/register" ->
+                        """{"provider":{"providerId":"device:dev-1","pairingEpoch":"pe-1","manifestHash":"$mh"}}"""
+                    "/edge/jobs/pending" -> """
+                        {"snapshot":true,"cursor":2,"pairingEpoch":"pe-1","jobs":[{
+                          "jobId":"auto-net-switch","providerId":"device:dev-1","pairingEpoch":"pe-1","dispatchEpoch":0,
+                          "capabilityId":"mobile.net.http","manifestHash":"$mh","requesterScope":"local:terminal:t1:s1",
+                          "executionState":"pending_approval","createdAt":99000,"deadlineAt":200000,"effectiveRisk":"observe",
+                          "targetOrigin":"$origin","credentialRef":"none","credentialVersion":"none","paramsDigest":"$digest"}]}
+                    """.trimIndent()
+                    "/edge/jobs/auto-net-switch/approval" -> {
+                        val snap = req.jsonBody?.get("snapshot")?.jsonObject
+                        approvedEpochs.add(snap?.get("networkEpoch")?.jsonPrimitive?.content.orEmpty())
+                        val tlsId = snap?.get("targetIdentity")?.jsonPrimitive?.content.orEmpty()
+                        """
+                        {"ok":true,"jobId":"auto-net-switch","executionState":"accepted","dispatchEpoch":1,
+                         "lease":{"jobId":"auto-net-switch","approvalDigest":"ad-1","pairingEpoch":"pe-1","dispatchEpoch":1,
+                         "leaseExpiresAt":190000,"canonicalParamsJson":${JsonPrimitive(canonicalParams)},
+                         "targetIdentity":${JsonPrimitive(tlsId)}}}
+                        """.trimIndent()
+                    }
+                    "/edge/jobs/auto-net-switch/result" -> {
+                        val st = req.jsonBody?.get("state")?.jsonPrimitive?.content.orEmpty()
+                        if (!resultDone.isCompleted) resultDone.complete(st)
+                        """{"ok":true,"deliveryAcked":true,"jobId":"auto-net-switch","executionState":"$st"}"""
+                    }
+                    else -> """{"ok":true}"""
+                }
+                data.toByteArray() to httpResponse(req.url, 200)
+            })
+
+            val api = AgentSwitchAPI(FixedEndpoint(lan), transport, token = "tok")
+            val coordinator = EdgeCoordinator(
+                store = MemoryEdgePartitionStore(),
+                networkProvider = { currentBinding.get() },
+                availabilityProvider = { avail to avail },
+                nowMs = { 100_000L },
+                ioDispatcher = Dispatchers.IO,
+                customTls = EdgeFieldTransport.TlsConfig(
+                    sslSocketFactory = clientCerts.sslSocketFactory(),
+                    trustManager = clientCerts.trustManager,
+                    verifyHostname = { _, _ -> true },
+                ),
+                testAllowLoopbackHosts = setOf("127.0.0.1"),
+                autoApproveNonCredentialed = true,
+            )
+            val workerScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+            try {
+                coordinator.updateGate(EdgeGateState(enabled = true, isForeground = true, isDeviceUnlocked = true, isAppUnlocked = true))
+                coordinator.syncAndReconcile(api, "fp-mac", "dev-1", workerScope)
+
+                assertTrue(oldProbeEntered.await(5, TimeUnit.SECONDS), "old network TLS probe did not start")
+                // Switch to new network while old probe is still in-flight!
+                currentBinding.set(newBinding)
+                coordinator.onNetworkChanged()
+                releaseOldProbe.countDown()
+
+                val finalState = resultDone.await()
+                assertEquals("succeeded", finalState)
+                assertEquals(listOf("net:wifi:new"), approvedEpochs.toList(), "only new network epoch may submit /approval")
+            } finally {
+                workerScope.cancel()
+            }
+        } finally {
+            server.close()
+        }
+    }
+
+    @Test
+    fun transientPendingIntentSaveFailureRecoversOnNextHealthySyncWithoutStorm() {
+        for (mode in listOf("ok", "disk", "lost", "conflict")) {
+            runTest {
+                val memory = MemoryEdgePartitionStore()
+                var faults = 0
+                var posts = 0
+                val probes = AtomicInteger(0)
+                val store = object : EdgePartitionStore by memory {
+                    override fun update(
+                        key: EdgePartitionKey,
+                        transform: (EdgePartitionState) -> EdgePartitionState,
+                    ): EdgePartitionState {
+                        return memory.update(key) { before ->
+                            val after = transform(before)
+                            if (mode == "disk" &&
+                                faults == 0 &&
+                                "auto-disk" !in before.pendingLeaseRequests &&
+                                "auto-disk" in after.pendingLeaseRequests
+                            ) {
+                                faults++
+                                throw java.io.IOException("first pending intent save")
+                            }
+                            after
+                        }
+                    }
+                }
+                val binding = object : EdgeNetworkBinding {
+                    override val networkEpoch: String = "net:wifi:disk"
+                    override val socketFactory: SocketFactory = SocketFactory.getDefault()
+                    override fun resolveAll(hostname: String): List<InetAddress> = emptyList()
+                    override fun isLost(): Boolean = false
+                    override fun observeNetPath(): JsonObject = buildJsonObject {
+                        probes.incrementAndGet()
+                        put("transport", JsonPrimitive("wifi"))
+                        put("networkEpoch", JsonPrimitive("net:wifi:disk"))
+                    }
+                }
+                val mh = EdgeCanonicalJson.computeManifestHash(EdgeCapabilities.phase1Manifests())
+                val digest = EdgeCanonicalJson.sha256Hex("{}")
+                val transport = FakeTransport({ req, _ ->
+                    if (req.path == "/edge/jobs/auto-disk/approval") {
+                        posts++
+                        if (mode == "lost" || mode == "conflict") {
+                            return@FakeTransport """{"error":"edge_conflict"}""".toByteArray() to
+                                httpResponse(req.url, if (mode == "lost") 503 else 409)
+                        }
+                    }
+                    val data = when (req.path) {
+                        "/edge/providers/register" ->
+                            """{"provider":{"providerId":"device:dev-1","pairingEpoch":"pe-1","manifestHash":"$mh"}}"""
+                        "/edge/jobs/pending" -> """
+                            {"snapshot":true,"cursor":2,"pairingEpoch":"pe-1","jobs":[{
+                              "jobId":"auto-disk","providerId":"device:dev-1","pairingEpoch":"pe-1","dispatchEpoch":0,
+                              "capabilityId":"mobile.net.path","manifestHash":"$mh","requesterScope":"local:terminal:t1:s1",
+                              "executionState":"pending_approval","createdAt":99000,"deadlineAt":200000,"effectiveRisk":"observe",
+                              "credentialRef":"none","credentialVersion":"none","paramsDigest":"$digest"}]}
+                        """.trimIndent()
+                        "/edge/jobs/auto-disk/approval" -> """
+                            {"ok":true,"jobId":"auto-disk","executionState":"accepted","dispatchEpoch":1,
+                             "lease":{"jobId":"auto-disk","approvalDigest":"ad-1","pairingEpoch":"pe-1","dispatchEpoch":1,
+                             "leaseExpiresAt":190000,"canonicalParamsJson":"{}"}}
+                        """.trimIndent()
+                        "/edge/jobs/auto-disk/result" ->
+                            """{"ok":true,"deliveryAcked":true,"jobId":"auto-disk","executionState":"succeeded"}"""
+                        else -> """{"ok":true}"""
+                    }
+                    data.toByteArray() to httpResponse(req.url, 200)
+                })
+                val api = AgentSwitchAPI(FixedEndpoint(lan), transport, token = "tok")
+                val coordinator = EdgeCoordinator(
+                    store = store,
+                    networkProvider = { binding },
+                    availabilityProvider = { avail to avail },
+                    nowMs = { 100_000L },
+                    ioDispatcher = Dispatchers.Unconfined,
+                    autoApproveNonCredentialed = true,
+                )
+                coordinator.updateGate(EdgeGateState(enabled = true, isForeground = true, isDeviceUnlocked = true, isAppUnlocked = true))
+                coordinator.syncAndReconcile(api, "fp-mac", "dev-1", this)
+                advanceUntilIdle()
+                if (mode == "disk") {
+                    assertEquals(1, faults)
+                    assertEquals(0, posts, "failed pre-POST store write must not POST /approval or spin-retry immediately")
+                }
+                repeat(2) {
+                    coordinator.syncAndReconcile(api, "fp-mac", "dev-1", this)
+                    advanceUntilIdle()
+                }
+                assertEquals(1, posts, "$mode approval POST count after two healthy syncs")
+                assertEquals(if (mode == "ok" || mode == "disk") 1 else 0, probes.get(), "$mode execution count")
+            }
+        }
     }
 }
