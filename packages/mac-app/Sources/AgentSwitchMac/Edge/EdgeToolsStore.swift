@@ -18,6 +18,8 @@ final class EdgeToolsStore {
     static let unsupportedRecheckInterval: TimeInterval = 30
 
     private(set) var enabled = true
+    private(set) var settings = EdgeSettings(remotePhoneApprovals: false)
+    private(set) var settingsSupported = true
     private(set) var providers: [EdgeProvider] = []
     private(set) var devices: [EdgeDeviceSetting] = []
     private(set) var grants: [EdgeGrant] = []
@@ -26,6 +28,7 @@ final class EdgeToolsStore {
     private(set) var unsupported = false
     private(set) var loading = false
     private(set) var hasLoaded = false
+    private(set) var busySettings = false
     private(set) var busyDevices: Set<String> = []
     private(set) var busyGrants: Set<String> = []
     private(set) var busyJobs: Set<String> = []
@@ -42,7 +45,8 @@ final class EdgeToolsStore {
     @ObservationIgnored var onPendingArrived: (() -> Void)?
 
     @ObservationIgnored private var knownPendingIds: Set<String> = []
-    /// Per-resource monotonic generation counters prevent stale reads from overwriting newer reads or writes (`#6714`).
+    /// Per-resource monotonic generation counters prevent stale reads from overwriting newer reads or writes (`#6714`, `#7191`).
+    @ObservationIgnored private var settingsGen = 0
     @ObservationIgnored private var providersGen = 0
     @ObservationIgnored private var devicesGen = 0
     @ObservationIgnored private var grantsGen = 0
@@ -87,7 +91,11 @@ final class EdgeToolsStore {
     }
 
     var pairedPhones: [EdgeDeviceSetting] {
-        devices.filter { $0.canToggleEdge }
+        devices.filter { $0.isPhone }
+    }
+
+    var peerNodes: [EdgeDeviceSetting] {
+        devices.filter { $0.isPeerNode }
     }
 
     var legacyUnroledDevices: [EdgeDeviceSetting] {
@@ -95,21 +103,25 @@ final class EdgeToolsStore {
     }
 
     /// Clears `unsupported` immediately after a daemon restart/upgrade and invalidates any in-flight pre-restart reads
-    /// so a late 404 cannot re-arm the 30s backoff (`#6760`).
+    /// so a late 404 cannot re-arm the 30s backoff or hide `/edge/settings` (`#6760`, `#7191`).
     func resetUnsupported() {
+        settingsGen += 1
         providersGen += 1
         devicesGen += 1
         grantsGen += 1
         pendingGen += 1
         unsupported = false
         unsupportedAt = nil
+        settingsSupported = true
     }
 
-    /// Full refresh of providers, devices, grants, and pending approvals using per-resource generation guards.
+    /// Full refresh of settings, providers, devices, grants, and pending approvals using per-resource generation guards.
     /// Commits each succeeded resource independently so a transient failure on one route (e.g. `/edge/grants` 503)
-    /// never discards fresh updates from another (e.g. `/edge/providers` reporting mobile offline; `#6761`).
+    /// never discards fresh updates from another, and HTTP 404 on `/edge/settings` (older Daemon < `07b11db8`)
+    /// gracefully disables only the remote phone approvals toggle without failing the rest of Edge Tools (`#6761`, `#7191`).
     func refreshAll(client: DaemonClient, silent: Bool = false, notifyPending: Bool = false) async {
         guard !isDemo else { return }
+        settingsGen += 1; let sGen = settingsGen
         providersGen += 1; let prGen = providersGen
         devicesGen += 1; let dGen = devicesGen
         grantsGen += 1; let gGen = grantsGen
@@ -125,6 +137,9 @@ final class EdgeToolsStore {
             if let myLoadGen, myLoadGen == loadingGen { loading = false }
         }
 
+        async let settingsRes: Result<EdgeSettings, Error> = {
+            do { return .success(try await client.getEdgeSettings()) } catch { return .failure(error) }
+        }()
         async let providersRes: Result<EdgeProvidersResponse, Error> = {
             do { return .success(try await client.edgeProviders()) } catch { return .failure(error) }
         }()
@@ -138,11 +153,35 @@ final class EdgeToolsStore {
             do { return .success(try await client.edgeAdminPending()) } catch { return .failure(error) }
         }()
 
-        let (pr, dv, gr, pd) = await (providersRes, devicesRes, grantsRes, pendingRes)
+        let (st, pr, dv, gr, pd) = await (settingsRes, providersRes, devicesRes, grantsRes, pendingRes)
 
         var anySuccess = false
         var allNotSupported = true
         var firstError: Error?
+
+        switch st {
+        case .success(let nextSettings):
+            anySuccess = true
+            allNotSupported = false
+            if sGen == settingsGen {
+                settings = nextSettings
+                settingsSupported = true
+                syncVersion &+= 1
+            }
+        case .failure(let err):
+            if Self.isNotFoundOrUnsupported(err) {
+                // Older daemon (< 07b11db8): gracefully hide/disable remote phone approval setting while keeping
+                // the rest of Edge Tools working (`#7191`). Do not treat as a user-visible error banner.
+                if sGen == settingsGen {
+                    settings = EdgeSettings(remotePhoneApprovals: false)
+                    settingsSupported = false
+                    syncVersion &+= 1
+                }
+            } else {
+                allNotSupported = false
+                if !(err is CancellationError) { firstError = firstError ?? err }
+            }
+        }
 
         switch pr {
         case .success(let provResp):
@@ -222,10 +261,12 @@ final class EdgeToolsStore {
                 errorMessage = firstError.map(EdgeApprovalPolicy.explainError)
             }
         } else if allNotSupported {
-            if prGen == providersGen, dGen == devicesGen, gGen == grantsGen, pGen == pendingGen {
+            if sGen == settingsGen, prGen == providersGen, dGen == devicesGen, gGen == grantsGen, pGen == pendingGen {
                 unsupported = true
                 unsupportedAt = clock()
                 hasLoaded = true
+                settings = EdgeSettings(remotePhoneApprovals: false)
+                settingsSupported = false
                 providers = []
                 devices = []
                 grants = []
@@ -236,6 +277,17 @@ final class EdgeToolsStore {
         } else if let firstError, !silent, prGen == providersGen {
             errorMessage = EdgeApprovalPolicy.explainError(firstError)
             syncVersion &+= 1
+        }
+    }
+
+    private static func isNotFoundOrUnsupported(_ error: Error) -> Bool {
+        switch error {
+        case DaemonError.notSupported:
+            return true
+        case DaemonError.http(status: 404, _):
+            return true
+        default:
+            return false
         }
     }
 
@@ -275,12 +327,52 @@ final class EdgeToolsStore {
         return abs(clock().timeIntervalSince(at)) >= Self.unsupportedRecheckInterval
     }
 
+    func setRemotePhoneApprovals(_ next: Bool, client: DaemonClient) async {
+        guard !isDemo, settingsSupported else {
+            syncVersion &+= 1
+            return
+        }
+        guard !busySettings else {
+            syncVersion &+= 1
+            return
+        }
+        busySettings = true
+        defer { busySettings = false }
+        errorMessage = nil
+        statusMessage = nil
+        // Invalidate any in-flight `/edge/settings` reads so stale snapshots cannot undo this toggle (`#7191`).
+        settingsGen += 1
+        do {
+            let updated = try await client.setEdgeSettings(remotePhoneApprovals: next)
+            settingsGen += 1
+            settings = updated
+            settingsSupported = true
+            statusMessage = updated.remotePhoneApprovals
+                ? "Paired phones can now approve this Mac's local Edge requests."
+                : "Disabled remote phone approvals for this Mac's local Edge requests."
+            syncVersion &+= 1
+        } catch {
+            if Self.isNotFoundOrUnsupported(error) {
+                settingsGen += 1
+                settings = EdgeSettings(remotePhoneApprovals: false)
+                settingsSupported = false
+                errorMessage = "The running daemon does not support remote phone approval settings yet."
+            } else {
+                errorMessage = EdgeApprovalPolicy.explainError(error)
+            }
+            syncVersion &+= 1
+        }
+    }
+
     func setDeviceEnabled(_ device: EdgeDeviceSetting, enabled next: Bool, client: DaemonClient) async {
         guard !isDemo, device.canToggleEdge else {
             syncVersion &+= 1
             return
         }
-        guard !busyDevices.contains(device.deviceId) else { return }
+        guard !busyDevices.contains(device.deviceId) else {
+            syncVersion &+= 1
+            return
+        }
         busyDevices.insert(device.deviceId)
         defer { busyDevices.remove(device.deviceId) }
         errorMessage = nil
@@ -297,21 +389,33 @@ final class EdgeToolsStore {
                     name: old.name,
                     platform: old.platform,
                     role: old.role,
+                    fingerprint: old.fingerprint,
                     edgeEnabled: updated.edgeEnabled,
                     pairingEpoch: updated.pairingEpoch,
                     updatedAt: updated.updatedAt
                 )
             }
-            statusMessage = updated.edgeEnabled
-                ? "Enabled Edge Tools for \(device.name)."
-                : "Disabled Edge Tools for \(device.name)."
+            if device.isPeerNode {
+                statusMessage = updated.edgeEnabled
+                    ? "Allowed \(device.name) to call this Mac's Edge Tools."
+                    : "Blocked \(device.name) from calling this Mac's Edge Tools."
+            } else {
+                statusMessage = updated.edgeEnabled
+                    ? "Allowed Edge Tools for \(device.name)."
+                    : "Paused Edge Tools for \(device.name)."
+            }
             syncVersion &+= 1
-            // Refresh provider list with generation guard so mobile provider status reflects toggle immediately.
+            // Refresh providers and grants with generation guards so provider health and revoked grants reflect toggle immediately.
             providersGen += 1
             let prGen = providersGen
             if let provResp = try? await client.edgeProviders(), prGen == providersGen {
                 enabled = provResp.enabled
                 providers = provResp.providers
+            }
+            grantsGen += 1
+            let gGen = grantsGen
+            if let latestGrants = try? await client.edgeGrants(includeRevoked: false), gGen == grantsGen {
+                grants = latestGrants
             }
         } catch {
             errorMessage = EdgeApprovalPolicy.explainError(error)
@@ -464,6 +568,8 @@ final class EdgeToolsStore {
     #if DEBUG
     func loadDemo(
         enabled: Bool = true,
+        settings: EdgeSettings = EdgeSettings(remotePhoneApprovals: false),
+        settingsSupported: Bool = true,
         providers: [EdgeProvider],
         devices: [EdgeDeviceSetting],
         grants: [EdgeGrant],
@@ -476,6 +582,8 @@ final class EdgeToolsStore {
         hasLoaded = true
         loading = false
         self.enabled = enabled
+        self.settings = settings
+        self.settingsSupported = settingsSupported
         self.providers = providers
         self.devices = devices
         self.grants = grants

@@ -242,6 +242,24 @@ final class EdgeToolsTests: XCTestCase {
         }
 
         do {
+            _ = try await remoteClient.getEdgeSettings()
+            XCTFail("Expected 403 edge_forbidden")
+        } catch DaemonError.http(status: 403, message: "edge_forbidden") {
+            // expected
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+
+        do {
+            _ = try await remoteClient.setEdgeSettings(remotePhoneApprovals: true)
+            XCTFail("Expected 403 edge_forbidden")
+        } catch DaemonError.http(status: 403, message: "edge_forbidden") {
+            // expected
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+
+        do {
             _ = try await remoteClient.decideEdgeAdminJob(id: "j1", decision: EdgeDecisionRequest(decision: .deny))
             XCTFail("Expected 403 edge_forbidden")
         } catch DaemonError.http(status: 403, message: "edge_forbidden") {
@@ -256,6 +274,22 @@ final class EdgeToolsTests: XCTestCase {
         let transport = StubTransport { req in
             let path = req.url?.path ?? ""
             switch (req.httpMethod, path) {
+            case ("GET", "/edge/settings"):
+                return (Data(#"{"settings":{"remotePhoneApprovals":false}}"#.utf8), 200)
+            case ("PATCH", "/edge/settings"):
+                let body = try XCTUnwrap(req.httpBody)
+                let obj = try XCTUnwrap(try JSONSerialization.jsonObject(with: body) as? [String: Any])
+                XCTAssertEqual(Set(obj.keys), ["remotePhoneApprovals"])
+                XCTAssertEqual(obj["remotePhoneApprovals"] as? Bool, true)
+                return (Data(#"{"settings":{"remotePhoneApprovals":true}}"#.utf8), 200)
+            case ("GET", "/edge/devices"):
+                return (Data(#"""
+                {"devices":[
+                  {"deviceId":"phone-1","name":"iPhone","platform":"ios","role":"phone","fingerprint":null,"edgeEnabled":true,"pairingEpoch":"ep-p1","updatedAt":1000},
+                  {"deviceId":"node-1","name":"Mac Studio","platform":"macos","role":"node","fingerprint":"a1b2c3d4e5f67890","edgeEnabled":false,"pairingEpoch":"ep-n1","updatedAt":1100},
+                  {"deviceId":"legacy-1","name":"Old Phone","platform":"ios","role":null,"edgeEnabled":false,"pairingEpoch":"ep-old","updatedAt":900}
+                ]}
+                """#.utf8), 200)
             case ("PATCH", "/edge/devices/dev-1"):
                 let body = try XCTUnwrap(req.httpBody)
                 let obj = try JSONSerialization.jsonObject(with: body) as? [String: Any]
@@ -275,6 +309,27 @@ final class EdgeToolsTests: XCTestCase {
             }
         }
         let client = DaemonClient(port: 4711, transport: transport)
+        let initialSettings = try await client.getEdgeSettings()
+        XCTAssertFalse(initialSettings.remotePhoneApprovals)
+        let updatedSettings = try await client.setEdgeSettings(remotePhoneApprovals: true)
+        XCTAssertTrue(updatedSettings.remotePhoneApprovals)
+
+        let devices = try await client.edgeDevices()
+        XCTAssertEqual(devices.count, 3)
+        XCTAssertTrue(devices[0].isPhone)
+        XCTAssertFalse(devices[0].isPeerNode)
+        XCTAssertTrue(devices[0].canToggleEdge)
+        XCTAssertNil(devices[0].shortFingerprint)
+
+        XCTAssertFalse(devices[1].isPhone)
+        XCTAssertTrue(devices[1].isPeerNode)
+        XCTAssertTrue(devices[1].canToggleEdge)
+        XCTAssertEqual(devices[1].fingerprint, "a1b2c3d4e5f67890")
+        XCTAssertEqual(devices[1].shortFingerprint, "a1b2c3d4")
+
+        XCTAssertTrue(devices[2].isMissingRole)
+        XCTAssertFalse(devices[2].canToggleEdge)
+
         let patched = try await client.setEdgeDeviceEnabled(id: "dev-1", enabled: true)
         XCTAssertTrue(patched.edgeEnabled)
         try await client.revokeEdgeGrant(id: "g-1")
@@ -283,7 +338,7 @@ final class EdgeToolsTests: XCTestCase {
             decision: EdgeDecisionRequest(decision: .approve, allowApprovedPrivate: true)
         )
         XCTAssertEqual(outcome.job.executionState, "succeeded")
-        XCTAssertEqual(transport.requests.count, 3)
+        XCTAssertEqual(transport.requests.count, 6)
     }
 
     func testTargetReachabilityDowngradesMismatchedNullAndExpiredEpochsToUnverified() {

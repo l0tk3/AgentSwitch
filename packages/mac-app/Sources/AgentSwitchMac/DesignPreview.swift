@@ -823,6 +823,8 @@ enum DesignPreview {
             manifestHash: "a1c2e3f4567890abcdef1234567890abcdef1234567890abcdef1234567890ab"
         )
         let devices: [EdgeDeviceSetting] = [
+            EdgeDeviceSetting(deviceId: "node-studio-01", name: "Mac Studio", platform: "macos", role: "node", fingerprint: "a1b2c3d4e5f67890abcdef1234567890", edgeEnabled: false, pairingEpoch: "pe-4a12c801", updatedAt: nowMs - 180_000),
+            EdgeDeviceSetting(deviceId: "node-linux-02", name: "dev-linux", platform: "linux", role: "node", fingerprint: "9f8e7d6c5b4a3210fedcba0987654321", edgeEnabled: true, pairingEpoch: "pe-8e77f192", updatedAt: nowMs - 90_000),
             EdgeDeviceSetting(deviceId: "iphone-demo-01", name: "Alex's iPhone", platform: "ios", role: "phone", edgeEnabled: true, pairingEpoch: "pe-7f31a9c0", updatedAt: nowMs - 60_000),
             EdgeDeviceSetting(deviceId: "pixel-demo-02", name: "Pixel 9 Pro", platform: "android", role: "phone", edgeEnabled: false, pairingEpoch: "pe-9b44e2d1", updatedAt: nowMs - 300_000),
         ]
@@ -879,11 +881,20 @@ enum DesignPreview {
                 readOnlyUnverified: true
             ),
         ]
-        model.edgeTools.loadDemo(enabled: true, providers: [localProvider, mobileProvider], devices: devices, grants: grants, pending: pending, now: now)
+        model.edgeTools.loadDemo(
+            enabled: true,
+            settings: EdgeSettings(remotePhoneApprovals: false),
+            settingsSupported: true,
+            providers: [localProvider, mobileProvider],
+            devices: devices,
+            grants: grants,
+            pending: pending,
+            now: now
+        )
         let lookName = InterfaceLook.current.isClassic ? "classic" : "pixel"
         for (suffix, appearanceName) in [("-light", NSAppearance.Name.aqua), ("-dark", .darkAqua)] {
             let appearance = NSAppearance(named: appearanceName)
-            try await renderSettings(.edgeTools, model: model, appearance: appearance, height: 1160,
+            try await renderSettings(.edgeTools, model: model, appearance: appearance, height: 1520,
                                      to: directory.appendingPathComponent("settings-edge-\(lookName)\(suffix).png"))
             let panel = EdgeApprovalPanelController.makeWindow(model: model, openSettings: {}, closePanel: {},
                                                                windowClass: PreviewWindow.self, appearance: appearance)

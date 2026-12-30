@@ -10,19 +10,33 @@ extension DaemonClient {
         }
     }
 
+    /// `GET /edge/settings` — local PC Edge Tools settings (`remotePhoneApprovals`, fail-closed default `false`).
+    public func getEdgeSettings() async throws -> EdgeSettings {
+        try requireLocalEdgeAdmin()
+        return try decode(EdgeSettingsResponse.self, try await dispatchCall("GET", "/edge/settings")).settings
+    }
+
+    /// `PATCH /edge/settings` (`{ remotePhoneApprovals: Bool }`) — updates local PC Edge Tools settings.
+    public func setEdgeSettings(remotePhoneApprovals: Bool) async throws -> EdgeSettings {
+        try requireLocalEdgeAdmin()
+        struct Body: Encodable { let remotePhoneApprovals: Bool }
+        let data = try await dispatchCall("PATCH", "/edge/settings", json: Body(remotePhoneApprovals: remotePhoneApprovals))
+        return try decode(EdgeSettingsResponse.self, data).settings
+    }
+
     /// `GET /edge/providers` — local PC provider (`pc.system.info`, `pc.net.diag`, `pc.net.http`) and paired mobile providers.
     public func edgeProviders() async throws -> EdgeProvidersResponse {
         try requireLocalEdgeAdmin()
         return try decode(EdgeProvidersResponse.self, try await dispatchCall("GET", "/edge/providers"))
     }
 
-    /// `GET /edge/devices` — paired devices and their Edge enablement settings.
+    /// `GET /edge/devices` — paired devices (`role == "phone"`, `role == "node"`, or legacy `nil`) and their Edge settings.
     public func edgeDevices() async throws -> [EdgeDeviceSetting] {
         try requireLocalEdgeAdmin()
         return try decode(EdgeDevicesResponse.self, try await dispatchCall("GET", "/edge/devices")).devices
     }
 
-    /// `PATCH /edge/devices/:id` (`{ edgeEnabled: Bool }`) — toggles Edge provider capability for a paired phone (`role == "phone"`).
+    /// `PATCH /edge/devices/:id` (`{ edgeEnabled: Bool }`) — toggles Edge access for a paired phone (`role == "phone"`) or peer node (`role == "node"`).
     public func setEdgeDeviceEnabled(id: String, enabled: Bool) async throws -> EdgeDeviceSettingPatchResult {
         try requireLocalEdgeAdmin()
         struct Body: Encodable { let edgeEnabled: Bool }

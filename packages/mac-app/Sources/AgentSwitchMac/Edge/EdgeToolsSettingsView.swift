@@ -51,8 +51,9 @@ struct EdgeToolsSettingsView: View {
                 }
 
                 pendingSection
-                providersSection
+                thisMacSection
                 devicesSection
+                providersSection
                 grantsSection
             }
         }
@@ -122,6 +123,49 @@ struct EdgeToolsSettingsView: View {
         }
     }
 
+    // MARK: - This Mac's Edge Tools (#7191)
+
+    private var thisMacSection: some View {
+        Section {
+            EdgeRemotePhoneApprovalRowView(
+                remotePhoneApprovals: store.settings.remotePhoneApprovals,
+                supported: store.settingsSupported,
+                busy: store.busySettings,
+                syncVersion: store.syncVersion
+            ) { next in
+                Task { await store.setRemotePhoneApprovals(next, client: model.client) }
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Peer Nodes Allowed to Call This Mac")
+                    .font(look.isClassic ? .subheadline.weight(.medium) : .system(size: 11.5, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(look.isClassic ? .primary : Look.ink)
+                Text("Paired PCs stay off by default until enabled here. Turning off revokes peer grants immediately.")
+                    .font(look.isClassic ? .caption : .system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(look.isClassic ? .secondary : Look.ink2)
+            }
+            .padding(.vertical, 2)
+
+            if store.peerNodes.isEmpty {
+                Text("No paired peer nodes. Paired Macs or Linux hosts appear here and stay off until enabled.")
+                    .font(look.isClassic ? .callout : .system(size: 11, design: .monospaced))
+                    .foregroundStyle(look.isClassic ? .secondary : Look.ink2)
+            } else {
+                ForEach(store.peerNodes) { node in
+                    EdgeDeviceRowView(
+                        device: node,
+                        busy: store.busyDevices.contains(node.deviceId),
+                        syncVersion: store.syncVersion
+                    ) { next in
+                        Task { await store.setDeviceEnabled(node, enabled: next, client: model.client) }
+                    }
+                }
+            }
+        } header: {
+            SectionLabel("This Mac's Edge Tools")
+        }
+    }
+
     // MARK: - Providers
 
     private var providersSection: some View {
@@ -150,8 +194,12 @@ struct EdgeToolsSettingsView: View {
 
     private var devicesSection: some View {
         Section {
+            Text("Paired phones are allowed by default on this Mac once enabled on the phone itself. Turn off to pause or block a phone from this Mac.")
+                .font(look.isClassic ? .caption : .system(size: 10.5, design: .monospaced))
+                .foregroundStyle(look.isClassic ? .secondary : Look.ink2)
+                .fixedSize(horizontal: false, vertical: true)
             if store.pairedPhones.isEmpty && store.legacyUnroledDevices.isEmpty {
-                Text("No paired phones. Pair a phone in Settings › Pairing to enable mobile Edge capabilities.")
+                Text("No paired phones. Pair a phone in Settings › Pairing to use mobile Edge capabilities.")
                     .foregroundStyle(look.isClassic ? .secondary : Look.ink2)
             } else {
                 ForEach(store.pairedPhones) { device in
@@ -167,7 +215,7 @@ struct EdgeToolsSettingsView: View {
                     HStack(spacing: 10) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(device.name)
-                            Text("\(device.platform) · Re-pair required (missing explicit phone role)")
+                            Text("\(device.platform) · Re-pair required (missing explicit role)")
                                 .font(look.isClassic ? .caption : .system(size: 10.5, design: .monospaced))
                                 .foregroundStyle(Color.waiting)
                         }
@@ -363,7 +411,91 @@ private struct EdgeProviderRowView: View {
     }
 }
 
-// MARK: - Paired Phone Toggle Row (zero Binding(get:set:))
+// MARK: - Remote Phone Approval Toggle Row (zero Binding(get:set:))
+
+private struct EdgeRemotePhoneApprovalRowView: View {
+    let remotePhoneApprovals: Bool
+    let supported: Bool
+    let busy: Bool
+    let syncVersion: Int
+    let onToggle: @MainActor (Bool) -> Void
+
+    @Environment(\.interfaceLook) private var look
+    @State private var isOn: Bool
+
+    init(
+        remotePhoneApprovals: Bool,
+        supported: Bool,
+        busy: Bool,
+        syncVersion: Int,
+        onToggle: @escaping @MainActor (Bool) -> Void
+    ) {
+        self.remotePhoneApprovals = remotePhoneApprovals
+        self.supported = supported
+        self.busy = busy
+        self.syncVersion = syncVersion
+        self.onToggle = onToggle
+        _isOn = State(initialValue: remotePhoneApprovals)
+    }
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Allow Paired Phones to Approve Local Requests")
+                    .font(look.isClassic ? .body : .system(size: 12, design: .monospaced))
+                    .foregroundStyle(look.isClassic ? .primary : Look.ink)
+                Text(
+                    supported
+                        ? "When enabled, paired phones can approve or deny this Mac's pc.* requests remotely. Off by default."
+                        : "Update the local daemon to configure remote phone approvals."
+                )
+                    .font(look.isClassic ? .caption : .system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(look.isClassic ? .secondary : Look.ink2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 12)
+            if supported {
+                if !isOn {
+                    Text("Off")
+                        .font(look.isClassic ? .caption : .system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(Look.faint)
+                        .padding(.top, 2)
+                }
+                if look.isClassic {
+                    Toggle("Allow Paired Phones to Approve Local Requests", isOn: $isOn)
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                        .disabled(busy)
+                } else {
+                    Toggle("", isOn: $isOn)
+                        .labelsHidden()
+                        .accessibilityLabel("Allow Paired Phones to Approve Local Requests")
+                        .fixedSize()
+                        .disabled(busy)
+                }
+            } else {
+                Text("Unavailable")
+                    .font(look.isClassic ? .caption : .system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(Look.faint)
+                    .padding(.top, 2)
+            }
+        }
+        .padding(.vertical, 2)
+        .onChange(of: isOn) { _, next in
+            guard supported, next != remotePhoneApprovals else { return }
+            onToggle(next)
+        }
+        .onChange(of: remotePhoneApprovals) { _, server in
+            if isOn != server { isOn = server }
+        }
+        .onChange(of: syncVersion) { _, _ in
+            if isOn != remotePhoneApprovals { isOn = remotePhoneApprovals }
+        }
+    }
+}
+
+// MARK: - Paired Device Toggle Row (phones & peer nodes; zero Binding(get:set:))
 
 private struct EdgeDeviceRowView: View {
     let device: EdgeDeviceSetting
@@ -382,19 +514,28 @@ private struct EdgeDeviceRowView: View {
         _isOn = State(initialValue: device.edgeEnabled)
     }
 
+    private var metadataLine: String {
+        var parts = [device.platform]
+        if let fp = device.shortFingerprint {
+            parts.append("fp \(fp)")
+        }
+        parts.append("epoch \(device.pairingEpoch.prefix(8))")
+        return parts.joined(separator: " · ")
+    }
+
     var body: some View {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(device.name)
                     .font(look.isClassic ? .body : .system(size: 12, design: .monospaced))
                     .foregroundStyle(look.isClassic ? .primary : Look.ink)
-                Text("\(device.platform) · epoch \(device.pairingEpoch.prefix(8))")
+                Text(metadataLine)
                     .font(look.isClassic ? .caption.monospaced() : .system(size: 10.5, design: .monospaced))
                     .foregroundStyle(look.isClassic ? .secondary : Look.faint)
             }
             Spacer(minLength: 12)
             if !isOn {
-                Text("Off")
+                Text(device.isPhone ? "Paused" : "Off")
                     .font(look.isClassic ? .caption : .system(size: 10.5, design: .monospaced))
                     .foregroundStyle(Look.faint)
             }

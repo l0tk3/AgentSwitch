@@ -356,25 +356,49 @@ public struct EdgeProvidersResponse: Decodable, Sendable, Equatable {
     }
 }
 
+public struct EdgeSettings: Codable, Sendable, Equatable {
+    public let remotePhoneApprovals: Bool
+
+    public init(remotePhoneApprovals: Bool = false) {
+        self.remotePhoneApprovals = remotePhoneApprovals
+    }
+}
+
+struct EdgeSettingsResponse: Decodable, Sendable {
+    let settings: EdgeSettings
+}
+
 public struct EdgeDeviceSetting: Identifiable, Decodable, Sendable, Equatable {
     public let deviceId: String
     public let name: String
     public let platform: String
     public let role: String?
+    public let fingerprint: String?
     public let edgeEnabled: Bool
     public let pairingEpoch: String
     public let updatedAt: Double
 
     public var id: String { deviceId }
-    /// Daemon `PATCH /edge/devices/:id` strictly requires `role === "phone"`.
-    public var canToggleEdge: Bool { role == "phone" }
+    public var isPhone: Bool { role == "phone" }
+    public var isPeerNode: Bool { role == "node" }
+    /// Daemon `PATCH /edge/devices/:id` accepts paired phones (`role == "phone"`) and peer nodes (`role == "node"`).
+    public var canToggleEdge: Bool { isPhone || isPeerNode }
     public var isMissingRole: Bool { role == nil }
+
+    /// Short lowercase fingerprint prefix for peer node display, or `nil` when absent/empty.
+    public var shortFingerprint: String? {
+        guard let raw = fingerprint?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        return String(raw.prefix(8))
+    }
 
     public init(
         deviceId: String,
         name: String,
         platform: String,
         role: String?,
+        fingerprint: String? = nil,
         edgeEnabled: Bool,
         pairingEpoch: String,
         updatedAt: Double
@@ -383,6 +407,7 @@ public struct EdgeDeviceSetting: Identifiable, Decodable, Sendable, Equatable {
         self.name = name
         self.platform = platform
         self.role = role
+        self.fingerprint = fingerprint
         self.edgeEnabled = edgeEnabled
         self.pairingEpoch = pairingEpoch
         self.updatedAt = updatedAt
