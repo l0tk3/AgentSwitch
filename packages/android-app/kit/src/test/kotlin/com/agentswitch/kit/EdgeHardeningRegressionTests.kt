@@ -29,6 +29,7 @@ import com.agentswitch.kit.edge.EdgeSavedApproval
 import com.agentswitch.kit.edge.EdgeSsrfGuard
 import com.agentswitch.kit.edge.EdgeStreamEvent
 import com.agentswitch.kit.edge.EdgeStreamParser
+import com.agentswitch.kit.edge.EdgeUiSnapshot
 import com.agentswitch.kit.edge.FileEdgePartitionStore
 import com.agentswitch.kit.edge.MemoryEdgePartitionStore
 import com.agentswitch.kit.support.KitJson
@@ -1463,5 +1464,183 @@ class EdgeHardeningRegressionTests {
         assertEquals("interrupted", t5.requests.single { it.path.endsWith("/q-dup/result") }.jsonBody!!["state"]?.jsonPrimitive?.content)
         assertTrue(store5.load(k5).pendingLeaseRequests.isEmpty())
         assertTrue(dns5.isEmpty())
+
+        // 6. #6974: `/progress` 403 (`edge_disabled`) or 409 (`edge_stale_epoch`) at STARTED/EXECUTING MUST abort before field I/O,
+        //    while 503 stays non-fatal; `/heartbeat` 403 invalidates same active partition, and a late 403 from an OLD partition NEVER disturbs the new partition!
+        suspend fun runProgressCase(progressStatus: Int, failFromStep: Int): Pair<Int, EdgeUiSnapshot> {
+            val dnsCount = java.util.concurrent.atomic.AtomicInteger(0)
+            var stepCount = 0
+            val tr = FakeTransport({ req, _ ->
+                var code = 200
+                val body = when {
+                    req.path.endsWith("/register") -> """{"provider":{"providerId":"device:d","pairingEpoch":"p","manifestHash":"$hash"}}"""
+                    req.path.endsWith("/pending") -> """{"snapshot":true,"cursor":6,"pairingEpoch":"p","jobs":[]}"""
+                    req.path.endsWith("/approval") -> """{"ok":true,"jobId":"j-prog","executionState":"accepted","dispatchEpoch":1,"lease":{"jobId":"j-prog","approvalDigest":"ad","pairingEpoch":"p","dispatchEpoch":1,"networkEpoch":"netA","leaseExpiresAt":220000,"canonicalParamsJson":${JsonPrimitive(canon)}}}"""
+                    req.path.endsWith("/progress") -> {
+                        stepCount++
+                        if (stepCount >= failFromStep) code = progressStatus
+                        when (code) {
+                            403 -> """{"error":"edge_disabled"}"""
+                            409 -> """{"error":"edge_stale_epoch"}"""
+                            503 -> """{"error":"unavailable"}"""
+                            else -> """{"ok":true,"jobId":"j-prog","executionState":"running"}"""
+                        }
+                    }
+                    req.path.endsWith("/result") -> """{"ok":true,"jobId":"j-prog","executionState":"failed","deliveryAcked":true}"""
+                    else -> """{"ok":true}"""
+                }
+                body.toByteArray() to httpResponse(req.url, code)
+            })
+            val apiP = AgentSwitchAPI(FixedEndpoint(APIEndpoint("192.168.1.5", 4713, EndpointKind.Lan)), tr, "fake")
+            val coP = EdgeCoordinator(
+                store = MemoryEdgePartitionStore(),
+                networkProvider = {
+                    object : EdgeNetworkBinding {
+                        override val networkEpoch = "netA"
+                        override val socketFactory: SocketFactory = SocketFactory.getDefault()
+                        override fun resolveAll(hostname: String): List<InetAddress> { dnsCount.incrementAndGet(); return emptyList() }
+                        override fun isLost() = false
+                        override fun observeNetPath() = JsonObject(emptyMap())
+                    }
+                },
+                availabilityProvider = { EdgeRuntimeAvailability("available") to EdgeRuntimeAvailability("available") },
+                nowMs = { 100_000L },
+                ioDispatcher = Dispatchers.Unconfined,
+            )
+            coP.updateGate(gate)
+            val (kp, _) = coP.syncAndReconcile(apiP, "fp", "d", this)
+            coP.handleStreamEvent(apiP, kp, EdgeStreamEvent.Heartbeat(EdgeHeartbeatChallenge("d", "p", "conn", 100_000L)), this)
+            coP.handleStreamEvent(apiP, kp, EdgeStreamEvent.JobPendingApproval(7L, baseJob.copy(jobId = "j-prog"), "d", "p"), this)
+            coP.approveJob("j-prog", this, confirmedTargetIdentity = pin)
+            advanceUntilIdle()
+            return dnsCount.get() to coP.currentSnapshot()
+        }
+        val (dns403Start, snap403Start) = runProgressCase(403, 1)
+        assertEquals(0, dns403Start)
+        assertFalse(snap403Start.canAcceptNewJob)
+        val (dns403Exec, snap403Exec) = runProgressCase(403, 2)
+        assertEquals(0, dns403Exec)
+        assertFalse(snap403Exec.canAcceptNewJob)
+        val (dns409Exec, snap409Exec) = runProgressCase(409, 2)
+        assertEquals(0, dns409Exec)
+        assertTrue(snap409Exec.canAcceptNewJob)
+        val (dns503Start, _) = runProgressCase(503, 1)
+        assertEquals(1, dns503Start)
+
+        // Heartbeat 403 on active partition closes stream & invalidates session; stale-partition 403 on old API does NOT disturb new partition!
+        var hbStatus = 200
+        val trA = FakeTransport({ req, _ ->
+            val code = if (req.path.endsWith("/heartbeat")) hbStatus else 200
+            val body = when {
+                req.path.endsWith("/register") -> """{"provider":{"providerId":"device:d","pairingEpoch":"pA","manifestHash":"$hash"}}"""
+                req.path.endsWith("/pending") -> """{"snapshot":true,"cursor":1,"pairingEpoch":"pA","jobs":[]}"""
+                req.path.endsWith("/heartbeat") && code == 403 -> """{"error":"edge_disabled"}"""
+                else -> """{"ok":true}"""
+            }
+            body.toByteArray() to httpResponse(req.url, code)
+        })
+        val trB = FakeTransport({ req, _ ->
+            val body = when {
+                req.path.endsWith("/register") -> """{"provider":{"providerId":"device:d","pairingEpoch":"pB","manifestHash":"$hash"}}"""
+                req.path.endsWith("/pending") -> """{"snapshot":true,"cursor":1,"pairingEpoch":"pB","jobs":[]}"""
+                else -> """{"ok":true}"""
+            }
+            body.toByteArray() to httpResponse(req.url)
+        })
+        val apiA = AgentSwitchAPI(FixedEndpoint(APIEndpoint("192.168.1.5", 4713, EndpointKind.Lan)), trA, "fake")
+        val apiB = AgentSwitchAPI(FixedEndpoint(APIEndpoint("192.168.1.6", 4713, EndpointKind.Lan)), trB, "fake")
+        val coHb = EdgeCoordinator(
+            store = MemoryEdgePartitionStore(),
+            networkProvider = {
+                object : EdgeNetworkBinding {
+                    override val networkEpoch = "netA"
+                    override val socketFactory: SocketFactory = SocketFactory.getDefault()
+                    override fun resolveAll(hostname: String) = emptyList<InetAddress>()
+                    override fun isLost() = false
+                    override fun observeNetPath() = JsonObject(emptyMap())
+                }
+            },
+            availabilityProvider = { EdgeRuntimeAvailability("available") to EdgeRuntimeAvailability("available") },
+            nowMs = { 100_000L },
+            ioDispatcher = Dispatchers.Unconfined,
+        )
+        coHb.updateGate(gate)
+        val (kA, _) = coHb.syncAndReconcile(apiA, "fpA", "d", this)
+        hbStatus = 403
+        assertFalse(coHb.handleStreamEvent(apiA, kA, EdgeStreamEvent.Heartbeat(EdgeHeartbeatChallenge("d", "pA", "cA", 100_000L)), this))
+        assertFalse(coHb.currentSnapshot().canAcceptNewJob)
+        // Switch to partition B -> late heartbeat event for old A is ignored without affecting B!
+        val (kB, _) = coHb.syncAndReconcile(apiB, "fpB", "d", this)
+        assertTrue(coHb.handleStreamEvent(apiB, kB, EdgeStreamEvent.Heartbeat(EdgeHeartbeatChallenge("d", "pB", "cB", 100_000L)), this))
+        assertFalse(coHb.handleStreamEvent(apiA, kA, EdgeStreamEvent.Heartbeat(EdgeHeartbeatChallenge("d", "pA", "cA", 100_000L)), this))
+        assertEquals("pB", coHb.currentSnapshot().pairingEpoch)
+        assertTrue(coHb.currentSnapshot().canAcceptNewJob)
+
+        // 7. #6975: Register 403 / Pending 403 / Register P2 + Pending 503 during EXECUTING MUST stop stale P1 job before field I/O!
+        suspend fun runSessionGateCase(route: String, statusCode: Int): Int {
+            val dnsCount = java.util.concurrent.atomic.AtomicInteger(0)
+            var stepCount = 0
+            var during = false
+            lateinit var triggerHook: suspend () -> Unit
+            val trG = FakeTransport({ req, _ ->
+                var code = 200
+                val body = when {
+                    during && route == "repaired" && req.path.endsWith("/register") ->
+                        """{"provider":{"providerId":"device:d","pairingEpoch":"p2","manifestHash":"$hash"}}"""
+                    during && (req.path.endsWith("/$route") || (route == "repaired" && req.path.endsWith("/pending"))) -> {
+                        code = statusCode
+                        if (statusCode == 403) """{"error":"edge_disabled"}""" else """{"error":"unavailable"}"""
+                    }
+                    req.path.endsWith("/register") -> """{"provider":{"providerId":"device:d","pairingEpoch":"p","manifestHash":"$hash"}}"""
+                    req.path.endsWith("/pending") -> """{"snapshot":true,"cursor":6,"pairingEpoch":"p","jobs":[]}"""
+                    req.path.endsWith("/approval") -> """{"ok":true,"jobId":"j-sg","executionState":"accepted","dispatchEpoch":1,"lease":{"jobId":"j-sg","approvalDigest":"ad","pairingEpoch":"p","dispatchEpoch":1,"networkEpoch":"netA","leaseExpiresAt":220000,"canonicalParamsJson":${JsonPrimitive(canon)}}}"""
+                    req.path.endsWith("/progress") -> {
+                        stepCount++
+                        if (stepCount == 2) {
+                            during = true
+                            try { triggerHook() } finally { during = false }
+                        }
+                        """{"ok":true,"jobId":"j-sg","executionState":"running"}"""
+                    }
+                    req.path.endsWith("/result") -> """{"ok":true,"jobId":"j-sg","executionState":"failed","deliveryAcked":true}"""
+                    else -> """{"ok":true}"""
+                }
+                body.toByteArray() to httpResponse(req.url, code)
+            })
+            val apiG = AgentSwitchAPI(FixedEndpoint(APIEndpoint("192.168.1.5", 4713, EndpointKind.Lan)), trG, "fake")
+            val coG = EdgeCoordinator(
+                store = MemoryEdgePartitionStore(),
+                networkProvider = {
+                    object : EdgeNetworkBinding {
+                        override val networkEpoch = "netA"
+                        override val socketFactory: SocketFactory = SocketFactory.getDefault()
+                        override fun resolveAll(hostname: String): List<InetAddress> { dnsCount.incrementAndGet(); return emptyList() }
+                        override fun isLost() = false
+                        override fun observeNetPath() = JsonObject(emptyMap())
+                    }
+                },
+                availabilityProvider = { EdgeRuntimeAvailability("available") to EdgeRuntimeAvailability("available") },
+                nowMs = { 100_000L },
+                ioDispatcher = Dispatchers.Unconfined,
+            )
+            coG.updateGate(gate)
+            val (kg, _) = coG.syncAndReconcile(apiG, "fp", "d", this)
+            coG.handleStreamEvent(apiG, kg, EdgeStreamEvent.Heartbeat(EdgeHeartbeatChallenge("d", "p", "conn", 100_000L)), this)
+            coG.handleStreamEvent(apiG, kg, EdgeStreamEvent.JobPendingApproval(7L, baseJob.copy(jobId = "j-sg"), "d", "p"), this)
+            triggerHook = {
+                if (route == "heartbeat") {
+                    coG.handleStreamEvent(apiG, kg, EdgeStreamEvent.Heartbeat(EdgeHeartbeatChallenge("d", "p", "conn", 100_000L)), this)
+                } else {
+                    runCatching { coG.syncAndReconcile(apiG, "fp", "d", this) }
+                }
+            }
+            coG.approveJob("j-sg", this, confirmedTargetIdentity = pin)
+            advanceUntilIdle()
+            return dnsCount.get()
+        }
+        assertEquals(0, runSessionGateCase("register", 403))
+        assertEquals(0, runSessionGateCase("pending", 403))
+        assertEquals(0, runSessionGateCase("repaired", 503))
+        assertEquals(1, runSessionGateCase("pending", 503))
     }
 }
