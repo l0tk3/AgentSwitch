@@ -25,24 +25,45 @@ data class HolidayWindow(val start: ZonedDateTime, val end: ZonedDateTime) {
  */
 enum class HolidayTheme(val rawValue: String, val displayName: String, val subtitle: String) {
     None("none", "Off", "Use your Light & Dark palettes"),
-    Christmas("christmas", "Christmas", "Dec 25 · Snow, fairy lights & Santa hats");
+    Christmas("christmas", "Christmas", "Dec 25 · Snow, fairy lights & Santa hats"),
+    NewYear("new_year", "New Year's Day", "Dec 31 – Jan 1 · Fireworks, champagne gold & starlight");
 
-    /** Local-time auto-enable window for [year] in [zone]; null for [None]. */
+    /** Local-time auto-enable window for holiday occurrence [year] in [zone]; null for [None]. */
     fun window(year: Int, zone: ZoneId): HolidayWindow? = when (this) {
         None -> null
         Christmas -> HolidayWindow(
             start = ZonedDateTime.of(year, 12, 25, 8, 0, 0, 0, zone),
             end = ZonedDateTime.of(year, 12, 26, 0, 0, 0, 0, zone),
         )
+        // Cross-year window: Dec 31 20:00 of (year - 1) through Jan 2 00:00 of year (28h).
+        NewYear -> HolidayWindow(
+            start = ZonedDateTime.of(year - 1, 12, 31, 20, 0, 0, 0, zone),
+            end = ZonedDateTime.of(year, 1, 2, 0, 0, 0, 0, zone),
+        )
     }
 
-    fun isActiveAt(now: ZonedDateTime): Boolean = window(now.year, now.zone)?.contains(now) == true
+    /**
+     * Occurrence year whose auto-enable window contains [now], or null if inactive.
+     * For cross-year windows (e.g. `NewYear`), both `2026-12-31 21:00` and `2027-01-01 10:00` return `2027`.
+     */
+    fun activeWindowYear(now: ZonedDateTime): Int? {
+        for (candidate in listOf(now.year, now.year + 1)) {
+            if (window(candidate, now.zone)?.contains(now) == true) return candidate
+        }
+        return null
+    }
+
+    fun isActiveAt(now: ZonedDateTime): Boolean = activeWindowYear(now) != null
 
     companion object {
         /** All seasonal holidays (excluding [None]). */
         val seasonal: List<HolidayTheme> = entries.filter { it != None }
 
         fun load(raw: String?): HolidayTheme = entries.firstOrNull { it.rawValue == raw } ?: None
+
+        /** Target New Year's calendar year for header badge (`month >= 11 ? year + 1 : year`). */
+        fun displayNewYear(now: ZonedDateTime = ZonedDateTime.now()): Int =
+            if (now.monthValue >= 11) now.year + 1 else now.year
     }
 }
 
@@ -101,12 +122,14 @@ object HolidaySchedule {
         store.putString(autoAppliedKey, null)
         if (theme == HolidayTheme.None) {
             for (h in HolidayTheme.seasonal) {
-                if (h.isActiveAt(now)) {
-                    store.putInt(appliedYearKey(h), now.year)
+                h.activeWindowYear(now)?.let { windowYear ->
+                    store.putInt(appliedYearKey(h), windowYear)
                 }
             }
-        } else if (theme.isActiveAt(now)) {
-            store.putInt(appliedYearKey(theme), now.year)
+        } else {
+            theme.activeWindowYear(now)?.let { windowYear ->
+                store.putInt(appliedYearKey(theme), windowYear)
+            }
         }
     }
 
@@ -129,8 +152,9 @@ object HolidaySchedule {
 
         if (auto) {
             for (h in HolidayTheme.seasonal) {
-                if (h.isActiveAt(now) && store.getInt(appliedYearKey(h), 0) != now.year) {
-                    store.putInt(appliedYearKey(h), now.year)
+                val windowYear = h.activeWindowYear(now) ?: continue
+                if (store.getInt(appliedYearKey(h), 0) != windowYear) {
+                    store.putInt(appliedYearKey(h), windowYear)
                     if (active == HolidayTheme.None) {
                         store.putString(activeKey, h.rawValue)
                         store.putString(autoAppliedKey, h.rawValue)

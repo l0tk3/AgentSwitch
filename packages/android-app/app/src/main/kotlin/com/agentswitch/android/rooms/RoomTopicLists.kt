@@ -182,7 +182,7 @@ internal fun TopicsEntryRow(news: Int, modifier: Modifier, open: () -> Unit) {
             if (classic) Box(
                 Modifier.defaultMinSize(minWidth = 20.dp, minHeight = 20.dp).background(Theme.signal, CircleShape).padding(horizontal = 6.dp),
                 contentAlignment = Alignment.Center,
-            ) { Text(news.toString(), color = Color.White, style = plain(12, FontWeight.Bold), maxLines = 1) }
+            ) { Text(news.toString(), color = Theme.onFill, style = plain(12, FontWeight.Bold), maxLines = 1) }
             else Text("[$news]", color = Theme.signal, style = mono(13), maxLines = 1)
         }
         if (classic) Text("›", color = Theme.inkDim, style = plain(17))
@@ -289,7 +289,7 @@ private fun FollowedTopicCard(t: RoomFollowedTopic, open: () -> Unit) {
             Spacer(Modifier.weight(1f))
             if (t.unseen && !t.closed) Text(
                 "新回复", Modifier.background(Theme.signal, RoundedCornerShape(if (classic) 8.dp else 0.dp)).padding(horizontal = 6.dp, vertical = 1.dp),
-                color = Color.White, style = plain(11, FontWeight.SemiBold), maxLines = 1,
+                color = Theme.onFill, style = plain(11, FontWeight.SemiBold), maxLines = 1,
             )
             t.last?.let { Text(RoomWords.stamp(it.at), color = Theme.inkDim, style = plain(12), maxLines = 1) }
         }

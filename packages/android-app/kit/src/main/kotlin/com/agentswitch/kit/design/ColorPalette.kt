@@ -295,6 +295,36 @@ object PaletteCatalog {
         top = 0xA98BFF, topDeep = 0x4B4FE0, fill = 0xECEAE4, onFill = 0x050907,
     )
 
+    // New Year's Day holiday palettes (Dark: Midnight Champagne Gold; Light L1: Crisp Morning Mist White + Midnight Blue & Gold).
+    val classicLightNewYear = PaletteTokens(
+        dark = false, signal = 0x24468E, busy = 0x24468E, waiting = 0xB85E0B, done = 0x1B7F4B, failed = 0xC9352E,
+        base = 0xF7F9FC, chrome = 0xEEF2F8, panel = 0xFFFFFF, raised = 0xE4EAF4, said = 0xF0F4FA,
+        line = 0xD5DFEE, pixelShadow = 0xC4D1E4, deck = 0xFFFFFF,
+        ink = 0x151B28, secondaryInk = 0x465066, inkDim = 0x626E85,
+        top = 0x8E5CF7, topDeep = 0x2F3DC8, fill = 0x24468E, onFill = 0xFFFFFF,
+    )
+    val classicDarkNewYear = PaletteTokens(
+        dark = true, signal = 0xE8B949, busy = 0xE8B949, waiting = 0xF58B2E, done = 0x38C985, failed = 0xF25C54,
+        base = 0x0B0F1A, chrome = 0x121829, panel = 0x151D30, raised = 0x1E2840, said = 0x222A42,
+        line = 0x283450, pixelShadow = 0x080B14, deck = 0x151D30,
+        ink = 0xF4EFE6, secondaryInk = 0xAEB5C7, inkDim = 0x7A839B,
+        top = 0xA58BFF, topDeep = 0x3D4BE0, fill = 0xE8B949, onFill = 0x0B0F1A,
+    )
+    val pixelLightNewYear = PaletteTokens(
+        dark = false, signal = 0x1E3F8A, busy = 0x147299, waiting = 0xB55808, done = 0x1C7D47, failed = 0xC72E28,
+        base = 0xF5F7FB, chrome = 0xEBF0F7, panel = 0xFCFDFE, raised = 0xE1E8F3, said = 0xEDF2F9,
+        line = 0xCCD7E8, pixelShadow = 0xBCC9DC, deck = 0xEBF0F7,
+        ink = 0x141926, secondaryInk = 0x444E63, inkDim = 0x606B82,
+        top = 0x7A3CF0, topDeep = 0x3B3FD8, fill = 0x141926, onFill = 0xF5F7FB,
+    )
+    val pixelDarkNewYear = PaletteTokens(
+        dark = true, signal = 0xF5C451, busy = 0x5AD2FF, waiting = 0xFFB020, done = 0x5EE088, failed = 0xFF5A52,
+        base = 0x060810, chrome = 0x0E1322, panel = 0x111728, raised = 0x192138, said = 0x1A223A,
+        line = 0x26314C, pixelShadow = 0x080B14, deck = 0x0E1322,
+        ink = 0xF2EDE4, secondaryInk = 0xA8B0C4, inkDim = 0x76809A,
+        top = 0xA98BFF, topDeep = 0x4B4FE0, fill = 0xF2EDE4, onFill = 0x060810,
+    )
+
     private fun makeLight(
         look: InterfaceLook,
         ground: Int, chrome: Int, panel: Int, said: Int, line: Int,
@@ -489,11 +519,19 @@ object PaletteCatalog {
         activeHoliday: HolidayTheme = HolidayTheme.None,
         decorationsOnly: Boolean = false,
     ): PaletteTokens {
-        if (activeHoliday == HolidayTheme.Christmas && !decorationsOnly) {
-            return if (look.isClassic) {
-                if (dark) classicDarkChristmas else classicLightChristmas
-            } else {
-                if (dark) pixelDarkChristmas else pixelLightChristmas
+        if (activeHoliday != HolidayTheme.None && !decorationsOnly) {
+            return when (activeHoliday) {
+                HolidayTheme.Christmas -> if (look.isClassic) {
+                    if (dark) classicDarkChristmas else classicLightChristmas
+                } else {
+                    if (dark) pixelDarkChristmas else pixelLightChristmas
+                }
+                HolidayTheme.NewYear -> if (look.isClassic) {
+                    if (dark) classicDarkNewYear else classicLightNewYear
+                } else {
+                    if (dark) pixelDarkNewYear else pixelLightNewYear
+                }
+                HolidayTheme.None -> classicLightDefault
             }
         }
         return if (!dark) {

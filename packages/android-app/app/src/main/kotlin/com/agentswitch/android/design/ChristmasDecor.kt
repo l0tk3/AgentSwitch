@@ -116,7 +116,7 @@ private val skyFlakes = listOf(
  * - Uses calm ~12.5 fps (`delay(80L)`) instead of 60/120Hz Choreographer polling.
  */
 @Composable
-private fun rememberPowerSaveMode(): Boolean {
+internal fun rememberPowerSaveMode(): Boolean {
     val context = LocalContext.current
     val pm = remember(context) { context.getSystemService(PowerManager::class.java) }
     var powerSave by remember(pm) { mutableStateOf(pm?.isPowerSaveMode == true) }
@@ -168,6 +168,10 @@ private fun rememberSnowClock(): State<Float> {
 /** Winter-sky gradient wash + soft snowflakes behind `NavBar` and status bar (non-interactive). */
 @Composable
 fun ChristmasBarBackdrop(modifier: Modifier = Modifier) {
+    if (Theme.isNewYear) {
+        NewYearBarBackdrop(modifier)
+        return
+    }
     if (!Theme.isChristmas) return
     val dark = Theme.isDark
     val classic = LocalLook.current.isClassic
@@ -326,6 +330,10 @@ private fun DrawScope.drawVectorSnowflake(center: Offset, radius: Float, dark: B
  */
 @Composable
 fun ChristmasFairyLightsBar(modifier: Modifier = Modifier) {
+    if (Theme.isNewYear) {
+        NewYearGarlandBar(modifier)
+        return
+    }
     val dark = Theme.isDark
     val classic = LocalLook.current.isClassic
     val lineColor = Theme.line
@@ -413,9 +421,13 @@ fun ChristmasFairyLightsBar(modifier: Modifier = Modifier) {
     }
 }
 
-/** Compact holiday pill for top-level navigation bars (`❄ Merry Christmas` in Classic, `* XMAS *` in Pixel). */
+/** Compact holiday pill for top-level navigation bars (Christmas: `❄ Merry Christmas` / `* XMAS *`; New Year: `★ 2027` / `* 2027 *`). */
 @Composable
 fun ChristmasHeaderBadge(modifier: Modifier = Modifier) {
+    if (Theme.isNewYear) {
+        NewYearHeaderBadge(modifier)
+        return
+    }
     if (!Theme.isChristmas) return
     val classic = LocalLook.current.isClassic
     val dark = Theme.isDark
@@ -481,9 +493,13 @@ fun ChristmasHeaderBadge(modifier: Modifier = Modifier) {
     }
 }
 
-/** Subtle organic wavy snowdrift cap resting along the top inner edge of a Classic compose box. */
+/** Subtle seasonal top cap on compose box (Christmas Classic snowdrift; New Year Classic & Pixel champagne gold hairline). */
 @Composable
 fun ChristmasSnowdriftCap(modifier: Modifier = Modifier, cornerRadius: Dp = 20.dp) {
+    if (Theme.isNewYear) {
+        NewYearGoldCap(modifier, cornerRadius = cornerRadius)
+        return
+    }
     if (!Theme.isChristmas || !LocalLook.current.isClassic) return
     val dark = Theme.isDark
     Canvas(modifier.fillMaxWidth().height(7.dp).clearAndSetSemantics { }) {
@@ -565,7 +581,12 @@ private val pixelHatFurShade = Color(0xFFDBD5C7)
  */
 @Composable
 fun SantaHatOverlay(side: Dp, classic: Boolean, modifier: Modifier = Modifier) {
-    if (!Theme.isChristmas || side < 18.dp) return
+    if (side < 18.dp) return
+    if (Theme.isNewYear) {
+        NewYearStarOrnament(side = side, classic = classic, modifier = modifier)
+        return
+    }
+    if (!Theme.isChristmas) return
     val dark = Theme.isDark
     if (classic) {
         val hatW = side * 1.12f

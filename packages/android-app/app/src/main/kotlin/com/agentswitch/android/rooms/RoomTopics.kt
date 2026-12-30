@@ -154,7 +154,7 @@ internal fun TopicFoot(
             if (new) Text(
                 "新",
                 Modifier.background(Theme.signal, if (classic) CircleShape else RoundedCornerShape(0.dp)).padding(horizontal = 5.dp, vertical = 1.dp),
-                color = Color.White, style = plain(11, FontWeight.Bold), maxLines = 1,
+                color = Theme.onFill, style = plain(11, FontWeight.Bold), maxLines = 1,
             )
             RoomTopicWords.last(info, RoomWords::time)?.let {
                 Text(it, Modifier.weight(1f, fill = false), color = Theme.inkDim, style = plain(12), maxLines = 1, overflow = TextOverflow.Ellipsis)

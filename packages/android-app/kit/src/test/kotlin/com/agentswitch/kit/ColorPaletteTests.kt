@@ -149,6 +149,47 @@ class ColorPaletteTests {
         )
         assertEquals(0x0E1621, holidayDecorOnly.base)
         assertEquals(0x4EA4F6, holidayDecorOnly.signal)
+
+        // New Year holiday palettes (all 4 modes) + Decorations Only preservation + WCAG AA/AAA checks.
+        val nyClassicDark = PaletteCatalog.resolve(InterfaceLook.Classic, dark = true, activeHoliday = HolidayTheme.NewYear)
+        assertEquals(0x0B0F1A, nyClassicDark.base)
+        assertEquals(0xE8B949, nyClassicDark.signal)
+        assertEquals(0x0B0F1A, nyClassicDark.onFill)
+        val nyClassicLight = PaletteCatalog.resolve(InterfaceLook.Classic, dark = false, activeHoliday = HolidayTheme.NewYear)
+        assertEquals(0xF7F9FC, nyClassicLight.base)
+        assertEquals(0xEEF2F8, nyClassicLight.chrome)
+        assertEquals(0xFFFFFF, nyClassicLight.panel)
+        assertEquals(0x24468E, nyClassicLight.signal)
+        assertEquals(0xFFFFFF, nyClassicLight.onFill)
+        val nyPixelDark = PaletteCatalog.resolve(InterfaceLook.Pixel, dark = true, activeHoliday = HolidayTheme.NewYear)
+        assertEquals(0x060810, nyPixelDark.base)
+        assertEquals(0xF5C451, nyPixelDark.signal)
+        assertEquals(0x5AD2FF, nyPixelDark.busy)
+        assertEquals(0x060810, nyPixelDark.onFill)
+        val nyPixelLight = PaletteCatalog.resolve(InterfaceLook.Pixel, dark = false, activeHoliday = HolidayTheme.NewYear)
+        assertEquals(0xF5F7FB, nyPixelLight.base)
+        assertEquals(0xEBF0F7, nyPixelLight.chrome)
+        assertEquals(0xFCFDFE, nyPixelLight.panel)
+        assertEquals(0x1E3F8A, nyPixelLight.signal)
+        assertEquals(0x147299, nyPixelLight.busy)
+        assertEquals(0xF5F7FB, nyPixelLight.onFill)
+
+        for (t in listOf(nyClassicDark, nyClassicLight, nyPixelDark, nyPixelLight)) {
+            assertTrue(ColorMath.contrastRatio(t.ink, t.panel) >= 14.5)
+            assertTrue(ColorMath.contrastRatio(t.secondaryInk, t.panel) >= 7.5)
+            assertTrue(ColorMath.contrastRatio(t.signal, t.panel) >= 8.4)
+            assertTrue(ColorMath.contrastRatio(t.onFill, t.fill) >= 8.8)
+        }
+
+        val nyDecorOnly = PaletteCatalog.resolve(
+            look = InterfaceLook.Pixel,
+            dark = true,
+            darkId = DarkPaletteId.MidnightSlate,
+            activeHoliday = HolidayTheme.NewYear,
+            decorationsOnly = true,
+        )
+        assertEquals(0x0E1621, nyDecorOnly.base)
+        assertEquals(0x4EA4F6, nyDecorOnly.signal)
     }
 
     @Test

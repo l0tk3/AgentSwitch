@@ -170,11 +170,57 @@ class HolidayScheduleTests {
 
     @Test
     fun nextBoundaryComputesExactTransitionsAcrossYears() {
-        assertEquals(at(2026, 12, 25, 8, 0, 0), HolidaySchedule.nextBoundary(at(2026, 1, 1, 0, 0)))
+        // Jan 1 00:00 is inside New Year 2026 window -> next boundary is Jan 2 00:00.
+        assertEquals(at(2026, 1, 2, 0, 0, 0), HolidaySchedule.nextBoundary(at(2026, 1, 1, 0, 0)))
+        assertEquals(at(2026, 12, 25, 8, 0, 0), HolidaySchedule.nextBoundary(at(2026, 1, 2, 0, 0)))
         assertEquals(at(2026, 12, 25, 8, 0, 0), HolidaySchedule.nextBoundary(at(2026, 12, 25, 7, 59, 59)))
         assertEquals(at(2026, 12, 26, 0, 0, 0), HolidaySchedule.nextBoundary(at(2026, 12, 25, 8, 0, 0)))
         assertEquals(at(2026, 12, 26, 0, 0, 0), HolidaySchedule.nextBoundary(at(2026, 12, 25, 23, 59, 59)))
-        assertEquals(at(2027, 12, 25, 8, 0, 0), HolidaySchedule.nextBoundary(at(2026, 12, 26, 0, 0, 0)))
-        assertEquals(at(2027, 12, 25, 8, 0, 0), HolidaySchedule.nextBoundary(at(2026, 12, 31, 23, 59, 59)))
+        // After Dec 26, next boundary is New Year 2027 start on Dec 31 20:00.
+        assertEquals(at(2026, 12, 31, 20, 0, 0), HolidaySchedule.nextBoundary(at(2026, 12, 26, 0, 0, 0)))
+        assertEquals(at(2026, 12, 31, 20, 0, 0), HolidaySchedule.nextBoundary(at(2026, 12, 31, 19, 59, 59)))
+        assertEquals(at(2027, 1, 2, 0, 0, 0), HolidaySchedule.nextBoundary(at(2026, 12, 31, 20, 0, 0)))
+        assertEquals(at(2027, 1, 2, 0, 0, 0), HolidaySchedule.nextBoundary(at(2026, 12, 31, 23, 59, 59)))
+        assertEquals(at(2027, 12, 25, 8, 0, 0), HolidaySchedule.nextBoundary(at(2027, 1, 2, 0, 0, 0)))
+    }
+
+    @Test
+    fun newYearCrossYearWindowAndDismissalDoNotReTriggerAtMidnight() {
+        // Window boundaries: Dec 31 20:00 -> Jan 2 00:00 (occurrence year 2027).
+        assertNull(HolidayTheme.NewYear.activeWindowYear(at(2026, 12, 31, 19, 59, 59)))
+        assertEquals(2027, HolidayTheme.NewYear.activeWindowYear(at(2026, 12, 31, 20, 0, 0)))
+        assertEquals(2027, HolidayTheme.NewYear.activeWindowYear(at(2027, 1, 1, 0, 0, 0)))
+        assertEquals(2027, HolidayTheme.NewYear.activeWindowYear(at(2027, 1, 1, 23, 59, 59)))
+        assertNull(HolidayTheme.NewYear.activeWindowYear(at(2027, 1, 2, 0, 0, 0)))
+
+        assertEquals(2027, HolidayTheme.displayNewYear(at(2026, 11, 1, 0, 0)))
+        assertEquals(2027, HolidayTheme.displayNewYear(at(2026, 12, 31, 21, 0)))
+        assertEquals(2027, HolidayTheme.displayNewYear(at(2027, 1, 1, 9, 0)))
+        assertEquals(2026, HolidayTheme.displayNewYear(at(2026, 10, 31, 23, 59)))
+
+        // Auto-enables at Dec 31 20:00, records occurrence year 2027, and auto-exits at Jan 2 00:00.
+        val store = MemoryStore().apply {
+            putString(AppTheme.key, AppTheme.Dark.rawValue)
+            putString(DarkPaletteId.key, DarkPaletteId.MidnightSlate.rawValue)
+        }
+        assertTrue(HolidaySchedule.reconcile(store, at(2026, 12, 31, 20, 0, 0)))
+        assertEquals(HolidayTheme.NewYear, HolidayTheme.load(store.getString(HolidaySchedule.activeKey)))
+        assertEquals(2027, store.getInt(HolidaySchedule.appliedYearKey(HolidayTheme.NewYear), 0))
+
+        // Dismissed on Dec 31 evening -> MUST NOT re-enable after midnight on Jan 1!
+        HolidaySchedule.userChoseHoliday(HolidayTheme.None, store, at(2026, 12, 31, 21, 30, 0))
+        assertEquals(HolidayTheme.None, HolidayTheme.load(store.getString(HolidaySchedule.activeKey)))
+        assertEquals(2027, store.getInt(HolidaySchedule.appliedYearKey(HolidayTheme.NewYear), 0))
+        assertFalse(HolidaySchedule.reconcile(store, at(2027, 1, 1, 0, 0, 1)))
+        assertFalse(HolidaySchedule.reconcile(store, at(2027, 1, 1, 12, 0, 0)))
+        assertEquals(HolidayTheme.None, HolidayTheme.load(store.getString(HolidaySchedule.activeKey)))
+
+        // Next New Year's Eve (2027-12-31 20:00 -> occurrence 2028) auto-enables cleanly again.
+        assertTrue(HolidaySchedule.reconcile(store, at(2027, 12, 31, 20, 0, 0)))
+        assertEquals(HolidayTheme.NewYear, HolidayTheme.load(store.getString(HolidaySchedule.activeKey)))
+        assertEquals(2028, store.getInt(HolidaySchedule.appliedYearKey(HolidayTheme.NewYear), 0))
+        assertTrue(HolidaySchedule.reconcile(store, at(2028, 1, 2, 0, 0, 0)))
+        assertEquals(HolidayTheme.None, HolidayTheme.load(store.getString(HolidaySchedule.activeKey)))
+        assertEquals(DarkPaletteId.MidnightSlate.rawValue, store.getString(DarkPaletteId.key))
     }
 }

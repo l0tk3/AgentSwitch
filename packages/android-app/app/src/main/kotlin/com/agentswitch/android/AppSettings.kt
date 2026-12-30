@@ -151,8 +151,8 @@ class AppSettings(context: Context) {
         HolidaySchedule.setDecorationsOnly(enabled, holidayStore)
     }
 
-    /** True when Christmas decorations (snow, fairy lights, Santa hats) should be rendered. */
-    val decorationsActive: Boolean get() = activeHoliday == HolidayTheme.Christmas
+    /** True when any seasonal holiday decorations (Christmas, New Year's Day, ...) should be rendered. */
+    val decorationsActive: Boolean get() = activeHoliday != HolidayTheme.None
 
     /** Reconciles seasonal holiday schedule against [now]; returns true if [activeHoliday] changed. */
     fun reconcileHoliday(now: ZonedDateTime = ZonedDateTime.now()): Boolean {

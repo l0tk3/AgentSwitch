@@ -82,11 +82,11 @@ fun NavBar(
     narrowLeading: (@Composable RowScope.() -> Unit)? = null,
     /** `trailing` narrower (its words in a `…` menu), where the title needs the room even then (`BarFrame`). */
     narrowTrailing: (@Composable RowScope.() -> Unit)? = null,
-    /** Shows the compact holiday pill in the leading slot when Christmas theme is active and no custom leading is set. */
+    /** Shows the compact holiday pill in the leading slot when a holiday theme is active and no custom leading is set. */
     holidayBadge: Boolean = false,
 ) {
-    val christmas = Theme.isChristmas
-    val showBadge = christmas && holidayBadge
+    val holidayDecor = Theme.hasHolidayDecor
+    val showBadge = holidayDecor && holidayBadge
     val effectiveLeading: @Composable RowScope.() -> Unit = if (showBadge) {
         { ChristmasHeaderBadge(Modifier.padding(start = 4.dp)) }
     } else leading
@@ -95,7 +95,7 @@ fun NavBar(
     } else narrowLeading
     Column(modifier.fillMaxWidth().background(ground)) {
         Box(Modifier.fillMaxWidth()) {
-            if (christmas) ChristmasBarBackdrop(Modifier.matchParentSize())
+            if (holidayDecor) ChristmasBarBackdrop(Modifier.matchParentSize())
             Box(Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.statusBars)) {
                 BarFrame(
                     minHeight = 48.dp,
@@ -118,7 +118,7 @@ fun NavBar(
                 )
             }
         }
-        if (christmas) ChristmasFairyLightsBar() else HairRule()
+        if (holidayDecor) ChristmasFairyLightsBar() else HairRule()
     }
 }
 

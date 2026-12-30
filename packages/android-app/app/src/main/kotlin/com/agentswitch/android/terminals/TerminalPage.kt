@@ -221,9 +221,9 @@ fun TerminalPage(terminal: TerminalInfo, from: String = "Terminals") {
     }
     val record = remember(id) { SessionRecordModel(demo = if (demo) { h, sid -> DemoData.sessionRecord(h, sid, demoScreen) } else null) }
     // The page of a terminal is dark in light mode too (docs/ui-v0.md §3b): raw terminal stays dark & ANSI untouched,
-    // while Simple View follows the app's active theme (including Light/Dark and Christmas).
+    // while Simple View follows the app's active theme (including Light/Dark and active holiday).
     val appDark = Theme.isDark
-    val appChristmas = Theme.isChristmas
+    val appHoliday = Theme.holiday
     val appPalette = LocalPalette.current
     // The bars of the phone read light on the terminal's dark ground in light mode too.
     val view = LocalView.current
@@ -237,7 +237,7 @@ fun TerminalPage(terminal: TerminalInfo, from: String = "Terminals") {
     AgentSwitchTheme(
         look,
         dark = if (viewMode == TerminalViewMode.Simple) appDark else true,
-        christmas = if (viewMode == TerminalViewMode.Simple) appChristmas else false,
+        holiday = if (viewMode == TerminalViewMode.Simple) appHoliday else com.agentswitch.kit.design.HolidayTheme.None,
         palette = if (viewMode == TerminalViewMode.Simple) appPalette else Palette.of(look, dark = true, christmas = false),
     ) {
         PageContent(terminal, from, page, record, viewMode) { mode ->
@@ -968,11 +968,11 @@ private fun PageBar(
     from: String, onBack: () -> Unit, onToggle: () -> Unit, onMore: (Rect) -> Unit,
 ) {
     val classic = LocalLook.current.isClassic
-    val christmas = simple && Theme.isChristmas
+    val holidayDecor = simple && Theme.hasHolidayDecor
     var more by remember { mutableStateOf(Rect.Zero) }
     Column(Modifier.fillMaxWidth().background(ground)) {
         Box(Modifier.fillMaxWidth()) {
-            if (christmas) ChristmasBarBackdrop(Modifier.matchParentSize())
+            if (holidayDecor) ChristmasBarBackdrop(Modifier.matchParentSize())
             Box(Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.statusBars)) {
                 // 48dp, or as tall as its name and state are at a larger text size (lead #3334). Where the state would be cut,
                 // back is its arrow alone, and Git shows only beside a name it leaves whole (lead #3400).
@@ -1016,7 +1016,7 @@ private fun PageBar(
                 )
             }
         }
-        if (christmas) ChristmasFairyLightsBar() else HairRule()
+        if (holidayDecor) ChristmasFairyLightsBar() else HairRule()
     }
 }
 

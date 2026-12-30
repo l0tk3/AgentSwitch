@@ -100,7 +100,7 @@ fun RoomFaceView(face: RoomFace?, modifier: Modifier = Modifier, you: Boolean = 
             contentAlignment = Alignment.Center,
         ) {
             // Its own line height: the default one (24sp) is taller than a small face and pushed the word down.
-            Text("YOU", color = if (classic) Color.White else Theme.base, fontSize = (side.value * 0.38f).sp, fontWeight = FontWeight.Bold,
+            Text("YOU", color = if (classic) Theme.onFill else Theme.base, fontSize = (side.value * 0.38f).sp, fontWeight = FontWeight.Bold,
                 fontFamily = if (classic) FontFamily.Default else Fonts.mono, maxLines = 1, lineHeight = (side.value * 0.46f).sp)
         }
         return
@@ -142,7 +142,7 @@ fun RoomAvatarView(
     santaHat: Boolean = true,
 ) {
     val rewound = seat?.rewound?.marked == true
-    val showHat = santaHat && Theme.isChristmas && side >= 18.dp
+    val showHat = santaHat && Theme.hasHolidayDecor && side >= 18.dp
     // Taken back on Claude's safeguard or by a recall (user #288; on the phone #888): an amber `↺` until seen on its card.
     if (!rewound && !showHat) { AvatarDrawn(seat, modifier, you, side, handle); return }
     val classic = LocalLook.current.isClassic
@@ -387,8 +387,9 @@ object RoomWords {
                     is RoomRun.Mention -> {
                         flush()
                         val me = run.name == RoomSeat.you
+                        val onSig = if (signal.red * 0.2126f + signal.green * 0.7152f + signal.blue * 0.0722f > 0.45f) Color(0xFF0B0F1A) else Color.White
                         val style = if (classic) {
-                            SpanStyle(fontWeight = if (run.bold) FontWeight.Bold else FontWeight.Medium, color = if (me) Color.White else signal, background = if (me) signal else Color.Unspecified)
+                            SpanStyle(fontWeight = if (run.bold) FontWeight.Bold else FontWeight.Medium, color = if (me) onSig else signal, background = if (me) signal else Color.Unspecified)
                         } else {
                             SpanStyle(fontFamily = Fonts.mono, fontSize = 12.sp, fontWeight = if (run.bold) FontWeight.Bold else FontWeight.SemiBold, color = if (me) base else ink, background = if (me) ink else Color.Unspecified)
                         }
@@ -426,8 +427,9 @@ object RoomWords {
                 is RoomRun.Mention -> {
                     flush()
                     val me = run.name == RoomSeat.you
+                    val onSig = if (signal.red * 0.2126f + signal.green * 0.7152f + signal.blue * 0.0722f > 0.45f) Color(0xFF0B0F1A) else Color.White
                     val style = if (classic) {
-                        SpanStyle(fontWeight = if (run.bold) FontWeight.Bold else FontWeight.Medium, color = if (me) Color.White else signal, background = if (me) signal else Color.Unspecified)
+                        SpanStyle(fontWeight = if (run.bold) FontWeight.Bold else FontWeight.Medium, color = if (me) onSig else signal, background = if (me) signal else Color.Unspecified)
                     } else {
                         SpanStyle(fontFamily = Fonts.mono, fontSize = 14.sp, fontWeight = if (run.bold) FontWeight.Bold else FontWeight.SemiBold, color = if (me) base else ink, background = if (me) ink else Color.Unspecified)
                     }

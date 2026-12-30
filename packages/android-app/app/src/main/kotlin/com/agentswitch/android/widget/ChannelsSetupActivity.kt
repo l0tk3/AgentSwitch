@@ -51,7 +51,7 @@ class ChannelsSetupActivity : ComponentActivity() {
                 AppTheme.Dark -> true
             }
             val palette = Palette.fromTokens(settings.resolvedTokens(settings.look, dark))
-            AgentSwitchTheme(settings.look, dark = dark, christmas = settings.decorationsActive, palette = palette) {
+            AgentSwitchTheme(settings.look, dark = dark, holiday = settings.activeHoliday, palette = palette) {
                 var choice by remember { mutableStateOf(ChannelsFeed.choice(this, widget)) }
                 val chosen = remember { mutableStateListOf<String>().apply { addAll(ChannelsFeed.chosen(this@ChannelsSetupActivity, widget)) } }
                 FormPage(

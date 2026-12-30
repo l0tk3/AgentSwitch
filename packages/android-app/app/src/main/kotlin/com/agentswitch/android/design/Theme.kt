@@ -108,6 +108,11 @@ class Palette(
         val pixelDarkChristmas: Palette = fromTokens(PaletteCatalog.pixelDarkChristmas)
         val pixelLightChristmas: Palette = fromTokens(PaletteCatalog.pixelLightChristmas)
 
+        val classicDarkNewYear: Palette = fromTokens(PaletteCatalog.classicDarkNewYear)
+        val classicLightNewYear: Palette = fromTokens(PaletteCatalog.classicLightNewYear)
+        val pixelDarkNewYear: Palette = fromTokens(PaletteCatalog.pixelDarkNewYear)
+        val pixelLightNewYear: Palette = fromTokens(PaletteCatalog.pixelLightNewYear)
+
         fun of(look: InterfaceLook, dark: Boolean, christmas: Boolean = false): Palette = if (christmas) {
             if (look.isClassic) (if (dark) classicDarkChristmas else classicLightChristmas)
             else (if (dark) pixelDarkChristmas else pixelLightChristmas)
@@ -135,6 +140,9 @@ val LocalPalette = staticCompositionLocalOf { Palette.pixelDark }
 
 /** The look the views under this draw in (docs/ui-v0.md §8). */
 val LocalLook = staticCompositionLocalOf { InterfaceLook.Classic }
+
+/** Active seasonal holiday decorations on this subtree (`HolidayTheme.None` inside raw terminal screens). */
+val LocalHoliday = staticCompositionLocalOf { HolidayTheme.None }
 
 /** Whether Christmas holiday decorations are active on this subtree (always false inside raw terminal screens). */
 val LocalChristmas = staticCompositionLocalOf { false }
@@ -184,8 +192,17 @@ object Theme {
     /** Whether the page is drawn dark. */
     val isDark: Boolean @Composable @ReadOnlyComposable get() = LocalPalette.current.dark
 
+    /** Active seasonal holiday decorations on this subtree. */
+    val holiday: HolidayTheme @Composable @ReadOnlyComposable get() = LocalHoliday.current
+
+    /** Whether any seasonal holiday decorations (Christmas, New Year's Day, ...) are currently active. */
+    val hasHolidayDecor: Boolean @Composable @ReadOnlyComposable get() = LocalHoliday.current != HolidayTheme.None || LocalChristmas.current
+
     /** Whether Christmas decorations are currently active. */
-    val isChristmas: Boolean @Composable @ReadOnlyComposable get() = LocalChristmas.current
+    val isChristmas: Boolean @Composable @ReadOnlyComposable get() = LocalHoliday.current == HolidayTheme.Christmas || (LocalHoliday.current == HolidayTheme.None && LocalChristmas.current)
+
+    /** Whether New Year's Day decorations are currently active. */
+    val isNewYear: Boolean @Composable @ReadOnlyComposable get() = LocalHoliday.current == HolidayTheme.NewYear
 }
 
 /** A colour by its 24-bit value, as the kit's pictures give theirs. */
@@ -202,7 +219,8 @@ fun AgentSwitchTheme(
     look: InterfaceLook,
     dark: Boolean = isSystemInDarkTheme(),
     christmas: Boolean = false,
-    palette: Palette = Palette.of(look, dark, christmas),
+    holiday: HolidayTheme = if (christmas) HolidayTheme.Christmas else HolidayTheme.None,
+    palette: Palette = Palette.resolve(look, dark, activeHoliday = holiday),
     content: @Composable () -> Unit,
 ) {
     val scheme = if (dark) {
@@ -224,7 +242,13 @@ fun AgentSwitchTheme(
             secondaryContainer = palette.raised, onSecondaryContainer = palette.ink,
         )
     }
-    CompositionLocalProvider(LocalPalette provides palette, LocalLook provides look, LocalChristmas provides christmas) {
+    val effectiveHoliday = if (holiday != HolidayTheme.None) holiday else if (christmas) HolidayTheme.Christmas else HolidayTheme.None
+    CompositionLocalProvider(
+        LocalPalette provides palette,
+        LocalLook provides look,
+        LocalHoliday provides effectiveHoliday,
+        LocalChristmas provides (effectiveHoliday == HolidayTheme.Christmas),
+    ) {
         MaterialTheme(colorScheme = scheme) {
             CompositionLocalProvider(LocalContentColor provides palette.ink) {
                 ProvideTextStyle(TextStyle(fontSize = 17.sp, color = palette.ink), content)

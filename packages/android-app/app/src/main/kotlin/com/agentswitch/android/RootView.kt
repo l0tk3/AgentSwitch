@@ -81,7 +81,7 @@ fun RootView(model: AppModel, settings: AppSettings) {
         AppTheme.Light -> false
         AppTheme.Dark -> true
     }
-    val christmas = settings.decorationsActive
+    val activeHoliday = settings.activeHoliday
     val palette = remember(
         settings.look,
         dark,
@@ -132,7 +132,7 @@ fun RootView(model: AppModel, settings: AppSettings) {
         controller.isAppearanceLightStatusBars = !dark
         controller.isAppearanceLightNavigationBars = !dark
     }
-    AgentSwitchTheme(settings.look, dark = dark, christmas = christmas, palette = palette) {
+    AgentSwitchTheme(settings.look, dark = dark, holiday = activeHoliday, palette = palette) {
         // The lock (Settings › Security): it locks when the app goes behind, and asks for the owner when it is in front.
         // Locked, the app stays as it was under a window of its own (LockWindow; user #2945, the iPhone's #2859): not
         // drawn, nothing of it read out, every page, sheet, draft and place kept for when it opens.

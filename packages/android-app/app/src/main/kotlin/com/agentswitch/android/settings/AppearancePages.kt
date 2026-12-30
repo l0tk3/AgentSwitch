@@ -55,6 +55,7 @@ import com.agentswitch.android.design.FormRow
 import com.agentswitch.android.design.FormSection
 import com.agentswitch.android.design.LocalLook
 import com.agentswitch.android.design.Theme
+import com.agentswitch.android.design.drawFourPointStar
 import com.agentswitch.android.design.buttonWord
 import com.agentswitch.android.design.code
 import com.agentswitch.android.design.colorOf
@@ -887,7 +888,7 @@ internal fun HolidayThemesPage() {
 
         FormSection(
             "Schedule",
-            footer = "Automatically enables seasonal themes on their holiday date (e.g. Dec 25 08:00) and restores your palettes afterward. Manual changes are always respected.",
+            footer = "Automatically enables seasonal themes on their holiday dates (e.g. Dec 25, Dec 31 20:00 – Jan 2) and restores your palettes afterward. Manual changes are always respected.",
         ) {
             ToggleRow(
                 label = "Auto-Enable on Holidays",
@@ -930,7 +931,7 @@ internal fun HolidayThemesPage() {
 
         FormSection(
             "Color Behavior",
-            footer = "Keep your chosen Light/Dark color palette and only add seasonal decorations. Pick Winter Frost or Pine Night under Color Palettes for year-round holiday colors.",
+            footer = "Keep your chosen Light/Dark color palette and only add seasonal decorations.",
         ) {
             ToggleRow(
                 label = "Decorations Only",
@@ -945,15 +946,52 @@ internal fun HolidayThemesPage() {
 private fun HolidayBannerCard(active: HolidayTheme, autoEnabled: Boolean) {
     val classic = LocalLook.current.isClassic
     val dark = Theme.isDark
-    val bgTop = if (dark) Color(0xFF13241B) else Color(0xFFDCEAF8)
-    val bgBottom = if (dark) Color(0xFF0E1712) else Color(0xFFF3F8FD)
-    val accent = if (dark) Color(0xFFE5484D) else Color(0xFFC82834)
-    val titleInk = if (dark) Color(0xFFEEF4EE) else Color(0xFF17202A)
-    val subInk = if (dark) Color(0xFFA0B2A6) else Color(0xFF485869)
-    val border = if (dark) Color(0xFF283D31) else Color(0xFFC3D5E8)
+    val isNewYear = active == HolidayTheme.NewYear
+    val bgTop = when {
+        isNewYear && dark -> Color(0xFF162242)
+        isNewYear -> Color(0xFFD9E4F5)
+        dark -> Color(0xFF13241B)
+        else -> Color(0xFFDCEAF8)
+    }
+    val bgBottom = when {
+        isNewYear && dark -> Color(0xFF0B0F1A)
+        isNewYear -> Color(0xFFF7F9FC)
+        dark -> Color(0xFF0E1712)
+        else -> Color(0xFFF3F8FD)
+    }
+    val accent = when {
+        isNewYear && dark -> Color(0xFFE8B949)
+        isNewYear -> Color(0xFF24468E)
+        dark -> Color(0xFFE5484D)
+        else -> Color(0xFFC82834)
+    }
+    val iconAccent = when {
+        isNewYear && dark -> Color(0xFFF5C451)
+        isNewYear -> Color(0xFFC68A1C)
+        else -> accent
+    }
+    val titleInk = when {
+        isNewYear && dark -> Color(0xFFF4EFE6)
+        isNewYear -> Color(0xFF151B28)
+        dark -> Color(0xFFEEF4EE)
+        else -> Color(0xFF17202A)
+    }
+    val subInk = when {
+        isNewYear && dark -> Color(0xFFAEB5C7)
+        isNewYear -> Color(0xFF465066)
+        dark -> Color(0xFFA0B2A6)
+        else -> Color(0xFF485869)
+    }
+    val border = when {
+        isNewYear && dark -> Color(0xFF283450)
+        isNewYear -> Color(0xFFD5DFEE)
+        dark -> Color(0xFF283D31)
+        else -> Color(0xFFC3D5E8)
+    }
+    val pillTextOnAccent = if (isNewYear && dark) Color(0xFF0B0F1A) else Color.White
     val shape = if (classic) RoundedCornerShape(14.dp) else RectangleShape
 
-    val showMiniBulbs = !Theme.isChristmas
+    val showMiniBulbs = !Theme.hasHolidayDecor
     Box(
         Modifier
             .fillMaxWidth()
@@ -962,7 +1000,7 @@ private fun HolidayBannerCard(active: HolidayTheme, autoEnabled: Boolean) {
             .background(Brush.verticalGradient(listOf(bgTop, bgBottom)))
             .border(1.dp, border, shape),
     ) {
-        // Preview miniature fairy lights only when the real NavBar fairy lights aren't already active above.
+        // Preview miniature fairy lights only when the real NavBar garland isn't already active above.
         if (showMiniBulbs) {
             Canvas(Modifier.fillMaxWidth().height(16.dp)) {
                 val bulbs = listOf(Color(0xFFE5484D), Color(0xFFF5B942), Color(0xFF34C77B), Color(0xFF4EA4F6))
@@ -981,35 +1019,44 @@ private fun HolidayBannerCard(active: HolidayTheme, autoEnabled: Boolean) {
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            // Crisp monochrome vector snowflake badge with crystal branches.
+            // Crisp seasonal icon badge (4-point star for New Year's Day, snowflake for Christmas / default).
             Box(
                 Modifier
                     .size(38.dp)
-                    .background(accent.copy(alpha = if (dark) 0.22f else 0.13f), if (classic) RoundedCornerShape(10.dp) else RectangleShape)
-                    .border(1.dp, accent.copy(alpha = 0.35f), if (classic) RoundedCornerShape(10.dp) else RectangleShape),
+                    .background(iconAccent.copy(alpha = if (dark) 0.22f else 0.14f), if (classic) RoundedCornerShape(10.dp) else RectangleShape)
+                    .border(1.dp, iconAccent.copy(alpha = 0.38f), if (classic) RoundedCornerShape(10.dp) else RectangleShape),
                 contentAlignment = Alignment.Center,
             ) {
                 Canvas(Modifier.size(20.dp)) {
                     val center = Offset(size.width / 2f, size.height / 2f)
-                    val r = size.minDimension * 0.44f
-                    val sw = 1.4.dp.toPx()
-                    for (i in 0 until 6) {
-                        val a = i * 60.0 * PI / 180.0
-                        val dx = cos(a).toFloat()
-                        val dy = sin(a).toFloat()
-                        drawLine(accent, center, Offset(center.x + dx * r, center.y + dy * r), strokeWidth = sw, cap = StrokeCap.Round)
-                        val bx = center.x + dx * r * 0.58f
-                        val by = center.y + dy * r * 0.58f
-                        val bl = r * 0.34f
-                        for (side in listOf(-1f, 1f)) {
-                            val ba = a + side * (45.0 * PI / 180.0)
-                            drawLine(
-                                accent,
-                                Offset(bx, by),
-                                Offset(bx + cos(ba).toFloat() * bl, by + sin(ba).toFloat() * bl),
-                                strokeWidth = sw * 0.8f,
-                                cap = StrokeCap.Round,
-                            )
+                    if (isNewYear) {
+                        drawFourPointStar(
+                            center = center,
+                            radius = size.minDimension * 0.45f,
+                            color = iconAccent,
+                            classic = classic,
+                        )
+                    } else {
+                        val r = size.minDimension * 0.44f
+                        val sw = 1.4.dp.toPx()
+                        for (i in 0 until 6) {
+                            val a = i * 60.0 * PI / 180.0
+                            val dx = cos(a).toFloat()
+                            val dy = sin(a).toFloat()
+                            drawLine(accent, center, Offset(center.x + dx * r, center.y + dy * r), strokeWidth = sw, cap = StrokeCap.Round)
+                            val bx = center.x + dx * r * 0.58f
+                            val by = center.y + dy * r * 0.58f
+                            val bl = r * 0.34f
+                            for (side in listOf(-1f, 1f)) {
+                                val ba = a + side * (45.0 * PI / 180.0)
+                                drawLine(
+                                    accent,
+                                    Offset(bx, by),
+                                    Offset(bx + cos(ba).toFloat() * bl, by + sin(ba).toFloat() * bl),
+                                    strokeWidth = sw * 0.8f,
+                                    cap = StrokeCap.Round,
+                                )
+                            }
                         }
                     }
                 }
@@ -1021,7 +1068,7 @@ private fun HolidayBannerCard(active: HolidayTheme, autoEnabled: Boolean) {
                     style = if (classic) plain(16, FontWeight.SemiBold) else mono(14, FontWeight.SemiBold),
                 )
                 Text(
-                    "Christmas & future holidays adapt here without altering your palettes",
+                    "Christmas, New Year's Day & future holidays adapt here without altering your palettes",
                     color = subInk,
                     style = plain(12).copy(lineHeight = 16.sp),
                 )
@@ -1041,7 +1088,7 @@ private fun HolidayBannerCard(active: HolidayTheme, autoEnabled: Boolean) {
             ) {
                 Text(
                     pillLabel,
-                    color = if (active != HolidayTheme.None) Color.White else titleInk,
+                    color = if (active != HolidayTheme.None) pillTextOnAccent else titleInk,
                     style = mono(11, FontWeight.SemiBold),
                     maxLines = 1,
                 )
