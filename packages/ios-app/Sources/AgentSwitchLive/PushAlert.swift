@@ -26,13 +26,18 @@ public struct PushAlert: Codable, Equatable, Sendable {
     /// The Mac it came from, by its certificate's fingerprint as the phone paired with it: that Mac's terminal or room
     /// (lead #1662); nil from a Mac before it.
     public let mac: String?
+    /// Optional APNs wakeup route for Edge approval requests (`route == "edge_job"`, `#6592`).
+    public let route: String?
+    public let jobId: String?
+    public let nodeFingerprint: String?
     /// When, ms since 1970.
     public let at: Double
 
     public init(kind: Kind, title: String, subtitle: String? = nil, body: String, terminal: String? = nil, room: String? = nil, seq: Int? = nil,
-                topic: Int? = nil, mac: String? = nil, at: Double) {
+                topic: Int? = nil, mac: String? = nil, route: String? = nil, jobId: String? = nil, nodeFingerprint: String? = nil, at: Double) {
         self.kind = kind; self.title = title; self.subtitle = subtitle; self.body = body
-        self.terminal = terminal; self.room = room; self.seq = seq; self.topic = topic; self.mac = mac; self.at = at
+        self.terminal = terminal; self.room = room; self.seq = seq; self.topic = topic; self.mac = mac
+        self.route = route; self.jobId = jobId; self.nodeFingerprint = nodeFingerprint; self.at = at
     }
 
     /// The `e2e` of a notification's payload, opened; nil where there is none or it cannot be opened.

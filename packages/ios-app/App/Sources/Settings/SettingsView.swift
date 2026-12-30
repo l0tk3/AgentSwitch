@@ -35,6 +35,8 @@ enum SettingsRoute: Hashable {
     case appearance
     /// Extensible seasonal themes (`#5564`: Auto-Enable, Active Holiday, Decorations Only).
     case holidayThemes
+    /// Edge Capability Layer Phase 1 settings & pending approvals (`#6592`).
+    case edgeTools
 }
 
 /// Preserves pushed Appearance route across `Pixel` ↔ `Classic` root rebuilds (`FollowsLook.id(look.rawValue)`).
@@ -155,6 +157,14 @@ struct SettingsView: View {
                             .mono(13).foregroundStyle(Theme.secondaryInk)
                     }
                 }
+                NavigationLink(value: SettingsRoute.edgeTools) {
+                    LabeledContent("Edge Tools") {
+                        let pending = model.edge.pendingApprovalCount
+                        Text(pending > 0 ? "\(pending) Pending" : (model.edge.enabled ? "On" : "Off"))
+                            .mono(13)
+                            .foregroundStyle(pending > 0 ? Theme.waiting : Theme.secondaryInk)
+                    }
+                }
                 Toggle("Unlock with \(lock.biometryName)", isOn: Binding(get: { lock.enabled },
                                                                     set: { on in Task { await lock.setEnabled(on) } }))
                 if let error = lock.lastError { Text(error).font(.footnote).foregroundStyle(Theme.failed) }
@@ -216,6 +226,7 @@ struct SettingsView: View {
         case .safeguardRewind: SafeguardRewindPage(holder: roomSettings)
         case .appearance: AppearancePage(customize: { dark in customPaletteTarget = CustomPaletteTarget(dark: dark) })
         case .holidayThemes: HolidayThemesView()
+        case .edgeTools: EdgeSettingsView()
         }
     }
 

@@ -26,6 +26,9 @@ final class NotificationService: UNNotificationServiceExtension {
         if let seq = alert.seq { info["seq"] = seq }
         if let topic = alert.topic { info["topic"] = topic }
         if let mac = alert.mac { info["mac"] = mac }
+        if let route = alert.route { info["route"] = route }
+        if let jobId = alert.jobId { info["jobId"] = jobId }
+        if let nodeFingerprint = alert.nodeFingerprint { info["nodeFingerprint"] = nodeFingerprint }
         content.userInfo = info
         Self.log.notice("notification opened")
         contentHandler(content)

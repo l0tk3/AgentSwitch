@@ -46,6 +46,7 @@ struct RootView: View {
     @ViewBuilder
     private var content: some View {
         @Bindable var model = model
+        @Bindable var edge = model.edge
         // Locked: the app stays as it is under the lock's window (LockCover, lead #2859), sheets and boxes too.
         if Self.widgetsDemo != nil {
             #if DEBUG
@@ -69,6 +70,19 @@ struct RootView: View {
             }
             .sheet(item: $model.sheet) { sheet in
                 HomeSheetContent(sheet: sheet).followsLook().linkedPageCover(model, inSheet: true)
+            }
+            .sheet(item: $edge.presentedApproval) { job in
+                EdgeApprovalSheet(job: job).followsLook()
+            }
+            .task(id: EdgeSyncKey(fingerprint: model.profile?.fingerprint, endpoint: model.connection.endpoint, enabled: edge.enabled)) {
+                edge.updateLifecycle(foreground: model.inFront, appLocked: lock.locked)
+                edge.syncConnection(profile: model.profile, api: model.api, endpoint: model.connection.endpoint)
+            }
+            .onChange(of: model.inFront) { _, front in
+                edge.updateLifecycle(foreground: front, appLocked: lock.locked)
+            }
+            .onChange(of: lock.locked) { _, locked in
+                edge.updateLifecycle(foreground: model.inFront, appLocked: locked)
             }
             // A tapped link's page, over where the link was (LinkOpener).
             .linkedPageCover(model, inSheet: false)
@@ -252,6 +266,12 @@ enum TabIcons {
 private struct PendingLink: Identifiable {
     let text: String
     var id: String { text }
+}
+
+private struct EdgeSyncKey: Equatable {
+    let fingerprint: String?
+    let endpoint: APIEndpoint?
+    let enabled: Bool
 }
 
 /// What the app says in passing (`AppModel.banner`) once a Mac is paired, in a window of its own over the pages, the

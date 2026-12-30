@@ -51,7 +51,7 @@
 		<true/>
 	</dict>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>AgentSwitch 需要访问本地网络，以查找并连接 Mac 上的 AgentSwitch。</string>
+	<string>AgentSwitch 需要访问本地网络，以查找并连接 Mac 上的 AgentSwitch，并在你前台授权后执行受控局域网诊断与 HTTPS 请求。</string>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_agentswitch._tcp</string>

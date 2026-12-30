@@ -53,6 +53,9 @@ struct AgentSwitchApp: App {
             case "settings", "settingstopics", "settingsrooms", "safeguardrewind", "appearance", "holidaythemes", "customlight", "customdark", "about", "licenses", "mac", "offlinemac", "macappupdate", "macappchangelog", "sessions", "transcript", "transcriptfiles",
                  "clash", "clashservice", "clashrules", "clashcheck", "clashnodes", "clashtext", "clashsource", "clashsubscription", "clashallnodes", "clashhelp", "clashhelpzh", "proxybrowser", "proxyprofile", "profiles", "profile", "keyprofile", "storage", "storageroom",
                  "passwords", "passwordimport", "password", "passwordshown", "passwordedit": model.tab = .settings
+            case "edgesettings", "edgeapproval":
+                model.tab = .settings
+                model.edge.loadDemo(screen: screen ?? "edgesettings")
             case "terminals", "terminalsconnecting", "terminalmenu", "terminalmenuprofile", "terminaldelete", "terminalselect", "terminaldeletemany", "terminalsearch", "terminalprofiles", "sessionelsewhere", "sessiontakeover": model.tab = .terminals
             // A long tree read again as the Mac's is (TerminalsListProbe).
             case "terminalsmany": model.tab = .terminals; TerminalsListProbe.start(model)
@@ -106,6 +109,9 @@ struct AgentSwitchApp: App {
                     model.notifier.onMac = { mac, open in model.openPushed(from: mac, open) }
                     model.notifier.openedRoom = { room, topic, seq, card in
                         model.openRoom(room, at: topic == nil && seq == nil && card == nil ? nil : RoomRoute.Open(seq: seq, card: card, topic: topic))
+                    }
+                    model.notifier.openedEdgeJob = { jobId, nodeFp in
+                        model.openEdgeJob(jobId, from: nodeFp)
                     }
                 }
                 .task {

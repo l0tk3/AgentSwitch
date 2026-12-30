@@ -113,6 +113,8 @@ final class AppModel {
     var filesShown = false
     /// The Rooms tab (docs/chatroom-v0.md): the rooms on the Mac shown.
     let rooms = RoomsStore()
+    /// Edge Capability Layer Phase 1 coordinator (`#6592`): isolated field stack, TN3179 gate, foreground approvals.
+    let edge = EdgeCoordinator()
     /// A room to open on the Rooms tab (a demo screen, a terminal's room); the tab takes it.
     var openRoomRequest: String?
     /// Where in that room (a notification of 等你处理): the task, the message, the member's card.
@@ -262,6 +264,19 @@ final class AppModel {
         open()
     }
 
+    /// Open a pending Edge approval request from an APNs wakeup after `openPushed` verified `nodeFingerprint`.
+    /// Never routes to another active Mac and never grants execution from notification tap alone (`#6592`).
+    func openEdgeJob(_ jobId: String, from nodeFingerprint: String) {
+        guard let expectedFp = CertificatePin.normalize(nodeFingerprint),
+              profile?.fingerprint == expectedFp else {
+            banner = "该端侧任务通知与当前配对 Mac 不匹配，已拦截"
+            return
+        }
+        sheet = nil
+        tab = .settings
+        Task { await edge.openFromNotification(jobId: jobId) }
+    }
+
     /// Removes the current Mac (its token, its details and everything fetched from it) and moves to the next one, or
     /// back to pairing when none is left.
     func forget() {
@@ -271,6 +286,7 @@ final class AppModel {
         resetSession()
         try? vault.delete(account: old.tokenAccount)
         ResponseCache(fingerprint: old.fingerprint)?.clear()
+        edge.clearNodeStorage(fingerprint: old.fingerprint)
         macInstalls[old.fingerprint] = nil
         TerminalFolders().forget(old.fingerprint)
         save(macs.removing(old.fingerprint))

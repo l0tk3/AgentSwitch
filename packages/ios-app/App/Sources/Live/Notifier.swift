@@ -19,6 +19,8 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate, @unchecked Sen
     static let roomKey = "room"
     /// A room's notification was tapped (等你处理): the room, and where in it — a task, a message, a member's card.
     var openedRoom: (@MainActor (_ room: String, _ topic: Int?, _ seq: Int?, _ card: String?) -> Void)?
+    /// An Edge approval wakeup notification (`route == "edge_job"`, `#6592`) was tapped: carries `jobId` & `nodeFingerprint`.
+    var openedEdgeJob: (@MainActor (_ jobId: String, _ nodeFingerprint: String) -> Void)?
     /// A tapped notification's opening, with the Mac it came from (its `mac`, lead #1662; nil from a Mac before):
     /// done there, or not at all (review #1694). None set: opened at once.
     var onMac: (@MainActor (_ mac: String?, _ open: @escaping @MainActor () -> Void) -> Void)?
@@ -130,7 +132,18 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate, @unchecked Sen
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
         let info = response.notification.request.content.userInfo
-        let mac = info["mac"] as? String
+        let mac = (info["nodeFingerprint"] as? String) ?? (info["mac"] as? String)
+        if let route = info["route"] as? String, route == "edge_job",
+           let jobId = info["jobId"] as? String, !jobId.isEmpty,
+           let nodeFp = mac, !nodeFp.isEmpty {
+            await MainActor.run {
+                let open: @MainActor () -> Void = { [weak self] in
+                    self?.openedEdgeJob?(jobId, nodeFp)
+                }
+                if let onMac { onMac(nodeFp, open) } else { open() }
+            }
+            return
+        }
         let room = info[Self.roomKey] as? String, terminal = info[Self.terminalKey] as? String
         let topic = info["topic"] as? Int, seq = info["seq"] as? Int, card = info["card"] as? String
         guard room != nil || terminal != nil else { return }

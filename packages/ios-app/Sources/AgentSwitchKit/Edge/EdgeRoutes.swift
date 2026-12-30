@@ -1,0 +1,288 @@
+import Foundation
+
+// MARK: - Wire Payloads for Phone-Only `/edge/*` Routes (packages/daemon/src/api/edge.ts)
+
+public struct EdgeRegisterBody: Encodable, Sendable {
+    public let platform: String
+    public let capabilities: [EdgeCapabilityManifest]
+    public let canAcceptNewJob: Bool
+    public let activeJobs: [EdgeActiveJobSummary]
+    public let networkEpoch: String?
+
+    public init(
+        platform: String = "ios",
+        capabilities: [EdgeCapabilityManifest],
+        canAcceptNewJob: Bool,
+        activeJobs: [EdgeActiveJobSummary] = [],
+        networkEpoch: String? = nil
+    ) {
+        self.platform = platform
+        self.capabilities = capabilities
+        self.canAcceptNewJob = canAcceptNewJob
+        self.activeJobs = activeJobs
+        self.networkEpoch = networkEpoch
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case platform, capabilities, canAcceptNewJob, activeJobs, networkEpoch
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(platform, forKey: .platform)
+        try c.encode(capabilities, forKey: .capabilities)
+        try c.encode(canAcceptNewJob, forKey: .canAcceptNewJob)
+        try c.encode(activeJobs, forKey: .activeJobs)
+        try c.encode(networkEpoch, forKey: .networkEpoch)
+    }
+}
+
+public struct EdgeRegisteredProvider: Decodable, Sendable, Equatable {
+    public let providerId: String
+    public let pairingEpoch: String
+    public let manifestHash: String
+
+    public init(providerId: String, pairingEpoch: String, manifestHash: String) {
+        self.providerId = providerId
+        self.pairingEpoch = pairingEpoch
+        self.manifestHash = manifestHash
+    }
+}
+
+public struct EdgeRegisterReply: Decodable, Sendable, Equatable {
+    public let provider: EdgeRegisteredProvider
+}
+
+public struct EdgeHeartbeatBody: Encodable, Sendable {
+    public let pairingEpoch: String
+    public let connectionEpoch: String
+    public let canAcceptNewJob: Bool
+    public let activeJobs: [EdgeActiveJobSummary]
+    public let networkEpoch: String?
+
+    public init(
+        pairingEpoch: String,
+        connectionEpoch: String,
+        canAcceptNewJob: Bool,
+        activeJobs: [EdgeActiveJobSummary] = [],
+        networkEpoch: String? = nil
+    ) {
+        self.pairingEpoch = pairingEpoch
+        self.connectionEpoch = connectionEpoch
+        self.canAcceptNewJob = canAcceptNewJob
+        self.activeJobs = activeJobs
+        self.networkEpoch = networkEpoch
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case pairingEpoch, connectionEpoch, canAcceptNewJob, activeJobs, networkEpoch
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(pairingEpoch, forKey: .pairingEpoch)
+        try c.encode(connectionEpoch, forKey: .connectionEpoch)
+        try c.encode(canAcceptNewJob, forKey: .canAcceptNewJob)
+        try c.encode(activeJobs, forKey: .activeJobs)
+        try c.encode(networkEpoch, forKey: .networkEpoch)
+    }
+}
+
+public struct EdgeHeartbeatReply: Decodable, Sendable, Equatable {
+    public let ok: Bool
+}
+
+public struct EdgeNoticeAckReply: Decodable, Sendable, Equatable {
+    public let ok: Bool
+    public let jobId: String
+    public let deliveryState: EdgeDeliveryState
+}
+
+public struct EdgeApprovalBody: Encodable, Sendable {
+    public let decision: String // "approve" | "deny"
+    public let grantTtlSec: Int?
+    public let snapshot: EdgeApprovalSnapshot?
+
+    public init(decision: String, grantTtlSec: Int? = nil, snapshot: EdgeApprovalSnapshot? = nil) {
+        self.decision = decision
+        self.grantTtlSec = grantTtlSec
+        self.snapshot = snapshot
+    }
+}
+
+public struct EdgeApprovalReply: Decodable, Sendable, Equatable {
+    public let ok: Bool
+    public let jobId: String
+    public let executionState: EdgeExecutionState
+    public let dispatchEpoch: Int
+    public let lease: EdgeExecLease?
+    public let grantId: String?
+    public let grantExpiresAt: Int64?
+
+    public init(
+        ok: Bool,
+        jobId: String,
+        executionState: EdgeExecutionState,
+        dispatchEpoch: Int,
+        lease: EdgeExecLease? = nil,
+        grantId: String? = nil,
+        grantExpiresAt: Int64? = nil
+    ) {
+        self.ok = ok
+        self.jobId = jobId
+        self.executionState = executionState
+        self.dispatchEpoch = dispatchEpoch
+        self.lease = lease
+        self.grantId = grantId
+        self.grantExpiresAt = grantExpiresAt
+    }
+}
+
+public struct EdgeClaimBody: Encodable, Sendable {
+    public let dispatchEpoch: Int
+    public init(dispatchEpoch: Int) { self.dispatchEpoch = dispatchEpoch }
+}
+
+public struct EdgeClaimReply: Decodable, Sendable, Equatable {
+    public let ok: Bool
+    public let jobId: String
+    public let executionState: EdgeExecutionState
+    public let lease: EdgeExecLease
+
+    public init(ok: Bool, jobId: String, executionState: EdgeExecutionState, lease: EdgeExecLease) {
+        self.ok = ok
+        self.jobId = jobId
+        self.executionState = executionState
+        self.lease = lease
+    }
+}
+
+public struct EdgeProgressBody: Encodable, Sendable {
+    public let dispatchEpoch: Int
+    public let step: EdgeProgressStep
+    public init(dispatchEpoch: Int, step: EdgeProgressStep) {
+        self.dispatchEpoch = dispatchEpoch
+        self.step = step
+    }
+}
+
+public struct EdgeProgressReply: Decodable, Sendable, Equatable {
+    public let ok: Bool
+    public let jobId: String
+    public let executionState: EdgeExecutionState
+    public let lastCompletedStep: String?
+}
+
+public struct EdgeResultBody: Encodable, Sendable {
+    public let dispatchEpoch: Int
+    public let state: EdgeExecutionState
+    public let result: [String: EdgeJSONValue]?
+    public let errorCode: EdgeErrorCode?
+    public let targetReachable: EdgeTargetReachableReport?
+
+    public init(
+        dispatchEpoch: Int,
+        state: EdgeExecutionState,
+        result: [String: EdgeJSONValue]? = nil,
+        errorCode: EdgeErrorCode? = nil,
+        targetReachable: EdgeTargetReachableReport? = nil
+    ) {
+        self.dispatchEpoch = dispatchEpoch
+        self.state = state
+        self.result = result
+        self.errorCode = errorCode
+        self.targetReachable = targetReachable
+    }
+}
+
+public struct EdgeResultReply: Decodable, Sendable, Equatable {
+    public let ok: Bool
+    public let deliveryAcked: Bool
+    public let alreadyTerminal: Bool
+    public let jobId: String
+    public let executionState: EdgeExecutionState
+
+    public init(ok: Bool, deliveryAcked: Bool, alreadyTerminal: Bool, jobId: String, executionState: EdgeExecutionState) {
+        self.ok = ok
+        self.deliveryAcked = deliveryAcked
+        self.alreadyTerminal = alreadyTerminal
+        self.jobId = jobId
+        self.executionState = executionState
+    }
+}
+
+/// Abstract client protocol for Edge backhaul routes so `EdgeRuntime` is 100% unit-testable without real sockets.
+public protocol EdgeBackhaulAPI: Sendable {
+    func edgeRegisterProvider(_ body: EdgeRegisterBody) async throws -> EdgeRegisteredProvider
+    func edgeHeartbeat(_ body: EdgeHeartbeatBody) async throws -> EdgeHeartbeatReply
+    func edgePendingJobs() async throws -> EdgePendingResponse
+    func edgeStream(after cursor: Int) async throws -> (HTTPURLResponse, AsyncThrowingStream<Data, Error>)
+    func edgeNoticeAck(jobId: String) async throws -> EdgeNoticeAckReply
+    func edgeSubmitApproval(jobId: String, body: EdgeApprovalBody) async throws -> EdgeApprovalReply
+    func edgeClaimJob(jobId: String, dispatchEpoch: Int) async throws -> EdgeClaimReply
+    func edgeReportProgress(jobId: String, dispatchEpoch: Int, step: EdgeProgressStep) async throws -> EdgeProgressReply
+    func edgeSubmitResult(jobId: String, body: EdgeResultBody) async throws -> EdgeResultReply
+}
+
+extension AgentSwitchAPI: EdgeBackhaulAPI {
+    public func edgeRegisterProvider(_ body: EdgeRegisterBody) async throws -> EdgeRegisteredProvider {
+        let reply: EdgeRegisterReply = try await post(["edge", "providers", "register"], body: body)
+        return reply.provider
+    }
+
+    public func edgeHeartbeat(_ body: EdgeHeartbeatBody) async throws -> EdgeHeartbeatReply {
+        try await post(["edge", "heartbeat"], body: body)
+    }
+
+    public func edgePendingJobs() async throws -> EdgePendingResponse {
+        try await get(["edge", "jobs", "pending"], alone: true)
+    }
+
+    public func edgeStream(after cursor: Int) async throws -> (HTTPURLResponse, AsyncThrowingStream<Data, Error>) {
+        let lease = try await endpoints.lease()
+        let req = request(
+            "GET",
+            lease.endpoint,
+            ["edge", "stream"],
+            query: [URLQueryItem(name: "after", value: String(max(0, cursor)))],
+            body: nil,
+            accept: "text/event-stream",
+            timeout: 300
+        )
+        let (response, stream) = try await transport.stream(req)
+        guard (200..<300).contains(response.statusCode) else {
+            throw APIError.http(status: response.statusCode, message: "edge_stream_http_\(response.statusCode)")
+        }
+        return (response, stream)
+    }
+
+    public func edgeNoticeAck(jobId: String) async throws -> EdgeNoticeAckReply {
+        try await perform("POST", ["edge", "jobs", jobId, "notice-ack"], query: [], body: Data("{}".utf8))
+    }
+
+    public func edgeSubmitApproval(jobId: String, body: EdgeApprovalBody) async throws -> EdgeApprovalReply {
+        try await post(["edge", "jobs", jobId, "approval"], body: body)
+    }
+
+    public func edgeClaimJob(jobId: String, dispatchEpoch: Int) async throws -> EdgeClaimReply {
+        try await post(["edge", "jobs", jobId, "claim"], body: EdgeClaimBody(dispatchEpoch: dispatchEpoch))
+    }
+
+    public func edgeReportProgress(jobId: String, dispatchEpoch: Int, step: EdgeProgressStep) async throws -> EdgeProgressReply {
+        try await post(["edge", "jobs", jobId, "progress"], body: EdgeProgressBody(dispatchEpoch: dispatchEpoch, step: step))
+    }
+
+    public func edgeSubmitResult(jobId: String, body: EdgeResultBody) async throws -> EdgeResultReply {
+        try await post(["edge", "jobs", jobId, "result"], body: body)
+    }
+}
+
+public extension APIError {
+    /// Extracts a fixed `EdgeErrorCode` if Daemon returned one in `HTTP` error body.
+    var edgeErrorCode: EdgeErrorCode? {
+        if case .http(_, let message) = self {
+            return EdgeErrorCode(rawValue: message.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        return nil
+    }
+}
