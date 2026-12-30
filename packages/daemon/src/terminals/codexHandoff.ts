@@ -32,7 +32,16 @@ const MAX_PROFILE_LIST_PAGES = 20;
 
 /** Strictly matches only the exact case-sensitive `agentswitch` profile name enclosed in matching quotes (#7308, #7309, #7311). */
 const MISSING_AGENTSWITCH_RE = /Could not load saved permission profile (?:`agentswitch`|'agentswitch'|"agentswitch")(?=$|[^A-Za-z0-9_.-])/;
-const BUSY_LOCK_RE = /active writer|already.*open|writer[- ]?lock|lock(?:ed)?/i;
+/** Matches only explicit Codex RPC writer-lock refusals — word-bounded so `blocked` or path names like `clock-test` never match (#7321). */
+const BUSY_LOCK_RE = /\b(?:active writer|already\s+(?:being\s+)?open(?:ed)?|writer[- ]?lock|thread[- ]?lock|locked by)\b/i;
+
+/** Thrown ONLY when Codex returns an explicit JSON-RPC `error` payload (never on transport disconnect, timeout, or stderr). */
+class CodexRpcError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "CodexRpcError";
+  }
+}
 
 export type CodexHandoffErrorCode =
   | "codex_handoff_busy"
@@ -173,7 +182,7 @@ async function runCleanAppServer<T>(
       const m = typeof msg.error.message === "string" && msg.error.message.trim()
         ? msg.error.message.trim()
         : JSON.stringify(msg.error);
-      waiter.reject(new Error(m));
+      waiter.reject(new CodexRpcError(m));
       return;
     }
     waiter.resolve(isRecord(msg.result) ? msg.result : {});
@@ -317,24 +326,32 @@ export async function prepareCodexChatGPTHandoff(opts: CodexHandoffOptions): Pro
       { binary: opts.binary, cwd: opts.cwd, env, rpcTimeoutMs, shutdownTimeoutMs },
       async (rpc) => {
         // Phase 0: probe plain resume first — untouched threads & custom user profiles need zero conversion.
+        let probe: Json | null = null;
         try {
-          const probe = await rpc("thread/resume", { threadId: opts.threadId, excludeTurns: true });
+          probe = await rpc("thread/resume", { threadId: opts.threadId, excludeTurns: true });
+        } catch (err) {
+          if (err instanceof CodexHandoffError) throw err;
+          const msg = err instanceof Error ? err.message : String(err);
+          if (err instanceof CodexRpcError && BUSY_LOCK_RE.test(msg)) {
+            throw new CodexHandoffError(409, "codex_handoff_busy", "会话仍被其他进程占用，请稍候或关闭后再试。", false);
+          }
+          if (!(err instanceof CodexRpcError) || !MISSING_AGENTSWITCH_RE.test(msg)) {
+            throw new CodexHandoffError(502, "codex_handoff_failed", `无法检查会话权限状态：${msg}`, false);
+          }
+        }
+        if (probe !== null) {
           const thread = isRecord(probe.thread) ? probe.thread : null;
           if (thread?.id !== opts.threadId) {
             throw new CodexHandoffError(502, "codex_handoff_failed", "Codex 返回了不匹配的会话 ID，已保留原记录。", false);
           }
-          await unsubscribeThread(rpc, opts.threadId);
+          try {
+            await unsubscribeThread(rpc, opts.threadId);
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            throw new CodexHandoffError(502, "codex_handoff_failed", `探测兼容会话后退订失败，已保留原权限：${msg}`, false);
+          }
           alreadyCompatible = true;
           return;
-        } catch (err) {
-          if (err instanceof CodexHandoffError) throw err;
-          const msg = err instanceof Error ? err.message : String(err);
-          if (BUSY_LOCK_RE.test(msg)) {
-            throw new CodexHandoffError(409, "codex_handoff_busy", "会话仍被其他进程占用，请稍候或关闭后再试。", false);
-          }
-          if (!MISSING_AGENTSWITCH_RE.test(msg)) {
-            throw new CodexHandoffError(502, "codex_handoff_failed", `无法检查会话权限状态：${msg}`, false);
-          }
         }
 
         // Phase 1: confirmed AS transient `agentswitch` profile -> verify `:read-only` allowed, then convert once.
@@ -362,7 +379,9 @@ export async function prepareCodexChatGPTHandoff(opts: CodexHandoffOptions): Pro
           });
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
-          if (BUSY_LOCK_RE.test(msg)) {
+          // Only an explicit JSON-RPC writer-lock refusal from Codex proves the write did not run; transport disconnects,
+          // timeouts, and abnormal exits leave persistence uncertain and MUST preserve `permissionChanged: true` (#7321).
+          if (err instanceof CodexRpcError && BUSY_LOCK_RE.test(msg)) {
             conversionSent = false;
             throw new CodexHandoffError(409, "codex_handoff_busy", "会话刚被其他进程占用，请稍候重试。", false);
           }
@@ -384,7 +403,7 @@ export async function prepareCodexChatGPTHandoff(opts: CodexHandoffOptions): Pro
     if (conversionSent) {
       throw new CodexHandoffError(502, "codex_handoff_verify_failed", `会话权限可能已切换为只读，但原进程未能正常退出释放锁（可重试）：${msg}`, true);
     }
-    if (BUSY_LOCK_RE.test(msg)) {
+    if (err instanceof CodexRpcError && BUSY_LOCK_RE.test(msg)) {
       throw new CodexHandoffError(409, "codex_handoff_busy", "会话仍被其他进程占用，请稍候重试。", false);
     }
     throw new CodexHandoffError(502, "codex_handoff_failed", `交接准备失败：${msg}`, false);

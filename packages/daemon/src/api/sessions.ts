@@ -312,20 +312,25 @@ export function mountSessions(app: Hono, deps: ApiDeps): void {
     if (session.active && UNSEEN.has(harness) && !owned && !deps.terminals?.host.list().some((t) => t.agentSessionId === id)) {
       return { status: 409, body: { error: "会话刚刚还在写入，可能正在别处使用；请稍后再删。" } };
     }
-    if (locks.has(`${harness}:${id}`)) return { status: 409, body: { error: "会话正在准备交接或恢复，请稍后再删。" } };
-    if (deps.terminals?.host.list().some((t) => t.status !== "exited" && t.agentSessionId === id)) return { status: 409, body: { error: "会话正在终端中打开，请先关闭终端。" } };
-    if (auto && roomUsesSession(id)) return { status: 409, body: { error: "会话仍被聊天室引用，保留记录。" } };
-    const other = await deps.terminals?.elsewhere(harness as SessionHarness, id, []).catch(() => null);
-    if (other) return { status: 409, body: { error: `会话正在${other.app ?? "其他程序"}中打开，请先在那里退出。` } };
-    // Re-check after awaiting `elsewhere` so a terminal or (for automatic cleanup) a room seat bound in the meantime is never deleted.
-    if (locks.has(`${harness}:${id}`)) return { status: 409, body: { error: "会话正在准备交接或恢复，请稍后再删。" } };
-    if (deps.terminals?.host.list().some((t) => t.status !== "exited" && t.agentSessionId === id)) return { status: 409, body: { error: "会话正在终端中打开，请先关闭终端。" } };
-    if (auto && roomUsesSession(id)) return { status: 409, body: { error: "会话仍被聊天室引用，保留记录。" } };
-    const { removed, failed } = await monitor.remove(harness as SessionHarness, id);
-    audit?.record({ terminal: "-", action: "session-delete", via, detail: { harness, session: id, files: removed.length, failed: failed.length } });
-    if (failed.length) return { status: 500, body: { error: harness === "opencode" ? "OpenCode 未能删除这段会话。" : `有 ${failed.length} 个记录文件未能删除。`, files: removed.length } };
-    if (!removed.length) return { status: 404, body: { error: "未找到该会话的记录文件，未删除任何内容。" } };
-    return { status: 200, body: { ok: true, files: removed.length } };
+    const lockKey = `${harness}:${id}`;
+    if (locks.has(lockKey)) return { status: 409, body: { error: "会话正在准备交接、恢复或删除，请稍后再试。" } };
+    locks.add(lockKey);
+    try {
+      if (deps.terminals?.host.list().some((t) => t.status !== "exited" && t.agentSessionId === id)) return { status: 409, body: { error: "会话正在终端中打开，请先关闭终端。" } };
+      if (auto && roomUsesSession(id)) return { status: 409, body: { error: "会话仍被聊天室引用，保留记录。" } };
+      const other = await deps.terminals?.elsewhere(harness as SessionHarness, id, []).catch(() => null);
+      if (other) return { status: 409, body: { error: `会话正在${other.app ?? "其他程序"}中打开，请先在那里退出。` } };
+      // Re-check after awaiting `elsewhere` so a terminal or (for automatic cleanup) a room seat bound in the meantime is never deleted.
+      if (deps.terminals?.host.list().some((t) => t.status !== "exited" && t.agentSessionId === id)) return { status: 409, body: { error: "会话正在终端中打开，请先关闭终端。" } };
+      if (auto && roomUsesSession(id)) return { status: 409, body: { error: "会话仍被聊天室引用，保留记录。" } };
+      const { removed, failed } = await monitor.remove(harness as SessionHarness, id);
+      audit?.record({ terminal: "-", action: "session-delete", via, detail: { harness, session: id, files: removed.length, failed: failed.length } });
+      if (failed.length) return { status: 500, body: { error: harness === "opencode" ? "OpenCode 未能删除这段会话。" : `有 ${failed.length} 个记录文件未能删除。`, files: removed.length } };
+      if (!removed.length) return { status: 404, body: { error: "未找到该会话的记录文件，未删除任何内容。" } };
+      return { status: 200, body: { ok: true, files: removed.length } };
+    } finally {
+      locks.delete(lockKey);
+    }
   };
   app.delete("/sessions/:harness/:id", async (c) => {
     const local = !remoteCaller(c.env);
