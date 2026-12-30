@@ -164,10 +164,11 @@ class AndroidEdgeController(
                 activeApproval = null
                 verifiedIdentities = emptyMap()
             } else {
-                // Only surface manual-approval-required jobs (credentialed or unverified QUEUED) to EdgeApprovalSheet (#7393).
+                // Only surface manual-approval-required jobs (credentialed, pending_device credential, or unverified QUEUED) to EdgeApprovalSheet (#7393/#7435).
                 val manualPending = next.pendingJobs.filter {
                     it.state == com.agentswitch.kit.edge.EdgeExecutionState.QUEUED ||
-                        (it.credentialRef.isNotBlank() && it.credentialRef != "none")
+                        (it.credentialRef.isNotBlank() && it.credentialRef != "none") ||
+                        it.credentialVersion == "pending_device"
                 }
                 val currentId = activeApproval?.jobId
                 if (currentId != null && manualPending.none { it.jobId == currentId }) {
