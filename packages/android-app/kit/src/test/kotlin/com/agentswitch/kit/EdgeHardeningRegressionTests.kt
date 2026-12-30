@@ -913,18 +913,17 @@ class EdgeHardeningRegressionTests {
         co5.handleStreamEvent(api5, k5, EdgeStreamEvent.JobQueued(6, qJob), this)
         advanceUntilIdle()
         assertTrue(dns5.isEmpty())
-        // 6. #6804: Remote `job.allowApprovedPrivate = true` on a public domain is IGNORED (still SSRF-blocked on RFC1918 rebind!).
-        //    AND #6802/#6803: Lost 503-after-commit on `/approval` or `/claim` reconciles cleanly as `interrupted` even when Daemon reboot omits `paramsDigest`, while unknown server orphans are NOT touched!
-        var dropApproval503 = true
+        // 6. #6804 + #6802/#6803 + #6818/#6820:
+        //    Lost 503-after-commit on `/approval`, followed by a duplicate tap (which must NOT send a 2nd `/approval` or wipe `pendingLeaseRequests`),
+        //    reconciles cleanly as `interrupted` even when Daemon reboot omits `paramsDigest`, while unknown server orphans are NOT touched!
+        var approvalStatus = 503
         var pendingLostJson = """[{"jobId":"j-lost","providerId":"device:d","pairingEpoch":"p","dispatchEpoch":0,"execLeaseIssued":false,"capabilityId":"mobile.net.path","manifestHash":"${f3.hash}","requesterScope":"local:terminal:t:se1","executionState":"pending_approval","deliveryState":"pending","paramsDigest":"${f3.digest}","deadlineAt":200000}]"""
         val lostTransport = FakeTransport({ req, _ ->
-            var code = 200
+            val code = if (req.path.endsWith("/approval")) approvalStatus else 200
             val body = when {
                 req.path.endsWith("/register") -> """{"provider":{"providerId":"device:d","pairingEpoch":"p","manifestHash":"${f3.hash}"}}"""
                 req.path.endsWith("/pending") -> """{"snapshot":true,"cursor":4,"pairingEpoch":"p","jobs":$pendingLostJson}"""
-                req.path.endsWith("/approval") -> {
-                    if (dropApproval503) { code = 503; """{"error":"edge_internal_error"}""" } else """{"ok":true}"""
-                }
+                req.path.endsWith("/approval") -> """{"error":"edge_internal_error"}"""
                 req.path.endsWith("/result") -> """{"ok":true,"jobId":"j-lost","executionState":"interrupted","deliveryAcked":true}"""
                 else -> """{"ok":true}"""
             }
@@ -950,6 +949,11 @@ class EdgeHardeningRegressionTests {
         lostCo.updateGate(f3.gate)
         val (lKey, _) = lostCo.syncAndReconcile(lostApi, "fp", "d", this)
         assertFailsWith<APIError> { lostCo.approveJob("j-lost", this) }
+        assertTrue("j-lost" in lostStore.load(lKey).pendingLeaseRequests)
+        // Duplicate approve tap after 503 MUST fail locally without sending a 2nd /approval or wiping pendingLeaseRequests (#6818)!
+        approvalStatus = 409
+        assertFailsWith<EdgeException> { lostCo.approveJob("j-lost", this) }
+        assertEquals(1, lostTransport.paths.count { it.endsWith("/approval") })
         assertTrue("j-lost" in lostStore.load(lKey).pendingLeaseRequests)
         // Simulate Daemon restart: `/pending` returns `j-lost` reconciling with dispatchEpoch=1, execLeaseIssued=true, and NO paramsDigest, PLUS an unrelated orphan `j-other`!
         pendingLostJson = """[
@@ -979,5 +983,47 @@ class EdgeHardeningRegressionTests {
         assertEquals("/edge/jobs/j-lost/result", lostResults.single().path)
         assertEquals("interrupted", lostResults.single().jsonBody!!["state"]?.jsonPrimitive?.content)
         assertTrue(lostStore.load(lKey).pendingLeaseRequests.isEmpty())
+
+        // 7. #6827: Continuously live stream (no reconnect) reconciles finished uncertain intent on a healthy heartbeat!
+        var liveClock = 100_000L
+        var livePending = """[{"jobId":"j-live","providerId":"device:d","pairingEpoch":"p","dispatchEpoch":0,"execLeaseIssued":false,"capabilityId":"mobile.net.path","manifestHash":"${f3.hash}","requesterScope":"local:terminal:t:se1","executionState":"pending_approval","deliveryState":"pending","paramsDigest":"${f3.digest}","deadlineAt":200000}]"""
+        val liveTransport = FakeTransport({ req, _ ->
+            val code = if (req.path.endsWith("/approval")) 503 else 200
+            val body = when {
+                req.path.endsWith("/register") -> """{"provider":{"providerId":"device:d","pairingEpoch":"p","manifestHash":"${f3.hash}"}}"""
+                req.path.endsWith("/pending") -> """{"snapshot":true,"cursor":6,"pairingEpoch":"p","jobs":$livePending}"""
+                req.path.endsWith("/approval") -> """{"error":"edge_internal_error"}"""
+                req.path.endsWith("/result") -> """{"ok":true,"jobId":"j-live","executionState":"interrupted","deliveryAcked":true}"""
+                else -> """{"ok":true}"""
+            }
+            body.toByteArray() to httpResponse(req.url, code)
+        })
+        val liveStore = MemoryEdgePartitionStore()
+        val liveApi = AgentSwitchAPI(FixedEndpoint(APIEndpoint("192.168.1.5", 4713, EndpointKind.Lan)), liveTransport, "fake")
+        val liveCo = EdgeCoordinator(
+            store = liveStore,
+            networkProvider = {
+                object : EdgeNetworkBinding {
+                    override val networkEpoch = "netA"
+                    override val socketFactory: SocketFactory = SocketFactory.getDefault()
+                    override fun resolveAll(hostname: String) = emptyList<InetAddress>()
+                    override fun isLost() = false
+                    override fun observeNetPath() = JsonObject(emptyMap())
+                }
+            },
+            availabilityProvider = { EdgeRuntimeAvailability("available") to EdgeRuntimeAvailability("available") },
+            nowMs = { liveClock },
+            ioDispatcher = Dispatchers.Unconfined,
+        )
+        liveCo.updateGate(f3.gate)
+        val (liveKey, _) = liveCo.syncAndReconcile(liveApi, "fp", "d", this)
+        assertFailsWith<APIError> { liveCo.approveJob("j-live", this) }
+        livePending = """[{"jobId":"j-live","providerId":"device:d","pairingEpoch":"p","dispatchEpoch":1,"execLeaseIssued":true,"capabilityId":"mobile.net.path","manifestHash":"${f3.hash}","requesterScope":"local:terminal:t:se1","executionState":"accepted"}]"""
+        liveClock += 3_000L
+        liveCo.handleStreamEvent(liveApi, liveKey, EdgeStreamEvent.Heartbeat(EdgeHeartbeatChallenge("d", "p", "conn", liveClock)), this)
+        val liveResults = liveTransport.requests.filter { it.path.endsWith("/result") }
+        assertEquals(1, liveResults.size)
+        assertEquals("interrupted", liveResults.single().jsonBody!!["state"]?.jsonPrimitive?.content)
+        assertTrue(liveStore.load(liveKey).pendingLeaseRequests.isEmpty())
     }
 }
