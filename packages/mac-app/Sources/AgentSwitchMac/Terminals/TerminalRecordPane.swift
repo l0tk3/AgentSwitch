@@ -469,10 +469,33 @@ struct RecordRow: View {
         case .answer:
             let head = whole ? nil : RecordDisplay.preview(item.text)
             VStack(alignment: .leading, spacing: 6) {
-                // What it thought on the way reads quieter than what it has to say to you.
+                // Process summary (`thinking`) sits behind a subtle left guide rail and slight indent so it
+                // reads cleanly distinct from both the Worked bar above and the full-contrast final reply below (#6951).
                 if !item.text.isEmpty {
-                    MarkdownBlocks(text: head ?? item.text, size: Look.prose(look).size, color: item.thinking ? Look.ink2 : Look.ink,
-                                   lineSpacing: Look.prose(look).lineSpacing, blockSpacing: Look.prose(look).blockSpacing)
+                    if item.thinking {
+                        MarkdownBlocks(
+                            text: head ?? item.text,
+                            size: max(11.5, Look.prose(look).size - 0.5),
+                            color: Look.ink2,
+                            lineSpacing: Look.prose(look).lineSpacing,
+                            blockSpacing: Look.prose(look).blockSpacing
+                        )
+                        .padding(.leading, 11)
+                        .padding(.vertical, 2)
+                        .overlay(alignment: .leading) {
+                            Rectangle()
+                                .fill(Look.line)
+                                .frame(width: 1.5)
+                        }
+                    } else {
+                        MarkdownBlocks(
+                            text: head ?? item.text,
+                            size: Look.prose(look).size,
+                            color: Look.ink,
+                            lineSpacing: Look.prose(look).lineSpacing,
+                            blockSpacing: Look.prose(look).blockSpacing
+                        )
+                    }
                 }
                 if !item.files.isEmpty { RecordFileChips(files: item.files, show: showFile) }
                 if head != nil {
@@ -509,30 +532,24 @@ struct RecordRow: View {
         }
         let onlyAgents = !steps.isEmpty && agentSteps.count == steps.count && clickableAgents.count == agentSteps.count && onOpenSubagent != nil
         let shown = open || verbose || PaneRecord.previewOpenStep?.hasPrefix("\(item.id)/") == true
-        return VStack(alignment: .leading, spacing: 5) {
+        return VStack(alignment: .leading, spacing: 6) {
             if !onlyAgents {
                 HStack(spacing: 8) {
-                    Button { own(); open.toggle() } label: {
-                        HStack(spacing: 6) {
-                            // In the classic look a line of the text's own size in grey, its chevron after it (2026-11-11,
-                            // 简略模式的美术风格用户反馈不好看: a small line with its chevron in front before).
-                            if !look.isClassic { RecordFold(open: shown) }
-                            Text(RecordDisplay.summary(item, running: running)).mono(look.isClassic ? Look.prose(look).size : Look.size(11.5, look)).foregroundStyle(Look.ink2).lineLimit(1)
-                                .shimmer(running)
-                            if look.isClassic, !verbose, !steps.isEmpty {
-                                Image(systemName: shown ? "chevron.down" : "chevron.right").font(.system(size: 9, weight: .semibold)).foregroundStyle(Look.faint)
-                            }
-                            Spacer(minLength: 0)
-                        }
-                        .contentShape(Rectangle())
+                    RecordWorkSummaryPill(
+                        summary: RecordDisplay.summary(item, running: running),
+                        open: shown,
+                        running: running,
+                        expandable: !verbose && !steps.isEmpty
+                    ) {
+                        own()
+                        open.toggle()
                     }
-                    .buttonStyle(.plain)
-                    .disabled(verbose || steps.isEmpty)
                     if let stat = RecordDisplay.stat(item.steps) {
                         Button(action: showChanges) { RecordDiffStat(added: stat.added, removed: stat.removed) }
                             .buttonStyle(.plain)
                             .help("Changes")
                     }
+                    Spacer(minLength: 0)
                 }
             }
             if onlyAgents {
@@ -542,22 +559,39 @@ struct RecordRow: View {
                     }
                 }
             } else if shown {
-                ForEach(steps, id: \.offset) { index, step in
-                    if step.kind == .agent, let row = clickableSubagentStep(step, itemAgentIds: itemAgentIds) {
-                        row.padding(.leading, 17)
-                    } else {
-                        RecordStepLine(
-                            step: step,
-                            verbose: verbose,
-                            source: source,
-                            work: item.id,
-                            index: index,
-                            opened: PaneRecord.previewOpenStep == "\(item.id)/\(index)",
-                            own: own,
-                            onOpenSubagent: step.kind == .agent ? subagentTapAction(for: step, itemAgentIds: itemAgentIds) : nil
-                        )
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(steps, id: \.offset) { index, step in
+                        if step.kind == .agent, let row = clickableSubagentStep(step, itemAgentIds: itemAgentIds) {
+                            row
+                        } else {
+                            RecordStepLine(
+                                step: step,
+                                verbose: verbose,
+                                source: source,
+                                work: item.id,
+                                index: index,
+                                opened: PaneRecord.previewOpenStep == "\(item.id)/\(index)",
+                                indented: false,
+                                own: own,
+                                onOpenSubagent: step.kind == .agent ? subagentTapAction(for: step, itemAgentIds: itemAgentIds) : nil
+                            )
+                        }
                     }
                 }
+                .padding(.leading, 12)
+                .padding(.trailing, 10)
+                .padding(.vertical, 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Look.panel.opacity(look.isClassic ? 0.55 : 0.75))
+                .overlay(alignment: .leading) {
+                    Rectangle().fill(Look.line).frame(width: 1.5)
+                }
+                .clipShape(RoundedRectangle(cornerRadius: look.isClassic ? Look.controlRadius : 0, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: look.isClassic ? Look.controlRadius : 0, style: .continuous)
+                        .strokeBorder(Look.line.opacity(look.isClassic ? 0.65 : 1), lineWidth: 1)
+                )
+                .padding(.leading, 4)
             } else if !clickableAgents.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
                     ForEach(clickableAgents, id: \.offset) { entry in
@@ -1374,16 +1408,87 @@ struct RecordFileDiff: View {
     }
 }
 
-/// The part of its answer it is writing now: the answer's own type, a caret at its end; what it thinks quieter.
+/// The part of its answer it is writing now: the answer's own type, a caret at its end; what it thinks quieter
+/// behind the same subtle left guide rail as finished `thinking` items (#6951).
 struct RecordWriting: View {
     let writing: AgentWriting
     @Environment(\.interfaceLook) private var look
 
     var body: some View {
-        MarkdownBlocks(text: writing.text + " ▍", size: Look.prose(look).size, color: writing.thinking ? Look.ink2 : Look.ink,
-                       lineSpacing: Look.prose(look).lineSpacing, blockSpacing: Look.prose(look).blockSpacing)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .accessibilityLabel(writing.thinking ? "Thinking" : "Writing")
+        Group {
+            if writing.thinking {
+                MarkdownBlocks(
+                    text: writing.text + " ▍",
+                    size: max(11.5, Look.prose(look).size - 0.5),
+                    color: Look.ink2,
+                    lineSpacing: Look.prose(look).lineSpacing,
+                    blockSpacing: Look.prose(look).blockSpacing
+                )
+                .padding(.leading, 11)
+                .padding(.vertical, 2)
+                .overlay(alignment: .leading) {
+                    Rectangle().fill(Look.line).frame(width: 1.5)
+                }
+            } else {
+                MarkdownBlocks(
+                    text: writing.text + " ▍",
+                    size: Look.prose(look).size,
+                    color: Look.ink,
+                    lineSpacing: Look.prose(look).lineSpacing,
+                    blockSpacing: Look.prose(look).blockSpacing
+                )
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityLabel(writing.thinking ? "Thinking" : "Writing")
+    }
+}
+
+/// Compact, restrained clickable bar for a `Worked ...` tool run (`#6951`): clearly separated from process summary
+/// prose without heavy color fills (Classic: subtle rounded chip; Pixel: square hairline bar).
+private struct RecordWorkSummaryPill: View {
+    let summary: String
+    let open: Bool
+    let running: Bool
+    let expandable: Bool
+    let toggle: () -> Void
+    @State private var hovering = false
+    @Environment(\.interfaceLook) private var look
+
+    var body: some View {
+        Button(action: toggle) {
+            HStack(spacing: 6) {
+                if !look.isClassic {
+                    RecordFold(open: open)
+                } else {
+                    Image(systemName: running ? "gearshape" : "wrench.and.screwdriver")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(hovering && expandable ? Look.ink : Look.faint)
+                }
+                Text(summary)
+                    .font(.system(size: Look.size(11.5, look), weight: .medium, design: .monospaced))
+                    .foregroundStyle(hovering && expandable ? Look.ink : Look.ink2)
+                    .lineLimit(1)
+                    .shimmer(running)
+                if look.isClassic, expandable {
+                    Image(systemName: open ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(hovering ? Look.ink2 : Look.faint)
+                }
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 4)
+            .background(hovering && expandable ? Look.hover : Look.panel)
+            .clipShape(RoundedRectangle(cornerRadius: look.isClassic ? Look.controlRadius : 0, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: look.isClassic ? Look.controlRadius : 0, style: .continuous)
+                    .strokeBorder(open ? Look.ink.opacity(look.isClassic ? 0.22 : 0.45) : Look.line, lineWidth: 1)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!expandable)
+        .onHover { hovering = $0 }
     }
 }
 

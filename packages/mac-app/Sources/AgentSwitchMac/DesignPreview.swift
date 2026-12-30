@@ -387,6 +387,11 @@ enum DesignPreview {
                     FileHandle.standardError.write(Data("design preview (Dispatch) written to \(directory.path)\n".utf8))
                     exit(0)
                 }
+                if UserDefaults.standard.string(forKey: "designPreviewOnly") == "record-work-summary" {
+                    try await renderRecordWorkSummary(into: directory)
+                    FileHandle.standardError.write(Data("design preview (Record Work Summary) written to \(directory.path)\n".utf8))
+                    exit(0)
+                }
                 if UserDefaults.standard.string(forKey: "designPreviewOnly") == "edge" {
                     try await renderEdge(model: model, into: directory)
                     FileHandle.standardError.write(Data("design preview (Edge Tools) written to \(directory.path)\n".utf8))
@@ -670,6 +675,111 @@ enum DesignPreview {
         groundScreens(of: view, in: rep)
         guard let png = rep.representation(using: .png, properties: [:]) else { throw PreviewError("no PNG for \(file.lastPathComponent)") }
         try png.write(to: file)
+    }
+
+    private static func renderRecordWorkSummary(into directory: URL) async throws {
+        let now: Int64 = 1_798_600_000_000
+        let collapsedWork = RecordItem(
+            id: "w-collapsed",
+            kind: .work,
+            at: now - 160_000,
+            seconds: 78,
+            steps: [
+                RecordStep(kind: .edit, text: "launcher/dylib/config.c", added: 18, removed: 4),
+                RecordStep(kind: .edit, text: "launcher/dylib/http_hook.c", added: 24, removed: 6),
+                RecordStep(kind: .edit, text: "launcher/dylib/Makefile", added: 5, removed: 1),
+            ]
+        )
+        let thinking = RecordItem(
+            id: "a-thinking",
+            kind: .answer,
+            at: now - 100_000,
+            text: """
+            Initial approach requires implementing the UDP ASSOCIATE proxy via Mach-O GOT rebinding. Verification must ensure activation depends strictly on a configured, non-empty proxy setting, bypassing modification entirely if left unset.
+
+            Memory protection requires temporary write permissions across page boundaries during symbol table patching. SOCKS5 handshake implementation must negotiate authentication variants and handle IPv4-mapped IPv6 address normalization cleanly.
+            """,
+            thinking: true
+        )
+        let expandedWork = RecordItem(
+            id: "w-expanded",
+            kind: .work,
+            at: now - 40_000,
+            seconds: 86,
+            steps: [
+                RecordStep(
+                    kind: .todo,
+                    text: #"steps: [{"status":"done","title":"Inspect Mach-O GOT and build toolchain"},{"status":"done","title":"Implement config, HTTP hook, and model override"},{"status":"in_progress","title":"Implement UDP ASSOCIATE proxy in udp_socks.c"},{"status":"pending","title":"Run loopback IPv4/IPv6 relay regression tests"}]"#
+                ),
+                RecordStep(kind: .write, text: "~/Projects/launcher/dylib/udp_socks.c", added: 142, removed: 0),
+                RecordStep(kind: .run, text: "make test-udp", note: "Run UDP relay smoke test"),
+            ]
+        )
+        let finalReply = RecordItem(
+            id: "a-final",
+            kind: .answer,
+            at: now - 5_000,
+            text: """
+            Completed the UDP ASSOCIATE hook in `launcher/dylib/udp_socks.c` with strict proxy-setting gating and dual-stack normalization:
+
+            - Unbound IPv4 sockets now resolve explicitly under `AF_INET` to avoid macOS IPv6-precedence family mismatches.
+            - Per-slot locking copies session metadata before relay I/O, preventing deadlocks under concurrent worker threads.
+            """,
+            thinking: false
+        )
+        let items = [collapsedWork, thinking, expandedWork, finalReply]
+        PaneRecord.previewOpenStep = "w-expanded/99"
+        defer { PaneRecord.previewOpenStep = nil }
+
+        let lookName = InterfaceLook.current.isClassic ? "classic" : "pixel"
+        let appearances: [(String, NSAppearance.Name)] = InterfaceLook.current.isClassic
+            ? [("dark", .darkAqua), ("light", .aqua)]
+            : [("dark", .darkAqua)]
+
+        for (theme, appearanceName) in appearances {
+            let appearance = NSAppearance(named: appearanceName)
+            let content = ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    ForEach(items) { item in
+                        RecordRow(
+                            item: item,
+                            verbose: false,
+                            running: false,
+                            isLatestUnrecoveredError: false,
+                            retrying: false,
+                            onRetry: nil,
+                            source: nil,
+                            own: {},
+                            showFile: { _ in },
+                            showChanges: {}
+                        )
+                    }
+                }
+                .padding(.horizontal, 24)
+                .padding(.vertical, 20)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(width: 780, height: 540)
+            .background(Look.ground)
+            .environment(\.interfaceLook, InterfaceLook.current)
+
+            let window = PreviewWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 780, height: 540),
+                styleMask: [.titled, .closable, .fullSizeContentView],
+                backing: .buffered,
+                defer: false
+            )
+            window.isReleasedWhenClosed = false
+            window.appearance = appearance
+            window.titlebarAppearsTransparent = true
+            window.titleVisibility = .hidden
+            window.contentView = NSHostingView(rootView: content)
+            try await settle()
+            if let view = window.contentView {
+                try write(view, to: directory.appendingPathComponent("record-work-summary-\(lookName)-\(theme).png"))
+            }
+            window.close()
+        }
     }
 
     private static func renderEdge(model: AppModel, into directory: URL) async throws {

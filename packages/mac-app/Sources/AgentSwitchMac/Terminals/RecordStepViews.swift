@@ -42,6 +42,8 @@ struct RecordStepLine: View {
     let index: Int
     /// The design preview opens one.
     var opened = false
+    /// When inside the left-railed expanded work container (`#6951`), outer container supplies the indent.
+    var indented = true
     /// The reader is opening or closing it (the record's length changes by their doing).
     var own: () -> Void = {}
     /// Optional drill-down action when this step is a subagent (`kind == .agent`).
@@ -61,15 +63,24 @@ struct RecordStepLine: View {
     /// Asked again once it has printed (a command still running has not).
     private var key: String { "\(source?.key(work, index) ?? "")/\(step.out?.count ?? -1)" }
 
+    private var parsedTasks: RecordTaskSummary? {
+        guard step.kind == .todo else { return nil }
+        return RecordDisplay.parseTasks(step.text)
+    }
+
     var body: some View {
         let shown = whole || opened
+        let tasks = parsedTasks
         VStack(alignment: .leading, spacing: 4) {
             if opens {
-                Button { own(); whole.toggle() } label: { head(open: shown).contentShape(Rectangle()) }.buttonStyle(.plain)
+                Button { own(); whole.toggle() } label: { head(open: shown, tasks: tasks).contentShape(Rectangle()) }.buttonStyle(.plain)
             } else if opensSubagent, let onOpenSubagent {
-                Button { onOpenSubagent(step) } label: { head(open: false, chevron: true).contentShape(Rectangle()) }.buttonStyle(.plain)
+                Button { onOpenSubagent(step) } label: { head(open: false, chevron: true, tasks: tasks).contentShape(Rectangle()) }.buttonStyle(.plain)
             } else {
-                head(open: false)
+                head(open: false, tasks: tasks)
+            }
+            if let tasks {
+                taskChecklist(tasks)
             }
             if shown, opens {
                 if isCommand {
@@ -87,7 +98,7 @@ struct RecordStepLine: View {
                 if let out = step.out, !out.isEmpty, step.note == nil || step.failed || verbose { output(out, lines: verbose ? 14 : 4) }
             }
         }
-        .padding(.leading, 17)
+        .padding(.leading, indented ? 17 : 0)
         .task(id: shown && opens && isCommand ? key : "") {
             guard shown, opens, isCommand, let source else { return }
             detail = RecordStepStore.shared.held(key)
@@ -95,7 +106,7 @@ struct RecordStepLine: View {
         }
     }
 
-    private func head(open: Bool, chevron: Bool = false) -> some View {
+    private func head(open: Bool, chevron: Bool = false, tasks: RecordTaskSummary? = nil) -> some View {
         let file = RecordDisplay.namesFile(step)
         return HStack(alignment: .firstTextBaseline, spacing: 6) {
             // The classic look puts a small picture of the kind before the line; the pixel look's word is its mark.
@@ -105,7 +116,13 @@ struct RecordStepLine: View {
             }
             Text(RecordDisplay.label(step)).mono(Look.size(11.5, look), weight: .medium).foregroundStyle(step.failed ? Color.failed : Look.ink.opacity(0.75)).lineLimit(1)
                 .layoutPriority(1)
-            if let note = step.note {
+            if let tasks {
+                Text(tasks.headline)
+                    .font(look.isClassic ? .system(size: Look.size(11.5, look)) : .system(size: Look.size(11, look), design: .monospaced))
+                    .foregroundStyle(Look.ink2)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            } else if let note = step.note {
                 Text(note).font(.system(size: Look.size(12.5, look))).foregroundStyle(Look.ink.opacity(0.85)).lineLimit(2)
             } else if opens, isCommand {
                 Text(step.text).font(.system(size: Look.size(11.5, look), design: .monospaced)).foregroundStyle(Look.ink2).lineLimit(verbose ? 6 : 2).truncationMode(.tail)
@@ -120,6 +137,75 @@ struct RecordStepLine: View {
             if chevron {
                 LookGlyph(glyph: ">", symbol: "chevron.right", size: 9.5).foregroundStyle(Look.faint)
             }
+        }
+    }
+
+    private func taskChecklist(_ summary: RecordTaskSummary) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            ForEach(summary.items) { task in
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    taskMark(task.status)
+                    Text(task.title)
+                        .font(look.isClassic ? .system(size: Look.size(11.5, look)) : .system(size: Look.size(11, look), design: .monospaced))
+                        .foregroundStyle(taskColor(task.status))
+                        .lineLimit(2)
+                }
+            }
+            if summary.truncated {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(look.isClassic ? "…" : "[…]")
+                        .font(.system(size: Look.size(10.5, look), design: .monospaced))
+                        .foregroundStyle(Look.faint)
+                        .frame(width: look.isClassic ? 12 : nil)
+                    Text(summary.trailingInProgress ? "More steps in progress…" : "More steps…")
+                        .font(look.isClassic ? .system(size: Look.size(11, look)) : .system(size: Look.size(10.5, look), design: .monospaced))
+                        .foregroundStyle(Look.faint)
+                }
+            }
+        }
+        .padding(.leading, look.isClassic ? 22 : 12)
+        .padding(.top, 1)
+    }
+
+    @ViewBuilder
+    private func taskMark(_ status: RecordTaskItem.Status) -> some View {
+        if look.isClassic {
+            switch status {
+            case .done:
+                Image(systemName: "checkmark").font(.system(size: 9.5, weight: .semibold)).foregroundStyle(Color.ok).frame(width: 12)
+            case .inProgress:
+                Image(systemName: "arrowtriangle.right.fill").font(.system(size: 8.5)).foregroundStyle(Color.signal).frame(width: 12)
+            case .failed:
+                Image(systemName: "xmark").font(.system(size: 9.5, weight: .semibold)).foregroundStyle(Color.failed).frame(width: 12)
+            case .skipped:
+                Image(systemName: "minus").font(.system(size: 9.5, weight: .semibold)).foregroundStyle(Look.faint).frame(width: 12)
+            case .pending:
+                Image(systemName: "circle").font(.system(size: 8.5)).foregroundStyle(Look.faint).frame(width: 12)
+            }
+        } else {
+            let glyph: String = switch status {
+            case .done: "[x]"
+            case .inProgress: "[>]"
+            case .failed: "[!]"
+            case .skipped: "[-]"
+            case .pending: "[ ]"
+            }
+            let color: Color = switch status {
+            case .done: Color.ok
+            case .inProgress: Color.signal
+            case .failed: Color.failed
+            case .skipped, .pending: Look.faint
+            }
+            Text(glyph).font(.system(size: Look.size(10.5, look), design: .monospaced)).foregroundStyle(color)
+        }
+    }
+
+    private func taskColor(_ status: RecordTaskItem.Status) -> Color {
+        switch status {
+        case .done, .skipped: return Look.faint
+        case .inProgress: return Look.ink
+        case .failed: return Color.failed
+        case .pending: return Look.ink2
         }
     }
 
