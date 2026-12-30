@@ -46,6 +46,7 @@ import com.agentswitch.android.settings.NoteRow
 import com.agentswitch.android.settings.SettingsPage
 import com.agentswitch.android.settings.ToggleRow
 import com.agentswitch.kit.edge.EdgeConstants
+import com.agentswitch.kit.edge.EdgeExecutionState
 import com.agentswitch.kit.edge.EdgePendingJob
 import com.agentswitch.kit.edge.EdgeRiskLevel
 import com.agentswitch.kit.edge.EdgeRuntimeStatus
@@ -242,12 +243,24 @@ fun EdgeApprovalSheet(
                 .padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 16.dp),
         ) {
             // Explicit distinction: receiving a notification does NOT grant execution authority (§1.1 #3).
-            FormSection(footer = "Notice delivered only — nothing executes on this phone until you explicitly approve below.") {
+            val isQueuedConfirmation = job.state == EdgeExecutionState.QUEUED
+            FormSection(
+                footer = if (isQueuedConfirmation) {
+                    "Local grant could not be verified — confirm once to execute on this phone, or deny to skip."
+                } else {
+                    "Notice delivered only — nothing executes on this phone until you explicitly approve below."
+                },
+            ) {
                 FormRow(first = true) {
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Text(
-                                if (classic) "Awaiting Approval" else "[AWAITING APPROVAL]",
+                                when {
+                                    isQueuedConfirmation && classic -> "Confirm Execution"
+                                    isQueuedConfirmation -> "[CONFIRM EXECUTION]"
+                                    classic -> "Awaiting Approval"
+                                    else -> "[AWAITING APPROVAL]"
+                                },
                                 color = Theme.waiting,
                                 style = mono(12, FontWeight.SemiBold),
                             )
@@ -384,8 +397,9 @@ private fun DetailField(
     }
 }
 
-/** Persistent grants are disallowed for unpinned / plaintext HTTP targets (§2.2). */
+/** Persistent grants are disallowed for unpinned / plaintext HTTP targets (§2.2) and queued single-use confirmations (#6911). */
 internal fun canOfferGrant(job: EdgePendingJob): Boolean {
+    if (job.state == EdgeExecutionState.QUEUED) return false
     val origin = job.targetOrigin ?: return true
     if (origin.startsWith("http://")) return false
     return job.targetIdentity?.startsWith("tls_sha256:") == true

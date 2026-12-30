@@ -67,6 +67,10 @@ data class EdgeLocalGrant(
     val credentialVersion: String = "none",
     val allowApprovedPrivate: Boolean = false,
     val expiresAt: Long,
+    /** Daemon-side issuance timestamp inferred from `grantExpiresAt - boundedTtlMs` (`0L` if unknown; #6912). */
+    val serverIssuedAt: Long = 0L,
+    /** Pending job IDs already present when this grant was issued — approving one once does not prove revocation (#6912). */
+    val preexistingPendingJobIds: Set<String> = emptySet(),
 )
 
 /** Persisted in-flight `/approval` or `/claim` intent so a 503-after-commit lost reply reconciles cleanly (#6802/#6803). */
@@ -91,6 +95,8 @@ data class EdgePartitionState(
     val activeLeases: Map<String, EdgeActiveLeaseRecord> = emptyMap(),
     val completedJobIds: Set<String> = emptySet(),
     val canceledJobIds: Set<String> = emptySet(),
+    /** Persisted `(jobId|dispatchEpoch|grantId)` suppression keys after authoritative `409 edge_expired` with no issued lease (#6919). */
+    val blockedClaimKeys: Set<String> = emptySet(),
     val pendingResults: Map<String, EdgePendingResult> = emptyMap(),
     /** True when the on-disk partition file was corrupt/unreadable — fail closed instead of silently resetting (U5). */
     val corrupted: Boolean = false,

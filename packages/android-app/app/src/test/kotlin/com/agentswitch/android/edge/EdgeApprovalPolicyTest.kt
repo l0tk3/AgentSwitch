@@ -28,6 +28,9 @@ class EdgeApprovalPolicyTest {
         assertFalse(canOfferGrant(baseJob("https://192.168.1.42:8443", null)))
         assertFalse(canOfferGrant(baseJob("https://192.168.1.42:8443", "service_id:unverified")))
         assertTrue(canOfferGrant(baseJob("https://192.168.1.42:8443", "tls_sha256:9f86d081")))
+        // Foreground single-use confirmation for an unverified queued job MUST NEVER offer TTL grants (#6911).
+        assertFalse(canOfferGrant(baseJob(null, null).copy(executionState = "queued")))
+        assertFalse(canOfferGrant(baseJob("https://192.168.1.42:8443", "tls_sha256:9f86d081").copy(executionState = "queued")))
     }
 
     @Test

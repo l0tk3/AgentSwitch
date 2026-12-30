@@ -282,6 +282,7 @@ data class EdgeClaimReply(
     val jobId: String,
     val executionState: String,
     val lease: EdgeExecLease,
+    val grantId: String? = null,
 )
 
 @Serializable

@@ -36,13 +36,16 @@ import java.io.File
 import java.net.InetAddress
 import java.nio.file.Files
 import javax.net.SocketFactory
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.int
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -1065,7 +1068,7 @@ class EdgeHardeningRegressionTests {
                 req.path.endsWith("/register") -> """{"provider":{"providerId":"device:d","pairingEpoch":"p","manifestHash":"${f3.hash}"}}"""
                 req.path.endsWith("/pending") -> """{"snapshot":true,"cursor":3,"pairingEpoch":"p","jobs":[]}"""
                 req.path.endsWith("/approval") -> """{"ok":true,"jobId":"j-reapprove","executionState":"accepted","dispatchEpoch":1,"grantId":"G2","grantExpiresAt":200000,"lease":{"jobId":"j-reapprove","approvalDigest":"ad","pairingEpoch":"p","dispatchEpoch":1,"networkEpoch":"netA","leaseExpiresAt":190000,"canonicalParamsJson":${JsonPrimitive(statusCanon)}}}"""
-                req.path.endsWith("/claim") -> """{"ok":true,"jobId":"${req.path.split("/")[3]}","executionState":"accepted","dispatchEpoch":1,"lease":{"jobId":"${req.path.split("/")[3]}","approvalDigest":"ad","pairingEpoch":"p","dispatchEpoch":1,"networkEpoch":"netA","leaseExpiresAt":190000,"canonicalParamsJson":${JsonPrimitive(statusCanon)}}}"""
+                req.path.endsWith("/claim") -> """{"ok":true,"jobId":"${req.path.split("/")[3]}","executionState":"accepted","dispatchEpoch":1,"grantId":"G2","lease":{"jobId":"${req.path.split("/")[3]}","approvalDigest":"ad","pairingEpoch":"p","dispatchEpoch":1,"networkEpoch":"netA","leaseExpiresAt":190000,"canonicalParamsJson":${JsonPrimitive(statusCanon)}}}"""
                 req.path.endsWith("/result") -> """{"ok":true,"jobId":"${req.path.split("/")[3]}","executionState":"failed","deliveryAcked":true}"""
                 else -> """{"ok":true}"""
             }
@@ -1115,5 +1118,274 @@ class EdgeHardeningRegressionTests {
         advanceUntilIdle()
         val exactResult = scopeTransport.requests.last { it.path.endsWith("/j-exact/result") }.jsonBody!!
         assertEquals("edge_ssrf_blocked", exactResult["errorCode"]?.jsonPrimitive?.content)
+    }
+
+    @Test
+    fun queuedForegroundRecoveryAndSimultaneousOnceAndLateApprovalOrdering() = runTest {
+        val caps = EdgeCapabilities.phase1Manifests()
+        val hash = EdgeCanonicalJson.computeManifestHash(caps)
+        val pin = "tls_sha256:" + "a".repeat(64)
+        val canon = """{"method":"GET","path":"/status"}"""
+        val digest = EdgeCanonicalJson.sha256Hex(canon)
+        val gate = EdgeGateState(enabled = true, isDeviceUnlocked = true, isAppUnlocked = true, isForeground = true)
+        val baseJob = EdgePendingJob(
+            jobId = "j1",
+            providerId = "device:d",
+            pairingEpoch = "p",
+            capabilityId = EdgeCapabilities.MOBILE_NET_HTTP,
+            manifestHash = hash,
+            requesterScope = "local:terminal:t:se1",
+            method = "GET",
+            canonicalActionPath = "GET /status",
+            targetOrigin = "https://demo.invalid",
+            targetIdentity = pin,
+            paramsDigest = digest,
+            deadlineAt = 300_000L,
+        )
+
+        // 1. #6911: Unverified queued job surfaces for foreground single-use confirmation -> Approve runs /claim (no /approval, no TTL grant); Deny suppresses re-pop!
+        var pendingList = "[]"
+        val dns1 = mutableListOf<String>()
+        val t1 = FakeTransport({ req, _ ->
+            val jobId = req.path.split("/").dropLast(1).last()
+            val body = when {
+                req.path.endsWith("/register") -> """{"provider":{"providerId":"device:d","pairingEpoch":"p","manifestHash":"$hash"}}"""
+                req.path.endsWith("/pending") -> """{"snapshot":true,"cursor":10,"pairingEpoch":"p","jobs":$pendingList}"""
+                req.path.endsWith("/claim") -> """{"ok":true,"jobId":"$jobId","executionState":"accepted","dispatchEpoch":2,"grantId":"missing-g","lease":{"jobId":"$jobId","approvalDigest":"ad","pairingEpoch":"p","dispatchEpoch":2,"networkEpoch":"netA","leaseExpiresAt":250000,"canonicalParamsJson":${JsonPrimitive(canon)}}}"""
+                req.path.endsWith("/result") -> """{"ok":true,"jobId":"$jobId","executionState":"failed","deliveryAcked":true}"""
+                else -> """{"ok":true}"""
+            }
+            body.toByteArray() to httpResponse(req.url)
+        })
+        val store1 = MemoryEdgePartitionStore()
+        val api1 = AgentSwitchAPI(FixedEndpoint(APIEndpoint("192.168.1.5", 4713, EndpointKind.Lan)), t1, "fake")
+        val co1 = EdgeCoordinator(
+            store = store1,
+            networkProvider = {
+                object : EdgeNetworkBinding {
+                    override val networkEpoch = "netA"
+                    override val socketFactory: SocketFactory = SocketFactory.getDefault()
+                    override fun resolveAll(hostname: String): List<InetAddress> { dns1.add(hostname); return emptyList() }
+                    override fun isLost() = false
+                    override fun observeNetPath() = JsonObject(emptyMap())
+                }
+            },
+            availabilityProvider = { EdgeRuntimeAvailability("available") to EdgeRuntimeAvailability("available") },
+            nowMs = { 100_000L },
+            ioDispatcher = Dispatchers.Unconfined,
+        )
+        co1.updateGate(gate)
+        val (k1, _) = co1.syncAndReconcile(api1, "fp", "d", this)
+        val qConfirm = baseJob.copy(jobId = "q-confirm", executionState = "queued", dispatchEpoch = 2, grantId = "missing-g")
+        val qDeny = baseJob.copy(jobId = "q-deny", executionState = "queued", dispatchEpoch = 2, grantId = "missing-g")
+        pendingList = "[" +
+            KitJson.encodeToString(EdgePendingJob.serializer(), qConfirm) + "," +
+            KitJson.encodeToString(EdgePendingJob.serializer(), qDeny) + "]"
+        co1.syncAndReconcile(api1, "fp", "d", this)
+        advanceUntilIdle()
+        // Neither auto-claimed; BOTH surfaced for explicit foreground single-use confirmation.
+        assertEquals(0, t1.paths.count { it.endsWith("/claim") })
+        assertEquals(setOf("q-confirm", "q-deny"), co1.currentSnapshot().pendingJobs.map { it.jobId }.toSet())
+        // Foreground confirm invokes /claim on original dispatchEpoch=2 (never /approval) and creates NO TTL grant even if caller passes grantTtlSec!
+        co1.approveJob("q-confirm", this, grantTtlSec = 120, confirmedTargetIdentity = pin)
+        advanceUntilIdle()
+        assertEquals(0, t1.paths.count { it.endsWith("/approval") })
+        assertEquals(1, t1.paths.count { it.endsWith("/q-confirm/claim") })
+        assertEquals(2, t1.requests.single { it.path.endsWith("/q-confirm/claim") }.jsonBody!!["dispatchEpoch"]?.jsonPrimitive?.int)
+        assertTrue(store1.load(k1).localGrants.isEmpty())
+        assertEquals(listOf("demo.invalid"), dns1)
+        // Foreground deny suppresses re-pop across repeated syncs and never calls /approval.
+        co1.denyJob("q-deny")
+        assertEquals(0, t1.paths.count { it.endsWith("/approval") })
+        co1.syncAndReconcile(api1, "fp", "d", this)
+        advanceUntilIdle()
+        assertFalse(co1.currentSnapshot().pendingJobs.any { it.jobId == "q-deny" })
+
+        // 2. #6912 ① (`once`): Two simultaneous pending cards -> approve #1 with 120s grant G1 -> approve #2 once -> G1 stays valid and #3 auto-claims!
+        val dns2 = mutableListOf<String>()
+        val t2 = FakeTransport({ req, _ ->
+            val jobId = req.path.split("/").dropLast(1).last()
+            val body = when {
+                req.path.endsWith("/register") -> """{"provider":{"providerId":"device:d","pairingEpoch":"p","manifestHash":"$hash"}}"""
+                req.path.endsWith("/pending") -> """{"snapshot":true,"cursor":3,"pairingEpoch":"p","jobs":[]}"""
+                req.path.endsWith("/approval") -> {
+                    val grantPart = if (jobId == "j1") ""","grantId":"G1","grantExpiresAt":220000""" else ""
+                    """{"ok":true,"jobId":"$jobId","executionState":"accepted","dispatchEpoch":1$grantPart,"lease":{"jobId":"$jobId","approvalDigest":"ad","pairingEpoch":"p","dispatchEpoch":1,"networkEpoch":"netA","leaseExpiresAt":220000,"canonicalParamsJson":${JsonPrimitive(canon)}}}"""
+                }
+                req.path.endsWith("/claim") -> """{"ok":true,"jobId":"$jobId","executionState":"accepted","dispatchEpoch":1,"grantId":"G1","lease":{"jobId":"$jobId","approvalDigest":"ad","pairingEpoch":"p","dispatchEpoch":1,"networkEpoch":"netA","leaseExpiresAt":220000,"canonicalParamsJson":${JsonPrimitive(canon)}}}"""
+                req.path.endsWith("/result") -> """{"ok":true,"jobId":"$jobId","executionState":"failed","deliveryAcked":true}"""
+                else -> """{"ok":true}"""
+            }
+            body.toByteArray() to httpResponse(req.url)
+        })
+        val store2 = MemoryEdgePartitionStore()
+        val api2 = AgentSwitchAPI(FixedEndpoint(APIEndpoint("192.168.1.5", 4713, EndpointKind.Lan)), t2, "fake")
+        val co2 = EdgeCoordinator(
+            store = store2,
+            networkProvider = {
+                object : EdgeNetworkBinding {
+                    override val networkEpoch = "netA"
+                    override val socketFactory: SocketFactory = SocketFactory.getDefault()
+                    override fun resolveAll(hostname: String): List<InetAddress> { dns2.add(hostname); return emptyList() }
+                    override fun isLost() = false
+                    override fun observeNetPath() = JsonObject(emptyMap())
+                }
+            },
+            availabilityProvider = { EdgeRuntimeAvailability("available") to EdgeRuntimeAvailability("available") },
+            nowMs = { 100_000L },
+            ioDispatcher = Dispatchers.Unconfined,
+        )
+        co2.updateGate(gate)
+        val (k2, _) = co2.syncAndReconcile(api2, "fp", "d", this)
+        co2.handleStreamEvent(api2, k2, EdgeStreamEvent.JobPendingApproval(4L, baseJob.copy(jobId = "j1", createdAt = 99_900L), "d", "p"), this)
+        co2.handleStreamEvent(api2, k2, EdgeStreamEvent.JobPendingApproval(5L, baseJob.copy(jobId = "j2", createdAt = 99_910L), "d", "p"), this)
+        co2.approveJob("j1", this, grantTtlSec = 120, confirmedTargetIdentity = pin)
+        advanceUntilIdle()
+        co2.approveJob("j2", this, grantTtlSec = null, confirmedTargetIdentity = pin)
+        advanceUntilIdle()
+        assertEquals(setOf("G1"), store2.load(k2).localGrants.keys)
+        co2.handleStreamEvent(api2, k2, EdgeStreamEvent.JobQueued(6L, baseJob.copy(jobId = "j3", executionState = "queued", dispatchEpoch = 1, grantId = "G1"), deviceId = "d", pairingEpoch = "p"), this)
+        advanceUntilIdle()
+        assertEquals(1, t2.paths.count { it.endsWith("/j3/claim") })
+        assertEquals(3, dns2.size)
+
+        // 3. #6912 ② (`late`): Concurrent late reply for revoked G1 MUST NOT overwrite newer G2!
+        val holdFirstReply = CompletableDeferred<Unit>()
+        val firstReachedServer = CompletableDeferred<Unit>()
+        val dns3 = mutableListOf<String>()
+        val t3 = FakeTransport({ req, _ ->
+            val jobId = req.path.split("/").dropLast(1).last()
+            if (req.path.endsWith("/j1/approval")) {
+                firstReachedServer.complete(Unit)
+                holdFirstReply.await()
+            }
+            val body = when {
+                req.path.endsWith("/register") -> """{"provider":{"providerId":"device:d","pairingEpoch":"p","manifestHash":"$hash"}}"""
+                req.path.endsWith("/pending") -> """{"snapshot":true,"cursor":3,"pairingEpoch":"p","jobs":[]}"""
+                req.path.endsWith("/approval") -> {
+                    val gid = if (jobId == "j1") "G1" else "G2"
+                    """{"ok":true,"jobId":"$jobId","executionState":"accepted","dispatchEpoch":1,"grantId":"$gid","grantExpiresAt":220000,"lease":{"jobId":"$jobId","approvalDigest":"ad","pairingEpoch":"p","dispatchEpoch":1,"networkEpoch":"netA","leaseExpiresAt":220000,"canonicalParamsJson":${JsonPrimitive(canon)}}}"""
+                }
+                req.path.endsWith("/claim") -> """{"ok":true,"jobId":"$jobId","executionState":"accepted","dispatchEpoch":1,"grantId":"G2","lease":{"jobId":"$jobId","approvalDigest":"ad","pairingEpoch":"p","dispatchEpoch":1,"networkEpoch":"netA","leaseExpiresAt":220000,"canonicalParamsJson":${JsonPrimitive(canon)}}}"""
+                req.path.endsWith("/result") -> """{"ok":true,"jobId":"$jobId","executionState":"failed","deliveryAcked":true}"""
+                else -> """{"ok":true}"""
+            }
+            body.toByteArray() to httpResponse(req.url)
+        })
+        val store3 = MemoryEdgePartitionStore()
+        val api3 = AgentSwitchAPI(FixedEndpoint(APIEndpoint("192.168.1.5", 4713, EndpointKind.Lan)), t3, "fake")
+        val co3 = EdgeCoordinator(
+            store = store3,
+            networkProvider = {
+                object : EdgeNetworkBinding {
+                    override val networkEpoch = "netA"
+                    override val socketFactory: SocketFactory = SocketFactory.getDefault()
+                    override fun resolveAll(hostname: String): List<InetAddress> { dns3.add(hostname); return emptyList() }
+                    override fun isLost() = false
+                    override fun observeNetPath() = JsonObject(emptyMap())
+                }
+            },
+            availabilityProvider = { EdgeRuntimeAvailability("available") to EdgeRuntimeAvailability("available") },
+            nowMs = { 100_000L },
+            ioDispatcher = Dispatchers.Unconfined,
+        )
+        co3.updateGate(gate)
+        val (k3, _) = co3.syncAndReconcile(api3, "fp", "d", this)
+        co3.handleStreamEvent(api3, k3, EdgeStreamEvent.JobPendingApproval(4L, baseJob.copy(jobId = "j1"), "d", "p"), this)
+        val firstAsync = async { co3.approveJob("j1", this@runTest, grantTtlSec = 120, confirmedTargetIdentity = pin) }
+        firstReachedServer.await()
+        // While j1's reply is held, Daemon revokes G1 and issues j2; user approves j2 -> G2!
+        co3.handleStreamEvent(api3, k3, EdgeStreamEvent.JobPendingApproval(5L, baseJob.copy(jobId = "j2"), "d", "p"), this)
+        co3.approveJob("j2", this, grantTtlSec = 120, confirmedTargetIdentity = pin)
+        assertEquals(setOf("G2"), store3.load(k3).localGrants.keys)
+        // Now release j1's late reply carrying revoked G1 -> MUST NOT overwrite G2 or re-insert G1!
+        holdFirstReply.complete(Unit)
+        firstAsync.await()
+        advanceUntilIdle()
+        assertEquals(setOf("G2"), store3.load(k3).localGrants.keys)
+        co3.handleStreamEvent(api3, k3, EdgeStreamEvent.JobQueued(6L, baseJob.copy(jobId = "j3", executionState = "queued", dispatchEpoch = 1, grantId = "G2"), deviceId = "d", pairingEpoch = "p"), this)
+        advanceUntilIdle()
+        assertEquals(1, t3.paths.count { it.endsWith("/j3/claim") })
+        assertEquals(3, dns3.size)
+
+        // 4. #6919 + #6920:
+        //    (a) 409 `edge_expired` on `/claim` checks `/pending`, suppresses repeat `/claim` across re-syncs, prunes expired grant, and does not re-pop;
+        //    (b) Known `job.grantId` with wrong or missing `reply.grantId` refuses execution while preserving `pendingLeaseRequests` for reconciliation!
+        val qRevoked = baseJob.copy(jobId = "q-revoked", executionState = "queued", dispatchEpoch = 1, grantId = "G-rev")
+        val qWrong = baseJob.copy(jobId = "q-wrong", executionState = "queued", dispatchEpoch = 1, grantId = "G-ok")
+        val qMissing = baseJob.copy(jobId = "q-missing", executionState = "queued", dispatchEpoch = 1, grantId = "G-ok")
+        var pending4 = "[${KitJson.encodeToString(EdgePendingJob.serializer(), qRevoked)}]"
+        val dns4 = mutableListOf<String>()
+        val t4 = FakeTransport({ req, _ ->
+            val jobId = req.path.split("/").dropLast(1).last()
+            var code = 200
+            val body = when {
+                req.path.endsWith("/register") -> """{"provider":{"providerId":"device:d","pairingEpoch":"p","manifestHash":"$hash"}}"""
+                req.path.endsWith("/pending") -> """{"snapshot":true,"cursor":10,"pairingEpoch":"p","jobs":$pending4}"""
+                req.path.endsWith("/q-revoked/claim") -> { code = 409; """{"error":"edge_expired"}""" }
+                req.path.endsWith("/q-wrong/claim") -> """{"ok":true,"jobId":"q-wrong","executionState":"accepted","dispatchEpoch":1,"grantId":"G-other","lease":{"jobId":"q-wrong","approvalDigest":"ad","pairingEpoch":"p","dispatchEpoch":1,"networkEpoch":"netA","leaseExpiresAt":220000,"canonicalParamsJson":${JsonPrimitive(canon)}}}"""
+                req.path.endsWith("/q-missing/claim") -> """{"ok":true,"jobId":"q-missing","executionState":"accepted","dispatchEpoch":1,"lease":{"jobId":"q-missing","approvalDigest":"ad","pairingEpoch":"p","dispatchEpoch":1,"networkEpoch":"netA","leaseExpiresAt":220000,"canonicalParamsJson":${JsonPrimitive(canon)}}}"""
+                req.path.endsWith("/result") -> """{"ok":true,"jobId":"$jobId","executionState":"interrupted","deliveryAcked":true}"""
+                else -> """{"ok":true}"""
+            }
+            body.toByteArray() to httpResponse(req.url, code)
+        })
+        val store4 = MemoryEdgePartitionStore()
+        val api4 = AgentSwitchAPI(FixedEndpoint(APIEndpoint("192.168.1.5", 4713, EndpointKind.Lan)), t4, "fake")
+        val co4 = EdgeCoordinator(
+            store = store4,
+            networkProvider = {
+                object : EdgeNetworkBinding {
+                    override val networkEpoch = "netA"
+                    override val socketFactory: SocketFactory = SocketFactory.getDefault()
+                    override fun resolveAll(hostname: String): List<InetAddress> { dns4.add(hostname); return emptyList() }
+                    override fun isLost() = false
+                    override fun observeNetPath() = JsonObject(emptyMap())
+                }
+            },
+            availabilityProvider = { EdgeRuntimeAvailability("available") to EdgeRuntimeAvailability("available") },
+            nowMs = { 100_000L },
+            ioDispatcher = Dispatchers.Unconfined,
+        )
+        co4.updateGate(gate)
+        val k4 = EdgePartitionKey("fp", "d", "p")
+        val seedGrant = EdgeLocalGrant(
+            grantId = "G-rev",
+            requesterScope = baseJob.requesterScope,
+            providerId = "device:d",
+            pairingEpoch = "p",
+            capabilityId = baseJob.capabilityId,
+            manifestHash = hash,
+            effectiveRisk = baseJob.effectiveRisk,
+            method = "GET",
+            canonicalActionPath = "GET /status",
+            paramsDigest = digest,
+            targetOrigin = baseJob.targetOrigin,
+            targetIdentity = pin,
+            networkEpoch = "netA",
+            expiresAt = 250_000L,
+        )
+        store4.update(k4) {
+            it.copy(localGrants = mapOf("G-rev" to seedGrant, "G-ok" to seedGrant.copy(grantId = "G-ok")))
+        }
+        // First sync attempts 1 /claim -> 409 edge_expired -> persists blockedClaimKeys & prunes G-rev; 2 more syncs issue 0 extra /claim!
+        repeat(3) {
+            co4.syncAndReconcile(api4, "fp", "d", this)
+            advanceUntilIdle()
+        }
+        assertEquals(1, t4.paths.count { it.endsWith("/q-revoked/claim") })
+        assertFalse("G-rev" in store4.load(k4).localGrants)
+        assertTrue(store4.load(k4).pendingLeaseRequests.isEmpty())
+        assertTrue(co4.currentSnapshot().pendingJobs.isEmpty())
+
+        // Known grantId with wrong or missing /claim reply.grantId refuses execution AND keeps pendingLeaseRequests for reconciliation (#6920).
+        pending4 = "[]"
+        co4.handleStreamEvent(api4, k4, EdgeStreamEvent.JobQueued(11L, qWrong, deviceId = "d", pairingEpoch = "p"), this)
+        co4.handleStreamEvent(api4, k4, EdgeStreamEvent.JobQueued(12L, qMissing, deviceId = "d", pairingEpoch = "p"), this)
+        advanceUntilIdle()
+        assertEquals(1, t4.paths.count { it.endsWith("/q-wrong/claim") })
+        assertEquals(1, t4.paths.count { it.endsWith("/q-missing/claim") })
+        assertTrue(dns4.isEmpty())
+        assertEquals(setOf("q-wrong", "q-missing"), store4.load(k4).pendingLeaseRequests.keys)
     }
 }
