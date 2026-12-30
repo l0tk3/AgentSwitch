@@ -74,6 +74,12 @@ class EdgeCoordinator(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val customTls: EdgeFieldTransport.TlsConfig? = null,
     private val testAllowLoopbackHosts: Set<String> = emptySet(),
+    /**
+     * Optional per-node pairing-epoch gate (`#7191`): called BEFORE committing a partition or accepting work whenever
+     * the server reports a `pairingEpoch`. Returning `false` (e.g. rotated pairingEpoch reset the node to OFF) aborts
+     * registration immediately and tears down the session.
+     */
+    private val onPairingEpochObserved: (nodeFingerprint: String, deviceId: String, serverPairingEpoch: String) -> Boolean = { _, _, _ -> true },
     private val onStateChanged: (EdgeUiSnapshot) -> Unit = {},
 ) {
     private val mutex = Mutex()
@@ -113,6 +119,69 @@ class EdgeCoordinator(
     private var lastErrorCode: String? = null
     private var reconciling: Boolean = false
     private val gapBuffer = ArrayList<EdgeStreamEvent>()
+    private val nodePurgeCounters = java.util.concurrent.ConcurrentHashMap<String, AtomicLong>()
+
+    private fun nodePurgeCount(nodeFingerprint: String): Long =
+        nodePurgeCounters[EdgeNodeAllowList.normalizeFingerprint(nodeFingerprint)]?.get() ?: 0L
+
+    /**
+     * Synchronous forget-node barrier (`#7191`/`#7239`): increments this node's purge generation so any late
+     * in-flight async callback (sync, outbox flush, result submit) refuses to write files back to disk, and
+     * immediately invalidates the active session if it belongs to [nodeFingerprint].
+     */
+    fun purgeNodeNow(nodeFingerprint: String): Long {
+        val norm = EdgeNodeAllowList.normalizeFingerprint(nodeFingerprint)
+        if (norm.isEmpty()) return 0L
+        val nextGen = nodePurgeCounters.computeIfAbsent(norm) { AtomicLong(0L) }.incrementAndGet()
+        val cur = activePartition
+        if (cur == null || EdgeNodeAllowList.normalizeFingerprint(cur.nodeFingerprint) == norm) {
+            invalidateSessionNow()
+        }
+        return nextGen
+    }
+
+    /**
+     * Full mutex-serialized forget-node cleanup (`#7191`/`#7239`): cancels any running jobs for [nodeFingerprint],
+     * clears matching active session state, and deletes all on-disk partitions for [nodeFingerprint] under `mutex`.
+     */
+    suspend fun purgeNode(nodeFingerprint: String, expectedPurgeGen: Long? = null) {
+        val norm = EdgeNodeAllowList.normalizeFingerprint(nodeFingerprint)
+        if (norm.isEmpty()) return
+        val targetGen = expectedPurgeGen ?: purgeNodeNow(norm)
+        val toCancel = ArrayList<Job>()
+        mutex.withLock {
+            val iter = runningJobs.entries.iterator()
+            while (iter.hasNext()) {
+                val entry = iter.next()
+                if (EdgeNodeAllowList.normalizeFingerprint(entry.key.first.nodeFingerprint) == norm) {
+                    toCancel.add(entry.value)
+                    iter.remove()
+                }
+            }
+            val cur = activePartition
+            if (cur != null && EdgeNodeAllowList.normalizeFingerprint(cur.nodeFingerprint) == norm) {
+                sessionGeneration.incrementAndGet()
+                syncGeneration.incrementAndGet()
+                activeApi = null
+                activePartition = null
+                activeProviderId = null
+                activeConnectionEpoch = null
+                backhaulReady = "offline"
+                lastHeartbeatAt = null
+                reconciling = false
+                gapBuffer.clear()
+            }
+            if (lastRegisteredKey?.let { EdgeNodeAllowList.normalizeFingerprint(it.nodeFingerprint) == norm } == true) {
+                lastRegisteredKey = null
+                lastRegisteredAvailability = null
+            }
+            if (nodePurgeCount(norm) == targetGen) {
+                store.clearNode(norm)
+            }
+        }
+        for (j in toCancel) j.cancel()
+        publish()
+    }
 
     /** Synchronous invalidation hook for stopStream / Mac switch before suspend cleanup runs (#6733). */
     fun invalidateSessionNow(errorCode: String? = null) {
@@ -268,6 +337,9 @@ class EdgeCoordinator(
         }
         if (froze) {
             for (j in toCancel) j.cancel()
+            if (expectedKey != null) {
+                onPairingEpochObserved(expectedKey.nodeFingerprint, expectedKey.deviceId, observed)
+            }
             publish()
         }
         return froze
@@ -442,6 +514,7 @@ class EdgeCoordinator(
         sessionScope = scope
         // Pin a monotonic sync generation so an older slow `/pending` NEVER overwrites a newer Mac switch (#6733).
         val mySyncGen = syncGeneration.incrementAndGet()
+        val myNodePurgeGen = nodePurgeCount(nodeFingerprint)
         val (pathAvail, localAvail) = availabilityProvider()
         val caps = EdgeCapabilities.phase1Manifests(
             pathAvailability = pathAvail,
@@ -476,9 +549,20 @@ class EdgeCoordinator(
                 ),
             )
         }
+        // Verify per-node pairingEpoch binding BEFORE accepting `/pending` or committing partition (#7191).
+        val regEpochPre = registerReply.pairingEpoch?.takeIf { it.isNotBlank() }
+        if (regEpochPre != null) {
+            if (syncGeneration.get() != mySyncGen) throw CancellationException("edge sync superseded")
+            if (!onPairingEpochObserved(nodeFingerprint, deviceId, regEpochPre)) {
+                invalidateSessionNow()
+                withContext(NonCancellable) {
+                    invalidateSession(errorCode = EdgeErrorCode.EDGE_STALE_EPOCH.wire, revoked = true)
+                }
+                throw EdgeException(EdgeErrorCode.EDGE_STALE_EPOCH, "pairing epoch rotated; node Edge Tools reset to off")
+            }
+        }
         // If server already reports a rotated pairingEpoch (P1 -> P2), freeze P1 BEFORE `/pending` so a subsequent
         // `/pending` 503 NEVER lets stale P1 work proceed, while keeping `mySyncGen` valid for P2 commit (#6975).
-        val regEpochPre = registerReply.pairingEpoch?.takeIf { it.isNotBlank() }
         if (regEpochPre != null) {
             val staleP1Jobs = ArrayList<Job>()
             val frozeP1 = mutex.withLock {
@@ -547,10 +631,26 @@ class EdgeCoordinator(
             )
         }
         if (regEpoch != null && snapEpoch != null && regEpoch != snapEpoch) {
+            if (syncGeneration.get() == mySyncGen && !onPairingEpochObserved(nodeFingerprint, deviceId, snapEpoch)) {
+                invalidateSessionNow()
+                withContext(NonCancellable) {
+                    invalidateSession(errorCode = EdgeErrorCode.EDGE_STALE_EPOCH.wire, revoked = true)
+                }
+            }
             throw EdgeException(EdgeErrorCode.EDGE_STALE_EPOCH, "pending snapshot pairingEpoch does not match register pairingEpoch")
         }
         val pairingEpoch = snapEpoch ?: regEpoch
             ?: throw EdgeException(EdgeErrorCode.EDGE_STALE_EPOCH, "missing pairingEpoch")
+        if (regEpoch == null) {
+            if (syncGeneration.get() != mySyncGen) throw CancellationException("edge sync superseded")
+            if (!onPairingEpochObserved(nodeFingerprint, deviceId, pairingEpoch)) {
+                invalidateSessionNow()
+                withContext(NonCancellable) {
+                    invalidateSession(errorCode = EdgeErrorCode.EDGE_STALE_EPOCH.wire, revoked = true)
+                }
+                throw EdgeException(EdgeErrorCode.EDGE_STALE_EPOCH, "pairing epoch rotated; node Edge Tools reset to off")
+            }
+        }
         val expectedProviderId = registerReply.providerId ?: "device:$deviceId"
         val key = EdgePartitionKey(nodeFingerprint = nodeFingerprint, deviceId = deviceId, pairingEpoch = pairingEpoch)
 
@@ -560,8 +660,8 @@ class EdgeCoordinator(
         val lostLeaseRequestsToReportInterrupted = ArrayList<EdgePendingLeaseRequest>()
         val oldJobsToCancel = ArrayList<Job>()
         val committedState: EdgePartitionState? = mutex.withLock {
-            // Abort commit if a newer syncAndReconcile or invalidation superseded this request (#6733).
-            if (syncGeneration.get() != mySyncGen) {
+            // Abort commit if a newer syncAndReconcile, invalidation, or forgetNode superseded this request (#6733/#7239).
+            if (syncGeneration.get() != mySyncGen || nodePurgeCount(nodeFingerprint) != myNodePurgeGen) {
                 return@withLock null
             }
             val switchingSession = (activePartition != null && activePartition != key) || (activeApi != null && activeApi !== api)
@@ -2546,9 +2646,11 @@ class EdgeCoordinator(
         jobId: String,
         request: EdgeResultRequest,
     ) {
+        val myPurgeGen = nodePurgeCount(key.nodeFingerprint)
         val pending = EdgePendingResult(jobId = jobId, request = request, createdAt = nowMs())
         // Atomic handoff: `activeLeases`/`pendingLeaseRequests` -> `pendingResults` outbox in ONE `store.update` (#6820).
-        mutex.withLock {
+        val persisted = mutex.withLock {
+            if (nodePurgeCount(key.nodeFingerprint) != myPurgeGen) return@withLock false
             store.update(key) { prev ->
                 prev.copy(
                     activeLeases = prev.activeLeases - jobId,
@@ -2557,7 +2659,9 @@ class EdgeCoordinator(
                     pendingResults = prev.pendingResults + (jobId to pending),
                 )
             }
+            true
         }
+        if (!persisted) return
         val resultSessionGen = sessionGeneration.get()
         try {
             val reply = callEdgeControl(api, key, expectedSessionGen = resultSessionGen, excludeJobId = jobId) {
@@ -2565,6 +2669,7 @@ class EdgeCoordinator(
             }
             if (reply.deliveryAcked && reply.jobId == jobId) {
                 mutex.withLock {
+                    if (nodePurgeCount(key.nodeFingerprint) != myPurgeGen) return@withLock
                     store.update(key) { prev ->
                         prev.copy(
                             pendingResults = prev.pendingResults - jobId,
@@ -2579,6 +2684,7 @@ class EdgeCoordinator(
             // Keep in outbox until reconciled (#6704), marking 404/409 so reconciliation clears confirmed-gone items (#6742).
             if (e.status == 404 || e.status == 409) {
                 mutex.withLock {
+                    if (nodePurgeCount(key.nodeFingerprint) != myPurgeGen) return@withLock
                     store.update(key) { prev ->
                         val existing = prev.pendingResults[jobId] ?: return@update prev
                         prev.copy(pendingResults = prev.pendingResults + (jobId to existing.copy(reconcileNeeded = true)))
@@ -2593,17 +2699,20 @@ class EdgeCoordinator(
 
     /** Re-submit any unacked retryable results in the current partition until `deliveryAcked == true && reply.jobId == item.jobId`. */
     suspend fun flushPendingResults(api: AgentSwitchAPI, key: EdgePartitionKey) {
+        val myPurgeGen = nodePurgeCount(key.nodeFingerprint)
         val outbox = store.load(key).pendingResults.values.filter { !it.reconcileNeeded }
         if (outbox.isEmpty()) return
         mutex.withLock { lastFlushAtByPartition[key.storageId] = nowMs() }
         val flushSessionGen = sessionGeneration.get()
         for (item in outbox) {
+            if (nodePurgeCount(key.nodeFingerprint) != myPurgeGen) return
             try {
                 val reply = callEdgeControl(api, key, expectedSessionGen = flushSessionGen) {
                     api.edgeSubmitResult(item.jobId, item.request)
                 }
                 if (reply.deliveryAcked && reply.jobId == item.jobId) {
                     mutex.withLock {
+                        if (nodePurgeCount(key.nodeFingerprint) != myPurgeGen) return@withLock
                         store.update(key) { prev ->
                             prev.copy(
                                 pendingResults = prev.pendingResults - item.jobId,
@@ -2618,6 +2727,7 @@ class EdgeCoordinator(
                 // Keep in outbox until reconciled (#6704), marking 404/409 to avoid infinite 10s retry loops (#6742).
                 if (e.status == 404 || e.status == 409) {
                     mutex.withLock {
+                        if (nodePurgeCount(key.nodeFingerprint) != myPurgeGen) return@withLock
                         store.update(key) { prev ->
                             val existing = prev.pendingResults[item.jobId] ?: return@update prev
                             prev.copy(pendingResults = prev.pendingResults + (item.jobId to existing.copy(reconcileNeeded = true)))
@@ -2632,6 +2742,7 @@ class EdgeCoordinator(
 
     /** Reconcile outbox items previously rejected with 404/409 against `/pending` (matching `jobId` + `dispatchEpoch`; #6742/#6771). */
     private suspend fun reconcilePendingOutbox(api: AgentSwitchAPI, key: EdgePartitionKey) {
+        val myPurgeGen = nodePurgeCount(key.nodeFingerprint)
         val mySessionGen = sessionGeneration.get()
         mutex.withLock { lastFlushAtByPartition[key.storageId] = nowMs() }
         val snap = runCatching {
@@ -2639,6 +2750,7 @@ class EdgeCoordinator(
                 api.edgePendingJobs()
             }
         }.getOrNull() ?: return
+        if (nodePurgeCount(key.nodeFingerprint) != myPurgeGen) return
         if (snap.pairingEpoch != key.pairingEpoch) {
             freezeOnPairingEpochChange(
                 api = api,
@@ -2650,6 +2762,7 @@ class EdgeCoordinator(
         }
         val serverActive = snap.jobs.mapTo(HashSet()) { it.jobId to it.dispatchEpoch }
         mutex.withLock {
+            if (nodePurgeCount(key.nodeFingerprint) != myPurgeGen) return@withLock
             store.update(key) { prev ->
                 if (prev.corrupted || snap.cursor < prev.cursor) {
                     prev

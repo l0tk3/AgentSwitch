@@ -160,7 +160,7 @@ fun RootView(model: AppModel, settings: AppSettings) {
                 ContextCompat.registerReceiver(context, lockReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
                 onDispose { runCatching { context.unregisterReceiver(lockReceiver) } }
             }
-            LaunchedEffect(model.inFront, model.locked, model.api, model.profile, model.connection, model.edge.enabled) {
+            LaunchedEffect(model.inFront, model.locked, model.api, model.profile, model.connection, model.edge.nodePermissions, model.macs.servers) {
                 model.edge.syncGateAndStream(model)
             }
         }
@@ -192,6 +192,7 @@ fun RootView(model: AppModel, settings: AppSettings) {
                 if (model.addingMac) nav.present("addmac", stays = true) { AddMacSheet() }
             }
             val pendingEdge = model.edge.activeApproval
+            val pendingRemoteLocal = model.edge.activeRemoteLocalApproval
             if (!lock.locked && pendingEdge != null && (demo || (model.edge.isDeviceUnlocked && model.edge.snapshot.canAcceptNewJob))) {
                 Box(Modifier.fillMaxSize().background(Theme.base).clickable(remember { MutableInteractionSource() }, null) { }) {
                     com.agentswitch.android.edge.EdgeApprovalSheet(
@@ -209,6 +210,23 @@ fun RootView(model: AppModel, settings: AppSettings) {
                     )
                 }
                 BackHandler { if (!model.edge.actionBusy) model.edge.dismissApprovalCard() }
+            } else if (!lock.locked && pendingRemoteLocal != null && (demo || model.edge.isDeviceUnlocked)) {
+                Box(Modifier.fillMaxSize().background(Theme.base).clickable(remember { MutableInteractionSource() }, null) { }) {
+                    com.agentswitch.android.edge.RemoteMacApprovalSheet(
+                        approval = pendingRemoteLocal,
+                        serverName = model.edge.remoteLocalServerName.ifBlank { model.profile?.name ?: "Mac" },
+                        busy = model.edge.remoteLocalBusy,
+                        error = model.edge.remoteLocalError,
+                        onApproveOnce = { allowPrivate ->
+                            model.edge.decideRemoteLocalApproval(pendingRemoteLocal, approve = true, allowApprovedPrivate = allowPrivate)
+                        },
+                        onDeny = {
+                            model.edge.decideRemoteLocalApproval(pendingRemoteLocal, approve = false)
+                        },
+                        onDismiss = { model.edge.dismissRemoteLocalApprovalCard() },
+                    )
+                }
+                BackHandler { if (!model.edge.remoteLocalBusy) model.edge.dismissRemoteLocalApprovalCard() }
             }
             BackHandler(enabled = !nav.isEmpty) { nav.pop() }
         }

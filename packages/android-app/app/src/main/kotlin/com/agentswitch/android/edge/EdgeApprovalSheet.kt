@@ -18,12 +18,18 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -47,6 +53,8 @@ import com.agentswitch.android.settings.SettingsPage
 import com.agentswitch.android.settings.ToggleRow
 import com.agentswitch.kit.edge.EdgeConstants
 import com.agentswitch.kit.edge.EdgeExecutionState
+import com.agentswitch.kit.edge.EdgeLocalPendingApproval
+import com.agentswitch.kit.edge.EdgeNodeAllowList
 import com.agentswitch.kit.edge.EdgePendingJob
 import com.agentswitch.kit.edge.EdgeRiskLevel
 import com.agentswitch.kit.edge.EdgeRuntimeStatus
@@ -60,7 +68,10 @@ import java.time.format.DateTimeFormatter
  * Shows the Edge provider toggle (default Off), four-dimensional status, Phase 1 capabilities, and pending approvals.
  */
 @Composable
-internal fun EdgeSettingsPage(onOpenApproval: (EdgePendingJob) -> Unit) {
+internal fun EdgeSettingsPage(
+    onOpenApproval: (EdgePendingJob) -> Unit,
+    onOpenRemoteLocalApproval: (EdgeLocalPendingApproval) -> Unit = {},
+) {
     val model = LocalAppModel.current
     val edge = model.edge
     val snap = edge.snapshot
@@ -75,13 +86,57 @@ internal fun EdgeSettingsPage(onOpenApproval: (EdgePendingJob) -> Unit) {
     val needsLocalNetworkAction = snap.capabilities.any {
         EdgeRuntimeStatus.fromWire(it.runtimeAvailability.status) == EdgeRuntimeStatus.NEEDS_USER_ACTION
     }
+    val servers = model.macs.servers
+    val activeFpNorm = model.profile?.fingerprint?.let(EdgeNodeAllowList::normalizeFingerprint)
 
     SettingsPage("Edge Tools") {
-        FormSection(footer = "Allows the connected Mac to request foreground-approved network diagnostics and scoped HTTPS calls on this phone. Never runs while locked or in background for new jobs.") {
-            ToggleRow("Enable Edge Tools", edge.enabled, first = true) { on ->
-                edge.setEnabled(on, model)
-                if (on && Build.VERSION.SDK_INT >= 37 && needsLocalNetworkAction) {
-                    askLocalNetwork.launch(AndroidEdgeController.LOCAL_NETWORK_PERMISSION)
+        FormSection(
+            "Share Edge Tools With Nodes",
+            footer = "Choose which paired Macs may request foreground-approved network checks on this phone. Each Mac starts Off by default and resets to Off if re-paired.",
+        ) {
+            if (servers.isEmpty()) {
+                NoteRow("Pair a Mac to share this phone's Edge Tools.", first = true, color = Theme.secondaryInk)
+            } else {
+                servers.forEachIndexed { idx, server ->
+                    val isActiveMac = activeFpNorm != null && EdgeNodeAllowList.normalizeFingerprint(server.fingerprint) == activeFpNorm
+                    val nodeOn = edge.isNodeEnabled(server.fingerprint, server.deviceId)
+                    val statusText = when {
+                        isActiveMac && nodeOn && edge.disabledByMac -> "Paused by Mac"
+                        isActiveMac && nodeOn && snap.backhaulReady == "ready" -> "Active"
+                        isActiveMac && nodeOn -> "Connecting"
+                        isActiveMac -> "Connected · Off"
+                        nodeOn -> "Enabled (not connected)"
+                        else -> "Off"
+                    }
+                    val statusColor = when {
+                        isActiveMac && nodeOn && edge.disabledByMac -> Theme.waiting
+                        isActiveMac && nodeOn && snap.backhaulReady == "ready" -> Theme.done
+                        nodeOn -> Theme.secondaryInk
+                        else -> Theme.inkDim
+                    }
+                    FormRow(
+                        Modifier.toggleable(
+                            value = nodeOn,
+                            role = Role.Switch,
+                            onValueChange = { on ->
+                                edge.setNodeEnabled(server.fingerprint, server.deviceId, on, model)
+                                if (on && isActiveMac && Build.VERSION.SDK_INT >= 37 && needsLocalNetworkAction) {
+                                    askLocalNetwork.launch(AndroidEdgeController.LOCAL_NETWORK_PERMISSION)
+                                }
+                            },
+                        ),
+                        first = idx == 0,
+                    ) {
+                        Column(Modifier.weight(1f).padding(end = 10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(server.name, color = Theme.ink, style = plain(16), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(statusText, color = statusColor, style = mono(12), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        com.agentswitch.android.design.LookSwitch(
+                            checked = nodeOn,
+                            onCheckedChange = null,
+                            decorative = true,
+                        )
+                    }
                 }
             }
             if (edge.enabled && needsLocalNetworkAction) {
@@ -95,35 +150,25 @@ internal fun EdgeSettingsPage(onOpenApproval: (EdgePendingJob) -> Unit) {
             }
         }
 
-        FormSection("Status") {
-            val (backhaulWord, backhaulColor) = when (snap.backhaulReady) {
-                "ready" -> "Ready" to Theme.done
-                "unknown" -> "Checking" to Theme.waiting
-                else -> "Offline" to Theme.secondaryInk
-            }
-            FormRow(first = true) {
-                Text("Backhaul", Modifier.weight(1f), color = Theme.ink, style = plain(16), maxLines = 1)
-                Text(backhaulWord, color = backhaulColor, style = mono(13))
-            }
-            FormRow {
-                Text("Accept New Jobs", Modifier.weight(1f), color = Theme.ink, style = plain(16), maxLines = 1)
-                Text(
-                    if (snap.canAcceptNewJob) "Ready (Unlocked)" else "Paused",
-                    color = if (snap.canAcceptNewJob) Theme.done else Theme.secondaryInk,
-                    style = mono(13),
-                )
-            }
-            LabeledRow("Network Epoch", snap.networkEpoch ?: "None", monoValue = true)
-            snap.pairingEpoch?.let { pe ->
-                LabeledRow("Pairing Epoch", pe, monoValue = true)
-            }
-            snap.lastErrorCode?.let { err ->
-                NoteRow("Last error: $err", color = Theme.failed)
+        if (edge.remoteLocalApprovals.isNotEmpty()) {
+            val macLabel = edge.remoteLocalServerName.ifBlank { model.profile?.name ?: "Mac" }
+            FormSection(
+                "Mac Local Approvals (${edge.remoteLocalApprovals.size})",
+                footer = "Local requests running on $macLabel awaiting your remote approval.",
+            ) {
+                edge.remoteLocalApprovals.forEachIndexed { idx, item ->
+                    NavRow(
+                        label = "$macLabel · ${item.capabilityId}",
+                        first = idx == 0,
+                        value = item.method ?: item.effectiveRisk,
+                        valueColor = Theme.waiting,
+                    ) { onOpenRemoteLocalApproval(item) }
+                }
             }
         }
 
         if (snap.pendingJobs.isNotEmpty()) {
-            FormSection("Pending Approvals (${snap.pendingJobs.size})") {
+            FormSection("Phone Pending Approvals (${snap.pendingJobs.size})") {
                 snap.pendingJobs.forEachIndexed { idx, job ->
                     NavRow(
                         label = job.capabilityId,
@@ -131,6 +176,36 @@ internal fun EdgeSettingsPage(onOpenApproval: (EdgePendingJob) -> Unit) {
                         value = job.method ?: job.effectiveRisk,
                         valueColor = Theme.waiting,
                     ) { onOpenApproval(job) }
+                }
+            }
+        }
+
+        if (edge.enabled) {
+            FormSection("Active Node Status") {
+                val (backhaulWord, backhaulColor) = when {
+                    edge.disabledByMac -> "Paused by Mac" to Theme.waiting
+                    snap.backhaulReady == "ready" -> "Ready" to Theme.done
+                    snap.backhaulReady == "unknown" -> "Checking" to Theme.waiting
+                    else -> "Offline" to Theme.secondaryInk
+                }
+                FormRow(first = true) {
+                    Text("Backhaul", Modifier.weight(1f), color = Theme.ink, style = plain(16), maxLines = 1)
+                    Text(backhaulWord, color = backhaulColor, style = mono(13))
+                }
+                FormRow {
+                    Text("Accept New Jobs", Modifier.weight(1f), color = Theme.ink, style = plain(16), maxLines = 1)
+                    Text(
+                        if (snap.canAcceptNewJob && !edge.disabledByMac) "Ready (Unlocked)" else "Paused",
+                        color = if (snap.canAcceptNewJob && !edge.disabledByMac) Theme.done else Theme.secondaryInk,
+                        style = mono(13),
+                    )
+                }
+                LabeledRow("Network Epoch", snap.networkEpoch ?: "None", monoValue = true)
+                snap.pairingEpoch?.let { pe ->
+                    LabeledRow("Pairing Epoch", pe, monoValue = true)
+                }
+                snap.lastErrorCode?.let { err ->
+                    NoteRow("Last error: $err", color = Theme.failed)
                 }
             }
         }
@@ -162,7 +237,7 @@ internal fun EdgeSettingsPage(onOpenApproval: (EdgePendingJob) -> Unit) {
             }
         }
 
-        if (snap.capabilities.isNotEmpty()) {
+        if (edge.enabled && snap.capabilities.isNotEmpty()) {
             FormSection("Capabilities") {
                 snap.capabilities.forEachIndexed { idx, cap ->
                     val status = EdgeRuntimeStatus.fromWire(cap.runtimeAvailability.status)
@@ -410,4 +485,130 @@ private fun formatDeadline(deadlineAt: Long): String {
     return runCatching {
         DateTimeFormatter.ofPattern("HH:mm:ss").withZone(ZoneId.systemDefault()).format(Instant.ofEpochMilli(deadlineAt))
     }.getOrDefault(deadlineAt.toString())
+}
+
+/**
+ * Remote approval sheet for a local PC (`providerId == "local"`) Edge request on the connected Mac (`#7191`).
+ * Clearly badged with the Mac name so the user knows this executes on the Mac, NEVER on this phone.
+ */
+@Composable
+fun RemoteMacApprovalSheet(
+    approval: EdgeLocalPendingApproval,
+    serverName: String,
+    busy: Boolean,
+    error: String?,
+    onApproveOnce: (allowApprovedPrivate: Boolean) -> Unit,
+    onDeny: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val classic = LocalLook.current.isClassic
+    val macName = serverName.ifBlank { "Mac" }
+    // Default false — explicit user opt-in only when approving LAN/private targets (#7191).
+    var allowPrivate by remember(approval.jobId) { mutableStateOf(false) }
+
+    Column(Modifier.fillMaxSize().background(Theme.base)) {
+        NavBar(
+            title = "Mac Local Approval",
+            leading = { BarWord("Close", onDismiss, enabled = !busy) },
+        )
+        Column(
+            Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
+                .padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 16.dp),
+        ) {
+            FormSection(
+                footer = "This request will execute locally on $macName — not on this phone.",
+            ) {
+                FormRow(first = true) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                if (classic) "Mac · $macName · ${approval.capabilityId}" else "[MAC · $macName · ${approval.capabilityId}]",
+                                color = Theme.waiting,
+                                style = mono(12, FontWeight.SemiBold),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Text(
+                            approval.impactSummary.ifBlank { approval.canonicalActionPath.ifBlank { approval.capabilityId } },
+                            color = Theme.ink,
+                            style = plain(15, FontWeight.Medium),
+                        )
+                    }
+                }
+            }
+
+            // Pending `allowApprovedPrivate` starts false on Daemon (`jobs.ts:378,618`): always offer explicit opt-in for PC network requests (#7231).
+            if (approval.capabilityId.startsWith("pc.net.") || approval.targetOrigin != null) {
+                FormSection(
+                    footer = "Off by default. Turn on only if you intentionally allow $macName to reach this private/LAN target.",
+                ) {
+                    ToggleRow("Allow Private / LAN Target", allowPrivate, first = true) { allowPrivate = it }
+                }
+            }
+
+            FormSection("Request Details") {
+                DetailField("Mac", macName, first = true)
+                DetailField("Capability", approval.capabilityId, monospace = true)
+                DetailField(
+                    "Risk",
+                    if (approval.readOnlyUnverified) "${approval.effectiveRisk} (read-only unverified)" else approval.effectiveRisk,
+                    valueColor = when (approval.risk) {
+                        EdgeRiskLevel.MUTATING -> Theme.failed
+                        EdgeRiskLevel.SCOPED_READ -> Theme.waiting
+                        EdgeRiskLevel.OBSERVE -> Theme.done
+                    },
+                    monospace = true,
+                )
+                DetailField("Target Origin", approval.targetOrigin ?: "None", monospace = true)
+                DetailField("Target Identity", approval.targetIdentity ?: "None", monospace = true)
+                DetailField("Action", approval.canonicalActionPath.ifBlank { approval.method ?: "/" }, monospace = true)
+                DetailField("Credential", "${approval.credentialRef.ifBlank { "none" }} (${approval.credentialVersion.ifBlank { "none" }})", monospace = true)
+                DetailField(
+                    "Requester",
+                    listOfNotNull(approval.requesterHandle?.let { if (it.startsWith("@")) it else "@$it" }, approval.requesterScope.takeIf { it.isNotBlank() }).joinToString(" · "),
+                    monospace = true,
+                )
+                DetailField("Params Digest", approval.paramsDigest.ifBlank { "missing" }, monospace = true)
+                DetailField("Expires", formatDeadline(approval.deadlineAt), monospace = true)
+            }
+
+            error?.let { msg ->
+                FormSection {
+                    NoteRow(msg, first = true, color = Theme.failed)
+                }
+            }
+        }
+
+        HairRule()
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .background(Theme.base)
+                .navigationBarsPadding()
+                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+        ) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                SquareButton(
+                    word = "Deny",
+                    onClick = onDeny,
+                    modifier = Modifier.weight(1f),
+                    destructive = true,
+                    enabled = !busy,
+                )
+                SquareButton(
+                    word = if (busy) "Approving…" else "Approve Once",
+                    onClick = { onApproveOnce(allowPrivate) },
+                    modifier = Modifier.weight(1f),
+                    prominent = true,
+                    enabled = !busy,
+                )
+            }
+        }
+    }
 }

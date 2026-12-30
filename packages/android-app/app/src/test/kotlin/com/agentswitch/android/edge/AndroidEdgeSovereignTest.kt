@@ -1,0 +1,338 @@
+package com.agentswitch.android.edge
+
+import com.agentswitch.kit.api.APIError
+import com.agentswitch.kit.api.APIEndpoint
+import com.agentswitch.kit.api.AgentSwitchAPI
+import com.agentswitch.kit.api.EndpointKind
+import com.agentswitch.kit.api.FixedEndpoint
+import com.agentswitch.kit.api.HTTPRequest
+import com.agentswitch.kit.api.HTTPResponse
+import com.agentswitch.kit.api.HTTPTransport
+import com.agentswitch.kit.edge.EdgeCapabilities
+import com.agentswitch.kit.edge.EdgeCanonicalJson
+import com.agentswitch.kit.edge.EdgeNodeAllowList
+import com.agentswitch.kit.edge.EdgePartitionKey
+import com.agentswitch.kit.pairing.ServerProfile
+import com.agentswitch.kit.support.KitJson
+import java.net.URI
+import java.nio.file.Files
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+class AndroidEdgeSovereignTest {
+    private val lan = APIEndpoint(host = "192.168.1.5", port = 4713, kind = EndpointKind.Lan)
+
+    private fun jsonResp(status: Int, body: String): Pair<ByteArray, HTTPResponse> =
+        body.toByteArray() to HTTPResponse(status, mapOf("Content-Type" to "application/json"))
+
+    private class ScriptedTransport(
+        private val handler: suspend (HTTPRequest, String) -> Pair<ByteArray, HTTPResponse>,
+    ) : HTTPTransport {
+        val requests = CopyOnWriteArrayList<Pair<HTTPRequest, String>>()
+        override suspend fun send(request: HTTPRequest): Pair<ByteArray, HTTPResponse> {
+            val path = URI(request.url).path ?: ""
+            requests.add(request to path)
+            return handler(request, path)
+        }
+
+        override suspend fun <T> stream(
+            request: HTTPRequest,
+            read: suspend (HTTPResponse, Flow<ByteArray>) -> T,
+        ): T {
+            throw APIError.Transport("no stream in unit test")
+        }
+    }
+
+    private fun server(name: String, fp: String, deviceId: String): ServerProfile = ServerProfile(
+        name = name,
+        port = 4713,
+        fingerprint = fp,
+        lan = listOf("192.168.1.5"),
+        tailnet = emptyList(),
+        bonjour = "",
+        deviceId = deviceId,
+        pairedAt = 1000L,
+    )
+
+    private suspend fun awaitCondition(timeoutMs: Long = 2_000L, check: () -> Boolean) {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (!check() && System.currentTimeMillis() < deadline) {
+            delay(10L)
+        }
+        assertTrue(check(), "condition not satisfied within ${timeoutMs}ms")
+    }
+
+    @Test
+    fun upgradeFromLegacyGlobalEnabledStaysFailClosedAndPerNodeSwitchIsolatesNodes() {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val prefs = linkedMapOf<String, String?>(
+                // Legacy v1.8.0 global boolean key MUST NOT auto-enable any node (#7191).
+                "edge.enabled" to "true",
+            )
+            val macA = server("Mac A", "AA".repeat(32), "dev-a")
+            val macB = server("Mac B", "BB".repeat(32), "dev-b")
+            val controller = AndroidEdgeController(
+                context = null,
+                settings = null,
+                scope = scope,
+                readSetting = { prefs[it] },
+                writeSetting = { k, v -> prefs[k] = v },
+            )
+
+            assertFalse(controller.isNodeEnabled(macA.fingerprint, macA.deviceId))
+            assertFalse(controller.isNodeEnabled(macB.fingerprint, macB.deviceId))
+            assertEquals(0, controller.enabledNodeCount(listOf(macA, macB)))
+
+            // Enable Mac A only; Mac B stays OFF and re-paired Mac A (different deviceId) stays OFF.
+            controller.updateNodeEnabled(macA.fingerprint, macA.deviceId, on = true)
+            assertTrue(controller.isNodeEnabled(macA.fingerprint, macA.deviceId))
+            assertFalse(controller.isNodeEnabled(macB.fingerprint, macB.deviceId))
+            assertFalse(controller.isNodeEnabled(macA.fingerprint, "dev-a-repaired"))
+            assertEquals(1, controller.enabledNodeCount(listOf(macA, macB)))
+
+            // Persisted allow-list survives controller recreation.
+            val restored = AndroidEdgeController(
+                context = null,
+                settings = null,
+                scope = scope,
+                readSetting = { prefs[it] },
+                writeSetting = { k, v -> prefs[k] = v },
+            )
+            assertTrue(restored.isNodeEnabled(macA.fingerprint, macA.deviceId))
+            assertFalse(restored.isNodeEnabled(macB.fingerprint, macB.deviceId))
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun forgetNodePurgesAllowListAndPartitionStoreLeavingOtherNodesIntact() {
+        val dir = Files.createTempDirectory("android-edge-forget-test").toFile()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val prefs = linkedMapOf<String, String?>()
+            val macA = server("Mac A", "AA".repeat(32), "dev-a")
+            val macB = server("Mac B", "BB".repeat(32), "dev-b")
+            val controller = AndroidEdgeController(
+                context = null,
+                settings = null,
+                scope = scope,
+                storageDir = dir,
+                readSetting = { prefs[it] },
+                writeSetting = { k, v -> prefs[k] = v },
+            )
+            controller.updateNodeEnabled(macA.fingerprint, macA.deviceId, on = true)
+            controller.updateNodeEnabled(macB.fingerprint, macB.deviceId, on = true)
+
+            val keyA = EdgePartitionKey(EdgeNodeAllowList.normalizeFingerprint(macA.fingerprint), macA.deviceId, "pe-a")
+            val keyB = EdgePartitionKey(EdgeNodeAllowList.normalizeFingerprint(macB.fingerprint), macB.deviceId, "pe-b")
+            controller.store.update(keyA) { it.copy(cursor = 7L, completedJobIds = setOf("ja")) }
+            controller.store.update(keyB) { it.copy(cursor = 9L, completedJobIds = setOf("jb")) }
+
+            controller.forgetNode(macA.fingerprint)
+
+            assertFalse(controller.isNodeEnabled(macA.fingerprint, macA.deviceId))
+            assertTrue(controller.isNodeEnabled(macB.fingerprint, macB.deviceId))
+            assertEquals(0L, controller.store.load(keyA).cursor)
+            assertTrue(controller.store.load(keyA).completedJobIds.isEmpty())
+            assertEquals(9L, controller.store.load(keyB).cursor)
+            assertEquals(setOf("jb"), controller.store.load(keyB).completedJobIds)
+        } finally {
+            scope.cancel()
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun remoteLocalApprovalsWorkWhenMobileToolsOffHandle403404QuietlyAndClearOnMacSwitch() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val prefs = linkedMapOf<String, String?>()
+            val macA = server("Mac Studio", "AA".repeat(32), "dev-a")
+            val macB = server("MacBook Air", "BB".repeat(32), "dev-b")
+            val localStatus = AtomicInteger(200)
+            val decisionStatus = AtomicInteger(200)
+            val decisionBodies = CopyOnWriteArrayList<String>()
+
+            val transportA = ScriptedTransport { req, path ->
+                when {
+                    req.method == "GET" && path == "/edge/local-approvals/pending" -> {
+                        val st = localStatus.get()
+                        if (st != 200) {
+                            jsonResp(st, """{"error":"edge_disabled"}""")
+                        } else {
+                            jsonResp(
+                                200,
+                                """
+                                {
+                                  "enabled": true,
+                                  "pending": [
+                                    {
+                                      "jobId": "pc-99",
+                                      "providerId": "local",
+                                      "capabilityId": "pc.net.diag",
+                                      "effectiveRisk": "scoped_read",
+                                      "targetOrigin": null,
+                                      "targetIdentity": null,
+                                      "method": null,
+                                      "canonicalActionPath": "pc.net.diag",
+                                      "impactSummary": "Check reachability from Mac Studio",
+                                      "credentialRef": "none",
+                                      "credentialVersion": "none",
+                                      "requesterScope": "local:terminal:t1:s1",
+                                      "requesterHandle": "@dev",
+                                      "pairingEpoch": "local-99abc",
+                                      "manifestHash": "mh-99",
+                                      "paramsDigest": "pd-99",
+                                      "createdAt": 1000,
+                                      "deadlineAt": 61000,
+                                      "allowApprovedPrivate": false
+                                    }
+                                  ]
+                                }
+                                """.trimIndent(),
+                            )
+                        }
+                    }
+                    req.method == "POST" && path == "/edge/local-approvals/pc-99/decision" -> {
+                        decisionBodies.add(req.body?.decodeToString().orEmpty())
+                        jsonResp(decisionStatus.get(), """{"ok":true,"jobId":"pc-99","executionState":"running"}""")
+                    }
+                    else -> jsonResp(404, """{"error":"unexpected"}""")
+                }
+            }
+            val transportB = ScriptedTransport { _, _ -> jsonResp(404, """{"error":"not_found"}""") }
+
+            val apiA = AgentSwitchAPI(FixedEndpoint(lan), transportA, token = "tok-a")
+            val apiB = AgentSwitchAPI(FixedEndpoint(lan), transportB, token = "tok-b")
+
+            val controller = AndroidEdgeController(
+                context = null,
+                settings = null,
+                scope = scope,
+                readSetting = { prefs[it] },
+                writeSetting = { k, v -> prefs[k] = v },
+                remoteLocalPollMs = 25L,
+                remoteLocalDisabledBackoffMs = 30L,
+            )
+
+            // Outgoing mobile.* tools for Mac A are OFF, yet remote Mac local approvals STILL poll cleanly!
+            assertFalse(controller.isNodeEnabled(macA.fingerprint, macA.deviceId))
+            controller.syncRuntime(api = apiA, profile = macA, connected = true, inFront = true, locked = false)
+            awaitCondition { controller.activeRemoteLocalApproval?.jobId == "pc-99" }
+
+            assertFalse(controller.enabled)
+            assertTrue(transportA.requests.none { (_, path) -> path.startsWith("/edge/providers/") })
+            assertEquals(1, controller.remoteLocalApprovals.size)
+            assertEquals("Mac Studio", controller.remoteLocalServerName)
+            assertFalse(controller.disabledByMac)
+            assertNull(controller.remoteLocalError)
+
+            // Approve once sends exact 11-field snapshot with explicit nulls, original local-* pairingEpoch & omits grantTtlSec.
+            val pendingItem = assertNotNull(controller.activeRemoteLocalApproval)
+            localStatus.set(403)
+            controller.decideRemoteLocalApproval(pendingItem, approve = true, allowApprovedPrivate = false)
+            awaitCondition { decisionBodies.size == 1 && controller.remoteLocalApprovals.isEmpty() }
+
+            val bodyJson = KitJson.parseToJsonElement(decisionBodies.single()).jsonObject
+            assertEquals("approve", bodyJson["decision"]?.jsonPrimitive?.content)
+            assertFalse(bodyJson.containsKey("grantTtlSec"))
+            val snap = bodyJson["snapshot"]!!.jsonObject
+            assertEquals(JsonNull, snap["targetOrigin"])
+            assertEquals(JsonNull, snap["method"])
+            assertEquals("local-99abc", snap["pairingEpoch"]?.jsonPrimitive?.content)
+            assertNull(controller.activeRemoteLocalApproval)
+            // 403 on `/edge/local-approvals/pending` NEVER flips mobile `disabledByMac`.
+            assertFalse(controller.disabledByMac)
+            assertNull(controller.remoteLocalError)
+
+            // Re-enable on Mac A -> repopulates, then switching to Mac B (404 old Daemon) immediately clears Mac A's cards quietly.
+            localStatus.set(200)
+            awaitCondition { controller.remoteLocalApprovals.size == 1 }
+
+            controller.syncRuntime(api = apiB, profile = macB, connected = true, inFront = true, locked = false)
+            awaitCondition { transportB.requests.any { (_, path) -> path == "/edge/local-approvals/pending" } }
+            assertTrue(controller.remoteLocalApprovals.isEmpty())
+            assertNull(controller.activeRemoteLocalApproval)
+            assertNull(controller.remoteLocalError)
+            assertFalse(controller.disabledByMac)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun mobileProvider403SetsPausedByMacAndRecoversCleanlyWhenReEnabled() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val prefs = linkedMapOf<String, String?>()
+            val macA = server("Mac A", "AA".repeat(32), "dev-a")
+            val caps = EdgeCapabilities.phase1Manifests()
+            val manifestHash = EdgeCanonicalJson.computeManifestHash(caps)
+            val registerStatus = AtomicInteger(403)
+            val registerCalls = AtomicInteger(0)
+
+            val transport = ScriptedTransport { _, path ->
+                when (path) {
+                    "/edge/local-approvals/pending" -> jsonResp(403, """{"error":"edge_disabled"}""")
+                    "/edge/providers/register" -> {
+                        registerCalls.incrementAndGet()
+                        if (registerStatus.get() == 403) {
+                            jsonResp(403, """{"error":"edge_disabled"}""")
+                        } else {
+                            jsonResp(
+                                200,
+                                """{"provider":{"providerId":"device:dev-a","pairingEpoch":"pe-1","manifestHash":"$manifestHash"}}""",
+                            )
+                        }
+                    }
+                    "/edge/jobs/pending" -> jsonResp(
+                        200,
+                        """{"providerId":"device:dev-a","pairingEpoch":"pe-1","cursor":0,"pending":[]}""",
+                    )
+                    else -> jsonResp(404, """{"error":"not_found"}""")
+                }
+            }
+            val api = AgentSwitchAPI(FixedEndpoint(lan), transport, token = "tok")
+            val controller = AndroidEdgeController(
+                context = null,
+                settings = null,
+                scope = scope,
+                readSetting = { prefs[it] },
+                writeSetting = { k, v -> prefs[k] = v },
+                mobileDisabledRetryMs = 30L,
+                remoteLocalDisabledBackoffMs = 500L,
+            )
+
+            controller.updateNodeEnabled(macA.fingerprint, macA.deviceId, on = true)
+            controller.syncRuntime(api = api, profile = macA, connected = true, inFront = true, locked = false)
+            awaitCondition { registerCalls.get() >= 1 && controller.disabledByMac }
+
+            // Mac re-enables this phone -> next gentle probe recovers cleanly and binds pairingEpoch!
+            registerStatus.set(200)
+            awaitCondition {
+                !controller.disabledByMac &&
+                    EdgeNodeAllowList.entryFor(controller.nodePermissions, macA.fingerprint)?.pairingEpoch == "pe-1"
+            }
+        } finally {
+            scope.cancel()
+        }
+    }
+}

@@ -301,7 +301,10 @@ internal fun RouteContent(route: SettingsRoute) {
         SettingsRoute.RoomsAndTopics -> RoomsAndTopicsPage()
         SettingsRoute.AlertsAndVoice -> AlertsAndVoicePage(rememberOpen())
         SettingsRoute.Voice -> SpeechVoiceView()
-        SettingsRoute.EdgeTools -> com.agentswitch.android.edge.EdgeSettingsPage(onOpenApproval = { job -> model.edge.activeApproval = job })
+        SettingsRoute.EdgeTools -> com.agentswitch.android.edge.EdgeSettingsPage(
+            onOpenApproval = { job -> model.edge.activeApproval = job },
+            onOpenRemoteLocalApproval = { item -> model.edge.openRemoteLocalApproval(item) },
+        )
         SettingsRoute.SafeguardRewind -> SafeguardRewindPage()
         SettingsRoute.Storage -> StoragePage()
         is SettingsRoute.StorageRoom -> RoomStoragePage(route.room, route.ticket)

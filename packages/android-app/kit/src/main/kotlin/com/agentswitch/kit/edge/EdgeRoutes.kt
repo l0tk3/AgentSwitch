@@ -84,6 +84,41 @@ internal fun encodeEdgeClaimBody(request: EdgeClaimRequest): JsonObject = buildJ
     put("networkEpoch", request.networkEpoch?.let { JsonPrimitive(it) } ?: JsonNull)
 }
 
+/**
+ * Explicit-null JSON encoder for `POST /edge/local-approvals/:id/decision` (`#7191`):
+ * - Omits `grantTtlSec` for one-time approvals (Daemon Zod rejects `0` with `400 edge_bad_request`).
+ * - Always emits all 11 frozen `snapshot` fields when present, preserving explicit `null` for `targetOrigin` & `method`
+ *   so global `KitJson` (`explicitNulls = false`) never drops required nullable fields.
+ */
+internal fun encodeEdgeLocalApprovalDecisionBody(request: EdgeLocalApprovalDecisionRequest): JsonObject = buildJsonObject {
+    put("decision", JsonPrimitive(request.decision))
+    request.grantTtlSec?.takeIf { it > 0 }?.let { put("grantTtlSec", JsonPrimitive(it)) }
+    if (request.targetIdentity != null) {
+        put("targetIdentity", JsonPrimitive(request.targetIdentity))
+    }
+    if (request.allowApprovedPrivate != null) {
+        put("allowApprovedPrivate", JsonPrimitive(request.allowApprovedPrivate))
+    }
+    request.snapshot?.let { snap ->
+        put(
+            "snapshot",
+            buildJsonObject {
+                put("capabilityId", JsonPrimitive(snap.capabilityId))
+                put("manifestHash", JsonPrimitive(snap.manifestHash))
+                put("paramsDigest", JsonPrimitive(snap.paramsDigest))
+                put("effectiveRisk", JsonPrimitive(snap.effectiveRisk))
+                put("requesterScope", JsonPrimitive(snap.requesterScope))
+                put("targetOrigin", snap.targetOrigin?.let { JsonPrimitive(it) } ?: JsonNull)
+                put("method", snap.method?.let { JsonPrimitive(it) } ?: JsonNull)
+                put("canonicalActionPath", JsonPrimitive(snap.canonicalActionPath))
+                put("credentialRef", JsonPrimitive(snap.credentialRef))
+                put("credentialVersion", JsonPrimitive(snap.credentialVersion))
+                put("pairingEpoch", JsonPrimitive(snap.pairingEpoch))
+            },
+        )
+    }
+}
+
 /** Phone-only `/edge` client routes (`packages/daemon/src/api/edge.ts` §2). */
 suspend fun AgentSwitchAPI.registerEdgeProvider(request: EdgeRegisterRequest): EdgeRegisterReply =
     post(listOf("edge", "providers", "register"), encodeEdgeRegisterBody(request), JsonObject.serializer(), EdgeRegisterReply.serializer())
@@ -108,6 +143,21 @@ suspend fun AgentSwitchAPI.edgeReportProgress(jobId: String, dispatchEpoch: Int,
 
 suspend fun AgentSwitchAPI.edgeSubmitResult(jobId: String, request: EdgeResultRequest): EdgeResultReply =
     post(listOf("edge", "jobs", jobId, "result"), request, EdgeResultRequest.serializer(), EdgeResultReply.serializer())
+
+/** Phone-only remote approval routes for local PC (`providerId == "local"`) Edge jobs (`#7191`). */
+suspend fun AgentSwitchAPI.edgeLocalApprovalsPending(): EdgeLocalPendingReply =
+    get(listOf("edge", "local-approvals", "pending"), EdgeLocalPendingReply.serializer(), alone = true)
+
+suspend fun AgentSwitchAPI.edgeLocalApprovalDecide(
+    jobId: String,
+    request: EdgeLocalApprovalDecisionRequest,
+): EdgeLocalApprovalDecisionReply =
+    post(
+        listOf("edge", "local-approvals", jobId, "decision"),
+        encodeEdgeLocalApprovalDecisionBody(request),
+        JsonObject.serializer(),
+        EdgeLocalApprovalDecisionReply.serializer(),
+    )
 
 /**
  * Authenticated reverse-SSE stream (`GET /edge/stream?after=S`).

@@ -366,6 +366,7 @@ class AppModel(
         cacheDir?.let { com.agentswitch.kit.storage.ResponseCache.forMac(it, old.fingerprint).clear() }
         terminalFolders?.forget(old.fingerprint)
         rooms.replyDrafts.forget(old.fingerprint)
+        edge.forgetNode(old.fingerprint)
         save(macs.removing(old.fingerprint))
         connectCurrent()
     }

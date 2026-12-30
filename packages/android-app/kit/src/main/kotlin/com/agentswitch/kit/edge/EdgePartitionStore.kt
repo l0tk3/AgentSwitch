@@ -5,6 +5,8 @@ import java.io.File
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.builtins.MapSerializer
+import kotlinx.serialization.builtins.serializer
 
 /**
  * Partition key isolating local mobile Edge state per `(fullNodeFingerprint, deviceId, pairingEpoch)` (§1.1 #4).
@@ -117,6 +119,9 @@ interface EdgePartitionStore {
     fun save(state: EdgePartitionState)
     fun update(key: EdgePartitionKey, transform: (EdgePartitionState) -> EdgePartitionState): EdgePartitionState
     fun clear(key: EdgePartitionKey)
+
+    /** Removes all partitions belonging to [nodeFingerprint] (across all `deviceId` / `pairingEpoch`; `#7191`). */
+    fun clearNode(nodeFingerprint: String) {}
 }
 
 class MemoryEdgePartitionStore : EdgePartitionStore {
@@ -142,13 +147,51 @@ class MemoryEdgePartitionStore : EdgePartitionStore {
     override fun clear(key: EdgePartitionKey) {
         map.remove(key.storageId)
     }
+
+    @Synchronized
+    override fun clearNode(nodeFingerprint: String) {
+        val target = EdgeNodeAllowList.normalizeFingerprint(nodeFingerprint)
+        if (target.isEmpty()) return
+        val iter = map.entries.iterator()
+        while (iter.hasNext()) {
+            if (EdgeNodeAllowList.normalizeFingerprint(iter.next().value.key.nodeFingerprint) == target) {
+                iter.remove()
+            }
+        }
+    }
 }
 
 class FileEdgePartitionStore(private val rootDir: File) : EdgePartitionStore {
-    private fun fileFor(key: EdgePartitionKey): File {
+    private val indexSerializer = MapSerializer(String.serializer(), String.serializer())
+
+    private fun partitionsDir(): File {
         val dir = File(rootDir, "edge/partitions")
         if (!dir.exists()) dir.mkdirs()
-        return File(dir, "${key.storageId}.json")
+        return dir
+    }
+
+    private fun fileFor(key: EdgePartitionKey): File = File(partitionsDir(), "${key.storageId}.json")
+
+    private fun indexFile(): File = File(partitionsDir(), INDEX_FILE)
+
+    private fun readIndex(): LinkedHashMap<String, String> {
+        val f = indexFile()
+        if (!f.isFile) return LinkedHashMap()
+        val parsed = runCatching { KitJson.decodeFromString(indexSerializer, f.readText(Charsets.UTF_8)) }.getOrNull()
+        return if (parsed != null) LinkedHashMap(parsed) else LinkedHashMap()
+    }
+
+    private fun writeIndex(index: Map<String, String>) {
+        val f = indexFile()
+        val tmp = File(f.parentFile, "${f.name}.tmp")
+        runCatching {
+            tmp.writeText(KitJson.encodeToString(indexSerializer, index), Charsets.UTF_8)
+            try {
+                Files.move(tmp.toPath(), f.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+            } catch (_: Exception) {
+                Files.move(tmp.toPath(), f.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            }
+        }
     }
 
     @Synchronized
@@ -176,6 +219,14 @@ class FileEdgePartitionStore(private val rootDir: File) : EdgePartitionStore {
         } catch (_: Exception) {
             Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING)
         }
+        val fp = EdgeNodeAllowList.normalizeFingerprint(state.key.nodeFingerprint)
+        if (fp.isNotEmpty()) {
+            val index = readIndex()
+            if (index[state.key.storageId] != fp) {
+                index[state.key.storageId] = fp
+                writeIndex(index)
+            }
+        }
     }
 
     @Synchronized
@@ -190,5 +241,50 @@ class FileEdgePartitionStore(private val rootDir: File) : EdgePartitionStore {
     @Synchronized
     override fun clear(key: EdgePartitionKey) {
         fileFor(key).delete()
+        val index = readIndex()
+        if (index.remove(key.storageId) != null) {
+            writeIndex(index)
+        }
+    }
+
+    @Synchronized
+    override fun clearNode(nodeFingerprint: String) {
+        val target = EdgeNodeAllowList.normalizeFingerprint(nodeFingerprint)
+        if (target.isEmpty()) return
+        val dir = File(rootDir, "edge/partitions")
+        if (!dir.isDirectory) return
+        val index = readIndex()
+        var indexChanged = false
+        // 1) Remove every indexed partition (including corrupted files whose JSON cannot be decoded).
+        val iter = index.entries.iterator()
+        while (iter.hasNext()) {
+            val (storageId, fp) = iter.next()
+            if (EdgeNodeAllowList.normalizeFingerprint(fp) == target) {
+                File(dir, "$storageId.json").delete()
+                File(dir, "$storageId.json.tmp").delete()
+                iter.remove()
+                indexChanged = true
+            }
+        }
+        // 2) Scan legacy unindexed partition files on disk and delete those matching `nodeFingerprint`.
+        val files = dir.listFiles() ?: emptyArray()
+        for (file in files) {
+            if (!file.isFile || file.name == INDEX_FILE || !file.name.endsWith(".json")) continue
+            val decoded = runCatching {
+                KitJson.decodeFromString(EdgePartitionState.serializer(), file.readText(Charsets.UTF_8))
+            }.getOrNull()
+            if (decoded != null && EdgeNodeAllowList.normalizeFingerprint(decoded.key.nodeFingerprint) == target) {
+                file.delete()
+                File(dir, "${file.name}.tmp").delete()
+                if (index.remove(decoded.key.storageId) != null) indexChanged = true
+            }
+        }
+        if (indexChanged) {
+            writeIndex(index)
+        }
+    }
+
+    companion object {
+        private const val INDEX_FILE = "_index.json"
     }
 }

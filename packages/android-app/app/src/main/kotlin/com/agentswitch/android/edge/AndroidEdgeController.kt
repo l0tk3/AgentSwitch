@@ -14,6 +14,10 @@ import com.agentswitch.kit.edge.EdgeCapabilities
 import com.agentswitch.kit.edge.EdgeCoordinator
 import com.agentswitch.kit.edge.EdgeException
 import com.agentswitch.kit.edge.EdgeGateState
+import com.agentswitch.kit.edge.EdgeLocalApprovalDecisionRequest
+import com.agentswitch.kit.edge.EdgeLocalPendingApproval
+import com.agentswitch.kit.edge.EdgeNodeAllowList
+import com.agentswitch.kit.edge.EdgeNodePermission
 import com.agentswitch.kit.edge.EdgePendingJob
 import com.agentswitch.kit.edge.EdgeRuntimeAvailability
 import com.agentswitch.kit.edge.EdgeRuntimeStatus
@@ -21,7 +25,11 @@ import com.agentswitch.kit.edge.EdgeSsrfGuard
 import com.agentswitch.kit.edge.EdgeUiSnapshot
 import com.agentswitch.kit.edge.FileEdgePartitionStore
 import com.agentswitch.kit.edge.MemoryEdgePartitionStore
+import com.agentswitch.kit.edge.edgeLocalApprovalDecide
+import com.agentswitch.kit.edge.edgeLocalApprovalsPending
+import com.agentswitch.kit.pairing.ServerProfile
 import java.io.File
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -30,11 +38,12 @@ import kotlinx.coroutines.launch
 
 /**
  * Android Edge lifecycle controller bridging [EdgeCoordinator], [AndroidEdgeNetwork], [EdgeCredentialStore],
- * and [AppModel]'s foreground/lock gates.
+ * per-node provider-sovereign authorization ([EdgeNodeAllowList]), and isolated remote Mac local-approval polling (`#7191`).
  *
- * - Default OFF (`edge.enabled = false`).
- * - Strictly requires foreground + system device unlocked + app unlocked to approve or accept new jobs.
- * - Never relies on `FollowService` to wake an offline phone (§1.1 #4).
+ * - Every paired Mac defaults to OFF (`edge.nodeAllowList`); upgrades from legacy `edge.enabled` stay fail-closed.
+ * - Strictly requires foreground + system device unlocked + app unlocked to approve or accept new mobile jobs.
+ * - Remote Mac local approvals (`/edge/local-approvals/...`) are completely isolated from mobile `EdgeCoordinator`
+ *   leases/probes and work even when this phone's outgoing `mobile.*` tools for that Mac are OFF.
  */
 @Stable
 class AndroidEdgeController(
@@ -42,6 +51,11 @@ class AndroidEdgeController(
     private val settings: AppSettings?,
     private val scope: CoroutineScope,
     storageDir: File? = null,
+    private val readSetting: (String) -> String? = { key -> settings?.string(key) },
+    private val writeSetting: (String, String?) -> Unit = { key, value -> settings?.putString(key, value) },
+    private val mobileDisabledRetryMs: Long = MOBILE_DISABLED_RETRY_MS,
+    private val remoteLocalPollMs: Long = REMOTE_LOCAL_POLL_MS,
+    private val remoteLocalDisabledBackoffMs: Long = REMOTE_LOCAL_DISABLED_BACKOFF_MS,
 ) {
     private val network: AndroidEdgeNetwork? = context?.let {
         AndroidEdgeNetwork(it) {
@@ -51,10 +65,34 @@ class AndroidEdgeController(
         }
     }
     private val credentials: EdgeCredentialStore? = context?.let { EdgeCredentialStore(it) }
-    private val store = if (storageDir != null) FileEdgePartitionStore(storageDir) else MemoryEdgePartitionStore()
+    internal val store = if (storageDir != null) FileEdgePartitionStore(storageDir) else MemoryEdgePartitionStore()
 
-    var enabled: Boolean by mutableStateOf(settings?.bool(KEY_ENABLED, false) == true)
+    private val allowListLock = Any()
+
+    // Per-node allow-list keyed by normalized lowercase nodeFingerprint (fail-closed on upgrade; ignores legacy edge.enabled).
+    var nodePermissions: Map<String, EdgeNodePermission> by mutableStateOf(
+        EdgeNodeAllowList.decode(readSetting(KEY_NODE_ALLOW_LIST)),
+    )
         private set
+
+    var activeNodeFingerprint: String? by mutableStateOf(null)
+        private set
+    var activeNodeDeviceId: String? by mutableStateOf(null)
+        private set
+    var activeNodeName: String? by mutableStateOf(null)
+        private set
+    /** True ONLY when the active Mac's mobile provider endpoints returned 403 (`edge_disabled`); never set by `/edge/local-approvals/...`. */
+    var disabledByMac: Boolean by mutableStateOf(false)
+        private set
+
+    /** True iff the currently active paired Mac is authorized in this phone's per-node allow-list. */
+    val enabled: Boolean
+        get() {
+            val fp = activeNodeFingerprint ?: return false
+            val did = activeNodeDeviceId ?: return false
+            return EdgeNodeAllowList.isNodeEnabled(nodePermissions, fp, did)
+        }
+
     var snapshot: EdgeUiSnapshot by mutableStateOf(EdgeUiSnapshot())
         private set
     var activeApproval: EdgePendingJob? by mutableStateOf(null)
@@ -65,9 +103,32 @@ class AndroidEdgeController(
     var actionError: String? by mutableStateOf(null)
         private set
 
+    // Isolated remote Mac local-approvals state (`/edge/local-approvals/*`; NEVER mixed with mobile EdgePendingJob/ExecLease).
+    var remoteLocalApprovals: List<EdgeLocalPendingApproval> by mutableStateOf(emptyList())
+        private set
+    var activeRemoteLocalApproval: EdgeLocalPendingApproval? by mutableStateOf(null)
+    var remoteLocalBusy: Boolean by mutableStateOf(false)
+        private set
+    var remoteLocalError: String? by mutableStateOf(null)
+        private set
+    var remoteLocalServerName: String by mutableStateOf("")
+        private set
+
     private var streamJob: Job? = null
     private var currentMacFp: String? = null
+    private var currentMacDeviceId: String? = null
     private var currentApi: AgentSwitchAPI? = null
+    private var unsupportedMobileApi: AgentSwitchAPI? = null
+    private var revokedMobileApi: AgentSwitchAPI? = null
+
+    private val remoteLocalEpoch = AtomicLong(0L)
+    private var remoteLocalJob: Job? = null
+    private var remoteLocalApi: AgentSwitchAPI? = null
+    private var remoteLocalMacFp: String? = null
+    private var remoteLocalUnsupportedApi: AgentSwitchAPI? = null
+    private var remoteLocalRevokedApi: AgentSwitchAPI? = null
+    private val dismissedRemoteLocalIds = HashSet<String>()
+
     private var isForeground: Boolean = false
     private var isAppUnlocked: Boolean = true
     @Volatile
@@ -85,8 +146,12 @@ class AndroidEdgeController(
         },
         credentialProvider = credentials,
         forbiddenPortsProvider = { EdgeSsrfGuard.DEFAULT_CONTROL_PORTS + pairedServerPorts },
+        onPairingEpochObserved = { fp, did, serverEpoch -> handleObservedPairingEpoch(fp, did, serverEpoch) },
         onStateChanged = { next ->
             snapshot = next
+            if (next.pairingEpoch != null && disabledByMac) {
+                disabledByMac = false
+            }
             if (next.pairingEpoch == null) {
                 activeApproval = null
                 verifiedIdentities = emptyMap()
@@ -101,50 +166,139 @@ class AndroidEdgeController(
         },
     )
 
-    fun setEnabled(on: Boolean, model: AppModel) {
-        enabled = on
-        settings?.putBool(KEY_ENABLED, on)
-        if (on) {
-            network?.startMonitoring()
-        } else {
-            stopStream()
-            network?.stopMonitoring()
-            activeApproval = null
-        }
+    fun isNodeEnabled(nodeFingerprint: String, deviceId: String): Boolean =
+        EdgeNodeAllowList.isNodeEnabled(nodePermissions, nodeFingerprint, deviceId)
+
+    fun enabledNodeCount(servers: List<ServerProfile>): Int =
+        servers.count { isNodeEnabled(it.fingerprint, it.deviceId) }
+
+    /** Toggle outgoing mobile Edge Tools authorization for a specific paired Mac/PC node (`#7191`). */
+    fun setNodeEnabled(nodeFingerprint: String, deviceId: String, on: Boolean, model: AppModel) {
+        updateNodeEnabled(nodeFingerprint, deviceId, on)
         syncGateAndStream(model)
     }
 
-    /** Called by RootView / AppModel whenever foreground, lock, Mac profile, or connection state changes. */
+    internal fun updateNodeEnabled(nodeFingerprint: String, deviceId: String, on: Boolean) {
+        val updated = synchronized(allowListLock) {
+            val next = EdgeNodeAllowList.setNodeEnabled(nodePermissions, nodeFingerprint, deviceId, on)
+            nodePermissions = next
+            writeSetting(KEY_NODE_ALLOW_LIST, EdgeNodeAllowList.encode(next))
+            next
+        }
+        val norm = EdgeNodeAllowList.normalizeFingerprint(nodeFingerprint)
+        val isActive = activeNodeFingerprint?.let(EdgeNodeAllowList::normalizeFingerprint) == norm
+        if (isActive) {
+            disabledByMac = false
+            unsupportedMobileApi = null
+            revokedMobileApi = null
+            if (!on) {
+                stopStream()
+                network?.stopMonitoring()
+                activeApproval = null
+            } else if (EdgeNodeAllowList.isNodeEnabled(updated, nodeFingerprint, deviceId)) {
+                network?.startMonitoring()
+                // Force a fresh stream start so prior 403/paused loop resumes immediately (#7191).
+                stopStream()
+            }
+        }
+    }
+
+    /** Clean up allow-list entry, partitioned disk state, and live streams when forgetting a paired Mac (`#7191`/`#7239`). */
+    fun forgetNode(nodeFingerprint: String) {
+        val norm = EdgeNodeAllowList.normalizeFingerprint(nodeFingerprint)
+        synchronized(allowListLock) {
+            val next = EdgeNodeAllowList.removeNode(nodePermissions, norm)
+            nodePermissions = next
+            writeSetting(KEY_NODE_ALLOW_LIST, EdgeNodeAllowList.encode(next))
+        }
+        // Increment node purge epoch synchronously BEFORE deleting files so late in-flight callbacks cannot write back (#7239).
+        val purgeGen = coordinator.purgeNodeNow(norm)
+        if (activeNodeFingerprint?.let(EdgeNodeAllowList::normalizeFingerprint) == norm ||
+            currentMacFp?.let(EdgeNodeAllowList::normalizeFingerprint) == norm
+        ) {
+            disabledByMac = false
+            stopStream()
+            network?.stopMonitoring()
+        }
+        if (remoteLocalMacFp?.let(EdgeNodeAllowList::normalizeFingerprint) == norm) {
+            stopRemoteLocalPolling(clearState = true)
+        }
+        store.clearNode(norm)
+        scope.launch { coordinator.purgeNode(norm, expectedPurgeGen = purgeGen) }
+    }
+
+    /** Called by RootView / AppModel whenever foreground, lock, Mac profile, allow-list, or connection state changes. */
     fun syncGateAndStream(model: AppModel) {
-        pairedServerPorts = model.macs.servers.mapTo(LinkedHashSet()) { it.port }
-        isForeground = model.inFront
-        isAppUnlocked = !model.locked
+        syncRuntime(
+            api = model.api,
+            profile = model.profile,
+            connected = model.connection is ConnectionState.Connected,
+            inFront = model.inFront,
+            locked = model.locked,
+            pairedPorts = model.macs.servers.mapTo(LinkedHashSet()) { it.port },
+        )
+    }
+
+    internal fun syncRuntime(
+        api: AgentSwitchAPI?,
+        profile: ServerProfile?,
+        connected: Boolean,
+        inFront: Boolean,
+        locked: Boolean,
+        pairedPorts: Set<Int> = emptySet(),
+    ) {
+        pairedServerPorts = pairedPorts
+        isForeground = inFront
+        isAppUnlocked = !locked
         val deviceUnlocked = isDeviceUnlocked
+
+        val nextFp = profile?.fingerprint
+        val nextNormFp = nextFp?.let(EdgeNodeAllowList::normalizeFingerprint)
+        val prevNormFp = activeNodeFingerprint?.let(EdgeNodeAllowList::normalizeFingerprint)
+        val switchedNode = prevNormFp != null && nextNormFp != prevNormFp
+        if (switchedNode) {
+            disabledByMac = false
+            unsupportedMobileApi = null
+            revokedMobileApi = null
+            activeApproval = null
+            verifiedIdentities = emptyMap()
+            actionError = null
+            stopStream()
+            stopRemoteLocalPolling(clearState = true)
+        }
+
+        activeNodeFingerprint = nextFp
+        activeNodeDeviceId = profile?.deviceId
+        activeNodeName = profile?.name
+
+        val nodeAllowed = profile != null && isNodeEnabled(profile.fingerprint, profile.deviceId)
         val gate = EdgeGateState(
-            enabled = enabled,
+            enabled = nodeAllowed,
             isForeground = isForeground,
             isDeviceUnlocked = deviceUnlocked,
             isAppUnlocked = isAppUnlocked,
         )
         scope.launch { coordinator.updateGate(gate) }
 
-        val api = model.api
-        val profile = model.profile
-        val connected = model.connection is ConnectionState.Connected
-        // Switching Mac invalidates any previous Mac's pending approval card and probed TLS cache (#6701).
-        if (currentMacFp != null && profile?.fingerprint != currentMacFp) {
-            activeApproval = null
-            verifiedIdentities = emptyMap()
-            actionError = null
-        }
-        if (!enabled || !connected || api == null || profile == null || !isForeground || !isAppUnlocked || !deviceUnlocked) {
-            if (!enabled || api == null || profile == null || !connected) {
+        // 1) Isolated remote Mac local-approvals polling (independent of whether outgoing mobile.* is enabled!).
+        syncRemoteLocalPolling(api, profile, connected, deviceUnlocked)
+
+        // 2) Outgoing mobile Edge provider stream (strictly gated by per-node allow-list & deviceId match!).
+        if (!nodeAllowed || !connected || api == null || !isForeground || !isAppUnlocked || !deviceUnlocked) {
+            if (!nodeAllowed || api == null || !connected) {
                 stopStream()
+                if (!nodeAllowed) network?.stopMonitoring()
             }
             return
         }
-
-        if (streamJob?.isActive == true && currentApi === api && currentMacFp == profile.fingerprint) {
+        if (api === unsupportedMobileApi || api === revokedMobileApi) {
+            return
+        }
+        val alreadyRunningSame = streamJob?.isActive == true &&
+            currentApi === api &&
+            currentMacFp?.let(EdgeNodeAllowList::normalizeFingerprint) == nextNormFp &&
+            currentMacDeviceId == profile.deviceId
+        if (alreadyRunningSame) {
             return
         }
         startStream(api, profile.fingerprint, profile.deviceId)
@@ -263,10 +417,249 @@ class AndroidEdgeController(
         actionError = null
     }
 
-    /** Populate deterministic sample state for debug demo screenshots (`edgeapproval`, `edgesettings`). */
+    // -------------------------------------------------------------------------
+    // Remote Mac Local Approvals (`/edge/local-approvals/*`, isolated from mobile runtime)
+    // -------------------------------------------------------------------------
+
+    fun openRemoteLocalApproval(approval: EdgeLocalPendingApproval) {
+        remoteLocalError = null
+        activeRemoteLocalApproval = approval
+    }
+
+    fun dismissRemoteLocalApprovalCard() {
+        activeRemoteLocalApproval?.let { dismissedRemoteLocalIds.add(it.jobId) }
+        activeRemoteLocalApproval = null
+        remoteLocalError = null
+    }
+
+    fun decideRemoteLocalApproval(
+        approval: EdgeLocalPendingApproval,
+        approve: Boolean,
+        allowApprovedPrivate: Boolean = false,
+        grantTtlSec: Int? = null,
+    ) {
+        if (remoteLocalBusy) return
+        val api = remoteLocalApi ?: return
+        val myEpoch = remoteLocalEpoch.get()
+        scope.launch {
+            remoteLocalBusy = true
+            remoteLocalError = null
+            try {
+                val request = if (approve) {
+                    EdgeLocalApprovalDecisionRequest(
+                        decision = "approve",
+                        grantTtlSec = grantTtlSec?.takeIf { it > 0 },
+                        targetIdentity = approval.targetIdentity,
+                        allowApprovedPrivate = allowApprovedPrivate,
+                        snapshot = approval.toFrozenSnapshot(),
+                    )
+                } else {
+                    EdgeLocalApprovalDecisionRequest(decision = "deny")
+                }
+                api.edgeLocalApprovalDecide(approval.jobId, request)
+                if (remoteLocalEpoch.get() != myEpoch) return@launch
+                dismissedRemoteLocalIds.remove(approval.jobId)
+                val remaining = remoteLocalApprovals.filter { it.jobId != approval.jobId }
+                remoteLocalApprovals = remaining
+                activeRemoteLocalApproval = remaining.firstOrNull { it.jobId !in dismissedRemoteLocalIds }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: APIError.Unauthorized) {
+                if (remoteLocalEpoch.get() != myEpoch) return@launch
+                remoteLocalRevokedApi = api
+                stopRemoteLocalPolling(clearState = true)
+            } catch (e: APIError.Http) {
+                if (remoteLocalEpoch.get() != myEpoch) return@launch
+                when (e.status) {
+                    403, 404 -> {
+                        if (e.status == 404) remoteLocalUnsupportedApi = api
+                        remoteLocalApprovals = emptyList()
+                        activeRemoteLocalApproval = null
+                        remoteLocalError = null
+                    }
+                    409 -> {
+                        // Stale snapshot (`edge_stale_epoch`) or already decided/expired (`edge_expired`): dismiss stale card & refresh.
+                        val remaining = remoteLocalApprovals.filter { it.jobId != approval.jobId }
+                        remoteLocalApprovals = remaining
+                        activeRemoteLocalApproval = remaining.firstOrNull { it.jobId !in dismissedRemoteLocalIds }
+                        remoteLocalError = null
+                    }
+                    else -> {
+                        remoteLocalError = e.message ?: "HTTP ${e.status}"
+                    }
+                }
+            } catch (e: Exception) {
+                if (remoteLocalEpoch.get() != myEpoch) return@launch
+                remoteLocalError = e.message ?: e.javaClass.simpleName
+            } finally {
+                if (remoteLocalEpoch.get() == myEpoch) {
+                    remoteLocalBusy = false
+                }
+            }
+        }
+    }
+
+    private fun syncRemoteLocalPolling(
+        api: AgentSwitchAPI?,
+        profile: ServerProfile?,
+        connected: Boolean,
+        deviceUnlocked: Boolean,
+    ) {
+        if (!connected || api == null || profile == null || !isForeground || !isAppUnlocked || !deviceUnlocked) {
+            stopRemoteLocalPolling(clearState = !connected || api == null || profile == null)
+            return
+        }
+        val normFp = EdgeNodeAllowList.normalizeFingerprint(profile.fingerprint)
+        val sameTarget = remoteLocalJob?.isActive == true &&
+            remoteLocalApi === api &&
+            remoteLocalMacFp == normFp
+        if (sameTarget) return
+        if (api === remoteLocalUnsupportedApi || api === remoteLocalRevokedApi) return
+
+        stopRemoteLocalPolling(clearState = remoteLocalMacFp != null && remoteLocalMacFp != normFp)
+        val myEpoch = remoteLocalEpoch.incrementAndGet()
+        remoteLocalApi = api
+        remoteLocalMacFp = normFp
+        remoteLocalServerName = profile.name
+        remoteLocalJob = scope.launch {
+            while (remoteLocalEpoch.get() == myEpoch) {
+                var nextDelayMs = remoteLocalPollMs
+                try {
+                    val reply = api.edgeLocalApprovalsPending()
+                    if (remoteLocalEpoch.get() != myEpoch) return@launch
+                    val list = if (reply.enabled) reply.pending else emptyList()
+                    if (!reply.enabled) nextDelayMs = remoteLocalDisabledBackoffMs
+                    remoteLocalApprovals = list
+                    val ids = list.mapTo(HashSet()) { it.jobId }
+                    dismissedRemoteLocalIds.retainAll(ids)
+                    val cur = activeRemoteLocalApproval
+                    if (cur != null && cur.jobId !in ids) {
+                        activeRemoteLocalApproval = list.firstOrNull { it.jobId !in dismissedRemoteLocalIds }
+                    } else if (cur == null && activeApproval == null) {
+                        activeRemoteLocalApproval = list.firstOrNull { it.jobId !in dismissedRemoteLocalIds }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: APIError.Unauthorized) {
+                    if (remoteLocalEpoch.get() != myEpoch) return@launch
+                    remoteLocalRevokedApi = api
+                    remoteLocalApprovals = emptyList()
+                    activeRemoteLocalApproval = null
+                    remoteLocalError = null
+                    return@launch
+                } catch (e: APIError.Http) {
+                    if (remoteLocalEpoch.get() != myEpoch) return@launch
+                    when (e.status) {
+                        404 -> {
+                            // Older Daemon without `/edge/local-approvals/*`: degrade quietly without spinning.
+                            remoteLocalUnsupportedApi = api
+                            remoteLocalApprovals = emptyList()
+                            activeRemoteLocalApproval = null
+                            remoteLocalError = null
+                            return@launch
+                        }
+                        403 -> {
+                            // Either `remotePhoneApprovals == false` on Mac or phone paused: clear quietly & back off.
+                            // NEVER set mobile `disabledByMac` from `/edge/local-approvals/*` (#7191).
+                            remoteLocalApprovals = emptyList()
+                            activeRemoteLocalApproval = null
+                            remoteLocalError = null
+                            nextDelayMs = remoteLocalDisabledBackoffMs
+                        }
+                        else -> {
+                            nextDelayMs = REMOTE_LOCAL_ERROR_BACKOFF_MS
+                        }
+                    }
+                } catch (_: Exception) {
+                    nextDelayMs = REMOTE_LOCAL_ERROR_BACKOFF_MS
+                }
+                delay(nextDelayMs)
+            }
+        }
+    }
+
+    private fun stopRemoteLocalPolling(clearState: Boolean) {
+        remoteLocalEpoch.incrementAndGet()
+        remoteLocalJob?.cancel()
+        remoteLocalJob = null
+        remoteLocalApi = null
+        remoteLocalBusy = false
+        if (clearState) {
+            remoteLocalMacFp = null
+            remoteLocalApprovals = emptyList()
+            activeRemoteLocalApproval = null
+            remoteLocalError = null
+            dismissedRemoteLocalIds.clear()
+        }
+    }
+
+    private fun handleObservedPairingEpoch(
+        nodeFingerprint: String,
+        deviceId: String,
+        serverPairingEpoch: String,
+    ): Boolean {
+        val outcome = synchronized(allowListLock) {
+            when (val res = EdgeNodeAllowList.verifyOrBindPairingEpoch(nodePermissions, nodeFingerprint, deviceId, serverPairingEpoch)) {
+                is EdgeNodeAllowList.PairingEpochOutcome.Allowed -> {
+                    if (res.persistedChange) {
+                        nodePermissions = res.entries
+                        writeSetting(KEY_NODE_ALLOW_LIST, EdgeNodeAllowList.encode(res.entries))
+                    }
+                    res
+                }
+                is EdgeNodeAllowList.PairingEpochOutcome.RotatedReset -> {
+                    nodePermissions = res.entries
+                    writeSetting(KEY_NODE_ALLOW_LIST, EdgeNodeAllowList.encode(res.entries))
+                    res
+                }
+                EdgeNodeAllowList.PairingEpochOutcome.NotEnabled -> res
+            }
+        }
+        return when (outcome) {
+            is EdgeNodeAllowList.PairingEpochOutcome.Allowed -> {
+                disabledByMac = false
+                true
+            }
+            is EdgeNodeAllowList.PairingEpochOutcome.RotatedReset -> {
+                disabledByMac = false
+                streamJob?.cancel()
+                streamJob = null
+                currentApi = null
+                currentMacFp = null
+                currentMacDeviceId = null
+                activeApproval = null
+                verifiedIdentities = emptyMap()
+                network?.stopMonitoring()
+                false
+            }
+            EdgeNodeAllowList.PairingEpochOutcome.NotEnabled -> false
+        }
+    }
+
+    /** Populate deterministic sample state for debug demo screenshots (`edgesettings`, `edgeapproval`, `edgelocalapproval`). */
     fun setDemo(screen: String?) {
         val sampleJob = DemoEdge.pendingHttpJob
-        enabled = true
+        val sampleLocal = DemoEdge.pendingRemoteLocalApproval
+        val macMiniFp = "ab".repeat(32)
+        val macBookFp = "cd".repeat(32)
+        activeNodeFingerprint = macMiniFp
+        activeNodeDeviceId = "dev-preview"
+        activeNodeName = "Mac mini"
+        disabledByMac = false
+        nodePermissions = mapOf(
+            macMiniFp to EdgeNodePermission(
+                enabled = true,
+                deviceId = "dev-preview",
+                pairingEpoch = "pe-demo-01",
+                updatedAt = System.currentTimeMillis() - 60_000L,
+            ),
+            macBookFp to EdgeNodePermission(
+                enabled = false,
+                deviceId = "dev-preview-2",
+                pairingEpoch = null,
+                updatedAt = System.currentTimeMillis() - 120_000L,
+            ),
+        )
         snapshot = EdgeUiSnapshot(
             enabled = true,
             backhaulReady = "ready",
@@ -282,25 +675,47 @@ class AndroidEdgeController(
             pendingJobs = listOf(sampleJob),
             activeJobIds = emptyList(),
         )
+        remoteLocalServerName = "Mac mini"
+        remoteLocalApprovals = listOf(sampleLocal)
         activeApproval = if (screen == "edgeapproval") sampleJob else null
+        activeRemoteLocalApproval = if (screen == "edgelocalapproval") sampleLocal else null
     }
 
     private fun startStream(api: AgentSwitchAPI, nodeFingerprint: String, deviceId: String) {
         stopStream()
+        if (!isNodeEnabled(nodeFingerprint, deviceId)) return
         network?.startMonitoring()
         currentApi = api
         currentMacFp = nodeFingerprint
+        currentMacDeviceId = deviceId
         streamJob = scope.launch {
             var backoffMs = 1_500L
-            while (enabled) {
+            while (isNodeEnabled(nodeFingerprint, deviceId) && currentApi === api) {
                 try {
                     coordinator.runSession(api, nodeFingerprint, deviceId, scope)
+                    disabledByMac = false
                     backoffMs = 1_500L
                 } catch (e: CancellationException) {
                     throw e
+                } catch (e: APIError.Unauthorized) {
+                    revokedMobileApi = api
+                    break
                 } catch (e: APIError.Http) {
-                    // Older Mac (404) or Edge disabled on Mac (403 edge_disabled): pause quietly instead of spinning.
-                    if (e.status == 403 || e.status == 404) break
+                    if (e.status == 404) {
+                        // Older Mac without Edge routes: stop cleanly for this API without spinning.
+                        unsupportedMobileApi = api
+                        break
+                    }
+                    if (e.status == 403) {
+                        // Mac temporarily disabled this phone: reflect `Paused by Mac` and probe gently so re-enabling on Mac recovers cleanly (#7191).
+                        disabledByMac = true
+                        delay(mobileDisabledRetryMs)
+                        continue
+                    }
+                } catch (e: EdgeException) {
+                    if (e.code == com.agentswitch.kit.edge.EdgeErrorCode.EDGE_STALE_EPOCH && !isNodeEnabled(nodeFingerprint, deviceId)) {
+                        break
+                    }
                 } catch (_: Exception) {
                     // Transient reconnect backoff.
                 }
@@ -315,6 +730,7 @@ class AndroidEdgeController(
         streamJob = null
         currentApi = null
         currentMacFp = null
+        currentMacDeviceId = null
         activeApproval = null
         verifiedIdentities = emptyMap()
         actionError = null
@@ -324,8 +740,12 @@ class AndroidEdgeController(
     }
 
     companion object {
-        const val KEY_ENABLED = "edge.enabled"
+        const val KEY_NODE_ALLOW_LIST = "edge.nodeAllowList"
         const val LOCAL_NETWORK_PERMISSION = "android.permission.ACCESS_LOCAL_NETWORK"
+        private const val MOBILE_DISABLED_RETRY_MS = 30_000L
+        private const val REMOTE_LOCAL_POLL_MS = 4_000L
+        private const val REMOTE_LOCAL_DISABLED_BACKOFF_MS = 20_000L
+        private const val REMOTE_LOCAL_ERROR_BACKOFF_MS = 10_000L
     }
 }
 
@@ -354,5 +774,28 @@ object DemoEdge {
         credentialVersion = "none",
         paramsDigest = "66c222dbbed34b5e8a6bb09d96b4fa57a8caa37d8ab8b85d54325c59191eda44",
         readOnlyUnverified = true,
+    )
+
+    val pendingRemoteLocalApproval: EdgeLocalPendingApproval = EdgeLocalPendingApproval(
+        jobId = "ejob_4a53708d-6b1",
+        providerId = "local",
+        capabilityId = "pc.net.diag",
+        effectiveRisk = "scoped_read",
+        targetOrigin = "https://192.168.1.10:8443",
+        targetIdentity = null,
+        method = null,
+        canonicalActionPath = "pc.net.diag",
+        impactSummary = "PC Network Diagnostic (scoped_read) · target=https://192.168.1.10:8443 · action=pc.net.diag · credential=none",
+        credentialRef = "none",
+        credentialVersion = "none",
+        requesterScope = "local:terminal:a1b2c3d4:se-04",
+        requesterHandle = "agentswitch-dev-agy",
+        pairingEpoch = "local-5124c239c8f8df49",
+        manifestHash = "9569166caffc2985af2c6660f0aa9aab02715ef7853c1f3c69242adf27670da0",
+        paramsDigest = "ecb592976fbd6f2b85159238d47ccdf6321a064d2ca9dd349fe4bc22462e3d0a",
+        createdAt = System.currentTimeMillis() - 8_000L,
+        deadlineAt = System.currentTimeMillis() + 52_000L,
+        allowApprovedPrivate = false,
+        readOnlyUnverified = false,
     )
 }

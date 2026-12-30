@@ -399,3 +399,89 @@ object EdgeConstants {
     /** Matches Daemon's 45s mobile heartbeat freshness threshold (#6704). */
     const val DEFAULT_HEARTBEAT_STALE_MS = 45_000L
 }
+
+/**
+ * Exact 11-field frozen approval snapshot passed back untouched to Daemon `POST /edge/local-approvals/:id/decision`
+ * when a paired phone approves a Mac's local `pc.*` job remotely (`#7191`).
+ * Never mixed with mobile `EdgePendingJob` or mobile `ExecLease` execution.
+ */
+@Serializable
+data class EdgeLocalApprovalSnapshot(
+    val capabilityId: String,
+    val manifestHash: String,
+    val paramsDigest: String,
+    val effectiveRisk: String,
+    val requesterScope: String,
+    val targetOrigin: String? = null,
+    val method: String? = null,
+    val canonicalActionPath: String,
+    val credentialRef: String,
+    val credentialVersion: String,
+    val pairingEpoch: String,
+)
+
+/** One pending local PC (`providerId == "local"`) Edge approval fetched from `GET /edge/local-approvals/pending` (#7191). */
+@Serializable
+data class EdgeLocalPendingApproval(
+    val jobId: String,
+    val providerId: String = "local",
+    val capabilityId: String,
+    val effectiveRisk: String = "scoped_read",
+    val targetOrigin: String? = null,
+    val targetIdentity: String? = null,
+    val method: String? = null,
+    val canonicalActionPath: String = "/",
+    val impactSummary: String = "",
+    val credentialRef: String = "none",
+    val credentialVersion: String = "none",
+    val requesterScope: String = "",
+    val requesterHandle: String? = null,
+    val pairingEpoch: String = "local",
+    val manifestHash: String = "",
+    val paramsDigest: String = "",
+    val createdAt: Long = 0L,
+    val deadlineAt: Long = 0L,
+    val allowApprovedPrivate: Boolean = false,
+    val readOnlyUnverified: Boolean = false,
+) {
+    val risk: EdgeRiskLevel get() = EdgeRiskLevel.fromWire(effectiveRisk)
+
+    /** Returns the exact untouched 11-field snapshot required by Daemon on `decision == "approve"`. */
+    fun toFrozenSnapshot(): EdgeLocalApprovalSnapshot = EdgeLocalApprovalSnapshot(
+        capabilityId = capabilityId,
+        manifestHash = manifestHash,
+        paramsDigest = paramsDigest,
+        effectiveRisk = effectiveRisk,
+        requesterScope = requesterScope,
+        targetOrigin = targetOrigin,
+        method = method,
+        canonicalActionPath = canonicalActionPath,
+        credentialRef = credentialRef,
+        credentialVersion = credentialVersion,
+        pairingEpoch = pairingEpoch,
+    )
+}
+
+@Serializable
+data class EdgeLocalPendingReply(
+    val enabled: Boolean = false,
+    val pending: List<EdgeLocalPendingApproval> = emptyList(),
+)
+
+@Serializable
+data class EdgeLocalApprovalDecisionRequest(
+    val decision: String,
+    val grantTtlSec: Int? = null,
+    val targetIdentity: String? = null,
+    val allowApprovedPrivate: Boolean? = null,
+    val snapshot: EdgeLocalApprovalSnapshot? = null,
+)
+
+@Serializable
+data class EdgeLocalApprovalDecisionReply(
+    val ok: Boolean = false,
+    val jobId: String = "",
+    val executionState: String = "",
+    val grantId: String? = null,
+    val grantExpiresAt: Long? = null,
+)

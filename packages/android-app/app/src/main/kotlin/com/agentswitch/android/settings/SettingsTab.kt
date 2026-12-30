@@ -190,12 +190,14 @@ fun SettingsTab() {
                 "Alerts & Voice",
                 value = if (model.feedback.sound || model.feedback.voiceMode) "On" else "Muted",
             ) { open(SettingsRoute.AlertsAndVoice) }
-            val edgePending = model.edge.snapshot.pendingJobs.size
+            val edgePending = model.edge.snapshot.pendingJobs.size + model.edge.remoteLocalApprovals.size
+            val enabledNodes = model.edge.enabledNodeCount(model.macs.servers)
             NavRow(
                 "Edge Tools",
                 value = when {
                     edgePending > 0 -> "$edgePending pending"
-                    model.edge.enabled -> "On"
+                    enabledNodes == 1 -> "1 Node"
+                    enabledNodes > 1 -> "$enabledNodes Nodes"
                     else -> "Off"
                 },
                 valueColor = if (edgePending > 0) Theme.waiting else Theme.secondaryInk,
