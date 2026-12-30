@@ -68,5 +68,22 @@ final class AgyCoreSupportTests: XCTestCase {
         XCTAssertEqual(both.goingBack(in: mixed), ["ag"])
         XCTAssertTrue(both.says(.rewind, in: mixed).contains("会退回的成员：@ag"))
         XCTAssertFalse(both.says(.rewind, in: mixed).contains("@gk"))
+
+        // Remote agy seat alone: omits .rewind and excludes from goingBack (#6834).
+        let remoteSeat = #"{"handle":"ag-remote","kind":"session","terminal":"t-r","nodeId":"peer-b","from":"Mac B","joinedAt":1,"addedBy":"you","canAdd":false,"byAgent":false,"muted":false,"state":"idle","card":{"agent":"agy","name":"ag-remote","cwd":"/tmp","node":"Mac B"}}"#
+        let remoteOnlyJSON = #"{"room":{"id":"r4","name":"n","topic":"","paused":false,"lastSeq":1,"readSeq":1},"seats":[\#(remoteSeat)],"messages":[\#(msg(1, from: "you", to: ["ag-remote"]))]}"#
+        let remoteOnly = try JSONDecoder().decode(Room.self, from: Data(remoteOnlyJSON.utf8))
+        XCTAssertTrue(remoteOnly.sessions[0].isRemote)
+        XCTAssertFalse(RoomSelection.canRewind(remoteOnly.sessions[0]))
+        XCTAssertEqual(RoomSelection(remoteOnly.messages[0]).ways(in: remoteOnly), [.delete, .tell])
+        XCTAssertEqual(RoomSelection(remoteOnly.messages[0]).goingBack(in: remoteOnly), [])
+
+        // Mixed local + remote agy seats: rewinds only the local agy seat.
+        let mixedRemoteJSON = #"{"room":{"id":"r5","name":"n","topic":"","paused":false,"lastSeq":1,"readSeq":1},"seats":[\#(seat("ag", agent: "agy")),\#(remoteSeat)],"messages":[\#(msg(1, from: "you", to: ["ag", "ag-remote"]))]}"#
+        let mixedRemote = try JSONDecoder().decode(Room.self, from: Data(mixedRemoteJSON.utf8))
+        let bothNodes = RoomSelection(mixedRemote.messages[0])
+        XCTAssertEqual(bothNodes.ways(in: mixedRemote), [.delete, .tell, .rewind])
+        XCTAssertEqual(bothNodes.goingBack(in: mixedRemote), ["ag"])
+        XCTAssertFalse(bothNodes.says(.rewind, in: mixedRemote).contains("@ag-remote"))
     }
 }
