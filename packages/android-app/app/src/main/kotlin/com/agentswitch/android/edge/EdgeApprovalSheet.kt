@@ -22,7 +22,9 @@ import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -34,6 +36,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.app.ActivityCompat
+import kotlinx.coroutines.delay
 import com.agentswitch.android.LocalAppModel
 import com.agentswitch.android.design.BarWord
 import com.agentswitch.android.design.FormRow
@@ -505,6 +508,16 @@ fun RemoteMacApprovalSheet(
     val macName = serverName.ifBlank { "Mac" }
     // Default false — explicit user opt-in only when approving LAN/private targets (#7191).
     var allowPrivate by remember(approval.jobId) { mutableStateOf(false) }
+    var nowMsState by remember(approval.jobId, approval.deadlineAt) { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(approval.jobId, approval.deadlineAt) {
+        if (approval.deadlineAt <= 0L) return@LaunchedEffect
+        while (nowMsState < approval.deadlineAt) {
+            delay(1_000L)
+            nowMsState = System.currentTimeMillis()
+        }
+    }
+    val expired = approval.deadlineAt > 0L && nowMsState >= approval.deadlineAt
+    val remainingSec = if (approval.deadlineAt > 0L) ((approval.deadlineAt - nowMsState) / 1000L).coerceAtLeast(0L) else null
 
     Column(Modifier.fillMaxSize().background(Theme.base)) {
         NavBar(
@@ -574,7 +587,22 @@ fun RemoteMacApprovalSheet(
                     monospace = true,
                 )
                 DetailField("Params Digest", approval.paramsDigest.ifBlank { "missing" }, monospace = true)
-                DetailField("Expires", formatDeadline(approval.deadlineAt), monospace = true)
+                DetailField(
+                    "Expires",
+                    when {
+                        expired -> "Expired (${formatDeadline(approval.deadlineAt)})"
+                        remainingSec != null -> "${formatDeadline(approval.deadlineAt)} · ${remainingSec}s left"
+                        else -> formatDeadline(approval.deadlineAt)
+                    },
+                    valueColor = if (expired) Theme.failed else Theme.secondaryInk,
+                    monospace = true,
+                )
+            }
+
+            if (expired) {
+                FormSection {
+                    NoteRow("This approval request has expired on $macName.", first = true, color = Theme.failed)
+                }
             }
 
             error?.let { msg ->
@@ -602,11 +630,15 @@ fun RemoteMacApprovalSheet(
                     enabled = !busy,
                 )
                 SquareButton(
-                    word = if (busy) "Approving…" else "Approve Once",
+                    word = when {
+                        expired -> "Expired"
+                        busy -> "Approving…"
+                        else -> "Approve Once"
+                    },
                     onClick = { onApproveOnce(allowPrivate) },
                     modifier = Modifier.weight(1f),
                     prominent = true,
-                    enabled = !busy,
+                    enabled = !busy && !expired,
                 )
             }
         }

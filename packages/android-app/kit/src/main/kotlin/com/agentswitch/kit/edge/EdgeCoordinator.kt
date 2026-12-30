@@ -51,6 +51,7 @@ private data class PinnedExecutionContext(
     val api: AgentSwitchAPI,
     val partition: EdgePartitionKey,
     val sessionGeneration: Long,
+    val nodePurgeGen: Long,
     val connectionEpoch: String?,
     val binding: EdgeNetworkBinding?,
     val networkEpoch: String?,
@@ -1336,6 +1337,7 @@ class EdgeCoordinator(
     /** Foreground user denies a pending (or unverified queued) job; denied queued jobs never re-pop (#6911). */
     suspend fun denyJob(jobId: String) {
         val (api, key) = requireActiveSession()
+        val myPurgeGen = nodePurgeCount(key.nodeFingerprint)
         if (!gate.canAcceptNewJob) {
             throw EdgeException(EdgeErrorCode.EDGE_DENIED, "device and app must be unlocked in foreground")
         }
@@ -1346,14 +1348,22 @@ class EdgeCoordinator(
                 api.edgeSubmitApproval(jobId, EdgeApprovalRequest(decision = "deny"))
             }
         }
-        mutex.withLock {
-            store.update(key) { prev ->
-                prev.copy(
-                    pendingJobs = prev.pendingJobs - jobId,
-                    canceledJobIds = prev.canceledJobIds + jobId,
-                    completedJobIds = prev.completedJobIds + jobId,
-                )
+        val purged = mutex.withLock {
+            if (nodePurgeCount(key.nodeFingerprint) != myPurgeGen) {
+                true
+            } else {
+                store.update(key) { prev ->
+                    prev.copy(
+                        pendingJobs = prev.pendingJobs - jobId,
+                        canceledJobIds = prev.canceledJobIds + jobId,
+                        completedJobIds = prev.completedJobIds + jobId,
+                    )
+                }
+                false
             }
+        }
+        if (purged) {
+            throw EdgeException(EdgeErrorCode.EDGE_STALE_EPOCH, "node forgotten during deny")
         }
         publish()
     }
@@ -1444,6 +1454,7 @@ class EdgeCoordinator(
         confirmedTargetIdentity: String? = null,
     ): EdgeApprovalReply {
         val (api, key) = requireActiveSession()
+        val myPurgeGen = nodePurgeCount(key.nodeFingerprint)
         if (!gate.canAcceptNewJob) {
             throw EdgeException(EdgeErrorCode.EDGE_DENIED, "device and app must be unlocked in foreground to approve")
         }
@@ -1479,6 +1490,7 @@ class EdgeCoordinator(
             api = api,
             partition = key,
             sessionGeneration = sessionGeneration.get(),
+            nodePurgeGen = myPurgeGen,
             connectionEpoch = activeConnectionEpoch,
             binding = pinnedBinding,
             networkEpoch = pinnedNetworkEpoch,
@@ -1555,6 +1567,9 @@ class EdgeCoordinator(
         // For pending_approval jobs, prune stale same-scope local grants BEFORE POST (#6890/#6893), while preserving a
         // still-valid grant when clicking Approve Once on a sibling card that was ALREADY pending before the grant (#6912 ①).
         mutex.withLock {
+            if (nodePurgeCount(key.nodeFingerprint) != myPurgeGen) {
+                throw EdgeException(EdgeErrorCode.EDGE_STALE_EPOCH, "node forgotten before approval")
+            }
             val latest = store.load(key)
             if (jobId in latest.pendingLeaseRequests || !inFlightLeaseRequests.add(key to jobId)) {
                 throw EdgeException(EdgeErrorCode.EDGE_CONFLICT, "approval request already in flight or awaiting reconciliation")
@@ -1617,11 +1632,13 @@ class EdgeCoordinator(
                     }
                 } catch (e: Exception) {
                     withContext(NonCancellable) {
+                        if (nodePurgeCount(key.nodeFingerprint) != myPurgeGen) return@withContext
                         if (isClaimExpired409(e)) {
-                            handleClaimExpired409(api, key, job, leaseIntent)
+                            handleClaimExpired409(api, key, job, leaseIntent, expectedPurgeGen = myPurgeGen)
                         } else {
                             val definiteClientRejection = e is APIError.Http && e.status in 400..499
                             mutex.withLock {
+                                if (nodePurgeCount(key.nodeFingerprint) != myPurgeGen) return@withLock
                                 store.update(key) { prev ->
                                     val shouldClearIntent = definiteClientRejection && prev.pendingLeaseRequests[jobId] == leaseIntent
                                     prev.copy(
@@ -1635,12 +1652,17 @@ class EdgeCoordinator(
                     }
                     throw e
                 }
+                if (nodePurgeCount(key.nodeFingerprint) != myPurgeGen) {
+                    throw EdgeException(EdgeErrorCode.EDGE_STALE_EPOCH, "node forgotten during queued confirmation")
+                }
                 // When job.grantId was known before `/claim`, missing/malformed/mismatched echoed grantId MUST refuse execution while keeping pendingLeaseRequests (#6920/#6943).
                 val replyGrantMalformed = claimReply.grantId != null && (claimReply.grantId.isBlank() || claimReply.grantId != claimReply.grantId.trim())
                 val grantIdMismatch = replyGrantMalformed || (!job.grantId.isNullOrBlank() && claimReply.grantId != job.grantId)
                 if (!claimReply.ok || claimReply.jobId != jobId || claimReply.executionState != EdgeExecutionState.ACCEPTED.wire || grantIdMismatch) {
                     mutex.withLock {
-                        store.update(key) { prev -> prev.copy(savedApprovals = prev.savedApprovals - jobId) }
+                        if (nodePurgeCount(key.nodeFingerprint) == myPurgeGen) {
+                            store.update(key) { prev -> prev.copy(savedApprovals = prev.savedApprovals - jobId) }
+                        }
                     }
                     throw EdgeException(EdgeErrorCode.EDGE_CONFLICT, "claim reply not accepted for job")
                 }
@@ -1668,7 +1690,9 @@ class EdgeCoordinator(
                     val definiteClientRejection = e is APIError.Http && e.status in 400..499
                     // Roll back unsent/rejected savedApproval; keep pendingLeaseRequests on 5xx/IO so lost-reply reconciliation closes it (#6742/#6802/#6818).
                     withContext(NonCancellable) {
+                        if (nodePurgeCount(key.nodeFingerprint) != myPurgeGen) return@withContext
                         mutex.withLock {
+                            if (nodePurgeCount(key.nodeFingerprint) != myPurgeGen) return@withLock
                             store.update(key) { prev ->
                                 val shouldClearIntent = definiteClientRejection && prev.pendingLeaseRequests[jobId] == leaseIntent
                                 prev.copy(
@@ -1681,23 +1705,32 @@ class EdgeCoordinator(
                     }
                     throw e
                 }
+                if (nodePurgeCount(key.nodeFingerprint) != myPurgeGen) {
+                    throw EdgeException(EdgeErrorCode.EDGE_STALE_EPOCH, "node forgotten during approval")
+                }
                 // Verify outer `/approval` envelope (`ok`, `jobId`, `executionState == "accepted"`) BEFORE trusting lease (#6798/#6801/#6811/#6820).
                 if (!res.ok || res.jobId != jobId || res.executionState != EdgeExecutionState.ACCEPTED.wire) {
                     mutex.withLock {
-                        store.update(key) { prev -> prev.copy(savedApprovals = prev.savedApprovals - jobId) }
+                        if (nodePurgeCount(key.nodeFingerprint) == myPurgeGen) {
+                            store.update(key) { prev -> prev.copy(savedApprovals = prev.savedApprovals - jobId) }
+                        }
                     }
                     throw EdgeException(EdgeErrorCode.EDGE_CONFLICT, "approval reply not accepted for job")
                 }
                 val lease = res.lease ?: run {
                     mutex.withLock {
-                        store.update(key) { prev -> prev.copy(savedApprovals = prev.savedApprovals - jobId) }
+                        if (nodePurgeCount(key.nodeFingerprint) == myPurgeGen) {
+                            store.update(key) { prev -> prev.copy(savedApprovals = prev.savedApprovals - jobId) }
+                        }
                     }
                     throw EdgeException(EdgeErrorCode.EDGE_CONFLICT, "daemon approved without issuing ExecLease")
                 }
                 // `/approval` advances dispatchEpoch by +1 and must match both reply.dispatchEpoch and lease.dispatchEpoch (#6673).
                 if (res.dispatchEpoch != expectedDispatchEpoch) {
                     mutex.withLock {
-                        store.update(key) { prev -> prev.copy(savedApprovals = prev.savedApprovals - jobId) }
+                        if (nodePurgeCount(key.nodeFingerprint) == myPurgeGen) {
+                            store.update(key) { prev -> prev.copy(savedApprovals = prev.savedApprovals - jobId) }
+                        }
                     }
                     throw EdgeException(EdgeErrorCode.EDGE_STALE_EPOCH, "approval reply dispatchEpoch mismatch")
                 }
@@ -1748,8 +1781,10 @@ class EdgeCoordinator(
         }
         if (newLocalGrant != null) {
             mutex.withLock {
-                // Late reply from an earlier approval MUST NOT overwrite or prune a newer approval on the same scope (#6912 ②).
+                // Late reply from an earlier approval MUST NOT overwrite or prune a newer approval on the same scope (#6912 ②)
+                // or recreate partition state for a forgotten node (#7257).
                 if (!sessionRevoked &&
+                    nodePurgeCount(key.nodeFingerprint) == myPurgeGen &&
                     sessionGeneration.get() == pinned.sessionGeneration &&
                     myApprovalSeq > 0L &&
                     latestScopeApprovalSeq[scopeKey] == myApprovalSeq
@@ -1794,6 +1829,7 @@ class EdgeCoordinator(
         job: EdgePendingJob,
         scope: CoroutineScope,
     ) {
+        val myPurgeGen = nodePurgeCount(key.nodeFingerprint)
         if (!gate.canAcceptNewJob || sessionRevoked) return
         if (job.cancelRequestedAt != null) return
         val preState = store.load(key)
@@ -1828,6 +1864,7 @@ class EdgeCoordinator(
             api = api,
             partition = key,
             sessionGeneration = sessionGeneration.get(),
+            nodePurgeGen = myPurgeGen,
             connectionEpoch = activeConnectionEpoch,
             binding = pinnedBinding,
             networkEpoch = pinnedNetworkEpoch,
@@ -1844,6 +1881,7 @@ class EdgeCoordinator(
         )
         // Persist expected claim lease intent BEFORE sending `/claim`, rejecting concurrent/unresolved duplicate requests (#6802/#6818).
         val entered = mutex.withLock {
+            if (nodePurgeCount(key.nodeFingerprint) != myPurgeGen) return@withLock false
             val latest = store.load(key)
             if (job.jobId in latest.pendingLeaseRequests || !inFlightLeaseRequests.add(key to job.jobId)) {
                 false
@@ -1871,12 +1909,14 @@ class EdgeCoordinator(
                 throw e
             } catch (e: Exception) {
                 withContext(NonCancellable) {
+                    if (nodePurgeCount(key.nodeFingerprint) != myPurgeGen) return@withContext
                     if (isClaimExpired409(e)) {
-                        handleClaimExpired409(api, key, job, claimIntent)
+                        handleClaimExpired409(api, key, job, claimIntent, expectedPurgeGen = myPurgeGen)
                     } else {
                         val definiteClientRejection = e is APIError.Http && e.status in 400..499
                         if (definiteClientRejection) {
                             mutex.withLock {
+                                if (nodePurgeCount(key.nodeFingerprint) != myPurgeGen) return@withLock
                                 store.update(key) { prev ->
                                     val shouldClear = prev.pendingLeaseRequests[job.jobId] == claimIntent
                                     if (shouldClear) prev.copy(pendingLeaseRequests = prev.pendingLeaseRequests - job.jobId) else prev
@@ -1885,6 +1925,9 @@ class EdgeCoordinator(
                         }
                     }
                 }
+                return
+            }
+            if (nodePurgeCount(key.nodeFingerprint) != myPurgeGen) {
                 return
             }
             // Verify outer `/claim` envelope (`ok`, `jobId`, `executionState == "accepted"`, echoed `grantId`) BEFORE trusting lease (#6798/#6801/#6811/#6820/#6900/#6920/#6943).
@@ -2124,7 +2167,9 @@ class EdgeCoordinator(
         key: EdgePartitionKey,
         job: EdgePendingJob,
         intent: EdgePendingLeaseRequest,
+        expectedPurgeGen: Long = nodePurgeCount(key.nodeFingerprint),
     ) {
+        if (nodePurgeCount(key.nodeFingerprint) != expectedPurgeGen) return
         val blockKey = claimBlockKey(job.jobId, job.dispatchEpoch, job.grantId)
         val expiredGrantId = job.grantId?.takeIf { it.isNotBlank() && it == it.trim() }
         synchronized(memoryBlockedClaimKeys) { memoryBlockedClaimKeys.add(key to blockKey) }
@@ -2137,6 +2182,7 @@ class EdgeCoordinator(
         )
         runCatching {
             mutex.withLock {
+                if (nodePurgeCount(key.nodeFingerprint) != expectedPurgeGen) return@withLock
                 store.update(key) { prev ->
                     val nextIntents = if (prev.pendingLeaseRequests[job.jobId] == intent) {
                         prev.pendingLeaseRequests + (job.jobId to markedIntent)
@@ -2153,6 +2199,7 @@ class EdgeCoordinator(
             }
         }
         publish()
+        if (nodePurgeCount(key.nodeFingerprint) != expectedPurgeGen) return
 
         val pre409SessionGen = sessionGeneration.get()
         val authoritative = runCatching {
@@ -2160,6 +2207,7 @@ class EdgeCoordinator(
                 api.edgePendingJobs()
             }
         }.getOrNull()
+        if (nodePurgeCount(key.nodeFingerprint) != expectedPurgeGen) return
         if (authoritative != null && authoritative.pairingEpoch.isNotBlank() && authoritative.pairingEpoch != key.pairingEpoch) {
             freezeOnPairingEpochChange(
                 api = api,
@@ -2188,6 +2236,7 @@ class EdgeCoordinator(
 
         runCatching {
             mutex.withLock {
+                if (nodePurgeCount(key.nodeFingerprint) != expectedPurgeGen) return@withLock
                 store.update(key) { prev ->
                     val mergedBlocked = prev.blockedClaimKeys + blockKey
                     val currentIntent = prev.pendingLeaseRequests[job.jobId]
@@ -2238,6 +2287,9 @@ class EdgeCoordinator(
     ) {
         val api = pinned.api
         val key = pinned.partition
+        if (nodePurgeCount(key.nodeFingerprint) != pinned.nodePurgeGen) {
+            throw EdgeException(EdgeErrorCode.EDGE_STALE_EPOCH, "node forgotten before lease launch")
+        }
         val current = store.load(key)
         if (current.corrupted) {
             throw EdgeException(EdgeErrorCode.EDGE_INTERNAL_ERROR, "edge partition storage corrupted")
@@ -2273,12 +2325,15 @@ class EdgeCoordinator(
                 isCanceled = job.jobId in current.canceledJobIds || job.cancelRequestedAt != null,
             )
         } catch (e: EdgeException) {
+            if (nodePurgeCount(key.nodeFingerprint) != pinned.nodePurgeGen) {
+                throw EdgeException(EdgeErrorCode.EDGE_STALE_EPOCH, "node forgotten before lease failure report")
+            }
             val req = EdgeResultRequest(
                 dispatchEpoch = lease.dispatchEpoch,
                 state = "failed",
                 errorCode = e.code.wire,
             )
-            submitAndPersistResult(api, key, job.jobId, req)
+            submitAndPersistResult(api, key, job.jobId, req, expectedPurgeGen = pinned.nodePurgeGen)
             throw e
         }
 
@@ -2289,7 +2344,8 @@ class EdgeCoordinator(
             startedAt = nowMs(),
         )
         // Atomic handoff: `pendingLeaseRequests` -> `activeLeases` in ONE `store.update` (zero crash gap; #6820).
-        mutex.withLock {
+        val handedOff = mutex.withLock {
+            if (nodePurgeCount(key.nodeFingerprint) != pinned.nodePurgeGen) return@withLock false
             store.update(key) { prev ->
                 prev.copy(
                     pendingJobs = prev.pendingJobs - job.jobId,
@@ -2297,6 +2353,10 @@ class EdgeCoordinator(
                     activeLeases = prev.activeLeases + (job.jobId to leaseRecord),
                 )
             }
+            true
+        }
+        if (!handedOff) {
+            throw EdgeException(EdgeErrorCode.EDGE_STALE_EPOCH, "node forgotten before lease handoff")
         }
         publish()
 
@@ -2569,24 +2629,29 @@ class EdgeCoordinator(
                     errorCode = null,
                     targetReachable = resultPair.second,
                 ),
+                expectedPurgeGen = pinned.nodePurgeGen,
             )
         } catch (e: CancellationException) {
-            val isCanceled = job.jobId in store.load(key).canceledJobIds
-            if (isCanceled) {
-                val writeUncertain = job.risk == EdgeRiskLevel.MUTATING
-                submitAndPersistResult(
-                    api,
-                    key,
-                    job.jobId,
-                    EdgeResultRequest(
-                        lease.dispatchEpoch,
-                        if (writeUncertain) "unknown" else "canceled",
-                        errorCode = EdgeErrorCode.EDGE_DENIED.wire,
-                    ),
-                )
+            if (nodePurgeCount(key.nodeFingerprint) == pinned.nodePurgeGen) {
+                val isCanceled = job.jobId in store.load(key).canceledJobIds
+                if (isCanceled) {
+                    val writeUncertain = job.risk == EdgeRiskLevel.MUTATING
+                    submitAndPersistResult(
+                        api,
+                        key,
+                        job.jobId,
+                        EdgeResultRequest(
+                            lease.dispatchEpoch,
+                            if (writeUncertain) "unknown" else "canceled",
+                            errorCode = EdgeErrorCode.EDGE_DENIED.wire,
+                        ),
+                        expectedPurgeGen = pinned.nodePurgeGen,
+                    )
+                }
             }
             throw e
         } catch (e: EdgeException) {
+            if (nodePurgeCount(key.nodeFingerprint) != pinned.nodePurgeGen) return
             val isCanceled = job.jobId in store.load(key).canceledJobIds
             val isWrite = job.risk == EdgeRiskLevel.MUTATING ||
                 (job.capabilityId == EdgeCapabilities.MOBILE_NET_HTTP && job.method?.uppercase() !in setOf("GET", "HEAD"))
@@ -2618,8 +2683,10 @@ class EdgeCoordinator(
                     errorCode = e.code.wire,
                     targetReachable = unreachableReport,
                 ),
+                expectedPurgeGen = pinned.nodePurgeGen,
             )
         } catch (_: Exception) {
+            if (nodePurgeCount(key.nodeFingerprint) != pinned.nodePurgeGen) return
             submitAndPersistResult(
                 api,
                 key,
@@ -2629,6 +2696,7 @@ class EdgeCoordinator(
                     state = "failed",
                     errorCode = EdgeErrorCode.EDGE_INTERNAL_ERROR.wire,
                 ),
+                expectedPurgeGen = pinned.nodePurgeGen,
             )
         } finally {
             mutex.withLock { runningJobs.remove(key to job.jobId) }
@@ -2645,12 +2713,13 @@ class EdgeCoordinator(
         key: EdgePartitionKey,
         jobId: String,
         request: EdgeResultRequest,
+        expectedPurgeGen: Long,
     ) {
-        val myPurgeGen = nodePurgeCount(key.nodeFingerprint)
+        if (nodePurgeCount(key.nodeFingerprint) != expectedPurgeGen) return
         val pending = EdgePendingResult(jobId = jobId, request = request, createdAt = nowMs())
         // Atomic handoff: `activeLeases`/`pendingLeaseRequests` -> `pendingResults` outbox in ONE `store.update` (#6820).
         val persisted = mutex.withLock {
-            if (nodePurgeCount(key.nodeFingerprint) != myPurgeGen) return@withLock false
+            if (nodePurgeCount(key.nodeFingerprint) != expectedPurgeGen) return@withLock false
             store.update(key) { prev ->
                 prev.copy(
                     activeLeases = prev.activeLeases - jobId,
@@ -2661,7 +2730,7 @@ class EdgeCoordinator(
             }
             true
         }
-        if (!persisted) return
+        if (!persisted || nodePurgeCount(key.nodeFingerprint) != expectedPurgeGen) return
         val resultSessionGen = sessionGeneration.get()
         try {
             val reply = callEdgeControl(api, key, expectedSessionGen = resultSessionGen, excludeJobId = jobId) {
@@ -2669,7 +2738,7 @@ class EdgeCoordinator(
             }
             if (reply.deliveryAcked && reply.jobId == jobId) {
                 mutex.withLock {
-                    if (nodePurgeCount(key.nodeFingerprint) != myPurgeGen) return@withLock
+                    if (nodePurgeCount(key.nodeFingerprint) != expectedPurgeGen) return@withLock
                     store.update(key) { prev ->
                         prev.copy(
                             pendingResults = prev.pendingResults - jobId,
@@ -2684,7 +2753,7 @@ class EdgeCoordinator(
             // Keep in outbox until reconciled (#6704), marking 404/409 so reconciliation clears confirmed-gone items (#6742).
             if (e.status == 404 || e.status == 409) {
                 mutex.withLock {
-                    if (nodePurgeCount(key.nodeFingerprint) != myPurgeGen) return@withLock
+                    if (nodePurgeCount(key.nodeFingerprint) != expectedPurgeGen) return@withLock
                     store.update(key) { prev ->
                         val existing = prev.pendingResults[jobId] ?: return@update prev
                         prev.copy(pendingResults = prev.pendingResults + (jobId to existing.copy(reconcileNeeded = true)))

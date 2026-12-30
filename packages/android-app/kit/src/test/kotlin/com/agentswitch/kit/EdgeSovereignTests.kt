@@ -28,6 +28,7 @@ import java.net.InetAddress
 import java.nio.file.Files
 import javax.net.SocketFactory
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -248,6 +249,93 @@ class EdgeSovereignTests {
             assertEquals(0L, fileStore.load(keyA).cursor)
         } finally {
             dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun forgetNodeDuringInFlightApproveOrDenyNeverRecreatesPartitionOrPostsResult() = runTest {
+        for (approve in listOf(true, false)) {
+            val dir = Files.createTempDirectory("edge-forget-decision-$approve-").toFile()
+            try {
+                val store = FileEdgePartitionStore(dir)
+                val entered = kotlinx.coroutines.CompletableDeferred<Unit>()
+                val release = kotlinx.coroutines.CompletableDeferred<Unit>()
+                val afterForgetPaths = ArrayList<String>()
+                val digest = EdgeCanonicalJson.sha256Hex("{}")
+                val manifest = EdgeCanonicalJson.computeManifestHash(EdgeCapabilities.phase1Manifests())
+
+                val transport = FakeTransport({ req, _ ->
+                    if (release.isCompleted) afterForgetPaths.add(req.path)
+                    when (req.path) {
+                        "/edge/providers/register" ->
+                            """{"provider":{"providerId":"device:dev-a","pairingEpoch":"pe-a","manifestHash":"$manifest"}}""".toByteArray() to httpResponse(req.url, 200)
+                        "/edge/jobs/pending" -> """
+                            {"snapshot":true,"cursor":7,"pairingEpoch":"pe-a","jobs":[{
+                              "jobId":"test-job","providerId":"device:dev-a","pairingEpoch":"pe-a",
+                              "capabilityId":"mobile.net.path","manifestHash":"$manifest",
+                              "paramsDigest":"$digest","requesterScope":"local:terminal:test:1",
+                              "executionState":"pending_approval","dispatchEpoch":0,
+                              "effectiveRisk":"observe","deliveryState":"delivered",
+                              "createdAt":99000,"deadlineAt":200000
+                            }]}
+                        """.trimIndent().toByteArray() to httpResponse(req.url, 200)
+                        "/edge/jobs/test-job/notice-ack" ->
+                            """{"jobId":"test-job","ok":true,"deliveryState":"delivered"}""".toByteArray() to httpResponse(req.url, 200)
+                        "/edge/jobs/test-job/approval" -> {
+                            entered.complete(Unit)
+                            release.await()
+                            if (approve) {
+                                """
+                                {"ok":true,"jobId":"test-job","executionState":"accepted","dispatchEpoch":1,
+                                 "lease":{"jobId":"test-job","approvalDigest":"ad-a","pairingEpoch":"pe-a",
+                                          "dispatchEpoch":1,"leaseExpiresAt":190000,"canonicalParamsJson":"{}"}}
+                                """.trimIndent().toByteArray() to httpResponse(req.url, 200)
+                            } else {
+                                """{"ok":true,"jobId":"test-job","executionState":"denied"}""".toByteArray() to httpResponse(req.url, 200)
+                            }
+                        }
+                        else -> """{"ok":true,"jobId":"test-job","executionState":"failed","deliveryAcked":false}""".toByteArray() to httpResponse(req.url, 200)
+                    }
+                })
+                val api = AgentSwitchAPI(FixedEndpoint(lan), transport, token = "tok")
+                val avail = EdgeRuntimeAvailability(EdgeRuntimeStatus.AVAILABLE.wire)
+                val coordinator = EdgeCoordinator(
+                    store = store,
+                    networkProvider = { null },
+                    availabilityProvider = { avail to avail },
+                    nowMs = { 100_000L },
+                )
+                coordinator.updateGate(EdgeGateState(enabled = true, isForeground = true, isDeviceUnlocked = true, isAppUnlocked = true))
+                val (key, _) = coordinator.syncAndReconcile(api, "fp-a", "dev-a", this)
+                val file = File(dir, "edge/partitions/${key.storageId}.json")
+                val sibling = EdgePartitionKey("fp-b", "dev-b", "pe-b")
+                store.update(sibling) { it.copy(cursor = 99L) }
+                assertTrue(file.isFile)
+
+                val job = launch {
+                    try {
+                        if (approve) coordinator.approveJob("test-job", this) else coordinator.denyJob("test-job")
+                    } catch (e: EdgeException) {
+                        assertTrue(e.code == EdgeErrorCode.EDGE_STALE_EPOCH || e.code == EdgeErrorCode.EDGE_DISABLED)
+                    }
+                }
+                entered.await()
+                val gen = coordinator.purgeNodeNow("fp-a")
+                coordinator.invalidateSessionNow()
+                store.clearNode("fp-a")
+                coordinator.invalidateSession()
+                coordinator.purgeNode("fp-a", expectedPurgeGen = gen)
+                assertFalse(file.exists())
+
+                release.complete(Unit)
+                job.join()
+
+                assertFalse(file.exists(), "approve=$approve must NOT recreate forgotten partition")
+                assertTrue(afterForgetPaths.isEmpty(), "approve=$approve must NOT contact old API after forget: $afterForgetPaths")
+                assertEquals(99L, store.load(sibling).cursor)
+            } finally {
+                dir.deleteRecursively()
+            }
         }
     }
 

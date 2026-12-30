@@ -202,7 +202,7 @@ class AndroidEdgeSovereignTest {
                                       "manifestHash": "mh-99",
                                       "paramsDigest": "pd-99",
                                       "createdAt": 1000,
-                                      "deadlineAt": 61000,
+                                      "deadlineAt": 2100000000000,
                                       "allowApprovedPrivate": false
                                     }
                                   ]
@@ -331,6 +331,178 @@ class AndroidEdgeSovereignTest {
                 !controller.disabledByMac &&
                     EdgeNodeAllowList.entryFor(controller.nodePermissions, macA.fingerprint)?.pairingEpoch == "pe-1"
             }
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun remoteLocalApprovalGuardsStaleCardsLockRepairNonLocal404ExpiryAndPreDecisionPollRace() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val macA = server("Mac A", "AA".repeat(32), "dev-a")
+            val macARepaired = server("Mac A", "AA".repeat(32), "dev-a-new")
+            val macB = server("Mac B", "BB".repeat(32), "dev-b")
+            var fakeNow = 100_000L
+
+            fun pendingJson(id: String, providerId: String = "local", capabilityId: String = "pc.net.diag", deadlineAt: Long = 200_000L) = """
+                {
+                  "enabled": true,
+                  "pending": [{
+                    "jobId": "$id",
+                    "providerId": "$providerId",
+                    "capabilityId": "$capabilityId",
+                    "effectiveRisk": "scoped_read",
+                    "targetOrigin": "https://$id.test",
+                    "targetIdentity": null,
+                    "method": null,
+                    "canonicalActionPath": "$capabilityId",
+                    "impactSummary": "Check",
+                    "credentialRef": "none",
+                    "credentialVersion": "none",
+                    "requesterScope": "local:terminal:t1:s1",
+                    "requesterHandle": null,
+                    "pairingEpoch": "local-$id",
+                    "manifestHash": "mh-$id",
+                    "paramsDigest": "pd-$id",
+                    "createdAt": 99000,
+                    "deadlineAt": $deadlineAt,
+                    "allowApprovedPrivate": false
+                  }]
+                }
+            """.trimIndent()
+
+            // 1) Non-local providerId / non-pc.* capability MUST be filtered out (#7260).
+            val foreignApi = AgentSwitchAPI(
+                FixedEndpoint(lan),
+                ScriptedTransport { _, _ -> jsonResp(200, pendingJson("foreign", providerId = "device:other")) },
+                token = "tok",
+            )
+            val controller = AndroidEdgeController(
+                context = null,
+                settings = null,
+                scope = scope,
+                remoteLocalPollMs = 25L,
+                nowMs = { fakeNow },
+            )
+            controller.syncRuntime(foreignApi, macA, connected = true, inFront = true, locked = false)
+            delay(60L)
+            assertTrue(controller.remoteLocalApprovals.isEmpty())
+
+            // 2) Stale Mac A card MUST NOT post to Mac B after switch, and re-pair (same fp, new deviceId) with 503 clears old card (#7260).
+            val sentToB = CopyOnWriteArrayList<String>()
+            val apiA = AgentSwitchAPI(
+                FixedEndpoint(lan),
+                ScriptedTransport { req, path ->
+                    if (req.method == "POST") jsonResp(404, """{"error":"edge_not_found"}""")
+                    else jsonResp(200, pendingJson("job-a"))
+                },
+                token = "tok-a",
+            )
+            val apiARepaired = AgentSwitchAPI(
+                FixedEndpoint(lan),
+                ScriptedTransport { _, _ -> jsonResp(503, "{}") },
+                token = "tok-a2",
+            )
+            val apiB = AgentSwitchAPI(
+                FixedEndpoint(lan),
+                ScriptedTransport { req, path ->
+                    if (req.method == "POST") {
+                        sentToB.add(path)
+                        jsonResp(200, """{"ok":true,"jobId":"job-b","executionState":"running"}""")
+                    } else {
+                        jsonResp(200, pendingJson("job-b"))
+                    }
+                },
+                token = "tok-b",
+            )
+            controller.syncRuntime(apiA, macA, connected = true, inFront = true, locked = false)
+            awaitCondition { controller.activeRemoteLocalApproval?.jobId == "job-a" }
+            val staleCardA = assertNotNull(controller.activeRemoteLocalApproval)
+
+            // Same fingerprint + different deviceId -> clears old card immediately even when new /pending returns 503.
+            controller.syncRuntime(apiARepaired, macARepaired, connected = true, inFront = true, locked = false)
+            assertNull(controller.activeRemoteLocalApproval)
+
+            // Switch to Mac B -> trying to submit staleCardA MUST NOT hit Mac B.
+            controller.syncRuntime(apiB, macB, connected = true, inFront = true, locked = false)
+            awaitCondition { controller.activeRemoteLocalApproval?.jobId == "job-b" }
+            controller.decideRemoteLocalApproval(staleCardA, approve = true)
+            delay(40L)
+            assertTrue(sentToB.isEmpty(), "stale card A must never post to B: $sentToB")
+
+            // 3) Expired card MUST NOT be submitted on approve (#7257/#7262).
+            val cardB = assertNotNull(controller.activeRemoteLocalApproval)
+            fakeNow = 250_000L
+            controller.decideRemoteLocalApproval(cardB, approve = true)
+            delay(40L)
+            assertTrue(sentToB.isEmpty(), "expired card must not post")
+            assertNotNull(controller.remoteLocalError)
+            fakeNow = 100_000L
+
+            // 4) Item-level 404 on /decision MUST NOT mark entire API unsupported (#7262),
+            //    and an older in-flight GET /pending 200 MUST NOT resurrect a decided card (#7262/#7265).
+            val pollEntered = kotlinx.coroutines.CompletableDeferred<Unit>()
+            val pollRelease = kotlinx.coroutines.CompletableDeferred<Unit>()
+            val pollCount = AtomicInteger(0)
+            val raceApi = AgentSwitchAPI(
+                FixedEndpoint(lan),
+                ScriptedTransport { req, _ ->
+                    if (req.method == "POST") {
+                        jsonResp(404, """{"error":"edge_not_found"}""")
+                    } else {
+                        when (pollCount.incrementAndGet()) {
+                            1 -> jsonResp(200, pendingJson("job-race"))
+                            2 -> {
+                                pollEntered.complete(Unit)
+                                pollRelease.await()
+                                jsonResp(200, pendingJson("job-race"))
+                            }
+                            else -> jsonResp(200, """{"enabled":true,"pending":[]}""")
+                        }
+                    }
+                },
+                token = "tok-race",
+            )
+            controller.syncRuntime(raceApi, macA, connected = true, inFront = true, locked = false)
+            awaitCondition { pollEntered.isCompleted && controller.activeRemoteLocalApproval?.jobId == "job-race" }
+            val raceCard = assertNotNull(controller.activeRemoteLocalApproval)
+            controller.decideRemoteLocalApproval(raceCard, approve = true)
+            awaitCondition { controller.activeRemoteLocalApproval == null && !controller.remoteLocalBusy }
+            // Release older GET 200 started BEFORE decision 404 -> MUST NOT resurrect job-race!
+            pollRelease.complete(Unit)
+            delay(60L)
+            assertTrue(controller.remoteLocalApprovals.isEmpty(), "older GET 200 must not resurrect decided card")
+
+            // Lock then unlock -> polling MUST resume on the same healthy API (item 404 did NOT disable API!).
+            val beforeUnlockPolls = pollCount.get()
+            controller.syncRuntime(raceApi, macA, connected = true, inFront = true, locked = true)
+            controller.syncRuntime(raceApi, macA, connected = true, inFront = true, locked = false)
+            awaitCondition { pollCount.get() > beforeUnlockPolls }
+
+            // 5) Rapid double-tap on Approve Once BEFORE launch executes MUST emit at most ONE POST (#7266).
+            val postCount = AtomicInteger(0)
+            val doubleTapApi = AgentSwitchAPI(
+                FixedEndpoint(lan),
+                ScriptedTransport { req, _ ->
+                    if (req.method == "POST") {
+                        postCount.incrementAndGet()
+                        delay(30L)
+                        jsonResp(200, """{"ok":true,"jobId":"job-dt","executionState":"running"}""")
+                    } else {
+                        jsonResp(200, pendingJson("job-dt"))
+                    }
+                },
+                token = "tok-dt",
+            )
+            controller.syncRuntime(doubleTapApi, macB, connected = true, inFront = true, locked = false)
+            awaitCondition { controller.activeRemoteLocalApproval?.jobId == "job-dt" }
+            val dtCard = assertNotNull(controller.activeRemoteLocalApproval)
+            controller.decideRemoteLocalApproval(dtCard, approve = true)
+            controller.decideRemoteLocalApproval(dtCard, approve = true)
+            awaitCondition { !controller.remoteLocalBusy && controller.activeRemoteLocalApproval == null }
+            delay(50L)
+            assertEquals(1, postCount.get(), "double-tap must send exactly 1 decision POST")
         } finally {
             scope.cancel()
         }
