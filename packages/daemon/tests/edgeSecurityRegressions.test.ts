@@ -478,9 +478,10 @@ describe("Edge Phase 1 Security & Protocol Regressions (#6635–#6639, A1–A5)"
 
     const { job: q1 } = await f.e.invoke({ ...mob, idempotencyKey: "q-ok" });
     expect(q1.executionState).toBe("queued");
-    // Missing or mismatched networkEpoch MUST reject 409 without consuming lease (#6736)
+    // Missing, whitespace-padded, or mismatched networkEpoch MUST reject 409 without consuming lease (#6736, #6741)
     expect(() => f.e.mobileClaimQueued("d", q1.id, q1.dispatchEpoch)).toThrow();
     expect(() => f.e.mobileClaimQueued("d", q1.id, q1.dispatchEpoch, null)).toThrow();
+    expect(() => f.e.mobileClaimQueued("d", q1.id, q1.dispatchEpoch, " office ")).toThrow();
     expect(() => f.e.mobileClaimQueued("d", q1.id, q1.dispatchEpoch, "field")).toThrow();
     expect(f.e.store.getJob(q1.id)?.executionState).toBe("queued");
     expect(f.e.store.getJob(q1.id)?.execLeaseIssued).toBe(false);

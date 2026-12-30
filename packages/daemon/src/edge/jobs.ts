@@ -1234,7 +1234,7 @@ export class EdgeEngine {
     if (ctx.targetOrigin !== null) {
       const currentNet = currentProvider.availability.networkEpoch;
       const reqNet = typeof claimedNetworkEpoch === "string" && claimedNetworkEpoch.trim().length > 0
-        ? claimedNetworkEpoch.trim()
+        ? claimedNetworkEpoch
         : null;
       if (!reqNet || !currentNet || !ctx.networkEpoch || reqNet !== currentNet || reqNet !== ctx.networkEpoch) {
         throw new EdgeError(409, "edge_stale_epoch", "claimed networkEpoch missing or mismatched with active/job network");
