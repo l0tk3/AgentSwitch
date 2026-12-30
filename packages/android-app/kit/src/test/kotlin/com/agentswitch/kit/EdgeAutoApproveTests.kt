@@ -1256,5 +1256,199 @@ class EdgeAutoApproveTests {
                 dir.deleteRecursively()
             }
         }
+
+        // Transient disk write failure on initial Gap(3) MUST be backfilled to disk on the next healthy low-cursor sync (#7517).
+        runTest {
+            val dir = Files.createTempDirectory("as-gap-backfill").toFile()
+            try {
+                val mh = EdgeCanonicalJson.computeManifestHash(EdgeCapabilities.phase1Manifests())
+                val digest = EdgeCanonicalJson.sha256Hex("{}")
+                var cursor = 2
+                var failPending = false
+                var writesFailed = 0
+                val submitted = CopyOnWriteArrayList<String>()
+                val transport = FakeTransport({ req, _ ->
+                    if (failPending && req.path == "/edge/jobs/pending") {
+                        return@FakeTransport """{"error":"busy"}""".toByteArray() to httpResponse(req.url, 503)
+                    }
+                    val data = when (req.path) {
+                        "/edge/providers/register" ->
+                            """{"provider":{"providerId":"device:dev-1","pairingEpoch":"pe-1","manifestHash":"$mh"}}"""
+                        "/edge/jobs/pending" -> """
+                            {"snapshot":true,"cursor":$cursor,"pairingEpoch":"pe-1","jobs":[{
+                              "jobId":"backfill-job","providerId":"device:dev-1","pairingEpoch":"pe-1","dispatchEpoch":0,
+                              "capabilityId":"mobile.net.path","manifestHash":"$mh","requesterScope":"local:terminal:t1:s1",
+                              "executionState":"pending_approval","createdAt":99000,"deadlineAt":200000,"effectiveRisk":"observe",
+                              "credentialRef":"none","credentialVersion":"none","paramsDigest":"$digest"}]}
+                        """.trimIndent()
+                        "/edge/jobs/backfill-job/approval" -> {
+                            submitted.add("backfill-job")
+                            """
+                            {"ok":true,"jobId":"backfill-job","executionState":"accepted","dispatchEpoch":1,
+                             "lease":{"jobId":"backfill-job","approvalDigest":"ad-1","pairingEpoch":"pe-1","dispatchEpoch":1,
+                             "leaseExpiresAt":190000,"canonicalParamsJson":"{}"}}
+                            """.trimIndent()
+                        }
+                        "/edge/jobs/backfill-job/result" ->
+                            """{"ok":true,"deliveryAcked":true,"jobId":"backfill-job","executionState":"succeeded"}"""
+                        else -> """{"ok":true}"""
+                    }
+                    data.toByteArray() to httpResponse(req.url, 200)
+                })
+                val api = AgentSwitchAPI(FixedEndpoint(lan), transport, token = "tok")
+                fun newCoordinator(): EdgeCoordinator {
+                    val disk = FileEdgePartitionStore(dir)
+                    val store = object : EdgePartitionStore by disk {
+                        override fun update(
+                            key: EdgePartitionKey,
+                            transform: (EdgePartitionState) -> EdgePartitionState,
+                        ): EdgePartitionState = disk.update(key) { before ->
+                            val after = transform(before)
+                            if (writesFailed == 0 && before.pendingGapMinCursor == null && after.pendingGapMinCursor == 3L) {
+                                writesFailed++
+                                throw java.io.IOException("transient initial gap write failure")
+                            }
+                            after
+                        }
+                    }
+                    return EdgeCoordinator(
+                        store = store,
+                        networkProvider = { fakeBinding() },
+                        availabilityProvider = { avail to avail },
+                        nowMs = { 100_000L },
+                        ioDispatcher = Dispatchers.Unconfined,
+                        autoApproveNonCredentialed = true,
+                    )
+                }
+                val open = EdgeGateState(enabled = true, isForeground = true, isDeviceUnlocked = true, isAppUnlocked = true)
+                val co1 = newCoordinator()
+                co1.updateGate(open.copy(isAppUnlocked = false))
+                val (key, _) = co1.syncAndReconcile(api, "fp-mac", "dev-1", this)
+
+                failPending = true
+                runCatching { co1.handleStreamEvent(api, key, EdgeStreamEvent.Gap(EdgeGapNotice(3L, "pe-1")), this) }
+                failPending = false
+                assertEquals(1, writesFailed)
+
+                // Healthy low-cursor sync MUST backfill pendingGapMinCursor=3L to disk without thawing.
+                co1.syncAndReconcile(api, "fp-mac", "dev-1", this)
+                co1.updateGate(open)
+                advanceUntilIdle()
+                assertEquals(emptyList(), submitted.toList())
+                assertEquals(3L, FileEdgePartitionStore(dir).load(key).pendingGapMinCursor)
+
+                // Restart + low-cursor sync MUST stay frozen until cursor=3 catches up.
+                val co2 = newCoordinator()
+                co2.updateGate(open)
+                co2.syncAndReconcile(api, "fp-mac", "dev-1", this)
+                advanceUntilIdle()
+                assertEquals(emptyList(), submitted.toList())
+
+                cursor = 3
+                co2.syncAndReconcile(api, "fp-mac", "dev-1", this)
+                advanceUntilIdle()
+                assertEquals(listOf("backfill-job"), submitted.toList())
+                assertNull(FileEdgePartitionStore(dir).load(key).pendingGapMinCursor)
+            } finally {
+                dir.deleteRecursively()
+            }
+        }
+    }
+
+    @Test
+    fun runSessionExitsToReconnectWhenSnapshotBehindLocalOrGapWatermark() {
+        for ((nextCursor, useGap) in listOf(2 to false, 1 to false, 2 to true, 3 to true)) {
+            runTest {
+                val mh = EdgeCanonicalJson.computeManifestHash(EdgeCapabilities.phase1Manifests())
+                val digest = EdgeCanonicalJson.sha256Hex("{}")
+                var cursor = 2
+                var failPending = false
+                var heartbeats = 0
+                var streams = 0
+                val submitted = CopyOnWriteArrayList<String>()
+                var onPending: (suspend () -> Unit)? = null
+                val transport = FakeTransport(
+                    handler = { req, _ ->
+                        val data = when (req.path) {
+                            "/edge/providers/register" ->
+                                """{"provider":{"providerId":"device:dev-1","pairingEpoch":"pe-1","manifestHash":"$mh"}}"""
+                            "/edge/jobs/pending" -> {
+                                onPending?.invoke()
+                                onPending = null
+                                if (failPending) {
+                                    return@FakeTransport """{"error":"busy"}""".toByteArray() to httpResponse(req.url, 503)
+                                }
+                                """
+                                {"snapshot":true,"cursor":$cursor,"pairingEpoch":"pe-1","jobs":[{
+                                  "jobId":"stream-job","providerId":"device:dev-1","pairingEpoch":"pe-1","dispatchEpoch":0,
+                                  "capabilityId":"mobile.net.path","manifestHash":"$mh","requesterScope":"local:terminal:t1:s1",
+                                  "executionState":"pending_approval","createdAt":99000,"deadlineAt":200000,"effectiveRisk":"observe",
+                                  "credentialRef":"none","credentialVersion":"none","paramsDigest":"$digest"}]}
+                                """.trimIndent()
+                            }
+                            "/edge/jobs/stream-job/approval" -> {
+                                submitted.add("stream-job")
+                                """
+                                {"ok":true,"jobId":"stream-job","executionState":"accepted","dispatchEpoch":1,
+                                 "lease":{"jobId":"stream-job","approvalDigest":"ad-1","pairingEpoch":"pe-1","dispatchEpoch":1,
+                                 "leaseExpiresAt":190000,"canonicalParamsJson":"{}"}}
+                                """.trimIndent()
+                            }
+                            "/edge/jobs/stream-job/result" ->
+                                """{"ok":true,"deliveryAcked":true,"jobId":"stream-job","executionState":"succeeded"}"""
+                            "/edge/heartbeat" -> {
+                                heartbeats++
+                                """{"ok":true}"""
+                            }
+                            else -> """{"ok":true}"""
+                        }
+                        data.toByteArray() to httpResponse(req.url, 200)
+                    },
+                    streamHandler = { req, _ ->
+                        streams++
+                        cursor = 3
+                        val body = "event: heartbeat\ndata: {\"deviceId\":\"dev-1\",\"pairingEpoch\":\"pe-1\",\"connectionEpoch\":\"c-1\",\"ts\":100000}\n\n"
+                        Triple(httpResponse(req.url, 200), List(3) { body.toByteArray() }, null)
+                    },
+                )
+                val api = AgentSwitchAPI(FixedEndpoint(lan), transport, token = "tok")
+                val co = EdgeCoordinator(
+                    store = MemoryEdgePartitionStore(),
+                    networkProvider = { fakeBinding() },
+                    availabilityProvider = { avail to avail },
+                    nowMs = { 100_000L },
+                    ioDispatcher = Dispatchers.Unconfined,
+                    autoApproveNonCredentialed = true,
+                )
+                val open = EdgeGateState(enabled = true, isForeground = true, isDeviceUnlocked = true, isAppUnlocked = true)
+                co.updateGate(open.copy(isAppUnlocked = false))
+                val (key, _) = co.syncAndReconcile(api, "fp-mac", "dev-1", this)
+                if (useGap) {
+                    failPending = true
+                    runCatching { co.handleStreamEvent(api, key, EdgeStreamEvent.Gap(EdgeGapNotice(3L, "pe-1")), this) }
+                    failPending = false
+                }
+                cursor = nextCursor
+                onPending = { co.updateGate(open) }
+                co.runSession(api, "fp-mac", "dev-1", this)
+                advanceUntilIdle()
+                val stale = nextCursor < (if (useGap) 3 else 2)
+                if (stale) {
+                    assertEquals(0, streams, "stale runSession ($nextCursor, gap=$useGap) must return before opening SSE")
+                    assertEquals(0, heartbeats)
+                    assertEquals(emptyList(), submitted.toList())
+                    cursor = 3
+                    co.runSession(api, "fp-mac", "dev-1", this)
+                    advanceUntilIdle()
+                    assertEquals(1, streams)
+                    assertEquals(3, heartbeats)
+                    assertEquals(listOf("stream-job"), submitted.toList())
+                } else {
+                    assertEquals(1, streams)
+                    assertEquals(3, heartbeats)
+                    assertEquals(listOf("stream-job"), submitted.toList())
+                }
+            }
+        }
     }
 }

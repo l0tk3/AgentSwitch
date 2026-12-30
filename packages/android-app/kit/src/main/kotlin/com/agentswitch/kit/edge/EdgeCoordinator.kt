@@ -973,8 +973,15 @@ class EdgeCoordinator(
                         nextCompleted.add(lostReq.jobId)
                     }
                     if (!snapshotFresh) {
-                        // Older /pending snapshot MUST NOT discard newer SSE events, activeLeases, or pendingLeaseRequests (#6733/#6820/#6830).
-                        prev.copy(canceledJobIds = nextCanceled)
+                        // Older /pending snapshot MUST NOT discard newer SSE events, activeLeases, or pendingLeaseRequests (#6733/#6820/#6830),
+                        // and MUST backfill any unreached in-memory Gap watermark to disk after a transient pre-Gap write failure (#7517).
+                        prev.copy(
+                            pendingGapMinCursor = maxOf(
+                                prev.pendingGapMinCursor ?: 0L,
+                                pendingGapMinCursorByPartition[key] ?: 0L,
+                            ).takeIf { it > 0L },
+                            canceledJobIds = nextCanceled,
+                        )
                     } else {
                         // Reconcile 404/409 outbox items absent (or superseded by newer dispatchEpoch) in authoritative `/pending` (#6742/#6771).
                         val serverActive = pendingSnap.jobs.mapTo(HashSet()) { it.jobId to it.dispatchEpoch }
@@ -1080,6 +1087,15 @@ class EdgeCoordinator(
         scope: CoroutineScope,
     ) {
         val (key, cursor) = syncAndReconcile(api, nodeFingerprint, deviceId, scope)
+        // If `/pending` returned a stale/behind snapshot that did not satisfy the local cursor or persisted Gap
+        // watermark (on a healthy partition), exit immediately so the outer backoff loop reconnects and re-syncs
+        // instead of sticking to a heartbeat-only SSE stream while auto-approval stays frozen (#7519).
+        val loaded = store.load(key)
+        if (!loaded.corrupted &&
+            (!isReconciliationSettled() || (loaded.pendingGapMinCursor != null && loaded.cursor < loaded.pendingGapMinCursor))
+        ) {
+            return
+        }
         val streamSessionGen = sessionGeneration.get()
         try {
             callEdgeControl(api, key, expectedSessionGen = streamSessionGen) {
