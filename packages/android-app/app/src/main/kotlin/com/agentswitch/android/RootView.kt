@@ -211,17 +211,28 @@ fun RootView(model: AppModel, settings: AppSettings) {
                 }
                 BackHandler { if (!model.edge.actionBusy) model.edge.dismissApprovalCard() }
             } else if (!lock.locked && pendingRemoteLocal != null && (demo || model.edge.isDeviceUnlocked)) {
+                val remoteBindingEpoch = model.edge.remoteLocalBindingEpoch
                 Box(Modifier.fillMaxSize().background(Theme.base).clickable(remember { MutableInteractionSource() }, null) { }) {
                     com.agentswitch.android.edge.RemoteMacApprovalSheet(
                         approval = pendingRemoteLocal,
                         serverName = model.edge.remoteLocalServerName.ifBlank { model.profile?.name ?: "Mac" },
+                        bindingEpoch = remoteBindingEpoch,
                         busy = model.edge.remoteLocalBusy,
                         error = model.edge.remoteLocalError,
                         onApproveOnce = { allowPrivate ->
-                            model.edge.decideRemoteLocalApproval(pendingRemoteLocal, approve = true, allowApprovedPrivate = allowPrivate)
+                            model.edge.decideRemoteLocalApproval(
+                                pendingRemoteLocal,
+                                approve = true,
+                                allowApprovedPrivate = allowPrivate,
+                                expectedBindingEpoch = remoteBindingEpoch,
+                            )
                         },
                         onDeny = {
-                            model.edge.decideRemoteLocalApproval(pendingRemoteLocal, approve = false)
+                            model.edge.decideRemoteLocalApproval(
+                                pendingRemoteLocal,
+                                approve = false,
+                                expectedBindingEpoch = remoteBindingEpoch,
+                            )
                         },
                         onDismiss = { model.edge.dismissRemoteLocalApprovalCard() },
                     )

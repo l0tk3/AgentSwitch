@@ -114,6 +114,8 @@ class AndroidEdgeController(
         private set
     var remoteLocalServerName: String by mutableStateOf("")
         private set
+    var remoteLocalBindingEpoch: Long by mutableStateOf(0L)
+        private set
 
     private var streamJob: Job? = null
     private var currentMacFp: String? = null
@@ -427,6 +429,7 @@ class AndroidEdgeController(
     // -------------------------------------------------------------------------
 
     fun openRemoteLocalApproval(approval: EdgeLocalPendingApproval) {
+        if (remoteLocalApprovals.none { it === approval }) return
         remoteLocalError = null
         activeRemoteLocalApproval = approval
     }
@@ -442,18 +445,20 @@ class AndroidEdgeController(
         approve: Boolean,
         allowApprovedPrivate: Boolean = false,
         grantTtlSec: Int? = null,
+        expectedBindingEpoch: Long? = null,
     ) {
         if (remoteLocalBusy) return
         if (!isForeground || !isAppUnlocked || !isDeviceUnlocked) return
         val api = remoteLocalApi ?: return
-        // Require the exact approval card to still be active for the currently bound Mac (#7260/#7262).
-        if (remoteLocalApprovals.none { it == approval }) return
+        val myEpoch = remoteLocalEpoch.get()
+        if (expectedBindingEpoch != null && myEpoch != expectedBindingEpoch) return
+        // Require exact reference identity of the active card on THIS binding epoch (#7260/#7262/#7282/#7285).
+        if (activeRemoteLocalApproval !== approval || remoteLocalApprovals.none { it === approval && it == approval }) return
         // Enforce deadline client-side BEFORE submitting remote approve (`#7257`/`#7262`).
         if (approve && approval.deadlineAt > 0L && nowMs() >= approval.deadlineAt) {
             remoteLocalError = "Approval expired"
             return
         }
-        val myEpoch = remoteLocalEpoch.get()
         val myMacFp = remoteLocalMacFp
         val myDeviceId = remoteLocalDeviceId
         // Set busy synchronously BEFORE launch to block double-tap concurrency (#7266);
@@ -462,7 +467,7 @@ class AndroidEdgeController(
         remoteLocalError = null
         scope.launch {
             try {
-                // Re-verify binding epoch, exact card membership, foreground+unlock, and expiry inside coroutine (#7260/#7262).
+                // Re-verify binding epoch, exact card identity, foreground+unlock, and expiry inside coroutine (#7260/#7262/#7282).
                 if (remoteLocalEpoch.get() != myEpoch ||
                     remoteLocalApi !== api ||
                     remoteLocalMacFp != myMacFp ||
@@ -470,7 +475,8 @@ class AndroidEdgeController(
                     !isForeground ||
                     !isAppUnlocked ||
                     !isDeviceUnlocked ||
-                    remoteLocalApprovals.none { it == approval }
+                    activeRemoteLocalApproval !== approval ||
+                    remoteLocalApprovals.none { it === approval && it == approval }
                 ) {
                     return@launch
                 }
@@ -560,6 +566,7 @@ class AndroidEdgeController(
             (remoteLocalDeviceId != null && remoteLocalDeviceId != profile.deviceId)
         stopRemoteLocalPolling(clearState = identityChanged)
         val myEpoch = remoteLocalEpoch.incrementAndGet()
+        remoteLocalBindingEpoch = myEpoch
         remoteLocalApi = api
         remoteLocalMacFp = normFp
         remoteLocalDeviceId = profile.deviceId
@@ -576,9 +583,13 @@ class AndroidEdgeController(
                         delay(nextDelayMs)
                         continue
                     }
-                    // Explicitly accept ONLY local PC (`providerId == "local"` & `pc.*`) approvals (#7260).
+                    // Explicitly accept ONLY local PC (`providerId == "local"` & `pc.*`) approvals (#7260),
+                    // preserving object reference identity across same-epoch refreshes while rebinds produce fresh instances (#7282).
+                    val prevById = remoteLocalApprovals.associateBy { it.jobId }
                     val list = if (reply.enabled) {
-                        reply.pending.filter { it.providerId == "local" && it.capabilityId.startsWith("pc.") }
+                        reply.pending
+                            .filter { it.providerId == "local" && it.capabilityId.startsWith("pc.") }
+                            .map { item -> prevById[item.jobId]?.takeIf { it == item } ?: item }
                     } else {
                         emptyList()
                     }
@@ -587,7 +598,7 @@ class AndroidEdgeController(
                     val ids = list.mapTo(HashSet()) { it.jobId }
                     dismissedRemoteLocalIds.retainAll(ids)
                     val cur = activeRemoteLocalApproval
-                    if (cur != null && cur.jobId !in ids) {
+                    if (cur != null && list.none { it === cur }) {
                         activeRemoteLocalApproval = list.firstOrNull { it.jobId !in dismissedRemoteLocalIds }
                     } else if (cur == null && activeApproval == null) {
                         activeRemoteLocalApproval = list.firstOrNull { it.jobId !in dismissedRemoteLocalIds }
@@ -633,7 +644,8 @@ class AndroidEdgeController(
     }
 
     private fun stopRemoteLocalPolling(clearState: Boolean) {
-        remoteLocalEpoch.incrementAndGet()
+        val nextEpoch = remoteLocalEpoch.incrementAndGet()
+        remoteLocalBindingEpoch = nextEpoch
         remoteLocalReadGen.incrementAndGet()
         remoteLocalJob?.cancel()
         remoteLocalJob = null

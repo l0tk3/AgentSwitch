@@ -489,6 +489,8 @@ class AndroidEdgeSovereignTest {
                         postCount.incrementAndGet()
                         delay(30L)
                         jsonResp(200, """{"ok":true,"jobId":"job-dt","executionState":"running"}""")
+                    } else if (postCount.get() > 0) {
+                        jsonResp(200, """{"enabled":true,"pending":[]}""")
                     } else {
                         jsonResp(200, pendingJson("job-dt"))
                     }
@@ -503,6 +505,50 @@ class AndroidEdgeSovereignTest {
             awaitCondition { !controller.remoteLocalBusy && controller.activeRemoteLocalApproval == null }
             delay(50L)
             assertEquals(1, postCount.get(), "double-tap must send exactly 1 decision POST")
+
+            // 6) Same Mac re-paired P1 -> P2 returning an identical PC pending card MUST reject stale P1 card on open & decide (#7282/#7285).
+            val rebindSent = CopyOnWriteArrayList<String>()
+            fun rebindApi(tag: String) = AgentSwitchAPI(
+                FixedEndpoint(lan),
+                ScriptedTransport { req, path ->
+                    if (req.method == "POST") {
+                        rebindSent.add("$tag:$path")
+                        jsonResp(200, """{"ok":true,"jobId":"job-same","executionState":"running"}""")
+                    } else if (rebindSent.isNotEmpty()) {
+                        jsonResp(200, """{"enabled":true,"pending":[]}""")
+                    } else {
+                        jsonResp(200, pendingJson("job-same"))
+                    }
+                },
+                token = "tok-$tag",
+            )
+            controller.syncRuntime(rebindApi("P1"), server("Same Mac", "CC".repeat(32), "P1"), connected = true, inFront = true, locked = false)
+            awaitCondition { controller.activeRemoteLocalApproval?.jobId == "job-same" }
+            val oldP1Card = assertNotNull(controller.activeRemoteLocalApproval)
+
+            controller.syncRuntime(rebindApi("P2"), server("Same Mac", "CC".repeat(32), "P2"), connected = true, inFront = true, locked = false)
+            assertNull(controller.activeRemoteLocalApproval)
+            awaitCondition { controller.activeRemoteLocalApproval?.jobId == "job-same" }
+            val freshP2Card = assertNotNull(controller.activeRemoteLocalApproval)
+            assertEquals(oldP1Card, freshP2Card)
+            assertTrue(oldP1Card !== freshP2Card)
+
+            // Stale P1 card MUST NOT open or post through P2; fresh P2 card MUST post once to P2.
+            controller.dismissRemoteLocalApprovalCard()
+            assertNull(controller.activeRemoteLocalApproval)
+            controller.openRemoteLocalApproval(oldP1Card)
+            assertNull(controller.activeRemoteLocalApproval)
+            controller.openRemoteLocalApproval(freshP2Card)
+            assertTrue(controller.activeRemoteLocalApproval === freshP2Card)
+
+            controller.decideRemoteLocalApproval(oldP1Card, approve = true)
+            controller.decideRemoteLocalApproval(oldP1Card, approve = false)
+            delay(40L)
+            assertTrue(rebindSent.isEmpty(), "stale P1 card must not post through P2: $rebindSent")
+
+            controller.decideRemoteLocalApproval(freshP2Card, approve = true)
+            awaitCondition { !controller.remoteLocalBusy && controller.activeRemoteLocalApproval == null }
+            assertEquals(listOf("P2:/edge/local-approvals/job-same/decision"), rebindSent.toList())
         } finally {
             scope.cancel()
         }

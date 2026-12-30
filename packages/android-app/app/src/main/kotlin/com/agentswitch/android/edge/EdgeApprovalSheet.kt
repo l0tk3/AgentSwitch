@@ -498,6 +498,7 @@ private fun formatDeadline(deadlineAt: Long): String {
 fun RemoteMacApprovalSheet(
     approval: EdgeLocalPendingApproval,
     serverName: String,
+    bindingEpoch: Long = 0L,
     busy: Boolean,
     error: String?,
     onApproveOnce: (allowApprovedPrivate: Boolean) -> Unit,
@@ -506,10 +507,10 @@ fun RemoteMacApprovalSheet(
 ) {
     val classic = LocalLook.current.isClassic
     val macName = serverName.ifBlank { "Mac" }
-    // Default false — explicit user opt-in only when approving LAN/private targets (#7191).
-    var allowPrivate by remember(approval.jobId) { mutableStateOf(false) }
-    var nowMsState by remember(approval.jobId, approval.deadlineAt) { mutableLongStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(approval.jobId, approval.deadlineAt) {
+    // Default false — explicit user opt-in isolated per `(bindingEpoch, jobId)` (#7191/#7282).
+    var allowPrivate by remember(bindingEpoch, approval.jobId) { mutableStateOf(false) }
+    var nowMsState by remember(bindingEpoch, approval.jobId, approval.deadlineAt) { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(bindingEpoch, approval.jobId, approval.deadlineAt) {
         if (approval.deadlineAt <= 0L) return@LaunchedEffect
         while (nowMsState < approval.deadlineAt) {
             delay(1_000L)

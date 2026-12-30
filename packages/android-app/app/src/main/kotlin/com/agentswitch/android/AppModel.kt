@@ -425,6 +425,15 @@ class AppModel(
         routeReport = null
         api = null
         me = null
+        // Immediately invalidate Edge streams, remote approval cards, and queued callbacks on Mac switch/re-pair (#7288).
+        edge.syncRuntime(
+            api = null,
+            profile = null,
+            connected = false,
+            inFront = inFront,
+            locked = locked,
+            pairedPorts = macs.servers.mapTo(LinkedHashSet()) { it.port },
+        )
         terminalCues = TerminalCueTracker()
         terminalDone = TerminalDoneTracker()
         turnEnds = com.agentswitch.kit.api.TurnEnds()
