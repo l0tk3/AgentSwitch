@@ -49,12 +49,12 @@ struct PixelIconView: View {
 }
 
 /// A 1-bit sprite on whole-point cells, in the foreground style; in the classic look the line icon that stands for it,
-/// in the same frame. In the pixel look uses the flat 1-pt `PixelIcon` table (zero bevels, zero shadows).
+/// in the same frame. In the pixel look uses the flat 0.5-pt `PixelIcon` table (zero bevels, zero shadows).
 struct PixelSprite: View {
     let rows: [String]
     var pixel: CGFloat = 2
     var color: Color = .primary
-    /// Retained for call-site compatibility; Pixel v2 uses flat `PixelIconView` in `color`.
+    /// Retained for call-site compatibility; Pixel v3 uses flat `PixelIconView` in `color`.
     var strength: Double? = nil
     /// Retained for call-site compatibility.
     var shadow = true
