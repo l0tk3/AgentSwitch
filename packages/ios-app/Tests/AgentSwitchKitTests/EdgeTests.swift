@@ -1,4 +1,5 @@
 import Foundation
+import Network
 import XCTest
 @testable import AgentSwitchKit
 @testable import AgentSwitchLive
@@ -320,20 +321,35 @@ final class EdgeTests: XCTestCase {
         case .ok: XCTFail("Non-identity Content-Encoding must fail closed")
         }
 
-        // Invalid UTF-8 bytes fail closed
+        // Invalid UTF-8 bytes, NUL bytes, and binary Content-Type fail closed (#6735 B3)
         switch redactor.redactBodyBytes(Data([0xFF, 0xFE, 0x00, 0x01]), contentEncoding: "identity") {
         case .withheld(let code): XCTAssertEqual(code, .edgeWithheld)
         case .ok: XCTFail("Invalid UTF-8 must fail closed")
         }
+        switch EdgeRedactor(secrets: [], maxBytes: 4096).redactBodyBytes(Data("abc\0def".utf8), contentEncoding: "identity", contentType: "text/plain") {
+        case .withheld(let code): XCTAssertEqual(code, .edgeWithheld)
+        case .ok: XCTFail("NUL bytes must unconditionally fail closed")
+        }
+        switch EdgeRedactor(secrets: [], maxBytes: 4096).redactBodyBytes(Data("ok".utf8), contentEncoding: "identity", contentType: "application/octet-stream") {
+        case .withheld(let code): XCTAssertEqual(code, .edgeWithheld)
+        case .ok: XCTFail("Binary Content-Type must fail closed")
+        }
 
-        // Sensitive headers dropped unconditionally
-        switch EdgeHeaderProjector.project(["Set-Cookie": "sid=1", "Authorization": "Bearer x", "X-Ok": "SuperSecret99!"], redactor: redactor) {
+        // Sensitive headers and secret-bearing header names dropped unconditionally (#6735 B3)
+        switch EdgeHeaderProjector.project(["Set-Cookie": "sid=1", "Authorization": "Bearer x", "X-SuperSecret99!": "val", "X-Ok": "SuperSecret99!"], redactor: redactor) {
         case .ok(let headers, _):
             XCTAssertNil(headers["set-cookie"])
             XCTAssertNil(headers["authorization"])
+            XCTAssertNil(headers["x-supersecret99!"])
             XCTAssertEqual(headers["x-ok"], .string("[REDACTED:local_tok]"))
         case .withheld:
-            XCTFail("Header projection should scrub X-Ok and drop Set-Cookie/Authorization")
+            XCTFail("Header projection should scrub X-Ok and drop Set-Cookie/Authorization/secret-name headers")
+        }
+
+        // redactJSON key collision must fail closed (#6735 B3)
+        switch redactor.redactJSON(.object(["SuperSecret99!": .int(1), "[REDACTED:local_tok]": .int(2)])) {
+        case .withheld(let code): XCTAssertEqual(code, .edgeWithheld)
+        case .ok: XCTFail("JSON key collision after redaction must fail closed")
         }
     }
 
@@ -615,6 +631,533 @@ final class EdgeTests: XCTestCase {
         XCTAssertTrue(snap2.pendingApprovals.isEmpty)
         XCTAssertEqual(snap2.cursor, 2)
     }
+
+    // MARK: - 9. Pinned-IP NWConnection HTTP/1.1 Stack, Redirect Blocking & 304 Compatibility (#6725 ①, #6740)
+
+    func testPinnedIPFieldClientSendsHostHeaderBlocks302WithLocationAllows304WithoutLocationAndDefersBeforeWrite() async throws {
+        let server = try LocalHTTPStubServer()
+        defer { server.stop() }
+        let port = server.port
+
+        let lookupCount = TestAtomicCounter()
+        let policy = EdgeSSRFPolicy(
+            forbiddenPorts: { [4714] },
+            allowApprovedPrivate: true,
+            allowHttp: true,
+            lookupAll: { _ in
+                lookupCount.increment()
+                return [EdgeResolvedAddress(address: "127.0.0.1", family: 4)]
+            },
+            localInterfaceIps: { [] },
+            testAllowLoopbackHosts: ["127.0.0.1:\(port)"]
+        )
+        let plan = try await EdgeSSRF.resolveAndVerifyTarget(
+            origin: "http://pinned-field.invalid:\(port)",
+            relativePath: "/probe?ok=1",
+            policy: policy
+        )
+        XCTAssertEqual(lookupCount.value, 1)
+        XCTAssertEqual(plan.pinnedIp, "127.0.0.1")
+
+        let client = EdgeFieldClient()
+
+        // 1) Normal 200: dials 127.0.0.1 directly (0 extra DNS), sends Host: pinned-field.invalid:<port>, invokes beforeWrite AFTER connect
+        server.nextResponse = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nhello"
+        let beforeWriteCalled = TestAtomicCounter()
+        let resp200 = try await client.send(
+            plan: plan,
+            method: "GET",
+            headers: ["X-Test": "1"],
+            body: nil,
+            expectedTlsIdentity: nil,
+            beforeWrite: {
+                beforeWriteCalled.increment()
+                return nil
+            },
+            timeoutSec: 5
+        )
+        XCTAssertEqual(lookupCount.value, 1, "send() must NEVER perform a second DNS lookup")
+        XCTAssertEqual(beforeWriteCalled.value, 1)
+        XCTAssertEqual(resp200.status, 200)
+        XCTAssertEqual(String(data: resp200.body, encoding: .utf8), "hello")
+        XCTAssertEqual(resp200.connectedIp, "127.0.0.1")
+        XCTAssertTrue(server.lastRequest.contains("GET /probe?ok=1 HTTP/1.1"))
+        XCTAssertTrue(server.lastRequest.contains("Host: pinned-field.invalid:\(port)"))
+        XCTAssertTrue(server.lastRequest.contains("Accept-Encoding: identity"))
+        XCTAssertTrue(server.lastRequest.contains("Connection: close"))
+
+        // 2) 302 with Location -> MUST fail with edgeRedirectBlocked and responseReceived == true
+        server.nextResponse = "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1/secret\r\nContent-Length: 0\r\n\r\n"
+        do {
+            _ = try await client.send(plan: plan, method: "POST", headers: [:], body: Data("x".utf8), expectedTlsIdentity: nil, timeoutSec: 5)
+            XCTFail("302 with Location must be blocked")
+        } catch let err as EdgeFailure {
+            XCTAssertEqual(err.code, .edgeRedirectBlocked)
+            XCTAssertTrue(err.responseReceived)
+        }
+
+        // 3) 304 Not Modified WITHOUT Location -> MUST NOT be treated as redirect (#6740, Daemon ssrf.ts:615)
+        server.nextResponse = "HTTP/1.1 304 Not Modified\r\nETag: \"abc\"\r\n\r\n"
+        let resp304 = try await client.send(plan: plan, method: "GET", headers: [:], body: nil, expectedTlsIdentity: nil, timeoutSec: 5)
+        XCTAssertEqual(resp304.status, 304)
+        XCTAssertTrue(resp304.body.isEmpty)
+        XCTAssertFalse(resp304.redirectBlocked)
+    }
+
+    // MARK: - 10. Deferred Credential Unseal & Pre-DNS Network Guard (#6725 ②, #6728 ①)
+
+    func testDeferredCredentialUnsealAndPreDNSNetworkGuard() async {
+        let vault = CountingCredentialVault()
+        vault.store(EdgeLocalSecretRecord(ref: "api_tok", version: "v1", value: "top-secret"))
+        XCTAssertEqual(try? vault.version(ref: "api_tok"), "v1")
+        XCTAssertEqual(vault.loadCount, 0, "version(ref:) must never unseal plaintext")
+
+        let dnsCount = TestAtomicCounter()
+        let executor = DefaultEdgeCapabilityExecutor(
+            pathProvider: {
+                EdgeNetworkPathSnapshot(
+                    status: "satisfied", interfaceTypes: ["wifi"], isExpensive: false, isConstrained: false,
+                    supportsIPv4: true, supportsIPv6: true, networkEpoch: "net-A", observedAtMs: 1_000, backhaulReady: .ready
+                )
+            },
+            credentialVault: vault,
+            lookupAll: { _ in
+                dnsCount.increment()
+                return []
+            },
+            localInterfaceIps: { [] }
+        )
+
+        // DNS returns empty -> 0 credential unseals
+        let httpCtx = EdgeExecutionContext(
+            jobId: "j-dns-empty",
+            capabilityId: EdgeMobileCapabilities.httpId,
+            targetOrigin: "https://example.invalid",
+            targetIdentity: "tls_sha256:0000",
+            credentialRef: "api_tok",
+            credentialVersion: "v1",
+            allowApprovedPrivate: false,
+            params: ["method": .string("GET"), "path": .string("/status")],
+            timeoutSec: 5,
+            networkEpoch: "net-A"
+        )
+        do {
+            _ = try await executor.execute(httpCtx) { _ in }
+            XCTFail("Empty DNS must fail")
+        } catch let err as EdgeFailure {
+            XCTAssertEqual(err.code, .edgeSSRFBlocked)
+        } catch {
+            XCTFail("Unexpected error \(error)")
+        }
+        XCTAssertEqual(vault.loadCount, 0, "Credential must NOT be loaded when DNS fails")
+
+        // Diag approved on net-OLD while device is on net-A -> 0 DNS lookups
+        let dnsBeforeDiag = dnsCount.value
+        let diagCtx = EdgeExecutionContext(
+            jobId: "j-diag-stale",
+            capabilityId: EdgeMobileCapabilities.diagId,
+            targetOrigin: "https://example.invalid",
+            targetIdentity: "tls_sha256:0000",
+            credentialRef: "none",
+            credentialVersion: "none",
+            allowApprovedPrivate: false,
+            params: [:],
+            timeoutSec: 5,
+            networkEpoch: "net-OLD"
+        )
+        do {
+            _ = try await executor.execute(diagCtx) { _ in }
+            XCTFail("Diag with stale networkEpoch must fail before DNS")
+        } catch let err as EdgeFailure {
+            XCTAssertEqual(err.code, .edgeStaleEpoch)
+        } catch {
+            XCTFail("Unexpected error \(error)")
+        }
+        XCTAssertEqual(dnsCount.value, dnsBeforeDiag, "Stale networkEpoch must stop diag BEFORE DNS")
+    }
+
+    // MARK: - 11. 512 KiB Final JSON Cap, #6737 Lease networkEpoch, Saved Grants, Post-Await & Disk Hardening
+
+    func testResultSizeCapDowngradesEscapedOversizeToUnknownWithheld() async throws {
+        let canonical = #"{"method":"GET","path":"/big"}"#
+        let digest = EdgeCanonical.sha256Hex(canonical)
+        let job = makeNetworkJob(jobId: "j-big", paramsDigest: digest, method: "GET", path: "GET /big")
+        let lease = EdgeExecLease(
+            jobId: "j-big", approvalDigest: "ad", pairingEpoch: "pe-1",
+            networkEpoch: "net-A", dispatchEpoch: 2, leaseExpiresAt: 60_000, canonicalParamsJson: canonical
+        )
+        let api = MockEdgeBackhaulAPI(pairingEpoch: "pe-1", manifestHash: "mh1", pendingCursor: 1, pendingJobs: [job], leaseToReturn: lease)
+        // 360,000 newlines < 512 KiB raw, > 720 KiB once JSON-escaped! (#6711, #6740)
+        let exec = StubExecutor { _ in
+            EdgeExecutionOutput(result: ["status": .int(200), "body": .string(String(repeating: "\n", count: 360_000))])
+        }
+        let runtime = EdgeRuntime(
+            nodeFingerprint: "fp-1", deviceId: "dev-1", api: api, store: MemoryEdgePartitionStore(),
+            executor: exec,
+            gate: EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true),
+            localNetwork: .granted, networkEpoch: "net-A", nowMs: { 2_000 }
+        )
+        _ = try await runtime.registerAndReconcile()
+        _ = try await runtime.approve(jobId: "j-big", targetIdentity: "tls_sha256:aaaa")
+        await runtime.waitForAllRunningJobs()
+
+        XCTAssertEqual(exec.callCount, 1)
+        XCTAssertEqual(api.submittedResults.last?.state, .unknown)
+        XCTAssertEqual(api.submittedResults.last?.errorCode, .edgeWithheld)
+        XCTAssertNil(api.submittedResults.last?.result)
+    }
+
+    func testNetworkLeaseMissingOrMismatchedNetworkEpochRejectedAndSavedGrantClaimsWithNetworkEpoch() async throws {
+        let canonical = #"{"method":"GET","path":"/status"}"#
+        let digest = EdgeCanonical.sha256Hex(canonical)
+
+        // 1) Old-daemon lease missing `networkEpoch` on a network job MUST be rejected with edgeStaleEpoch (#6737, #6740)
+        let jobMissing = makeNetworkJob(jobId: "j-missing-net", paramsDigest: digest, method: "GET", path: "GET /status")
+        let badLease = EdgeExecLease(
+            jobId: "j-missing-net", approvalDigest: "ad", pairingEpoch: "pe-1",
+            networkEpoch: nil, dispatchEpoch: 2, leaseExpiresAt: 60_000, canonicalParamsJson: canonical
+        )
+        let apiBad = MockEdgeBackhaulAPI(pairingEpoch: "pe-1", manifestHash: "mh1", pendingCursor: 1, pendingJobs: [jobMissing], leaseToReturn: badLease)
+        let execBad = StubExecutor { _ in EdgeExecutionOutput(result: ["ok": .bool(true)]) }
+        let rtBad = EdgeRuntime(
+            nodeFingerprint: "fp-1", deviceId: "dev-1", api: apiBad, store: MemoryEdgePartitionStore(),
+            executor: execBad,
+            gate: EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true),
+            localNetwork: .granted, networkEpoch: "net-A", nowMs: { 2_000 }
+        )
+        _ = try await rtBad.registerAndReconcile()
+        do {
+            _ = try await rtBad.approve(jobId: "j-missing-net", targetIdentity: "tls_sha256:aaaa")
+            XCTFail("Network lease without networkEpoch must be rejected")
+        } catch let err as EdgeFailure {
+            XCTAssertEqual(err.code, .edgeStaleEpoch)
+        }
+        await rtBad.waitForAllRunningJobs()
+        XCTAssertEqual(execBad.callCount, 0)
+
+        // 2) Grant saved on j-1 lets j-2 (queued, new jobId) claim with exact `networkEpoch` and execute (#6732 ①, #6744)
+        let job1 = makeNetworkJob(jobId: "j-1", paramsDigest: digest, method: "GET", path: "GET /status")
+        let lease1 = EdgeExecLease(
+            jobId: "j-1", approvalDigest: "ad1", pairingEpoch: "pe-1",
+            networkEpoch: "net-A", dispatchEpoch: 2, leaseExpiresAt: 60_000, canonicalParamsJson: canonical
+        )
+        let lease2 = EdgeExecLease(
+            jobId: "j-2", approvalDigest: "ad2", pairingEpoch: "pe-1",
+            networkEpoch: "net-A", dispatchEpoch: 1, leaseExpiresAt: 60_000, canonicalParamsJson: canonical
+        )
+        let apiGrant = MockEdgeBackhaulAPI(pairingEpoch: "pe-1", manifestHash: "mh1", pendingCursor: 1, pendingJobs: [job1], leaseToReturn: lease1)
+        apiGrant.grantIdToReturn = "grant-1"
+        apiGrant.grantExpiresAtToReturn = 120_000
+        apiGrant.claimLeaseToReturn = lease2
+        let execGrant = StubExecutor { _ in EdgeExecutionOutput(result: ["ok": .bool(true)]) }
+        let rtGrant = EdgeRuntime(
+            nodeFingerprint: "fp-1", deviceId: "dev-1", api: apiGrant, store: MemoryEdgePartitionStore(),
+            executor: execGrant,
+            gate: EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true),
+            localNetwork: .granted, networkEpoch: "net-A", nowMs: { 2_000 }
+        )
+        _ = try await rtGrant.registerAndReconcile()
+        _ = try await rtGrant.approve(jobId: "j-1", grantTtlSec: 300, targetIdentity: "tls_sha256:aaaa")
+        await rtGrant.waitForAllRunningJobs()
+        XCTAssertEqual(execGrant.callCount, 1)
+
+        // Second queued job arrives via SSE with new jobId -> automatically claimed with `networkEpoch == "net-A"`
+        let sseJob2 = """
+        {"seq":2,"deviceId":"dev-1","pairingEpoch":"pe-1","eventType":"job_queued","jobId":"j-2",
+         "payload":{"jobId":"j-2","providerId":"device:dev-1","pairingEpoch":"pe-1","executionState":"queued",
+           "dispatchEpoch":1,"deadlineAt":60000,"createdAt":2500,"capabilityId":"mobile.net.http",
+           "manifestHash":"mh1","requesterScope":"local:terminal:t1:s1","requesterHandle":"daemon","effectiveRisk":"mutating",
+           "method":"GET","targetOrigin":"https://192.168.1.50:8443","targetIdentity":"tls_sha256:aaaa",
+           "canonicalActionPath":"GET /status","impactSummary":"Check status","credentialRef":"none",
+           "credentialVersion":"none","paramsDigest":"\(digest)"},
+         "createdAt":2500}
+        """
+        await rtGrant.handleSSEMessage(SSEMessage(id: "2", event: "job_queued", data: sseJob2))
+        await rtGrant.waitForAllRunningJobs()
+        XCTAssertEqual(apiGrant.claimedJobs.count, 1)
+        XCTAssertEqual(apiGrant.claimedJobs.first?.jobId, "j-2")
+        XCTAssertEqual(apiGrant.claimedJobs.first?.networkEpoch, "net-A")
+        XCTAssertEqual(execGrant.callCount, 2)
+
+        // 3) Grant scope widening checks (#6773 ①): changed path/digest, changed pin, or escalated risk must NEVER claim
+        let sseBadPath = """
+        {"seq":3,"deviceId":"dev-1","pairingEpoch":"pe-1","eventType":"job_queued","jobId":"j-bad-path",
+         "payload":{"jobId":"j-bad-path","providerId":"device:dev-1","pairingEpoch":"pe-1","executionState":"queued",
+           "dispatchEpoch":1,"deadlineAt":60000,"createdAt":2600,"capabilityId":"mobile.net.http",
+           "manifestHash":"mh1","requesterScope":"local:terminal:t1:s1","requesterHandle":"daemon","effectiveRisk":"mutating",
+           "method":"GET","targetOrigin":"https://192.168.1.50:8443","targetIdentity":"tls_sha256:aaaa",
+           "canonicalActionPath":"GET /version","impactSummary":"Check version","credentialRef":"none",
+           "credentialVersion":"none","paramsDigest":"deadbeef"},
+         "createdAt":2600}
+        """
+        let sseBadPin = """
+        {"seq":4,"deviceId":"dev-1","pairingEpoch":"pe-1","eventType":"job_queued","jobId":"j-bad-pin",
+         "payload":{"jobId":"j-bad-pin","providerId":"device:dev-1","pairingEpoch":"pe-1","executionState":"queued",
+           "dispatchEpoch":1,"deadlineAt":60000,"createdAt":2700,"capabilityId":"mobile.net.http",
+           "manifestHash":"mh1","requesterScope":"local:terminal:t1:s1","requesterHandle":"daemon","effectiveRisk":"mutating",
+           "method":"GET","targetOrigin":"https://192.168.1.50:8443","targetIdentity":"tls_sha256:bbbb",
+           "canonicalActionPath":"GET /status","impactSummary":"Check status","credentialRef":"none",
+           "credentialVersion":"none","paramsDigest":"\(digest)"},
+         "createdAt":2700}
+        """
+        await rtGrant.handleSSEMessage(SSEMessage(id: "3", event: "job_queued", data: sseBadPath))
+        await rtGrant.handleSSEMessage(SSEMessage(id: "4", event: "job_queued", data: sseBadPin))
+        await rtGrant.waitForAllRunningJobs()
+        XCTAssertEqual(apiGrant.claimedJobs.count, 1, "Scope-changed queued jobs must NOT be claimed")
+        XCTAssertEqual(execGrant.callCount, 2)
+
+        // 4) Failed first approval (mismatched lease networkEpoch) must NEVER persist a grant (#6773 ②)
+        let storeBad = MemoryEdgePartitionStore()
+        let jobFailGrant = makeNetworkJob(jobId: "j-fail-grant", paramsDigest: digest, method: "GET", path: "GET /status")
+        let badNetLease = EdgeExecLease(
+            jobId: "j-fail-grant", approvalDigest: "ad", pairingEpoch: "pe-1",
+            networkEpoch: "net-WRONG", dispatchEpoch: 2, leaseExpiresAt: 60_000, canonicalParamsJson: canonical
+        )
+        let apiFailGrant = MockEdgeBackhaulAPI(pairingEpoch: "pe-1", manifestHash: "mh1", pendingCursor: 1, pendingJobs: [jobFailGrant], leaseToReturn: badNetLease)
+        apiFailGrant.grantIdToReturn = "grant-bad"
+        apiFailGrant.grantExpiresAtToReturn = 120_000
+        let rtFailGrant = EdgeRuntime(
+            nodeFingerprint: "fp-1", deviceId: "dev-1", api: apiFailGrant, store: storeBad,
+            executor: StubExecutor { _ in EdgeExecutionOutput(result: [:]) },
+            gate: EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true),
+            localNetwork: .granted, networkEpoch: "net-A", nowMs: { 2_000 }
+        )
+        _ = try await rtFailGrant.registerAndReconcile()
+        do {
+            _ = try await rtFailGrant.approve(jobId: "j-fail-grant", grantTtlSec: 300, targetIdentity: "tls_sha256:aaaa")
+            XCTFail("Mismatched lease networkEpoch must fail")
+        } catch let err as EdgeFailure {
+            XCTAssertEqual(err.code, .edgeStaleEpoch)
+        }
+        let persistedBad = try storeBad.load(for: EdgePartitionKey(nodeFingerprint: "fp-1", deviceId: "dev-1", pairingEpoch: "pe-1"))
+        XCTAssertTrue(persistedBad.savedGrants.isEmpty, "Failed approval must NEVER persist a local grant")
+    }
+
+    func testHardeningHeartbeatExpirySeqIsolationDiskFailureAndRestartUnknown() async throws {
+        let nowBox = LockedBox<Int64>(10_000)
+        let store = FailablePartitionStore()
+        let api = MockEdgeBackhaulAPI(
+            pairingEpoch: "pe-1", manifestHash: "mh1", pendingCursor: 10, pendingJobs: [],
+            leaseToReturn: EdgeExecLease(jobId: "x", approvalDigest: "a", pairingEpoch: "pe-1", dispatchEpoch: 1, leaseExpiresAt: 60_000, canonicalParamsJson: "{}")
+        )
+        let rt = EdgeRuntime(
+            nodeFingerprint: "fp-1", deviceId: "dev-1", api: api, store: store,
+            executor: StubExecutor { _ in EdgeExecutionOutput(result: [:]) },
+            gate: EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true),
+            localNetwork: .granted, networkEpoch: "net-A", nowMs: { nowBox.withLock { $0 } }
+        )
+
+        // 1) Disk save failure throws and sends 0 notice-acks (#6727 ②)
+        store.failSave = true
+        do {
+            _ = try await rt.registerAndReconcile()
+            XCTFail("Disk write failure must throw")
+        } catch {}
+        XCTAssertTrue(api.noticeAckedJobIds.isEmpty)
+
+        // 2) Normal init + heartbeat from other device ignored + 45s expiry (#6727 ④)
+        store.failSave = false
+        _ = try await rt.registerAndReconcile()
+        await rt.handleSSEMessage(SSEMessage(id: nil, event: "heartbeat", data: #"{"deviceId":"dev-OTHER","pairingEpoch":"pe-1","connectionEpoch":"c-bad","ts":10000}"#))
+        var snap = await rt.currentSnapshot
+        XCTAssertNotEqual(snap.backhaulReady, .ready)
+
+        await rt.handleSSEMessage(SSEMessage(id: nil, event: "heartbeat", data: #"{"deviceId":"dev-1","pairingEpoch":"pe-1","connectionEpoch":"c-1","ts":10000}"#))
+        snap = await rt.currentSnapshot
+        XCTAssertEqual(snap.backhaulReady, .ready)
+
+        nowBox.withLock { $0 = 56_000 } // +46s > 45s stale threshold
+        snap = await rt.currentSnapshot
+        XCTAssertEqual(snap.backhaulReady, .unknown)
+
+        // 3) Replayed seq <= cursor and wrong deviceId events are ignored (#6728 ②)
+        await rt.handleSSEMessage(SSEMessage(id: "9", event: "job_terminal", data: #"{"seq":9,"deviceId":"dev-1","pairingEpoch":"pe-1","eventType":"job_terminal","jobId":"old","payload":{},"createdAt":10000}"#))
+        await rt.handleSSEMessage(SSEMessage(id: "12", event: "job_terminal", data: #"{"seq":12,"deviceId":"dev-OTHER","pairingEpoch":"pe-1","eventType":"job_terminal","jobId":"other","payload":{},"createdAt":10000}"#))
+        snap = await rt.currentSnapshot
+        XCTAssertEqual(snap.cursor, 10)
+
+        // 4) Post-restart orphaned `requestSent` active job converts to buffered `.unknown` without re-execution (#6728 ③)
+        let key = EdgePartitionKey(nodeFingerprint: "fp-1", deviceId: "dev-1", pairingEpoch: "pe-1")
+        var preRestart = try store.load(for: key)
+        preRestart.activeJobs["j-sent"] = EdgeActiveJobRecord(
+            jobId: "j-sent", dispatchEpoch: 3, lastStep: .requestSent, resumable: false, reconciling: true, startedAtMs: 5_000
+        )
+        try store.save(preRestart, for: key)
+
+        let reconJob = EdgePendingJob(
+            jobId: "j-sent", providerId: "device:dev-1", pairingEpoch: "pe-1", dispatchEpoch: 3,
+            execLeaseIssued: true, capabilityId: EdgeMobileCapabilities.httpId, manifestHash: "mh1",
+            requesterScope: "local:terminal:t1:s1", targetOrigin: "https://192.168.1.50:8443",
+            executionState: .reconciling, deliveryState: .delivered, createdAt: 5_000, deadlineAt: 90_000
+        )
+        let apiRestart = MockEdgeBackhaulAPI(
+            pairingEpoch: "pe-1", manifestHash: "mh1", pendingCursor: 11, pendingJobs: [reconJob],
+            leaseToReturn: EdgeExecLease(jobId: "j-sent", approvalDigest: "a", pairingEpoch: "pe-1", networkEpoch: "net-A", dispatchEpoch: 3, leaseExpiresAt: 90_000, canonicalParamsJson: "{}")
+        )
+        let execRestart = StubExecutor { _ in EdgeExecutionOutput(result: [:]) }
+        let rtRestart = EdgeRuntime(
+            nodeFingerprint: "fp-1", deviceId: "dev-1", api: apiRestart, store: store, executor: execRestart,
+            gate: EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true),
+            localNetwork: .granted, networkEpoch: "net-A", nowMs: { 12_000 }
+        )
+        _ = try await rtRestart.registerAndReconcile()
+        XCTAssertEqual(execRestart.callCount, 0)
+        XCTAssertEqual(apiRestart.submittedJobIds.last, "j-sent")
+        XCTAssertEqual(apiRestart.submittedResults.last?.state, .unknown)
+    }
+
+    private func makeNetworkJob(jobId: String, paramsDigest: String, method: String, path: String) -> EdgePendingJob {
+        EdgePendingJob(
+            jobId: jobId,
+            providerId: "device:dev-1",
+            pairingEpoch: "pe-1",
+            dispatchEpoch: 1,
+            execLeaseIssued: false,
+            capabilityId: EdgeMobileCapabilities.httpId,
+            manifestHash: "mh1",
+            requesterScope: "local:terminal:t1:s1",
+            requesterHandle: "daemon",
+            targetOrigin: "https://192.168.1.50:8443",
+            executionState: .pendingApproval,
+            deliveryState: .pending,
+            createdAt: 1_000,
+            deadlineAt: 60_000,
+            effectiveRisk: .mutating,
+            method: method,
+            targetIdentity: "tls_sha256:aaaa",
+            canonicalActionPath: path,
+            impactSummary: "Check status",
+            credentialRef: "none",
+            credentialVersion: "none",
+            paramsDigest: paramsDigest
+        )
+    }
+}
+
+// MARK: - Local Loopback HTTP/1.1 Stub Server & Test Doubles
+
+private final class TestAtomicCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+    var value: Int { lock.withLock { count } }
+    func increment() { lock.withLock { count += 1 } }
+}
+
+private final class LocalHTTPStubServer: @unchecked Sendable {
+    private let lock = NSLock()
+    private let listener: NWListener
+    private let queue = DispatchQueue(label: "test.edge.http.stub")
+    private(set) var port: Int = 0
+    private var _nextResponse = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+    private var _lastRequest = ""
+
+    var nextResponse: String {
+        get { lock.withLock { _nextResponse } }
+        set { lock.withLock { _nextResponse = newValue } }
+    }
+    var lastRequest: String { lock.withLock { _lastRequest } }
+
+    init() throws {
+        let params = NWParameters.tcp
+        params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
+        let l = try NWListener(using: params)
+        self.listener = l
+        let ready = DispatchSemaphore(value: 0)
+        let boundPortBox = LockedBox<Int>(0)
+        l.stateUpdateHandler = { state in
+            if case .ready = state, let p = l.port?.rawValue {
+                boundPortBox.withLock { $0 = Int(p) }
+                ready.signal()
+            }
+        }
+        l.newConnectionHandler = { [weak self] conn in
+            self?.handle(conn)
+        }
+        l.start(queue: queue)
+        let boundPort = boundPortBox.withLock { $0 }
+        let waitResult = ready.wait(timeout: .now() + 5)
+        let resolvedPort = boundPortBox.withLock { $0 }
+        _ = boundPort
+        guard waitResult == .success, resolvedPort > 0 else {
+            l.cancel()
+            throw EdgeFailure(.edgeInternalError, localDetail: "stub listener failed to bind")
+        }
+        self.port = resolvedPort
+    }
+
+    private func handle(_ conn: NWConnection) {
+        conn.start(queue: queue)
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self] data, _, _, _ in
+            guard let self else { conn.cancel(); return }
+            if let data, let text = String(data: data, encoding: .utf8) {
+                self.lock.withLock { self._lastRequest = text }
+            }
+            let reply = Data(self.nextResponse.utf8)
+            conn.send(content: reply, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
+                conn.cancel()
+            })
+        }
+    }
+
+    func stop() {
+        listener.cancel()
+    }
+}
+
+private final class CountingCredentialVault: EdgeCredentialVault, @unchecked Sendable {
+    private let lock = NSLock()
+    private var records: [String: EdgeLocalSecretRecord] = [:]
+    private var _loadCount = 0
+    var loadCount: Int { lock.withLock { _loadCount } }
+
+    func store(_ rec: EdgeLocalSecretRecord) { lock.withLock { records[rec.ref] = rec } }
+    func version(ref: String) throws -> String? { lock.withLock { records[ref]?.version } }
+    func load(ref: String) throws -> EdgeLocalSecretRecord? {
+        lock.withLock {
+            _loadCount += 1
+            return records[ref]
+        }
+    }
+    func save(_ record: EdgeLocalSecretRecord) throws { store(record) }
+    func delete(ref: String) throws { _ = lock.withLock { records.removeValue(forKey: ref) } }
+}
+
+private final class FailablePartitionStore: EdgePartitionStoring, @unchecked Sendable {
+    private let lock = NSLock()
+    private var data: [EdgePartitionKey: EdgePartitionState] = [:]
+    var failSave = false
+
+    func load(for key: EdgePartitionKey) throws -> EdgePartitionState {
+        lock.withLock { data[key] ?? EdgePartitionState() }
+    }
+    func save(_ state: EdgePartitionState, for key: EdgePartitionKey) throws {
+        try lock.withLock {
+            if failSave { throw EdgeFailure(.edgeInternalError, localDetail: "simulated disk full") }
+            data[key] = state
+        }
+    }
+    func delete(for key: EdgePartitionKey) throws {
+        _ = lock.withLock { data.removeValue(forKey: key) }
+    }
+    func clearNode(fingerprint: String) throws {
+        lock.withLock { data.removeAll() }
+    }
+}
+
+private final class StubExecutor: EdgeCapabilityExecuting, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _calls = 0
+    private let handler: @Sendable (EdgeExecutionContext) async throws -> EdgeExecutionOutput
+    var callCount: Int { lock.withLock { _calls } }
+
+    init(_ handler: @escaping @Sendable (EdgeExecutionContext) async throws -> EdgeExecutionOutput) {
+        self.handler = handler
+    }
+
+    func execute(_ ctx: EdgeExecutionContext, onStep: @escaping @Sendable (EdgeProgressStep) -> Void) async throws -> EdgeExecutionOutput {
+        lock.withLock { _calls += 1 }
+        return try await handler(ctx)
+    }
 }
 
 // MARK: - Deterministic Mock Backhaul API
@@ -630,9 +1173,14 @@ private final class MockEdgeBackhaulAPI: EdgeBackhaulAPI, @unchecked Sendable {
     var noticeAckedJobIds: [String] = []
     var heartbeats: [EdgeHeartbeatBody] = []
     var progressSteps: [EdgeProgressStep] = []
+    var submittedJobIds: [String] = []
     var submittedResults: [EdgeResultBody] = []
+    var claimedJobs: [(jobId: String, dispatchEpoch: Int, networkEpoch: String?)] = []
     var pendingCalls = 0
     var failFirstResultSubmit = false
+    var grantIdToReturn: String?
+    var grantExpiresAtToReturn: Int64?
+    var claimLeaseToReturn: EdgeExecLease?
 
     init(pairingEpoch: String, manifestHash: String, pendingCursor: Int, pendingJobs: [EdgePendingJob], leaseToReturn: EdgeExecLease) {
         self.pairingEpoch = pairingEpoch
@@ -670,18 +1218,31 @@ private final class MockEdgeBackhaulAPI: EdgeBackhaulAPI, @unchecked Sendable {
     }
 
     func edgeSubmitApproval(jobId: String, body: EdgeApprovalBody) async throws -> EdgeApprovalReply {
-        lock.withLock { pendingJobs.removeAll { $0.jobId == jobId } }
+        let (gid, gexp) = lock.withLock { () -> (String?, Int64?) in
+            pendingJobs.removeAll { $0.jobId == jobId }
+            return (grantIdToReturn, grantExpiresAtToReturn)
+        }
         return EdgeApprovalReply(
             ok: true,
             jobId: jobId,
             executionState: body.decision == "approve" ? .accepted : .denied,
             dispatchEpoch: leaseToReturn.dispatchEpoch,
-            lease: body.decision == "approve" ? leaseToReturn : nil
+            lease: body.decision == "approve" ? leaseToReturn : nil,
+            grantId: body.decision == "approve" ? gid : nil,
+            grantExpiresAt: body.decision == "approve" ? gexp : nil
         )
     }
 
     func edgeClaimJob(jobId: String, dispatchEpoch: Int) async throws -> EdgeClaimReply {
-        EdgeClaimReply(ok: true, jobId: jobId, executionState: .accepted, lease: leaseToReturn)
+        try await edgeClaimJob(jobId: jobId, dispatchEpoch: dispatchEpoch, networkEpoch: nil)
+    }
+
+    func edgeClaimJob(jobId: String, dispatchEpoch: Int, networkEpoch: String?) async throws -> EdgeClaimReply {
+        let lease = lock.withLock { () -> EdgeExecLease in
+            claimedJobs.append((jobId: jobId, dispatchEpoch: dispatchEpoch, networkEpoch: networkEpoch))
+            return claimLeaseToReturn ?? leaseToReturn
+        }
+        return EdgeClaimReply(ok: true, jobId: jobId, executionState: .accepted, lease: lease)
     }
 
     func edgeReportProgress(jobId: String, dispatchEpoch: Int, step: EdgeProgressStep) async throws -> EdgeProgressReply {
@@ -695,6 +1256,7 @@ private final class MockEdgeBackhaulAPI: EdgeBackhaulAPI, @unchecked Sendable {
                 failFirstResultSubmit = false
                 return true
             }
+            submittedJobIds.append(jobId)
             submittedResults.append(body)
             return false
         }

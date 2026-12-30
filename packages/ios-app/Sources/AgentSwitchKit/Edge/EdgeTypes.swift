@@ -109,11 +109,18 @@ public struct EdgeFailure: Error, Equatable, Sendable, LocalizedError {
     public let code: EdgeErrorCode
     public let localDetail: String?
     public let responseReceived: Bool
+    public let targetUnreachable: Bool
 
-    public init(_ code: EdgeErrorCode, localDetail: String? = nil, responseReceived: Bool = false) {
+    public init(
+        _ code: EdgeErrorCode,
+        localDetail: String? = nil,
+        responseReceived: Bool = false,
+        targetUnreachable: Bool = false
+    ) {
         self.code = code
         self.localDetail = localDetail
         self.responseReceived = responseReceived
+        self.targetUnreachable = targetUnreachable
     }
 
     public var errorDescription: String? {
@@ -699,6 +706,7 @@ public struct EdgeExecLease: Codable, Sendable, Equatable {
     public let jobId: String
     public let approvalDigest: String
     public let pairingEpoch: String
+    public let networkEpoch: String?
     public let dispatchEpoch: Int
     public let leaseExpiresAt: Int64
     public let params: [String: EdgeJSONValue]?
@@ -708,6 +716,7 @@ public struct EdgeExecLease: Codable, Sendable, Equatable {
         jobId: String,
         approvalDigest: String,
         pairingEpoch: String,
+        networkEpoch: String? = nil,
         dispatchEpoch: Int,
         leaseExpiresAt: Int64,
         params: [String: EdgeJSONValue]? = nil,
@@ -716,20 +725,23 @@ public struct EdgeExecLease: Codable, Sendable, Equatable {
         self.jobId = jobId
         self.approvalDigest = approvalDigest
         self.pairingEpoch = pairingEpoch
+        self.networkEpoch = networkEpoch
         self.dispatchEpoch = dispatchEpoch
         self.leaseExpiresAt = leaseExpiresAt
         self.params = params
         self.canonicalParamsJson = canonicalParamsJson
     }
 
-    /// Single-source verification and parsing (#6641 / #6649 / #6661):
-    /// 1. Validates `jobId`, `pairingEpoch`, optional `expectedDispatchEpoch`, and `leaseExpiresAt > nowMs`.
+    /// Single-source verification and parsing (#6641 / #6649 / #6661 / #6737 / #6744):
+    /// 1. Validates `jobId`, `pairingEpoch`, optional `expectedNetworkEpoch` (exact raw match for network jobs),
+    ///    optional `expectedDispatchEpoch`, and `leaseExpiresAt > nowMs`.
     /// 2. Requires non-empty `canonicalParamsJson`.
     /// 3. Compares `SHA-256(UTF8(canonicalParamsJson))` byte-for-byte with `savedParamsDigest`.
     /// 4. Parses ONLY `canonicalParamsJson` (NEVER reading `lease.params`).
     public func verifyAndParseParams(
         expectedJobId: String,
         expectedPairingEpoch: String,
+        expectedNetworkEpoch: String? = nil,
         expectedDispatchEpoch: Int? = nil,
         savedParamsDigest: String,
         nowMs: Int64
@@ -739,6 +751,13 @@ public struct EdgeExecLease: Codable, Sendable, Equatable {
         }
         guard pairingEpoch == expectedPairingEpoch else {
             throw EdgeFailure(.edgeStaleEpoch, localDetail: "lease pairingEpoch mismatch")
+        }
+        if let expectedNetworkEpoch {
+            guard let leaseNet = networkEpoch,
+                  !leaseNet.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  leaseNet == expectedNetworkEpoch else {
+                throw EdgeFailure(.edgeStaleEpoch, localDetail: "lease missing or mismatched networkEpoch")
+            }
         }
         if let expectedDispatchEpoch, dispatchEpoch != expectedDispatchEpoch {
             throw EdgeFailure(.edgeStaleEpoch, localDetail: "lease dispatchEpoch mismatch")

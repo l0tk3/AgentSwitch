@@ -115,6 +115,8 @@ final class AppModel {
     let rooms = RoomsStore()
     /// Edge Capability Layer Phase 1 coordinator (`#6592`): isolated field stack, TN3179 gate, foreground approvals.
     let edge = EdgeCoordinator()
+    /// Incremented when an APNs `edge_job` notification asks Settings to push `.edgeTools` (#6735 P1).
+    var openEdgeToolsRequest = 0
     /// A room to open on the Rooms tab (a demo screen, a terminal's room); the tab takes it.
     var openRoomRequest: String?
     /// Where in that room (a notification of 等你处理): the task, the message, the member's card.
@@ -274,7 +276,8 @@ final class AppModel {
         }
         sheet = nil
         tab = .settings
-        Task { await edge.openFromNotification(jobId: jobId) }
+        openEdgeToolsRequest += 1
+        Task { await edge.openFromNotification(jobId: jobId, nodeFingerprint: expectedFp) }
     }
 
     /// Removes the current Mac (its token, its details and everything fetched from it) and moves to the next one, or

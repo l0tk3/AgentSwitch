@@ -74,9 +74,19 @@ struct RootView: View {
             .sheet(item: $edge.presentedApproval) { job in
                 EdgeApprovalSheet(job: job).followsLook()
             }
-            .task(id: EdgeSyncKey(fingerprint: model.profile?.fingerprint, endpoint: model.connection.endpoint, enabled: edge.enabled)) {
+            .task(id: EdgeSyncKey(
+                fingerprint: model.profile?.fingerprint,
+                endpoint: model.connection.endpoint,
+                enabled: edge.enabled,
+                pairedPorts: Set(model.macs.servers.map(\.port))
+            )) {
                 edge.updateLifecycle(foreground: model.inFront, appLocked: lock.locked)
-                edge.syncConnection(profile: model.profile, api: model.api, endpoint: model.connection.endpoint)
+                edge.syncConnection(
+                    profile: model.profile,
+                    api: model.api,
+                    endpoint: model.connection.endpoint,
+                    allPairedPorts: Set(model.macs.servers.map(\.port))
+                )
             }
             .onChange(of: model.inFront) { _, front in
                 edge.updateLifecycle(foreground: front, appLocked: lock.locked)
@@ -272,6 +282,7 @@ private struct EdgeSyncKey: Equatable {
     let fingerprint: String?
     let endpoint: APIEndpoint?
     let enabled: Bool
+    let pairedPorts: Set<Int>
 }
 
 /// What the app says in passing (`AppModel.banner`) once a Mac is paired, in a window of its own over the pages, the

@@ -4,34 +4,31 @@ import Network
 import Observation
 import os
 
-/// Apple TN3179 three-state local network availability manager (§1.2, §3.2).
+/// Apple TN3179 three-state local network availability manager (§1.2, §3.2, #6735 P1).
 ///
 /// iOS provides no synchronous API to query Local Network permission without triggering the system prompt.
-/// - `.undetermined`: maps to `needs_user_action` (allows jobs to enter `pending_approval` and prompts the user in foreground).
-/// - `.granted`: maps to `available` (confirmed via `_agentswitch._tcp` Bonjour browse or active LAN connection).
-/// - `.denied`: maps to `unavailable` with `reason = "permission_denied"` ONLY when OS returns explicit policy denial
-///   (`kDNSServiceErr_PolicyDenied` = -65570); plain network timeouts NEVER misclassify as `.denied`.
+/// - `.undetermined`: maps to `needs_user_action` (default on launch so revocations in iOS Settings are never stuck `.granted`).
+/// - `.granted`: maps to `available` ONLY when confirmed by real Bonjour browse results or a verified LAN Mac connection
+///   (NEVER assumed from `NWBrowser.State.ready` timer).
+/// - `.denied`: maps to `unavailable` with `reason = "permission_denied"` immediately when OS returns explicit policy denial
+///   (`kDNSServiceErr_PolicyDenied` = -65570); plain timeouts stay `.undetermined`.
 @MainActor
 @Observable
 final class LocalNetworkGate {
-    private static let key = "edgeLocalNetworkState"
-
-    private(set) var state: EdgeLocalNetworkAvailability
+    private(set) var state: EdgeLocalNetworkAvailability = .undetermined
     private(set) var probing = false
 
-    init() {
-        if let raw = UserDefaults.standard.string(forKey: Self.key),
-           let saved = EdgeLocalNetworkAvailability(rawValue: raw) {
-            state = saved
-        } else {
-            state = .undetermined
-        }
-    }
+    init() {}
 
     /// Call when a verified LAN connection to the paired Mac succeeds, confirming Local Network access is granted.
     func markGrantedFromLAN() {
         guard state != .granted else { return }
-        setState(.granted)
+        state = .granted
+    }
+
+    /// Call if a LAN probe or connection observes explicit OS policy denial (`-65570`).
+    func markPolicyDenied() {
+        state = .denied
     }
 
     /// Trigger foreground Local Network permission probe via `NWBrowser` on declared `_agentswitch._tcp` (TN3179).
@@ -67,11 +64,6 @@ final class LocalNetworkGate {
                     } else {
                         finish(.undetermined)
                     }
-                case .ready:
-                    // Browser became ready without policy denial; wait briefly for either denial or confirmation.
-                    queue.asyncAfter(deadline: .now() + 1.2) {
-                        finish(.granted)
-                    }
                 default:
                     break
                 }
@@ -84,13 +76,13 @@ final class LocalNetworkGate {
             }
 
             queue.asyncAfter(deadline: .now() + 3.0) {
-                // Timeout alone never asserts `permission_denied` (TN3179 §1.2)
+                // Timeout without Bonjour results or policy denial stays `.undetermined` (never false `.granted` or `.denied`).
                 finish(.undetermined)
             }
             browser.start(queue: queue)
         }
 
-        setState(outcome)
+        state = outcome
     }
 
     #if DEBUG
@@ -98,9 +90,4 @@ final class LocalNetworkGate {
         state = demo
     }
     #endif
-
-    private func setState(_ next: EdgeLocalNetworkAvailability) {
-        state = next
-        UserDefaults.standard.set(next.rawValue, forKey: Self.key)
-    }
 }

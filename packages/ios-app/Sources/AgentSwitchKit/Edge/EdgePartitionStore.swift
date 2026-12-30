@@ -43,6 +43,133 @@ public struct EdgeSavedApproval: Codable, Sendable, Equatable {
     }
 }
 
+/// Locally persisted grant scope returned by `/approval` when the user grants a short TTL (#6728, #6732 ①).
+/// Allows matching subsequent `queued` jobs with new `jobId`s strictly within the exact approved scope & TTL.
+public struct EdgeSavedGrant: Codable, Sendable, Equatable {
+    public let grantId: String
+    public let requesterScope: String
+    public let providerId: String
+    public let pairingEpoch: String
+    public let networkEpoch: String?
+    public let capabilityId: String
+    public let manifestHash: String
+    public let effectiveRisk: EdgeRiskLevel
+    public let targetOrigin: String?
+    public let targetIdentity: String?
+    public let allowedMethod: String?
+    public let actionPathScope: String
+    public let paramsScopeDigest: String
+    public let credentialRef: String
+    public let credentialVersion: String
+    public let allowApprovedPrivate: Bool
+    public let expiresAtMs: Int64
+
+    public init(
+        grantId: String,
+        requesterScope: String,
+        providerId: String,
+        pairingEpoch: String,
+        networkEpoch: String?,
+        capabilityId: String,
+        manifestHash: String,
+        effectiveRisk: EdgeRiskLevel,
+        targetOrigin: String?,
+        targetIdentity: String?,
+        allowedMethod: String?,
+        actionPathScope: String,
+        paramsScopeDigest: String,
+        credentialRef: String,
+        credentialVersion: String,
+        allowApprovedPrivate: Bool,
+        expiresAtMs: Int64
+    ) {
+        self.grantId = grantId
+        self.requesterScope = requesterScope
+        self.providerId = providerId
+        self.pairingEpoch = pairingEpoch
+        self.networkEpoch = networkEpoch
+        self.capabilityId = capabilityId
+        self.manifestHash = manifestHash
+        self.effectiveRisk = effectiveRisk
+        self.targetOrigin = targetOrigin
+        self.targetIdentity = targetIdentity
+        self.allowedMethod = allowedMethod
+        self.actionPathScope = actionPathScope
+        self.paramsScopeDigest = paramsScopeDigest
+        self.credentialRef = credentialRef
+        self.credentialVersion = credentialVersion
+        self.allowApprovedPrivate = allowApprovedPrivate
+        self.expiresAtMs = expiresAtMs
+    }
+
+    /// Strict scope match for a server-issued `queued` job with a new `jobId` (#6773 ①).
+    public func matches(_ job: EdgePendingJob, currentNetworkEpoch: String?, nowMs: Int64) -> Bool {
+        guard nowMs < expiresAtMs else { return false }
+        guard !paramsScopeDigest.isEmpty,
+              !actionPathScope.isEmpty,
+              !requesterScope.isEmpty,
+              !providerId.isEmpty,
+              !pairingEpoch.isEmpty else {
+            return false
+        }
+        guard job.resolvedRisk <= effectiveRisk else { return false }
+        guard requesterScope == job.requesterScope,
+              providerId == job.providerId,
+              pairingEpoch == job.pairingEpoch,
+              capabilityId == job.capabilityId,
+              manifestHash == job.manifestHash,
+              targetOrigin == job.targetOrigin,
+              allowedMethod == job.method,
+              actionPathScope == job.resolvedActionPath,
+              credentialRef == job.resolvedCredentialRef,
+              credentialVersion == job.resolvedCredentialVersion else {
+            return false
+        }
+        guard let digest = job.paramsDigest, !digest.isEmpty, digest == paramsScopeDigest else {
+            return false
+        }
+        if let origin = targetOrigin, !origin.isEmpty {
+            guard let grantNet = networkEpoch, !grantNet.isEmpty, grantNet == currentNetworkEpoch else {
+                return false
+            }
+            if origin.lowercased().hasPrefix("https://") {
+                guard let grantPin = targetIdentity, grantPin.lowercased().hasPrefix("tls_sha256:") else {
+                    return false
+                }
+            }
+            if let jobIdentity = job.targetIdentity, !jobIdentity.isEmpty, targetIdentity != jobIdentity {
+                return false
+            }
+        }
+        return true
+    }
+
+    public func materializeApproval(for job: EdgePendingJob, nowMs: Int64) -> EdgeSavedApproval? {
+        guard !paramsScopeDigest.isEmpty, job.paramsDigest == paramsScopeDigest else { return nil }
+        let snap = EdgeApprovalSnapshot(
+            requesterScope: requesterScope,
+            pairingEpoch: pairingEpoch,
+            networkEpoch: networkEpoch,
+            providerId: providerId,
+            capabilityId: capabilityId,
+            manifestHash: manifestHash,
+            targetOrigin: targetOrigin,
+            targetIdentity: targetIdentity,
+            paramsDigest: paramsScopeDigest,
+            credentialRef: credentialRef,
+            credentialVersion: credentialVersion,
+            expiresAt: min(job.deadlineAt, expiresAtMs)
+        )
+        return EdgeSavedApproval(
+            jobId: job.jobId,
+            paramsDigest: paramsScopeDigest,
+            snapshot: snap,
+            approvedAtMs: nowMs,
+            allowApprovedPrivate: allowApprovedPrivate
+        )
+    }
+}
+
 public struct EdgeActiveJobRecord: Codable, Sendable, Equatable {
     public let jobId: String
     public let dispatchEpoch: Int
@@ -65,6 +192,13 @@ public struct EdgeActiveJobRecord: Codable, Sendable, Equatable {
         self.resumable = resumable
         self.reconciling = reconciling
         self.startedAtMs = startedAtMs
+    }
+
+    public var mayHaveSideEffect: Bool {
+        switch lastStep {
+        case .requestSent, .responseReceived, .redacting, .uploading: true
+        case .started, .executing, .dnsResolved, .tcpConnected, .tlsVerified, .reconciling: false
+        }
     }
 }
 
@@ -117,6 +251,8 @@ public struct EdgePartitionState: Codable, Sendable, Equatable {
     public var pendingJobs: [String: EdgePendingJob] = [:]
     /// Persisted foreground approvals keyed by `jobId`.
     public var approvedSnapshots: [String: EdgeSavedApproval] = [:]
+    /// Persisted active TTL grants for matching subsequent `queued` jobs with new `jobId`s (#6728, #6732 ①).
+    public var savedGrants: [EdgeSavedGrant] = []
     /// In-flight claimed/running jobs on this phone.
     public var activeJobs: [String: EdgeActiveJobRecord] = [:]
     /// Terminal job results awaiting Daemon `deliveryAcked: true`.
@@ -129,7 +265,7 @@ public struct EdgePartitionState: Codable, Sendable, Equatable {
     public init() {}
 
     private enum CodingKeys: String, CodingKey {
-        case cursor, pendingJobs, approvedSnapshots, activeJobs, pendingResults, completedJobIds, canceledJobIds
+        case cursor, pendingJobs, approvedSnapshots, savedGrants, activeJobs, pendingResults, completedJobIds, canceledJobIds
     }
 
     public init(from decoder: Decoder) throws {
@@ -137,6 +273,7 @@ public struct EdgePartitionState: Codable, Sendable, Equatable {
         cursor = (try? c.decodeIfPresent(Int.self, forKey: .cursor)) ?? 0
         pendingJobs = (try? c.decodeIfPresent([String: EdgePendingJob].self, forKey: .pendingJobs)) ?? [:]
         approvedSnapshots = (try? c.decodeIfPresent([String: EdgeSavedApproval].self, forKey: .approvedSnapshots)) ?? [:]
+        savedGrants = (try? c.decodeIfPresent([EdgeSavedGrant].self, forKey: .savedGrants)) ?? []
         activeJobs = (try? c.decodeIfPresent([String: EdgeActiveJobRecord].self, forKey: .activeJobs)) ?? [:]
         pendingResults = (try? c.decodeIfPresent([String: EdgePendingResultRecord].self, forKey: .pendingResults)) ?? [:]
         completedJobIds = (try? c.decodeIfPresent(Set<String>.self, forKey: .completedJobIds)) ?? []
@@ -242,7 +379,7 @@ public final class MemoryEdgePartitionStore: EdgePartitionStoring {
     }
 }
 
-// MARK: - Device-Local Field Credential Vault (kSecAttrAccessibleWhenUnlockedThisDeviceOnly)
+// MARK: - Device-Local Field Credential Vault (kSecAttrAccessibleWhenUnlockedThisDeviceOnly, non-secret version metadata)
 
 public struct EdgeLocalSecretRecord: Codable, Sendable, Equatable {
     public let ref: String
@@ -259,12 +396,20 @@ public struct EdgeLocalSecretRecord: Codable, Sendable, Equatable {
 }
 
 public protocol EdgeCredentialVault: Sendable {
+    /// Non-secret version lookup WITHOUT unsealing Keychain plaintext (#6725 ②).
+    func version(ref: String) throws -> String?
+    /// Plaintext unseal — MUST ONLY be called inside deferred `beforeWrite` after DNS + peer IP + TLS verification!
     func load(ref: String) throws -> EdgeLocalSecretRecord?
     func save(_ record: EdgeLocalSecretRecord) throws
     func delete(ref: String) throws
 }
 
+public extension EdgeCredentialVault {
+    func version(ref: String) throws -> String? { nil }
+}
+
 /// Isolated Keychain vault for phone-local field credentials (`kSecAttrAccessibleWhenUnlockedThisDeviceOnly`, §2.4).
+/// Stores non-secret `version` in `kSecAttrGeneric` so `version(ref:)` reads metadata WITHOUT `kSecReturnData`.
 public struct KeychainEdgeCredentialVault: EdgeCredentialVault {
     public static let defaultService = "com.agentswitch.ios.edge-field-cred"
     public let service: String
@@ -278,9 +423,24 @@ public struct KeychainEdgeCredentialVault: EdgeCredentialVault {
         let data = try JSONEncoder().encode(record)
         var query = baseQuery(ref: record.ref)
         query[kSecValueData as String] = data
+        query[kSecAttrGeneric as String] = Data(record.version.utf8)
         query[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
         let status = SecItemAdd(query as CFDictionary, nil)
         guard status == errSecSuccess else { throw VaultError.keychain(status) }
+    }
+
+    public func version(ref: String) throws -> String? {
+        var query = baseQuery(ref: ref)
+        query[kSecReturnAttributes as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        if status == errSecItemNotFound { return nil }
+        guard status == errSecSuccess else { throw VaultError.keychain(status) }
+        guard let dict = item as? [String: Any],
+              let meta = dict[kSecAttrGeneric as String] as? Data,
+              let ver = String(data: meta, encoding: .utf8), !ver.isEmpty else { return nil }
+        return ver
     }
 
     public func load(ref: String) throws -> EdgeLocalSecretRecord? {
@@ -315,6 +475,7 @@ public final class MemoryEdgeCredentialVault: EdgeCredentialVault {
 
     public init() {}
 
+    public func version(ref: String) throws -> String? { items.withLock { $0[ref]?.version } }
     public func load(ref: String) throws -> EdgeLocalSecretRecord? { items.withLock { $0[ref] } }
     public func save(_ record: EdgeLocalSecretRecord) throws { items.withLock { $0[record.ref] = record } }
     public func delete(ref: String) throws { _ = items.withLock { $0.removeValue(forKey: ref) } }

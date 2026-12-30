@@ -140,8 +140,8 @@ public struct EdgeRedactor: Sendable {
             .map { LiteralRule(needleFolded: Array($0.key), replacement: $0.value) }
     }
 
-    /// Strict UTF-8 decoding + non-identity `Content-Encoding` rejection + redaction.
-    public func redactBodyBytes(_ data: Data, contentEncoding: String?) -> EdgeRedactOutcome<String> {
+    /// Strict UTF-8 decoding + non-identity `Content-Encoding`, non-text `Content-Type`, and unconditional NUL byte fail-closed rejection (aligned with Daemon `redact.ts:294-322`, #6735 B3).
+    public func redactBodyBytes(_ data: Data, contentEncoding: String?, contentType: String? = nil) -> EdgeRedactOutcome<String> {
         if let ce = contentEncoding?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
            !ce.isEmpty, ce != "identity" {
             return .withheld(.edgeWithheld)
@@ -149,12 +149,20 @@ public struct EdgeRedactor: Sendable {
         guard data.count <= maxBytes else {
             return .withheld(.edgeWithheld)
         }
-        guard let text = String(bytes: data, encoding: .utf8) else {
-            // Non-UTF-8 / binary payload when inspected fail-closed -> withheld
+        let ct = (contentType ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let isInspectableText =
+            ct.isEmpty ||
+            ct.hasPrefix("text/") ||
+            ct.contains("json") ||
+            ct.contains("xml") ||
+            ct.contains("yaml") ||
+            ct.contains("javascript") ||
+            ct.contains("x-www-form-urlencoded")
+        if !isInspectableText || data.contains(0) {
             return .withheld(.edgeWithheld)
         }
-        // Reject raw NUL bytes in text responses when credentials were injected (likely binary)
-        if hasInjectedSecrets && data.contains(0) {
+        guard let text = String(bytes: data, encoding: .utf8) else {
+            // Non-UTF-8 / binary payload fail-closed -> withheld
             return .withheld(.edgeWithheld)
         }
         return redactText(text)
@@ -162,6 +170,10 @@ public struct EdgeRedactor: Sendable {
 
     public func redactText(_ input: String) -> EdgeRedactOutcome<String> {
         redactWithRules(input, rules: valueLiterals)
+    }
+
+    public func redactKey(_ input: String) -> EdgeRedactOutcome<String> {
+        redactWithRules(input, rules: keyLiterals)
     }
 
     public func redactJSON(_ value: EdgeJSONValue) -> EdgeRedactOutcome<EdgeJSONValue> {
@@ -201,6 +213,10 @@ public struct EdgeRedactor: Sendable {
                 }
                 switch redactJSON(v) {
                 case .ok(let rv, let vn):
+                    // Fail-closed on key collision after redaction (#6735 B3)
+                    if result[cleanKey] != nil {
+                        return .withheld(.edgeWithheld)
+                    }
                     result[cleanKey] = rv
                     total += vn
                 case .withheld(let code):
@@ -366,8 +382,21 @@ public enum EdgeHeaderProjector {
         for (k, v) in rawHeaders {
             let lower = k.lowercased()
             if droppedHeaders.contains(lower) { continue }
+            // Drop any header whose name itself contains an injected secret (aligned with Daemon `redact.ts:330`, #6735 B3)
+            switch redactor.redactKey(lower) {
+            case .ok(_, let kn):
+                if kn > 0 {
+                    count += kn
+                    continue
+                }
+            case .withheld(let code):
+                return .withheld(code)
+            }
             switch redactor.redactText(v) {
             case .ok(let clean, let n):
+                if out[lower] != nil {
+                    return .withheld(.edgeWithheld)
+                }
                 out[lower] = .string(clean)
                 count += n
             case .withheld(let code):

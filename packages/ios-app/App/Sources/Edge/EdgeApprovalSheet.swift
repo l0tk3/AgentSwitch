@@ -23,11 +23,24 @@ struct EdgeApprovalSheet: View {
     private var busy: Bool { edge.busyJobId == job.jobId }
     private var resolvedIdentity: String? { job.targetIdentity ?? edge.probedCertByJob[job.jobId] }
     private var isHttpsTarget: Bool { job.targetOrigin?.lowercased().hasPrefix("https://") == true }
-    private var isPrivateTarget: Bool {
+    private var isPublicIpLiteral: Bool {
+        guard let origin = job.targetOrigin,
+              let parsed = try? EdgeSSRF.parseStructuredTarget(origin: origin, relativePath: "/", allowHttp: true),
+              let norm = EdgeSSRF.normalizeIp(parsed.hostname) else { return false }
+        return EdgeSSRF.classifyIp(norm.ip) == .public
+    }
+    private var isPrivateIpLiteral: Bool {
         guard let origin = job.targetOrigin,
               let parsed = try? EdgeSSRF.parseStructuredTarget(origin: origin, relativePath: "/", allowHttp: true),
               let norm = EdgeSSRF.normalizeIp(parsed.hostname) else { return false }
         return EdgeSSRF.classifyIp(norm.ip) == .privateLAN
+    }
+    /// Show private/LAN opt-in for private IP literals AND non-IP hostnames (e.g. `nas.local`) so LAN domains can be authorized (#6735 B2).
+    private var showPrivateTargetToggle: Bool { job.targetOrigin != nil && !isPublicIpLiteral }
+    private var isExpired: Bool { Int64(Date().timeIntervalSince1970 * 1000) >= job.deadlineAt }
+    private var missingLocalCredential: Bool {
+        job.resolvedCredentialVersion == "pending_device"
+            && edge.credentialVersion(ref: job.resolvedCredentialRef) == nil
     }
     private var needsCertProbe: Bool { isHttpsTarget && (resolvedIdentity?.lowercased().hasPrefix("tls_sha256:") != true) }
     private var needsLocalNetAuth: Bool { job.targetOrigin != nil && edge.localNetwork.state == .undetermined }
@@ -45,8 +58,9 @@ struct EdgeApprovalSheet: View {
         return [("Once", nil), ("10m", 600), ("30m", 1800)]
     }
     private var approveDisabled: Bool {
-        busy || lock.locked || !edge.currentGate.canAcceptNewJob || needsCertProbe || localNetDenied
-            || (isPrivateTarget && !allowApprovedPrivate)
+        busy || lock.locked || !edge.currentGate.canAcceptNewJob || isExpired || missingLocalCredential
+            || needsCertProbe || localNetDenied
+            || (isPrivateIpLiteral && !allowApprovedPrivate)
     }
 
     var body: some View {
@@ -57,7 +71,7 @@ struct EdgeApprovalSheet: View {
                 requestSection
                 targetAndAuthSection
                 auditMetadataSection
-                if isPrivateTarget || needsLocalNetAuth || localNetDenied || needsCertProbe {
+                if showPrivateTargetToggle || needsLocalNetAuth || localNetDenied || needsCertProbe || missingLocalCredential || isExpired {
                     guardsSection
                 }
                 if canGrantTTL {
@@ -68,7 +82,9 @@ struct EdgeApprovalSheet: View {
                         Text(err).font(.footnote).foregroundStyle(Theme.failed)
                     }
                 }
-                actionsSection
+            }
+            .safeAreaInset(edge: .bottom) {
+                pinnedActionBar
             }
             .navigationTitle("Edge Approval")
             .navigationBarTitleDisplayMode(.inline)
@@ -186,8 +202,20 @@ struct EdgeApprovalSheet: View {
                     .foregroundStyle(Theme.failed)
             }
 
-            if isPrivateTarget {
-                Toggle("Allow Private / LAN Target", isOn: $allowApprovedPrivate)
+            if isExpired {
+                Text("This request has expired and can no longer be approved.")
+                    .font(.footnote)
+                    .foregroundStyle(Theme.failed)
+            }
+
+            if missingLocalCredential {
+                Text("Local credential \"\(job.resolvedCredentialRef)\" is not enrolled on this phone. Add it in Edge Tools › Local Field Credentials first.")
+                    .font(.footnote)
+                    .foregroundStyle(Theme.failed)
+            }
+
+            if showPrivateTargetToggle {
+                Toggle(isPrivateIpLiteral ? "Allow Private / LAN Target (Required)" : "Allow Private / LAN Target (If DNS Resolves Locally)", isOn: $allowApprovedPrivate)
                     .tint(look.isClassic ? Theme.signal : Theme.ink)
             }
 
@@ -205,7 +233,7 @@ struct EdgeApprovalSheet: View {
                     }
                 }
                 .tint(look.isClassic ? Theme.signal : Theme.ink)
-                .disabled(edge.probingCertJobId != nil || (isPrivateTarget && !allowApprovedPrivate))
+                .disabled(edge.probingCertJobId != nil || (isPrivateIpLiteral && !allowApprovedPrivate))
             }
         } header: {
             SectionLabel("Pre-Execution Checks")
@@ -245,42 +273,58 @@ struct EdgeApprovalSheet: View {
         }
     }
 
-    private var actionsSection: some View {
-        Section {
+    /// Pinned bottom action bar so Approve/Deny are always visible above the fold (#6735 P1).
+    private var pinnedActionBar: some View {
+        VStack(spacing: 8) {
+            Divider().overlay(Theme.line)
             if lock.locked {
                 Text("Unlock AgentSwitch before approving or denying Edge requests.")
                     .font(.footnote)
                     .foregroundStyle(Theme.waiting)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 16)
             }
-            Button {
-                Task { await edge.approve(job: job, grantTtlSec: selectedGrantTTL, allowApprovedPrivate: allowApprovedPrivate) }
-            } label: {
-                HStack {
-                    Spacer()
-                    if busy {
-                        ProgressView().controlSize(.small)
-                    } else {
-                        Text(selectedGrantTTL == nil ? "Approve Once" : "Approve & Grant")
-                            .font(look.isClassic ? .body.weight(.semibold) : .system(size: 14.5, weight: .semibold, design: .monospaced))
-                    }
-                    Spacer()
-                }
-            }
-            .tint(look.isClassic ? Theme.signal : Theme.ink)
-            .disabled(approveDisabled)
-
-            Button(role: .destructive) {
-                Task { await edge.deny(job: job) }
-            } label: {
-                HStack {
-                    Spacer()
+            HStack(spacing: 12) {
+                Button(role: .destructive) {
+                    Task { await edge.deny(job: job) }
+                } label: {
                     Text("Deny")
-                        .font(look.isClassic ? .body : .system(size: 14.5, design: .monospaced))
-                    Spacer()
+                        .font(look.isClassic ? .subheadline.weight(.medium) : .system(size: 14, weight: .medium, design: .monospaced))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 10)
+                        .overlay {
+                            RoundedRectangle(cornerRadius: look.isClassic ? 10 : 0)
+                                .stroke(Theme.line, lineWidth: look.isClassic ? 0.5 : 1)
+                        }
                 }
+                .buttonStyle(.plain)
+                .foregroundStyle(Theme.failed)
+                .disabled(busy || lock.locked)
+
+                Button {
+                    Task { await edge.approve(job: job, grantTtlSec: selectedGrantTTL, allowApprovedPrivate: allowApprovedPrivate) }
+                } label: {
+                    HStack(spacing: 6) {
+                        if busy {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Text(selectedGrantTTL == nil ? "Approve Once" : "Approve & Grant")
+                                .font(look.isClassic ? .subheadline.weight(.semibold) : .system(size: 14, weight: .semibold, design: .monospaced))
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 10)
+                    .background(approveDisabled ? Theme.line.opacity(0.4) : (look.isClassic ? Theme.signal : Theme.ink))
+                    .foregroundStyle(approveDisabled ? Theme.inkDim : Theme.base)
+                    .clipShape(RoundedRectangle(cornerRadius: look.isClassic ? 10 : 0))
+                }
+                .buttonStyle(.plain)
+                .disabled(approveDisabled)
             }
-            .disabled(busy || lock.locked)
+            .padding(.horizontal, 16)
+            .padding(.bottom, 10)
         }
+        .background(Theme.panel)
     }
 
     private func detailRow(_ title: String, value: String, mono: Bool = false, tone: Color = Theme.secondaryInk) -> some View {

@@ -99,6 +99,11 @@ struct SettingsView: View {
             .sheet(item: $customPaletteTarget) { target in
                 CustomPaletteSheet(initialDark: target.dark).followsLook()
             }
+            .onChange(of: model.openEdgeToolsRequest) { _, _ in
+                if path.last != .edgeTools {
+                    path.append(.edgeTools)
+                }
+            }
             #if DEBUG
             .onAppear {
                 if customPaletteTarget == nil {

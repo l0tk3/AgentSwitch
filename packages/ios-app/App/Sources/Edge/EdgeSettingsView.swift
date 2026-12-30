@@ -8,6 +8,11 @@ struct EdgeSettingsView: View {
     @Environment(\.interfaceLook) private var look
     @Environment(\.paletteSignature) private var paletteSignature
     @State private var toggleOn = false
+    @State private var showAddCredential = false
+    @State private var newCredRef = ""
+    @State private var newCredAccount = ""
+    @State private var newCredSecret = ""
+    @State private var credError: String?
 
     private var edge: EdgeCoordinator { model.edge }
 
@@ -138,6 +143,48 @@ struct EdgeSettingsView: View {
                 SectionLabel("Pending Approvals")
             }
 
+            Section {
+                if edge.enrolledCredentials.isEmpty {
+                    Text("No device-local credentials saved. Credentials stay in iOS Keychain on this phone and are only injected after TLS verification.")
+                        .font(.footnote)
+                        .foregroundStyle(Theme.inkDim)
+                } else {
+                    ForEach(edge.enrolledCredentials) { item in
+                        HStack(spacing: 10) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(item.ref)
+                                    .mono(13, weight: .medium)
+                                    .foregroundStyle(Theme.ink)
+                                Text("Version: \(item.version)")
+                                    .mono(11.5)
+                                    .foregroundStyle(Theme.secondaryInk)
+                            }
+                            Spacer(minLength: 8)
+                            Button(role: .destructive) {
+                                edge.deleteLocalCredential(ref: item.ref)
+                            } label: {
+                                Text("Delete").mono(12)
+                            }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(Theme.failed)
+                        }
+                    }
+                }
+                Button {
+                    newCredRef = ""
+                    newCredAccount = ""
+                    newCredSecret = ""
+                    credError = nil
+                    showAddCredential = true
+                } label: {
+                    Text("Add Local Credential")
+                        .font(look.isClassic ? .subheadline.weight(.medium) : .system(size: 13.5, weight: .medium, design: .monospaced))
+                        .foregroundStyle(look.isClassic ? Theme.signal : Theme.ink)
+                }
+            } header: {
+                SectionLabel("Local Field Credentials")
+            }
+
             if let err = edge.lastError {
                 Section {
                     Text(err).font(.footnote).foregroundStyle(Theme.failed)
@@ -146,11 +193,62 @@ struct EdgeSettingsView: View {
         }
         .navigationTitle("Edge Tools")
         .navigationBarTitleDisplayMode(.inline)
-        .onAppear { toggleOn = edge.enabled }
+        .onAppear {
+            toggleOn = edge.enabled
+            edge.reloadEnrolledCredentials()
+        }
+        .sheet(isPresented: $showAddCredential) {
+            NavigationStack {
+                LookForm {
+                    Section {
+                        TextField("Reference name (e.g. lan_api)", text: $newCredRef)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        TextField("Username (optional, for Basic Auth)", text: $newCredAccount)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        SecureField("Secret / Bearer Token", text: $newCredSecret)
+                    } header: {
+                        SectionLabel("Device-Only Keychain")
+                    } footer: {
+                        Text("Stored with WhenUnlockedThisDeviceOnly; never sent to Mac.")
+                    }
+                    if let credError {
+                        Section {
+                            Text(credError).font(.footnote).foregroundStyle(Theme.failed)
+                        }
+                    }
+                }
+                .navigationTitle("Add Credential")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Cancel") { showAddCredential = false }
+                    }
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Save") {
+                            do {
+                                try edge.saveLocalCredential(ref: newCredRef, account: newCredAccount, value: newCredSecret)
+                                showAddCredential = false
+                            } catch {
+                                credError = error.localizedDescription
+                            }
+                        }
+                        .disabled(newCredRef.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || newCredSecret.isEmpty)
+                    }
+                }
+            }
+            .presentationDetents([.medium])
+        }
         .onChange(of: toggleOn) { _, next in
             if next != edge.enabled {
                 edge.setEnabled(next)
-                edge.syncConnection(profile: model.profile, api: model.api, endpoint: model.connection.endpoint)
+                edge.syncConnection(
+                    profile: model.profile,
+                    api: model.api,
+                    endpoint: model.connection.endpoint,
+                    allPairedPorts: Set(model.macs.servers.map(\.port))
+                )
             }
         }
         .onChange(of: edge.enabled) { _, next in

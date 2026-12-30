@@ -219,6 +219,7 @@ public struct EdgeExecutionContext: Sendable {
     public let params: [String: EdgeJSONValue]
     public let timeoutSec: TimeInterval
     public let networkEpoch: String?
+    public let preWriteCheck: (@Sendable () async throws -> Void)?
 
     public init(
         jobId: String,
@@ -230,7 +231,8 @@ public struct EdgeExecutionContext: Sendable {
         allowApprovedPrivate: Bool,
         params: [String: EdgeJSONValue],
         timeoutSec: TimeInterval = 20,
-        networkEpoch: String?
+        networkEpoch: String?,
+        preWriteCheck: (@Sendable () async throws -> Void)? = nil
     ) {
         self.jobId = jobId
         self.capabilityId = capabilityId
@@ -242,6 +244,7 @@ public struct EdgeExecutionContext: Sendable {
         self.params = params
         self.timeoutSec = timeoutSec
         self.networkEpoch = networkEpoch
+        self.preWriteCheck = preWriteCheck
     }
 }
 
@@ -263,6 +266,7 @@ public protocol EdgeCapabilityExecuting: Sendable {
 }
 
 /// Default iOS executor for `mobile.net.path`, `mobile.net.diag`, and `mobile.net.http`.
+/// Enforces pre-DNS networkEpoch verification (#6728 ①) and deferred credential unseal ONLY AFTER peer IP + TLS verification (#6725 ②).
 public final class DefaultEdgeCapabilityExecutor: EdgeCapabilityExecuting {
     private let pathProvider: @Sendable () -> EdgeNetworkPathSnapshot
     private let fieldClient: EdgeFieldClient
@@ -306,6 +310,14 @@ public final class DefaultEdgeCapabilityExecutor: EdgeCapabilityExecuting {
         }
     }
 
+    private func verifyCurrentNetworkEpoch(_ expected: String?) throws {
+        guard let expected, !expected.isEmpty else { return }
+        let current = pathProvider().networkEpoch
+        guard let current, current == expected else {
+            throw EdgeFailure(.edgeStaleEpoch, localDetail: "device networkEpoch changed since approval")
+        }
+    }
+
     private func executePath(onStep: @escaping @Sendable (EdgeProgressStep) -> Void) -> EdgeExecutionOutput {
         onStep(.executing)
         let snap = pathProvider()
@@ -330,8 +342,18 @@ public final class DefaultEdgeCapabilityExecutor: EdgeCapabilityExecuting {
         guard let origin = ctx.targetOrigin, !origin.isEmpty else {
             throw EdgeFailure(.edgeBadRequest, localDetail: "mobile.net.diag requires targetOrigin")
         }
+        // Check networkEpoch BEFORE DNS lookup (#6728 ①)
+        try verifyCurrentNetworkEpoch(ctx.networkEpoch)
+        try await ctx.preWriteCheck?()
+
+        guard ctx.timeoutSec > 0 else {
+            throw EdgeFailure(.edgeExpired, localDetail: "diag lease expired")
+        }
         let requestedTimeout = ctx.params["timeoutSec"]?.doubleValue ?? ctx.timeoutSec
-        let timeout = min(max(1, requestedTimeout), 30)
+        let timeout = min(requestedTimeout, ctx.timeoutSec, 30)
+        guard timeout > 0 else {
+            throw EdgeFailure(.edgeExpired, localDetail: "diag timeout exhausted")
+        }
         let policy = EdgeSSRFPolicy(
             forbiddenPorts: forbiddenPorts,
             allowApprovedPrivate: ctx.allowApprovedPrivate,
@@ -340,7 +362,19 @@ public final class DefaultEdgeCapabilityExecutor: EdgeCapabilityExecuting {
             localInterfaceIps: localInterfaceIps,
             testAllowLoopbackHosts: testAllowLoopbackHosts
         )
-        let diag = try await fieldClient.diagnose(origin: origin, policy: policy, timeoutSec: timeout, onStep: onStep)
+        let diag: EdgeFieldDiagResult
+        do {
+            diag = try await fieldClient.diagnose(
+                origin: origin,
+                expectedTlsIdentity: ctx.targetIdentity,
+                policy: policy,
+                timeoutSec: timeout,
+                onStep: onStep
+            )
+        } catch let err as EdgeFailure where err.targetUnreachable {
+            let online = pathProvider().status == "satisfied"
+            throw EdgeFailure(err.code, localDetail: err.localDetail, responseReceived: err.responseReceived, targetUnreachable: online)
+        }
         let out: [String: EdgeJSONValue] = [
             "origin": .string(diag.origin),
             "resolvedIps": .array(diag.resolvedIps.map { .string($0) }),
@@ -362,6 +396,9 @@ public final class DefaultEdgeCapabilityExecutor: EdgeCapabilityExecuting {
         guard let origin = ctx.targetOrigin, !origin.isEmpty else {
             throw EdgeFailure(.edgeBadRequest, localDetail: "mobile.net.http requires targetOrigin")
         }
+        // Check networkEpoch BEFORE DNS lookup or credential access (#6725 ②, #6728 ①)
+        try verifyCurrentNetworkEpoch(ctx.networkEpoch)
+
         let method = (ctx.params["method"]?.stringValue ?? "GET").uppercased()
         let allowedMethods: Set<String> = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"]
         guard allowedMethods.contains(method) else {
@@ -369,9 +406,7 @@ public final class DefaultEdgeCapabilityExecutor: EdgeCapabilityExecuting {
         }
         let path = ctx.params["path"]?.stringValue ?? "/"
 
-        // Resolve device-local credential ONLY if requested and strictly version-matched + HTTPS + TLS-pinned (§2.2, §2.4)
-        var injectedSecrets: [EdgeInjectedSecret] = []
-        var authHeader: String? = nil
+        // Static policy checks BEFORE DNS — ZERO Keychain plaintext access here! (#6725 ②)
         if ctx.credentialRef != "none" {
             guard origin.lowercased().hasPrefix("https://") else {
                 throw EdgeFailure(.edgeDenied, localDetail: "credentials require https")
@@ -379,20 +414,6 @@ public final class DefaultEdgeCapabilityExecutor: EdgeCapabilityExecuting {
             guard let pin = ctx.targetIdentity, pin.lowercased().hasPrefix("tls_sha256:") else {
                 throw EdgeFailure(.edgeDenied, localDetail: "credentials require tls_sha256 targetIdentity")
             }
-            guard let record = try? credentialVault.load(ref: ctx.credentialRef) else {
-                throw EdgeFailure(.edgeDenied, localDetail: "local device credential unavailable")
-            }
-            guard record.version == ctx.credentialVersion else {
-                throw EdgeFailure(.edgeStaleEpoch, localDetail: "local credential version mismatch")
-            }
-            let scheme = (ctx.params["authScheme"]?.stringValue ?? (record.account != nil ? "basic" : "bearer")).lowercased()
-            if scheme == "basic", let account = record.account {
-                let b64 = Data("\(account):\(record.value)".utf8).base64EncodedString()
-                authHeader = "Basic \(b64)"
-            } else {
-                authHeader = "Bearer \(record.value)"
-            }
-            injectedSecrets.append(EdgeInjectedSecret(label: ctx.credentialRef, value: record.value, account: record.account))
         }
 
         // Plaintext HTTP allowed ONLY for unauthenticated single-shot requests (§2.2)
@@ -405,7 +426,13 @@ public final class DefaultEdgeCapabilityExecutor: EdgeCapabilityExecuting {
             localInterfaceIps: localInterfaceIps,
             testAllowLoopbackHosts: testAllowLoopbackHosts
         )
-        let plan = try await EdgeSSRF.resolveAndVerifyTarget(origin: origin, relativePath: path, policy: policy)
+        let plan: EdgeVerifiedDialPlan
+        do {
+            plan = try await EdgeSSRF.resolveAndVerifyTarget(origin: origin, relativePath: path, policy: policy)
+        } catch let err as EdgeFailure where err.targetUnreachable {
+            let online = pathProvider().status == "satisfied"
+            throw EdgeFailure(err.code, localDetail: err.localDetail, responseReceived: err.responseReceived, targetUnreachable: online)
+        }
 
         var reqHeaders: [String: String] = [:]
         if let rawHeaders = ctx.params["headers"]?.objectValue {
@@ -422,23 +449,71 @@ public final class DefaultEdgeCapabilityExecutor: EdgeCapabilityExecuting {
             bodyData = bytes
         }
 
+        guard ctx.timeoutSec > 0 else {
+            throw EdgeFailure(.edgeExpired, localDetail: "http lease expired")
+        }
         let expectedPin = ctx.targetIdentity ?? ctx.params["expectedTlsIdentity"]?.stringValue
-        let resp = try await fieldClient.send(
-            plan: plan,
-            method: method,
-            headers: reqHeaders,
-            body: bodyData,
-            expectedTlsIdentity: expectedPin,
-            authHeader: authHeader,
-            timeoutSec: min(max(1, ctx.timeoutSec), 30),
-            maxResponseBytes: EdgeConstants.maxResultBytes,
-            onStep: onStep
-        )
+        let injectedSecretsBox = LockedBox<[EdgeInjectedSecret]>([])
+        let vault = credentialVault
+        let pathFn = pathProvider
+
+        // Deferred pre-write verification & credential unseal (#6725 ②):
+        // Runs ONLY AFTER NWConnection `.ready`, peer IP/port match, and TLS + `tls_sha256:` verification succeed!
+        let beforeWrite: @Sendable () async throws -> String? = {
+            if let expectedNet = ctx.networkEpoch {
+                guard let cur = pathFn().networkEpoch, cur == expectedNet else {
+                    throw EdgeFailure(.edgeStaleEpoch, localDetail: "networkEpoch changed before write")
+                }
+            }
+            try await ctx.preWriteCheck?()
+            guard ctx.credentialRef != "none" else { return nil }
+            guard let record = try vault.load(ref: ctx.credentialRef) else {
+                throw EdgeFailure(.edgeDenied, localDetail: "local device credential unavailable")
+            }
+            guard record.version == ctx.credentialVersion else {
+                throw EdgeFailure(.edgeStaleEpoch, localDetail: "local credential version rotated before write")
+            }
+            let scheme = (ctx.params["authScheme"]?.stringValue ?? (record.account != nil ? "basic" : "bearer")).lowercased()
+            let header: String
+            if scheme == "basic", let account = record.account {
+                let b64 = Data("\(account):\(record.value)".utf8).base64EncodedString()
+                header = "Basic \(b64)"
+            } else {
+                header = "Bearer \(record.value)"
+            }
+            injectedSecretsBox.withLock {
+                $0 = [EdgeInjectedSecret(label: ctx.credentialRef, value: record.value, account: record.account)]
+            }
+            return header
+        }
+
+        let resp: EdgeFieldHTTPResponse
+        do {
+            resp = try await fieldClient.send(
+                plan: plan,
+                method: method,
+                headers: reqHeaders,
+                body: bodyData,
+                expectedTlsIdentity: expectedPin,
+                beforeWrite: beforeWrite,
+                timeoutSec: min(ctx.timeoutSec, 30),
+                maxResponseBytes: EdgeConstants.maxResultBytes,
+                onStep: onStep
+            )
+        } catch let err as EdgeFailure where err.targetUnreachable {
+            let online = pathProvider().status == "satisfied"
+            throw EdgeFailure(err.code, localDetail: err.localDetail, responseReceived: err.responseReceived, targetUnreachable: online)
+        }
 
         onStep(.redacting)
+        let injectedSecrets = injectedSecretsBox.withLock { $0 }
         let redactor = EdgeRedactor(secrets: injectedSecrets, maxBytes: EdgeConstants.maxResultBytes)
 
-        let bodyOutcome = redactor.redactBodyBytes(resp.body, contentEncoding: resp.headers["content-encoding"])
+        let bodyOutcome = redactor.redactBodyBytes(
+            resp.body,
+            contentEncoding: resp.headers["content-encoding"],
+            contentType: resp.headers["content-type"]
+        )
         let cleanBody: String
         let bodyRedactedCount: Int
         switch bodyOutcome {

@@ -36,6 +36,12 @@ public struct EdgeParsedTarget: Sendable, Equatable {
         self.origin = origin
         self.relativePath = relativePath
     }
+
+    public var hostHeaderValue: String {
+        let formatted = hostname.contains(":") ? "[\(hostname)]" : hostname
+        let isDefault = (scheme == "https" && port == 443) || (scheme == "http" && port == 80)
+        return isDefault ? formatted : "\(formatted):\(port)"
+    }
 }
 
 public struct EdgeVerifiedDialPlan: Sendable, Equatable {
@@ -392,11 +398,11 @@ public enum EdgeSSRF {
             } catch let err as EdgeFailure {
                 throw err
             } catch {
-                throw EdgeFailure(.edgeSSRFBlocked, localDetail: "DNS lookup failed")
+                throw EdgeFailure(.edgeSSRFBlocked, localDetail: "DNS lookup failed", targetUnreachable: true)
             }
         }
         guard !resolved.isEmpty else {
-            throw EdgeFailure(.edgeSSRFBlocked, localDetail: "DNS returned no addresses")
+            throw EdgeFailure(.edgeSSRFBlocked, localDetail: "DNS returned no addresses", targetUnreachable: true)
         }
 
         var normalizedList: [EdgeResolvedAddress] = []
@@ -423,9 +429,32 @@ public enum EdgeSSRF {
         let chosen = normalizedList[0]
         return EdgeVerifiedDialPlan(target: target, pinnedIp: chosen.address, family: chosen.family, allResolved: normalizedList)
     }
+
+    /// Verify actual connected `NWConnection.currentPath?.remoteEndpoint` against expected `(pinnedIp, port)` BEFORE any write (#6725 ①).
+    static func verifyConnectedPeer(connection: NWConnection, expectedIp: String, expectedPort: Int) throws -> String {
+        guard let remote = connection.currentPath?.remoteEndpoint,
+              case .hostPort(let rHost, let rPort) = remote else {
+            throw EdgeFailure(.edgeSSRFBlocked, localDetail: "connected peer endpoint evidence unavailable")
+        }
+        guard Int(rPort.rawValue) == expectedPort else {
+            throw EdgeFailure(.edgeSSRFBlocked, localDetail: "connected peer port mismatch")
+        }
+        let rawHost: String
+        switch rHost {
+        case .ipv4(let addr): rawHost = addr.debugDescription
+        case .ipv6(let addr): rawHost = addr.debugDescription
+        case .name(let name, _): rawHost = name
+        @unknown default:
+            throw EdgeFailure(.edgeSSRFBlocked, localDetail: "unknown connected peer host type")
+        }
+        guard let norm = normalizeIp(rawHost), norm.ip == expectedIp else {
+            throw EdgeFailure(.edgeSSRFBlocked, localDetail: "connected peer IP diverged from verified pinned IP")
+        }
+        return norm.ip
+    }
 }
 
-// MARK: - Isolated Field Network Stack (§2.3: ephemeral URLSession, zero redirects, no proxy, tls_sha256 pinning)
+// MARK: - Isolated Pinned-IP Field Network Stack (§2.3, #6725 ①: direct NWConnection, ZERO second DNS lookup)
 
 public struct EdgeFieldHTTPResponse: Sendable, Equatable {
     public let status: Int
@@ -447,11 +476,13 @@ public struct EdgeFieldDiagResult: Sendable, Equatable {
     public let tlsIdentity: String?
 }
 
-/// Strictly isolated ephemeral field-network HTTP client (§2.3):
-/// - NEVER uses a background `URLSession` (`ephemeral` only, `waitsForConnectivity = false`).
-/// - Disables transparent proxies (`connectionProxyDictionary = [:]`), cookies, caches, credential storage, and cross-target reuse.
-/// - Blocks ALL automatic redirects (`willPerformHTTPRedirection` -> `nil`), surfacing `.edgeRedirectBlocked`.
-/// - Forces `Accept-Encoding: identity` and enforces `tls_sha256:` pinning + OS trust evaluation.
+/// Strictly isolated pinned-IP field-network HTTP/1.1 + TLS client (§2.3, #6725 ①):
+/// - Dials ONLY the verified `plan.pinnedIp` via `Network.NWConnection` (ZERO second DNS lookup, anti-rebinding).
+/// - NEVER uses a background `URLSession`, NEVER uses transparent proxies, NEVER reuses connections across targets.
+/// - Sets TLS SNI + `SecPolicyCreateSSL(true, sniHost)` + exact `tls_sha256:` leaf pin match BEFORE `.ready`.
+/// - Verifies actual `conn.currentPath?.remoteEndpoint` == `(plan.pinnedIp, plan.target.port)` BEFORE calling `beforeWrite` or writing 1 byte.
+/// - Invokes deferred `beforeWrite` ONLY AFTER peer IP/port + TLS verification succeed (deferred credential unseal, #6725 ②).
+/// - Blocks ALL 3xx redirects (`edge_redirect_blocked`), forces `Accept-Encoding: identity`, rejects non-identity `Content-Encoding` (`edge_withheld`), and enforces `maxResponseBytes` incrementally.
 public final class EdgeFieldClient: Sendable {
     public let testAllowSelfSignedTls: Bool
 
@@ -459,7 +490,7 @@ public final class EdgeFieldClient: Sendable {
         self.testAllowSelfSignedTls = testAllowSelfSignedTls
     }
 
-    /// Ephemeral, non-background, proxy-free `URLSessionConfiguration` for a single isolated field request.
+    /// Ephemeral, non-background, proxy-free configuration spec (kept for policy assertions).
     public static func isolatedConfiguration(timeoutSec: TimeInterval) -> URLSessionConfiguration {
         let config = URLSessionConfiguration.ephemeral
         config.waitsForConnectivity = false
@@ -475,127 +506,130 @@ public final class EdgeFieldClient: Sendable {
         return config
     }
 
-    /// Execute one SSRF-verified, redirect-blocked, TLS-pinned HTTP(S) request.
-    /// `deferredAuthHeader` is invoked ONLY AFTER DNS check (and if TLS-pinned, verified in the TLS delegate).
+    /// Execute one pinned-IP, redirect-blocked, TLS-verified HTTP/1.1 request over `NWConnection`.
+    /// `beforeWrite` runs ONLY AFTER `.ready` + peer IP/port check + TLS verification succeed, returning an optional `Authorization` header.
     public func send(
         plan: EdgeVerifiedDialPlan,
         method: String,
         headers: [String: String] = [:],
         body: Data? = nil,
         expectedTlsIdentity: String? = nil,
-        authHeader: String? = nil,
+        beforeWrite: (@Sendable () async throws -> String?)? = nil,
         timeoutSec: TimeInterval = 15,
         maxResponseBytes: Int = EdgeConstants.maxResultBytes,
         onStep: (@Sendable (EdgeProgressStep) -> Void)? = nil
     ) async throws -> EdgeFieldHTTPResponse {
         onStep?(.dnsResolved)
+        let deadline = ContinuousClock.now + .milliseconds(max(1, Int((timeoutSec * 1000).rounded())))
 
-        guard let url = URL(string: "\(plan.target.origin)\(plan.target.relativePath)") else {
-            throw EdgeFailure(.edgeSSRFBlocked, localDetail: "invalid request URL")
-        }
-
-        // If TLS pinning is required AND credentials are attached, verify TLS identity on a pinned pre-flight
-        // handshake BEFORE releasing credentials into URLRequest (deferred credential unseal, §2.4).
+        let isTLS = plan.target.scheme == "https"
         let normalizedPin = expectedTlsIdentity?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if plan.target.scheme == "https", let pin = normalizedPin, !pin.isEmpty {
+        if isTLS, let pin = normalizedPin, !pin.isEmpty {
             guard pin.hasPrefix("tls_sha256:") else {
                 throw EdgeFailure(.edgeDenied, localDetail: "unsupported targetIdentity scheme")
             }
         }
-
-        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeoutSec)
-        req.httpMethod = method.uppercased()
-        req.httpShouldHandleCookies = false
-        // Force identity encoding (§2.3 / §2.4)
-        for (k, v) in headers {
-            let lower = k.lowercased()
-            if lower == "accept-encoding" || lower == "host" || lower == "authorization" || lower == "proxy-authorization" || lower == "cookie" {
-                continue
-            }
-            req.setValue(v, forHTTPHeaderField: k)
+        guard let nwPort = NWEndpoint.Port(rawValue: UInt16(plan.target.port)) else {
+            throw EdgeFailure(.edgeSSRFBlocked, localDetail: "invalid port")
         }
-        req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
-        if let authHeader, !authHeader.isEmpty {
-            guard plan.target.scheme == "https" else {
-                throw EdgeFailure(.edgeDenied, localDetail: "credentials require https")
-            }
-            req.setValue(authHeader, forHTTPHeaderField: "Authorization")
-        }
-        req.httpBody = body
 
-        let delegate = EdgeFieldSessionDelegate(
-            expectedTlsIdentity: normalizedPin,
-            expectedPeerIps: Set(plan.allResolved.map(\.address)),
-            allowSelfSignedForTests: testAllowSelfSignedTls
+        let queue = DispatchQueue(label: "com.agentswitch.edge.field.http")
+        let observedIdentity = LockedBox<String?>(nil)
+        let trustFailure = LockedBox<EdgeFailure?>(nil)
+
+        let params: NWParameters
+        if isTLS {
+            let tlsOptions = Self.makeTLSOptions(
+                sniHost: plan.target.hostname,
+                expectedPin: normalizedPin,
+                allowSelfSignedForTests: testAllowSelfSignedTls,
+                observedIdentity: observedIdentity,
+                trustFailure: trustFailure,
+                verifyQueue: queue
+            )
+            params = NWParameters(tls: tlsOptions, tcp: NWProtocolTCP.Options())
+        } else {
+            params = NWParameters.tcp
+        }
+        params.includePeerToPeer = false
+
+        // Dial strictly the verified pinned IP (ZERO second DNS lookup!)
+        let conn = NWConnection(host: NWEndpoint.Host(plan.pinnedIp), port: nwPort, using: params)
+        defer { conn.cancel() }
+
+        try await Self.waitForReady(
+            conn: conn,
+            queue: queue,
+            deadline: deadline,
+            trustFailure: trustFailure
         )
-        let session = URLSession(configuration: Self.isolatedConfiguration(timeoutSec: timeoutSec), delegate: delegate, delegateQueue: nil)
-        defer { session.invalidateAndCancel() }
+        onStep?(isTLS ? .tlsVerified : .tcpConnected)
+
+        // Pre-write peer IP & port verification (#6725 ①): refuse to write if evidence is missing or mismatched!
+        let verifiedPeerIp = try EdgeSSRF.verifyConnectedPeer(
+            connection: conn,
+            expectedIp: plan.pinnedIp,
+            expectedPort: plan.target.port
+        )
+        if let err = trustFailure.withLock({ $0 }) {
+            throw err
+        }
+        let observedTls = observedIdentity.withLock { $0 }
+        if isTLS, let pin = normalizedPin, !pin.isEmpty, observedTls != pin {
+            throw EdgeFailure(.edgeDenied, localDetail: "TLS certificate pin mismatch")
+        }
+
+        // Deferred pre-write recheck & credential unseal (#6725 ②)
+        guard ContinuousClock.now < deadline else {
+            throw EdgeFailure(.edgeExpired, localDetail: "request deadline exceeded before write")
+        }
+        let authHeader = try await beforeWrite?()
+        if let authHeader, !authHeader.isEmpty, !isTLS {
+            throw EdgeFailure(.edgeDenied, localDetail: "credentials require https")
+        }
+
+        // Build HTTP/1.1 request with original Host header, forced identity encoding, Connection: close
+        let reqBytes = Self.buildHTTP11Request(
+            method: method.uppercased(),
+            path: plan.target.relativePath,
+            hostHeader: plan.target.hostHeaderValue,
+            headers: headers,
+            authHeader: authHeader,
+            body: body
+        )
 
         onStep?(.requestSent)
+        try await Self.sendAll(conn: conn, data: reqBytes, deadline: deadline)
 
-        let data: Data
-        let response: URLResponse
-        do {
-            (data, response) = try await session.data(for: req)
-        } catch {
-            if delegate.redirectBlocked {
-                throw EdgeFailure(.edgeRedirectBlocked, localDetail: "redirect blocked by field stack")
-            }
-            if let pinErr = delegate.trustFailure {
-                throw pinErr
-            }
-            if error is CancellationError { throw error }
-            throw EdgeFailure(.edgeSSRFBlocked, localDetail: error.localizedDescription)
-        }
+        let parsed = try await Self.readHTTP11Response(
+            conn: conn,
+            method: method.uppercased(),
+            maxResponseBytes: maxResponseBytes,
+            deadline: deadline,
+            onHeaders: { onStep?(.responseReceived) }
+        )
 
-        if delegate.redirectBlocked {
-            throw EdgeFailure(.edgeRedirectBlocked, localDetail: "redirect blocked by field stack")
-        }
-        if let pinErr = delegate.trustFailure {
-            throw pinErr
-        }
-
-        guard let http = response as? HTTPURLResponse else {
-            throw EdgeFailure(.edgeInternalError, localDetail: "non-HTTP response")
-        }
-
-        // Check redirect status explicitly in case the server returned 3xx without triggering delegate
-        if (300...399).contains(http.statusCode), http.value(forHTTPHeaderField: "Location") != nil {
-            throw EdgeFailure(.edgeRedirectBlocked, localDetail: "HTTP \(http.statusCode) redirect blocked", responseReceived: true)
-        }
-
-        // Verify actual connected peer IP from URLSessionTaskMetrics when available (anti-rebinding)
-        let actualIp = delegate.connectedIp ?? plan.pinnedIp
-        if let metricsIp = delegate.connectedIp,
-           let norm = EdgeSSRF.normalizeIp(metricsIp),
-           !plan.allResolved.contains(where: { $0.address == norm.ip }) {
-            throw EdgeFailure(.edgeSSRFBlocked, localDetail: "connected IP diverged from verified DNS plan", responseReceived: true)
-        }
-
-        onStep?(.responseReceived)
-
-        guard data.count <= maxResponseBytes else {
-            throw EdgeFailure(.edgeWithheld, localDetail: "response exceeded maxResponseBytes", responseReceived: true)
-        }
-
-        var responseHeaders: [String: String] = [:]
-        for (k, v) in http.allHeaderFields {
-            responseHeaders[String(describing: k).lowercased()] = String(describing: v)
+        // Block ALL 3xx redirects with a non-empty Location header (same-origin and cross-origin, §2.3; 304 without Location passes per Daemon ssrf.ts:615)
+        if (300...399).contains(parsed.status),
+           let loc = parsed.headers["location"],
+           !loc.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            throw EdgeFailure(.edgeRedirectBlocked, localDetail: "HTTP \(parsed.status) redirect blocked", responseReceived: true)
         }
 
         return EdgeFieldHTTPResponse(
-            status: http.statusCode,
-            headers: responseHeaders,
-            body: data,
-            connectedIp: actualIp,
-            tlsIdentity: delegate.observedTlsIdentity,
+            status: parsed.status,
+            headers: parsed.headers,
+            body: parsed.body,
+            connectedIp: verifiedPeerIp,
+            tlsIdentity: observedTls,
             redirectBlocked: false
         )
     }
 
-    /// Staged DNS / TCP / TLS diagnostic using direct `Network.NWConnection` to the verified pinned IP (zero connection reuse).
+    /// Staged DNS / TCP / TLS diagnostic using direct pinned-IP `NWConnection` + peer endpoint + `SecPolicyCreateSSL` verification.
     public func diagnose(
         origin: String,
+        expectedTlsIdentity: String? = nil,
         policy: EdgeSSRFPolicy = EdgeSSRFPolicy(),
         timeoutSec: TimeInterval = 15,
         onStep: (@Sendable (EdgeProgressStep) -> Void)? = nil
@@ -605,21 +639,25 @@ public final class EdgeFieldClient: Sendable {
         let dnsMs = Self.elapsedMs(since: dnsStart)
         onStep?(.dnsResolved)
 
+        let deadline = ContinuousClock.now + .milliseconds(max(1, Int((timeoutSec * 1000).rounded())))
         let tcpStart = ContinuousClock.now
         let isTLS = plan.target.scheme == "https"
-        let (tcpMs, tlsMs, tlsIdentity) = try await dialStaged(
+        let normalizedPin = expectedTlsIdentity?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        let (connectedIp, tcpMs, tlsMs, tlsIdentity) = try await dialStaged(
             ip: plan.pinnedIp,
             port: plan.target.port,
             sniHost: plan.target.hostname,
             useTLS: isTLS,
-            timeoutSec: timeoutSec,
+            expectedPin: normalizedPin,
+            deadline: deadline,
             tcpStart: tcpStart,
             onStep: onStep
         )
         return EdgeFieldDiagResult(
             origin: plan.target.origin,
             resolvedIps: plan.allResolved.map(\.address),
-            connectedIp: plan.pinnedIp,
+            connectedIp: connectedIp,
             port: plan.target.port,
             dnsMs: dnsMs,
             tcpMs: tcpMs,
@@ -633,131 +671,397 @@ public final class EdgeFieldClient: Sendable {
         port: Int,
         sniHost: String,
         useTLS: Bool,
-        timeoutSec: TimeInterval,
+        expectedPin: String?,
+        deadline: ContinuousClock.Instant,
         tcpStart: ContinuousClock.Instant,
         onStep: (@Sendable (EdgeProgressStep) -> Void)?
-    ) async throws -> (tcpMs: Int, tlsMs: Int?, tlsIdentity: String?) {
-        // Phase 1: TCP connect to pinned IP
-        let tcpParams = NWParameters.tcp
-        tcpParams.prohibitExpensivePaths = false
-        tcpParams.includePeerToPeer = false
+    ) async throws -> (connectedIp: String, tcpMs: Int, tlsMs: Int?, tlsIdentity: String?) {
         guard let nwPort = NWEndpoint.Port(rawValue: UInt16(port)) else {
             throw EdgeFailure(.edgeSSRFBlocked, localDetail: "invalid port")
         }
         let host = NWEndpoint.Host(ip)
 
-        let tcpMs: Int = try await withCheckedThrowingContinuation { cont in
-            let queue = DispatchQueue(label: "com.agentswitch.edge.diag.tcp")
-            let conn = NWConnection(host: host, port: nwPort, using: tcpParams)
-            let done = LockedBox(false)
-
-            queue.asyncAfter(deadline: .now() + timeoutSec) {
-                let shouldFinish = done.withLock { v -> Bool in
-                    if v { return false }; v = true; return true
-                }
-                if shouldFinish {
-                    conn.cancel()
-                    cont.resume(throwing: EdgeFailure(.edgeExpired, localDetail: "TCP diagnostic timed out"))
-                }
-            }
-
-            conn.stateUpdateHandler = { state in
-                switch state {
-                case .ready:
-                    let shouldFinish = done.withLock { v -> Bool in
-                        if v { return false }; v = true; return true
-                    }
-                    if shouldFinish {
-                        let elapsed = Self.elapsedMs(since: tcpStart)
-                        conn.cancel()
-                        cont.resume(returning: elapsed)
-                    }
-                case .failed(let err):
-                    let shouldFinish = done.withLock { v -> Bool in
-                        if v { return false }; v = true; return true
-                    }
-                    if shouldFinish {
-                        conn.cancel()
-                        cont.resume(throwing: EdgeFailure(.edgeSSRFBlocked, localDetail: "TCP failed: \(err)"))
-                    }
-                default:
-                    break
-                }
-            }
-            conn.start(queue: queue)
-        }
+        // Phase 1: TCP connect to pinned IP + verify peer endpoint
+        let tcpParams = NWParameters.tcp
+        tcpParams.includePeerToPeer = false
+        let tcpQueue = DispatchQueue(label: "com.agentswitch.edge.diag.tcp")
+        let tcpConn = NWConnection(host: host, port: nwPort, using: tcpParams)
+        let tcpTrustErr = LockedBox<EdgeFailure?>(nil)
+        try await Self.waitForReady(conn: tcpConn, queue: tcpQueue, deadline: deadline, trustFailure: tcpTrustErr)
+        let verifiedTcpIp = try EdgeSSRF.verifyConnectedPeer(connection: tcpConn, expectedIp: ip, expectedPort: port)
+        let tcpMs = Self.elapsedMs(since: tcpStart)
+        tcpConn.cancel()
         onStep?(.tcpConnected)
 
         guard useTLS else {
-            return (tcpMs, nil, nil)
+            return (verifiedTcpIp, tcpMs, nil, nil)
         }
 
-        // Phase 2: TLS handshake to pinned IP with original SNI host + leaf SHA-256 extraction
+        // Phase 2: TLS handshake to pinned IP with SNI + SecPolicyCreateSSL + leaf SHA-256 verification
         let tlsStart = ContinuousClock.now
-        let allowSelfSigned = testAllowSelfSignedTls
-        let (tlsMs, identity): (Int, String?) = try await withCheckedThrowingContinuation { cont in
-            let queue = DispatchQueue(label: "com.agentswitch.edge.diag.tls")
-            let tlsOptions = NWProtocolTLS.Options()
-            sec_protocol_options_set_tls_server_name(tlsOptions.securityProtocolOptions, sniHost)
-            let observedIdentity = LockedBox<String?>(nil)
+        let tlsQueue = DispatchQueue(label: "com.agentswitch.edge.diag.tls")
+        let observedIdentity = LockedBox<String?>(nil)
+        let tlsTrustErr = LockedBox<EdgeFailure?>(nil)
+        let tlsOptions = Self.makeTLSOptions(
+            sniHost: sniHost,
+            expectedPin: expectedPin,
+            allowSelfSignedForTests: testAllowSelfSignedTls,
+            observedIdentity: observedIdentity,
+            trustFailure: tlsTrustErr,
+            verifyQueue: tlsQueue
+        )
+        let tlsParams = NWParameters(tls: tlsOptions, tcp: NWProtocolTCP.Options())
+        tlsParams.includePeerToPeer = false
+        let tlsConn = NWConnection(host: host, port: nwPort, using: tlsParams)
+        defer { tlsConn.cancel() }
 
-            sec_protocol_options_set_verify_block(tlsOptions.securityProtocolOptions, { _, trustRef, completion in
-                let trust = sec_trust_copy_ref(trustRef).takeRetainedValue()
-                if let chain = SecTrustCopyCertificateChain(trust) as? [SecCertificate], let leaf = chain.first {
-                    let der = SecCertificateCopyData(leaf) as Data
-                    let fp = "tls_sha256:" + EdgeCanonical.sha256Hex(der)
-                    observedIdentity.withLock { $0 = fp }
-                }
-                if allowSelfSigned {
-                    completion(true)
+        try await Self.waitForReady(conn: tlsConn, queue: tlsQueue, deadline: deadline, trustFailure: tlsTrustErr)
+        let verifiedTlsIp = try EdgeSSRF.verifyConnectedPeer(connection: tlsConn, expectedIp: ip, expectedPort: port)
+        let tlsMs = Self.elapsedMs(since: tlsStart)
+        let fp = observedIdentity.withLock { $0 }
+        if let expectedPin, !expectedPin.isEmpty, fp != expectedPin {
+            throw EdgeFailure(.edgeDenied, localDetail: "TLS certificate pin mismatch")
+        }
+        onStep?(.tlsVerified)
+        return (verifiedTlsIp, tcpMs, tlsMs, fp)
+    }
+
+    // MARK: - TLS Verification & Raw HTTP/1.1 Framing
+
+    private static func makeTLSOptions(
+        sniHost: String,
+        expectedPin: String?,
+        allowSelfSignedForTests: Bool,
+        observedIdentity: LockedBox<String?>,
+        trustFailure: LockedBox<EdgeFailure?>,
+        verifyQueue: DispatchQueue
+    ) -> NWProtocolTLS.Options {
+        let tlsOptions = NWProtocolTLS.Options()
+        sec_protocol_options_set_tls_server_name(tlsOptions.securityProtocolOptions, sniHost)
+        sec_protocol_options_set_verify_block(tlsOptions.securityProtocolOptions, { _, trustRef, completion in
+            let trust = sec_trust_copy_ref(trustRef).takeRetainedValue()
+            let policy = SecPolicyCreateSSL(true, sniHost as CFString)
+            SecTrustSetPolicies(trust, policy)
+
+            guard let chain = SecTrustCopyCertificateChain(trust) as? [SecCertificate], let leaf = chain.first else {
+                trustFailure.withLock { $0 = EdgeFailure(.edgeDenied, localDetail: "missing server certificate") }
+                completion(false)
+                return
+            }
+            let der = SecCertificateCopyData(leaf) as Data
+            let fp = "tls_sha256:" + EdgeCanonical.sha256Hex(der)
+            observedIdentity.withLock { $0 = fp }
+
+            // Enforce CA/hostname trust via SecPolicyCreateSSL(sniHost) unless explicit test flag is set (aligned with Daemon ssrf.ts:382-395, #6735 B1)
+            if !allowSelfSignedForTests {
+                var cfErr: CFError?
+                guard SecTrustEvaluateWithError(trust, &cfErr) else {
+                    trustFailure.withLock { $0 = EdgeFailure(.edgeDenied, localDetail: "TLS server identity/trust verification failed") }
+                    completion(false)
                     return
                 }
-                var cfErr: CFError?
-                completion(SecTrustEvaluateWithError(trust, &cfErr))
-            }, queue)
+            }
 
-            let params = NWParameters(tls: tlsOptions, tcp: NWProtocolTCP.Options())
-            let conn = NWConnection(host: host, port: nwPort, using: params)
+            if let expectedPin, !expectedPin.isEmpty {
+                if fp != expectedPin {
+                    trustFailure.withLock { $0 = EdgeFailure(.edgeDenied, localDetail: "TLS certificate pin mismatch") }
+                    completion(false)
+                    return
+                }
+            }
+            completion(true)
+        }, verifyQueue)
+        return tlsOptions
+    }
+
+    private static func waitForReady(
+        conn: NWConnection,
+        queue: DispatchQueue,
+        deadline: ContinuousClock.Instant,
+        trustFailure: LockedBox<EdgeFailure?>
+    ) async throws {
+        let rem = remainingSeconds(until: deadline)
+        guard rem > 0 else {
+            throw EdgeFailure(.edgeExpired, localDetail: "deadline expired before connect")
+        }
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
             let done = LockedBox(false)
-
-            queue.asyncAfter(deadline: .now() + timeoutSec) {
-                let shouldFinish = done.withLock { v -> Bool in
+            @Sendable func finish(_ result: Result<Void, Error>) {
+                let first = done.withLock { v -> Bool in
                     if v { return false }; v = true; return true
                 }
-                if shouldFinish {
-                    conn.cancel()
-                    cont.resume(throwing: EdgeFailure(.edgeExpired, localDetail: "TLS diagnostic timed out"))
-                }
+                guard first else { return }
+                cont.resume(with: result)
+            }
+
+            queue.asyncAfter(deadline: .now() + rem) {
+                conn.cancel()
+                finish(.failure(EdgeFailure(.edgeExpired, localDetail: "connection timed out", targetUnreachable: true)))
             }
 
             conn.stateUpdateHandler = { state in
                 switch state {
                 case .ready:
-                    let shouldFinish = done.withLock { v -> Bool in
-                        if v { return false }; v = true; return true
-                    }
-                    if shouldFinish {
-                        let elapsed = Self.elapsedMs(since: tlsStart)
-                        let fp = observedIdentity.withLock { $0 }
-                        conn.cancel()
-                        cont.resume(returning: (elapsed, fp))
-                    }
+                    finish(.success(()))
                 case .failed(let err):
-                    let shouldFinish = done.withLock { v -> Bool in
-                        if v { return false }; v = true; return true
+                    if let tf = trustFailure.withLock({ $0 }) {
+                        finish(.failure(tf))
+                    } else {
+                        finish(.failure(EdgeFailure(.edgeInternalError, localDetail: "connect failed: \(err)", targetUnreachable: true)))
                     }
-                    if shouldFinish {
-                        conn.cancel()
-                        cont.resume(throwing: EdgeFailure(.edgeDenied, localDetail: "TLS failed: \(err)"))
-                    }
+                case .cancelled:
+                    finish(.failure(CancellationError()))
                 default:
                     break
                 }
             }
             conn.start(queue: queue)
         }
-        onStep?(.tlsVerified)
-        return (tcpMs, tlsMs, identity)
+    }
+
+    private static func buildHTTP11Request(
+        method: String,
+        path: String,
+        hostHeader: String,
+        headers: [String: String],
+        authHeader: String?,
+        body: Data?
+    ) -> Data {
+        var lines: [String] = [
+            "\(method) \(path) HTTP/1.1",
+            "Host: \(hostHeader)",
+            "Accept-Encoding: identity",
+            "Connection: close",
+        ]
+        let forbidden: Set<String> = ["host", "accept-encoding", "connection", "content-length", "transfer-encoding", "authorization", "proxy-authorization", "cookie"]
+        for (k, v) in headers {
+            let cleanK = k.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleanV = v.replacingOccurrences(of: "\r", with: "").replacingOccurrences(of: "\n", with: "")
+            if cleanK.isEmpty || cleanK.contains("\r") || cleanK.contains("\n") || cleanK.contains(":") { continue }
+            if forbidden.contains(cleanK.lowercased()) { continue }
+            lines.append("\(cleanK): \(cleanV)")
+        }
+        if let authHeader, !authHeader.isEmpty {
+            let cleanAuth = authHeader.replacingOccurrences(of: "\r", with: "").replacingOccurrences(of: "\n", with: "")
+            lines.append("Authorization: \(cleanAuth)")
+        }
+        if let body, !body.isEmpty {
+            lines.append("Content-Length: \(body.count)")
+        }
+        var data = Data((lines.joined(separator: "\r\n") + "\r\n\r\n").utf8)
+        if let body, !body.isEmpty {
+            data.append(body)
+        }
+        return data
+    }
+
+    private static func sendAll(conn: NWConnection, data: Data, deadline: ContinuousClock.Instant) async throws {
+        guard remainingSeconds(until: deadline) > 0 else {
+            throw EdgeFailure(.edgeExpired, localDetail: "deadline expired before send")
+        }
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            conn.send(content: data, completion: .contentProcessed { err in
+                if let err {
+                    cont.resume(throwing: EdgeFailure(.edgeInternalError, localDetail: "socket send failed: \(err)"))
+                } else {
+                    cont.resume(returning: ())
+                }
+            })
+        }
+    }
+
+    private static func readHTTP11Response(
+        conn: NWConnection,
+        method: String,
+        maxResponseBytes: Int,
+        deadline: ContinuousClock.Instant,
+        onHeaders: @Sendable () -> Void
+    ) async throws -> (status: Int, headers: [String: String], body: Data) {
+        let maxHeaderBytes = 64 * 1024
+        var buffer = Data()
+        let delimiter = Data("\r\n\r\n".utf8)
+
+        // 1) Read until header end `\r\n\r\n`
+        var headerRange: Range<Data.Index>?
+        while headerRange == nil {
+            let (chunk, isEOF) = try await receiveChunk(conn: conn, deadline: deadline)
+            if let chunk { buffer.append(chunk) }
+            headerRange = buffer.range(of: delimiter)
+            if headerRange == nil {
+                if buffer.count > maxHeaderBytes {
+                    throw EdgeFailure(.edgeWithheld, localDetail: "response headers exceeded 64 KiB", responseReceived: true)
+                }
+                if isEOF {
+                    throw EdgeFailure(.edgeInternalError, localDetail: "connection closed before HTTP response headers")
+                }
+            }
+        }
+
+        let range = headerRange!
+        guard let headText = String(data: buffer[..<range.lowerBound], encoding: .utf8) else {
+            throw EdgeFailure(.edgeWithheld, localDetail: "non-UTF8 HTTP response headers", responseReceived: true)
+        }
+        let headerLines = headText.components(separatedBy: "\r\n")
+        guard let statusLine = headerLines.first, statusLine.hasPrefix("HTTP/1.") else {
+            throw EdgeFailure(.edgeInternalError, localDetail: "malformed HTTP/1.1 status line")
+        }
+        let statusParts = statusLine.split(separator: " ", maxSplits: 2)
+        guard statusParts.count >= 2, let status = Int(statusParts[1]) else {
+            throw EdgeFailure(.edgeInternalError, localDetail: "malformed HTTP status code")
+        }
+        var headers: [String: String] = [:]
+        for line in headerLines.dropFirst() {
+            if let colon = line.firstIndex(of: ":") {
+                let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+                let val = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                if let existing = headers[key] {
+                    headers[key] = "\(existing), \(val)"
+                } else {
+                    headers[key] = val
+                }
+            }
+        }
+        onHeaders()
+
+        // Early abort on 3xx redirects before reading body
+        if (300...399).contains(status), headers["location"] != nil {
+            return (status, headers, Data())
+        }
+        // Early fail-closed on non-identity Content-Encoding
+        if let ce = headers["content-encoding"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !ce.isEmpty, ce != "identity" {
+            throw EdgeFailure(.edgeWithheld, localDetail: "non-identity Content-Encoding rejected", responseReceived: true)
+        }
+
+        var bodyBuf = Data(buffer[range.upperBound...])
+        if method == "HEAD" || status == 204 || status == 304 {
+            return (status, headers, Data())
+        }
+
+        let isChunked = headers["transfer-encoding"]?.lowercased().contains("chunked") == true
+        if isChunked {
+            let decoded = try await readChunkedBody(conn: conn, initial: bodyBuf, maxBytes: maxResponseBytes, deadline: deadline)
+            return (status, headers, decoded)
+        }
+
+        if let clStr = headers["content-length"], let expectedLen = Int(clStr.trimmingCharacters(in: .whitespaces)) {
+            guard expectedLen >= 0 && expectedLen <= maxResponseBytes else {
+                throw EdgeFailure(.edgeWithheld, localDetail: "Content-Length exceeds maxResponseBytes", responseReceived: true)
+            }
+            while bodyBuf.count < expectedLen {
+                let (chunk, isEOF) = try await receiveChunk(conn: conn, deadline: deadline)
+                if let chunk { bodyBuf.append(chunk) }
+                if bodyBuf.count > maxResponseBytes {
+                    throw EdgeFailure(.edgeWithheld, localDetail: "response exceeded maxResponseBytes", responseReceived: true)
+                }
+                if isEOF { break }
+            }
+            if bodyBuf.count > expectedLen {
+                bodyBuf = bodyBuf.prefix(expectedLen)
+            }
+            return (status, headers, bodyBuf)
+        }
+
+        // EOF-delimited body
+        if bodyBuf.count > maxResponseBytes {
+            throw EdgeFailure(.edgeWithheld, localDetail: "response exceeded maxResponseBytes", responseReceived: true)
+        }
+        while true {
+            let (chunk, isEOF) = try await receiveChunk(conn: conn, deadline: deadline)
+            if let chunk { bodyBuf.append(chunk) }
+            if bodyBuf.count > maxResponseBytes {
+                throw EdgeFailure(.edgeWithheld, localDetail: "response exceeded maxResponseBytes", responseReceived: true)
+            }
+            if isEOF { break }
+        }
+        return (status, headers, bodyBuf)
+    }
+
+    private static func readChunkedBody(
+        conn: NWConnection,
+        initial: Data,
+        maxBytes: Int,
+        deadline: ContinuousClock.Instant
+    ) async throws -> Data {
+        var raw = initial
+        var out = Data()
+        let crlf = Data("\r\n".utf8)
+
+        func ensure(_ minCount: Int) async throws -> Bool {
+            while raw.count < minCount {
+                let (chunk, isEOF) = try await receiveChunk(conn: conn, deadline: deadline)
+                if let chunk { raw.append(chunk) }
+                if raw.count > maxBytes + 65_536 {
+                    throw EdgeFailure(.edgeWithheld, localDetail: "chunked stream exceeded cap", responseReceived: true)
+                }
+                if isEOF { return raw.count >= minCount }
+            }
+            return true
+        }
+
+        while true {
+            var crlfRange = raw.range(of: crlf)
+            while crlfRange == nil {
+                let (chunk, isEOF) = try await receiveChunk(conn: conn, deadline: deadline)
+                if let chunk { raw.append(chunk) }
+                crlfRange = raw.range(of: crlf)
+                if crlfRange == nil && isEOF {
+                    throw EdgeFailure(.edgeWithheld, localDetail: "truncated chunked response", responseReceived: true)
+                }
+            }
+            let r = crlfRange!
+            let sizeLine = String(data: raw[..<r.lowerBound], encoding: .utf8)?.split(separator: ";").first?.trimmingCharacters(in: .whitespaces) ?? ""
+            guard let chunkSize = Int(sizeLine, radix: 16), chunkSize >= 0 else {
+                throw EdgeFailure(.edgeWithheld, localDetail: "malformed chunk size", responseReceived: true)
+            }
+            raw.removeSubrange(..<r.upperBound)
+            if chunkSize == 0 {
+                return out
+            }
+            guard out.count + chunkSize <= maxBytes else {
+                throw EdgeFailure(.edgeWithheld, localDetail: "chunked body exceeded maxResponseBytes", responseReceived: true)
+            }
+            guard try await ensure(chunkSize + 2) else {
+                throw EdgeFailure(.edgeWithheld, localDetail: "truncated chunk data", responseReceived: true)
+            }
+            out.append(raw.prefix(chunkSize))
+            raw.removeFirst(chunkSize + 2)
+        }
+    }
+
+    private static func receiveChunk(conn: NWConnection, deadline: ContinuousClock.Instant) async throws -> (Data?, Bool) {
+        let rem = remainingSeconds(until: deadline)
+        guard rem > 0 else {
+            throw EdgeFailure(.edgeExpired, localDetail: "response read timed out", responseReceived: true)
+        }
+        return try await withCheckedThrowingContinuation { cont in
+            let done = LockedBox(false)
+            let queue = DispatchQueue(label: "com.agentswitch.edge.field.recv")
+            @Sendable func finish(_ result: Result<(Data?, Bool), Error>) {
+                let first = done.withLock { v -> Bool in
+                    if v { return false }; v = true; return true
+                }
+                guard first else { return }
+                cont.resume(with: result)
+            }
+            queue.asyncAfter(deadline: .now() + rem) {
+                conn.cancel()
+                finish(.failure(EdgeFailure(.edgeExpired, localDetail: "response read timed out", responseReceived: true)))
+            }
+            conn.receive(minimumIncompleteLength: 1, maximumLength: 32_768) { data, _, isComplete, err in
+                if let err {
+                    finish(.failure(EdgeFailure(.edgeInternalError, localDetail: "receive failed: \(err)", responseReceived: true)))
+                } else {
+                    finish(.success((data, isComplete)))
+                }
+            }
+        }
+    }
+
+    private static func remainingSeconds(until deadline: ContinuousClock.Instant) -> TimeInterval {
+        let d = deadline - ContinuousClock.now
+        let secs = Double(d.components.seconds) + Double(d.components.attoseconds) / 1e18
+        return max(0, secs)
     }
 
     private static func elapsedMs(since start: ContinuousClock.Instant) -> Int {
@@ -767,33 +1071,11 @@ public final class EdgeFieldClient: Sendable {
     }
 }
 
-/// Session delegate for `EdgeFieldClient`:
-/// - Unconditionally blocks ALL redirects (`completionHandler(nil)`).
-/// - Extracts leaf `tls_sha256:` fingerprint and enforces exact pin match when `expectedTlsIdentity` is set.
-/// - Captures actual connected peer IP from `URLSessionTaskMetrics`.
+/// Session delegate retained for redirect-blocking policy unit tests.
 public final class EdgeFieldSessionDelegate: NSObject, URLSessionTaskDelegate, URLSessionDelegate, @unchecked Sendable {
-    private let expectedTlsIdentity: String?
-    private let expectedPeerIps: Set<String>
-    private let allowSelfSignedForTests: Bool
-    private let state = LockedBox<State>(State())
-
-    private struct State {
-        var redirectBlocked = false
-        var observedTlsIdentity: String?
-        var connectedIp: String?
-        var trustFailure: EdgeFailure?
-    }
-
-    public init(expectedTlsIdentity: String? = nil, expectedPeerIps: Set<String> = [], allowSelfSignedForTests: Bool = false) {
-        self.expectedTlsIdentity = expectedTlsIdentity
-        self.expectedPeerIps = expectedPeerIps
-        self.allowSelfSignedForTests = allowSelfSignedForTests
-    }
-
-    public var redirectBlocked: Bool { state.withLock { $0.redirectBlocked } }
-    public var observedTlsIdentity: String? { state.withLock { $0.observedTlsIdentity } }
-    public var connectedIp: String? { state.withLock { $0.connectedIp } }
-    public var trustFailure: EdgeFailure? { state.withLock { $0.trustFailure } }
+    private let state = LockedBox<Bool>(false)
+    public override init() { super.init() }
+    public var redirectBlocked: Bool { state.withLock { $0 } }
 
     public func urlSession(
         _ session: URLSession,
@@ -802,60 +1084,7 @@ public final class EdgeFieldSessionDelegate: NSObject, URLSessionTaskDelegate, U
         newRequest request: URLRequest,
         completionHandler: @escaping (URLRequest?) -> Void
     ) {
-        state.withLock { $0.redirectBlocked = true }
+        state.withLock { $0 = true }
         completionHandler(nil)
-    }
-
-    public func urlSession(
-        _ session: URLSession,
-        task: URLSessionTask,
-        didFinishCollecting metrics: URLSessionTaskMetrics
-    ) {
-        if let ip = metrics.transactionMetrics.last?.remoteAddress, !ip.isEmpty {
-            state.withLock { $0.connectedIp = ip }
-        }
-    }
-
-    public func urlSession(
-        _ session: URLSession,
-        didReceive challenge: URLAuthenticationChallenge,
-        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
-    ) {
-        guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
-              let trust = challenge.protectionSpace.serverTrust else {
-            completionHandler(.cancelAuthenticationChallenge, nil)
-            return
-        }
-        guard let chain = SecTrustCopyCertificateChain(trust) as? [SecCertificate], let leaf = chain.first else {
-            state.withLock { $0.trustFailure = EdgeFailure(.edgeDenied, localDetail: "missing server certificate") }
-            completionHandler(.cancelAuthenticationChallenge, nil)
-            return
-        }
-        let der = SecCertificateCopyData(leaf) as Data
-        let fp = "tls_sha256:" + EdgeCanonical.sha256Hex(der)
-        state.withLock { $0.observedTlsIdentity = fp }
-
-        if let expected = expectedTlsIdentity, !expected.isEmpty {
-            guard fp == expected else {
-                state.withLock { $0.trustFailure = EdgeFailure(.edgeDenied, localDetail: "TLS certificate pin mismatch") }
-                completionHandler(.cancelAuthenticationChallenge, nil)
-                return
-            }
-            completionHandler(.useCredential, URLCredential(trust: trust))
-            return
-        }
-
-        if allowSelfSignedForTests {
-            completionHandler(.useCredential, URLCredential(trust: trust))
-            return
-        }
-
-        var cfError: CFError?
-        if SecTrustEvaluateWithError(trust, &cfError) {
-            completionHandler(.useCredential, URLCredential(trust: trust))
-        } else {
-            state.withLock { $0.trustFailure = EdgeFailure(.edgeDenied, localDetail: "TLS server trust failed") }
-            completionHandler(.cancelAuthenticationChallenge, nil)
-        }
     }
 }

@@ -7,10 +7,24 @@ import UIKit
 
 /// App-level `@MainActor @Observable` coordinator bridging `EdgeRuntime`, `NWPathMonitor`, `AppLock`,
 /// `LocalNetworkGate` (TN3179), and foreground approval presentation.
+///
+/// Hardening (#6711, #6725, #6727, #6728):
+/// - Generates a fresh random `networkEpoch` on every launch, WiFi/interface switch, and reconnect; clears stale cert previews.
+/// - Tracks monotonic `bindingGen` and invalidates replaced runtimes so stale Mac callbacks/cards never cross-contaminate.
+/// - Uses non-secret `KeychainEdgeCredentialVault.version(ref:)` during approval (never unseals Keychain plaintext upfront).
+/// - Refuses to fall back to in-memory storage if `FileEdgePartitionStore` is unavailable.
+/// - Blocks all paired Mac control ports (`macs.servers.map(\.port)` + 4714) dynamically.
 @MainActor
 @Observable
 final class EdgeCoordinator {
     private static let enabledKey = "edgeToolsEnabled"
+    private static let credRefsKey = "edgeLocalCredentialRefs"
+
+    struct EnrolledCredentialSummary: Identifiable, Equatable {
+        let ref: String
+        let version: String
+        var id: String { ref }
+    }
 
     private(set) var enabled: Bool
     private(set) var snapshot = EdgeRuntimeSnapshot()
@@ -19,6 +33,7 @@ final class EdgeCoordinator {
     private(set) var busyJobId: String?
     private(set) var probedCertByJob: [String: String] = [:]
     private(set) var probingCertJobId: String?
+    private(set) var enrolledCredentials: [EnrolledCredentialSummary] = []
 
     /// Pending approval currently presented as a foreground sheet.
     var presentedApproval: EdgePendingJob?
@@ -29,11 +44,14 @@ final class EdgeCoordinator {
     @ObservationIgnored private var streamTask: Task<Void, Never>?
     @ObservationIgnored private var monitor: NWPathMonitor?
     @ObservationIgnored private let pathBox: OSAllocatedUnfairLock<EdgeNetworkPathSnapshot>
+    @ObservationIgnored private let portsBox: OSAllocatedUnfairLock<Set<Int>>
     @ObservationIgnored private var boundKey: String?
+    @ObservationIgnored private var boundFingerprint: String?
+    @ObservationIgnored private var pendingNotificationJob: (jobId: String, nodeFingerprint: String)?
+    @ObservationIgnored private var bindingGen = 0
     @ObservationIgnored private var isForeground = true
     @ObservationIgnored private var isAppUnlocked = true
     @ObservationIgnored private var isDeviceUnlocked = true
-    @ObservationIgnored private var forbiddenPorts: Set<Int> = [4714]
     @ObservationIgnored private var isDemoMode = false
     @ObservationIgnored private var observers: [NSObjectProtocol] = []
 
@@ -53,9 +71,59 @@ final class EdgeCoordinator {
         )
         self.pathSnapshot = initialPath
         self.pathBox = OSAllocatedUnfairLock(initialState: initialPath)
+        self.portsBox = OSAllocatedUnfairLock(initialState: [4713, 4714])
         self.isDeviceUnlocked = UIApplication.shared.isProtectedDataAvailable
+        reloadEnrolledCredentials()
         startPathMonitor()
         observeDeviceLock()
+    }
+
+    // MARK: - Device-Local Field Credentials (Keychain `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`, #6735 B3)
+
+    func reloadEnrolledCredentials() {
+        let refs = UserDefaults.standard.stringArray(forKey: Self.credRefsKey) ?? []
+        let vault = KeychainEdgeCredentialVault()
+        var rows: [EnrolledCredentialSummary] = []
+        for ref in refs {
+            if let ver = try? vault.version(ref: ref), !ver.isEmpty {
+                rows.append(EnrolledCredentialSummary(ref: ref, version: ver))
+            }
+        }
+        enrolledCredentials = rows
+    }
+
+    func credentialVersion(ref: String) -> String? {
+        try? KeychainEdgeCredentialVault().version(ref: ref)
+    }
+
+    func saveLocalCredential(ref: String, account: String?, value: String) throws {
+        let cleanRef = ref.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanRef.isEmpty, cleanRef != "none", !value.isEmpty else {
+            throw EdgeFailure(.edgeBadRequest, localDetail: "credential ref and secret value are required")
+        }
+        let version = "v-\(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(8).lowercased())"
+        let cleanAccount = account?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let record = EdgeLocalSecretRecord(
+            ref: cleanRef,
+            version: version,
+            value: value,
+            account: (cleanAccount?.isEmpty == false) ? cleanAccount : nil
+        )
+        try KeychainEdgeCredentialVault().save(record)
+        var refs = UserDefaults.standard.stringArray(forKey: Self.credRefsKey) ?? []
+        if !refs.contains(cleanRef) {
+            refs.append(cleanRef)
+            UserDefaults.standard.set(refs, forKey: Self.credRefsKey)
+        }
+        reloadEnrolledCredentials()
+    }
+
+    func deleteLocalCredential(ref: String) {
+        try? KeychainEdgeCredentialVault().delete(ref: ref)
+        var refs = UserDefaults.standard.stringArray(forKey: Self.credRefsKey) ?? []
+        refs.removeAll { $0 == ref }
+        UserDefaults.standard.set(refs, forKey: Self.credRefsKey)
+        reloadEnrolledCredentials()
     }
 
     var currentGate: EdgeExecutionGate {
@@ -80,25 +148,22 @@ final class EdgeCoordinator {
         enabled = on
         UserDefaults.standard.set(on, forKey: Self.enabledKey)
         if !on {
-            stopStream()
-            snapshot = EdgeRuntimeSnapshot(
-                backhaulReady: .offline,
-                canAcceptNewJob: false,
-                pairingEpoch: snapshot.pairingEpoch,
-                connectionEpoch: nil,
-                cursor: snapshot.cursor,
-                pendingApprovals: [],
-                activeJobs: snapshot.activeJobs,
-                pendingResultCount: snapshot.pendingResultCount,
-                disabledByMac: false
-            )
+            teardownActiveRuntime()
+            snapshot = EdgeRuntimeSnapshot()
             presentedApproval = nil
+            probedCertByJob.removeAll()
+            probingCertJobId = nil
         }
         syncGate()
     }
 
-    /// Re-bind `EdgeRuntime` whenever the active paired Mac, connection endpoint, or enabled flag changes.
-    func syncConnection(profile: ServerProfile?, api: AgentSwitchAPI?, endpoint: APIEndpoint?) {
+    /// Re-bind `EdgeRuntime` whenever the active paired Mac, connection endpoint, paired ports, or enabled flag changes.
+    func syncConnection(
+        profile: ServerProfile?,
+        api: AgentSwitchAPI?,
+        endpoint: APIEndpoint?,
+        allPairedPorts: Set<Int> = []
+    ) {
         #if DEBUG
         if isDemoMode { return }
         #endif
@@ -106,14 +171,20 @@ final class EdgeCoordinator {
         if endpoint?.kind == .lan {
             localNetwork.markGrantedFromLAN()
         }
-        if let profile {
-            forbiddenPorts = [4714, profile.port]
-        }
 
-        guard enabled, let profile, let api, endpoint != nil else {
-            stopStream()
+        // Collect ALL paired Mac control ports + default daemon 4713 + Clash 4714 dynamically (#6711, #6735 P1)
+        var ports = allPairedPorts
+        ports.insert(4713)
+        ports.insert(4714)
+        if let profile { ports.insert(profile.port) }
+        if let ep = endpoint { ports.insert(ep.port) }
+        let snapshotPorts = ports
+        portsBox.withLock { $0 = snapshotPorts }
+
+        guard enabled, let profile, let api, let endpoint else {
+            teardownActiveRuntime()
             boundKey = nil
-            runtime = nil
+            boundFingerprint = nil
             if !enabled {
                 snapshot = EdgeRuntimeSnapshot()
             } else {
@@ -123,7 +194,7 @@ final class EdgeCoordinator {
                     pairingEpoch: snapshot.pairingEpoch,
                     connectionEpoch: nil,
                     cursor: snapshot.cursor,
-                    pendingApprovals: snapshot.pendingApprovals,
+                    pendingApprovals: [],
                     activeJobs: snapshot.activeJobs,
                     pendingResultCount: snapshot.pendingResultCount,
                     disabledByMac: snapshot.disabledByMac
@@ -132,20 +203,34 @@ final class EdgeCoordinator {
             return
         }
 
-        let nextKey = "\(profile.fingerprint)|\(profile.deviceId)|\(endpoint?.host ?? ""):\(endpoint?.port ?? 0)"
+        let nextKey = "\(profile.fingerprint)|\(profile.deviceId)|\(endpoint.host):\(endpoint.port)"
         if boundKey == nextKey, streamTask != nil {
             syncGate()
             return
         }
 
-        stopStream()
+        // Switching Mac / re-binding: invalidate old runtime, clear approval UI & cert previews (#6728)
+        teardownActiveRuntime()
         boundKey = nextKey
-        let store: any EdgePartitionStoring = (try? FileEdgePartitionStore.standard()) ?? MemoryEdgePartitionStore()
-        let portsSnapshot = forbiddenPorts
+        boundFingerprint = profile.fingerprint
+        bindingGen += 1
+        let gen = bindingGen
+
+        // Production MUST use durable disk store — NEVER silently fall back to MemoryEdgePartitionStore (#6727 ②)
+        let store: FileEdgePartitionStore
+        do {
+            store = try FileEdgePartitionStore.standard()
+        } catch {
+            lastError = "本地 Edge 持久化存储不可用，已暂停 Edge Tools"
+            snapshot = EdgeRuntimeSnapshot(backhaulReady: .offline, canAcceptNewJob: false)
+            return
+        }
+
         let box = pathBox
+        let pBox = portsBox
         let executor = DefaultEdgeCapabilityExecutor(
             pathProvider: { box.withLock { $0 } },
-            forbiddenPorts: { portsSnapshot }
+            forbiddenPorts: { pBox.withLock { $0 } }
         )
         let rt = EdgeRuntime(
             nodeFingerprint: profile.fingerprint,
@@ -158,21 +243,34 @@ final class EdgeCoordinator {
             networkEpoch: pathSnapshot.networkEpoch,
             onSnapshot: { [weak self] next in
                 Task { @MainActor [weak self] in
-                    self?.applySnapshot(next)
+                    guard let self, self.bindingGen == gen else { return }
+                    self.applySnapshot(next)
                 }
             }
         )
         runtime = rt
-        startStreamLoop(runtime: rt)
+        startStreamLoop(runtime: rt, gen: gen)
+        Task { await flushPendingNotificationIfReady() }
     }
 
     func updateLifecycle(foreground: Bool, appLocked: Bool) {
+        #if DEBUG
+        if isDemoMode { return }
+        #endif
+        let wasForeground = isForeground
         isForeground = foreground
         isAppUnlocked = !appLocked
         isDeviceUnlocked = UIApplication.shared.isProtectedDataAvailable
+        // Returning from background/lock rotates networkEpoch if disconnected so stale previews cannot carry over (#6725 ③)
+        if !wasForeground && foreground && pathSnapshot.status == "satisfied" && pathSnapshot.networkEpoch == nil {
+            rotateNetworkEpoch(satisfied: true)
+        }
         syncGate()
-        if foreground && !appLocked && isDeviceUnlocked && enabled, let rt = runtime, streamTask == nil {
-            startStreamLoop(runtime: rt)
+        if foreground && !appLocked && isDeviceUnlocked && enabled {
+            if let rt = runtime, streamTask == nil {
+                startStreamLoop(runtime: rt, gen: bindingGen)
+            }
+            Task { await flushPendingNotificationIfReady() }
         }
     }
 
@@ -203,32 +301,50 @@ final class EdgeCoordinator {
     }
 
     /// Handle an APNs `edge_job` notification tap AFTER `AppModel.openPushed` verified `nodeFingerprint`.
-    /// Never grants execution; re-fetches fresh `GET /edge/jobs/pending` and opens the foreground approval card if still pending.
-    func openFromNotification(jobId: String) async {
+    /// Never grants execution; queues across Mac switches or AppLock and opens once matching Mac binds unlocked (#6735 P1).
+    func openFromNotification(jobId: String, nodeFingerprint: String) async {
+        pendingNotificationJob = (jobId: jobId, nodeFingerprint: nodeFingerprint)
+        await flushPendingNotificationIfReady()
+    }
+
+    private func flushPendingNotificationIfReady() async {
+        guard let req = pendingNotificationJob else { return }
         guard currentGate.canAcceptNewJob else {
             lastError = "请先解锁应用后再审批端侧任务"
             return
         }
+        guard boundFingerprint == req.nodeFingerprint, runtime != nil else { return }
+        pendingNotificationJob = nil
         await refreshPending()
-        if let job = snapshot.pendingApprovals.first(where: { $0.jobId == jobId }) {
+        if let job = snapshot.pendingApprovals.first(where: { $0.jobId == req.jobId }) {
             presentedApproval = job
         }
     }
 
     /// Foreground one-tap certificate probe for unpinned `https://` targets so user sees exact `tls_sha256:` before approving.
+    /// Bound to current `networkEpoch` and `bindingGen`; discarded if network or Mac changes mid-probe (#6725 ①③).
     func probeCertificate(for job: EdgePendingJob, allowApprovedPrivate: Bool) async {
         guard let origin = job.targetOrigin, origin.lowercased().hasPrefix("https://") else { return }
+        guard let epochAtStart = pathSnapshot.networkEpoch else {
+            lastError = "当前网络代次未知，无法核验 TLS 证书"
+            return
+        }
+        let genAtStart = bindingGen
         probingCertJobId = job.jobId
         lastError = nil
         defer { if probingCertJobId == job.jobId { probingCertJobId = nil } }
         do {
-            let ports = forbiddenPorts
+            let pBox = portsBox
             let policy = EdgeSSRFPolicy(
-                forbiddenPorts: { ports },
+                forbiddenPorts: { pBox.withLock { $0 } },
                 allowApprovedPrivate: allowApprovedPrivate,
                 allowHttp: false
             )
             let diag = try await EdgeFieldClient().diagnose(origin: origin, policy: policy, timeoutSec: 10)
+            guard bindingGen == genAtStart, pathSnapshot.networkEpoch == epochAtStart else {
+                lastError = "网络或节点已切换，请重新核验 TLS 证书"
+                return
+            }
             if let identity = diag.tlsIdentity {
                 probedCertByJob[job.jobId] = identity
             } else {
@@ -266,9 +382,10 @@ final class EdgeCoordinator {
         defer { if busyJobId == job.jobId { busyJobId = nil } }
         do {
             let identity = job.targetIdentity ?? probedCertByJob[job.jobId]
+            // Non-secret version lookup ONLY — NEVER unseals Keychain plaintext before approval/TLS (#6725 ②)
             let resolvedCredVer: String?
             if job.resolvedCredentialVersion == "pending_device" {
-                resolvedCredVer = (try? KeychainEdgeCredentialVault().load(ref: job.resolvedCredentialRef))?.version
+                resolvedCredVer = try? KeychainEdgeCredentialVault().version(ref: job.resolvedCredentialRef)
             } else {
                 resolvedCredVer = nil
             }
@@ -319,9 +436,23 @@ final class EdgeCoordinator {
 
     // MARK: - Internals
 
+    private func teardownActiveRuntime() {
+        bindingGen += 1
+        streamTask?.cancel()
+        streamTask = nil
+        if let old = runtime {
+            runtime = nil
+            Task { await old.invalidate() }
+        }
+        presentedApproval = nil
+        probedCertByJob.removeAll()
+        probingCertJobId = nil
+        busyJobId = nil
+        lastError = nil
+    }
+
     private func applySnapshot(_ next: EdgeRuntimeSnapshot) {
         snapshot = next
-        // Update stored path snapshot's backhaulReady without altering networkEpoch
         let cur = pathSnapshot
         let updated = EdgeNetworkPathSnapshot(
             status: cur.status,
@@ -337,7 +468,6 @@ final class EdgeCoordinator {
         pathSnapshot = updated
         pathBox.withLock { $0 = updated }
 
-        // Keep presentedApproval in sync: auto-close if canceled/expired on server
         if let shown = presentedApproval, !next.pendingApprovals.contains(where: { $0.jobId == shown.jobId }) {
             presentedApproval = nil
         }
@@ -349,7 +479,7 @@ final class EdgeCoordinator {
         Task { await rt.updateGate(g) }
     }
 
-    private func startStreamLoop(runtime rt: EdgeRuntime) {
+    private func startStreamLoop(runtime rt: EdgeRuntime, gen: Int) {
         streamTask?.cancel()
         streamTask = Task { [weak self] in
             var backoffSec: Double = 2
@@ -368,14 +498,37 @@ final class EdgeCoordinator {
                 try? await Task.sleep(for: .seconds(backoffSec))
             }
             await MainActor.run { [weak self] in
-                if self?.runtime === rt { self?.streamTask = nil }
+                if let self, self.bindingGen == gen, self.runtime === rt {
+                    self.streamTask = nil
+                }
             }
         }
     }
 
-    private func stopStream() {
-        streamTask?.cancel()
-        streamTask = nil
+    private func freshNetworkEpoch() -> String {
+        "net-\(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16).lowercased())"
+    }
+
+    private func rotateNetworkEpoch(satisfied: Bool) {
+        let newEpoch: String? = satisfied ? freshNetworkEpoch() : nil
+        probedCertByJob.removeAll()
+        let cur = pathSnapshot
+        let updated = EdgeNetworkPathSnapshot(
+            status: cur.status,
+            interfaceTypes: cur.interfaceTypes,
+            isExpensive: cur.isExpensive,
+            isConstrained: cur.isConstrained,
+            supportsIPv4: cur.supportsIPv4,
+            supportsIPv6: cur.supportsIPv6,
+            networkEpoch: newEpoch,
+            observedAtMs: Int64(Date().timeIntervalSince1970 * 1000),
+            backhaulReady: snapshot.backhaulReady
+        )
+        pathSnapshot = updated
+        pathBox.withLock { $0 = updated }
+        if let rt = runtime {
+            Task { await rt.updateNetwork(networkEpoch: newEpoch) }
+        }
     }
 
     private func startPathMonitor() {
@@ -395,9 +548,10 @@ final class EdgeCoordinator {
             case .requiresConnection: "requires_connection"
             @unknown default: "unsatisfied"
             }
-            // Deterministic sanitized networkEpoch (interface types + IP stack capability, zero SSID/MAC/IPs)
-            let epochSeed = "\(status)|\(types.joined(separator: ","))|\(path.supportsIPv4)|\(path.supportsIPv6)|\(path.isExpensive)"
-            let epoch = path.status == .satisfied ? "net-" + String(EdgeCanonical.sha256Hex(epochSeed).prefix(12)) : nil
+            // Fresh random epoch on EVERY NWPath transition (WiFi A -> WiFi B, drop/reconnect, restart) (#6725 ③)
+            let newEpoch: String? = path.status == .satisfied
+                ? "net-\(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16).lowercased())"
+                : nil
             let snap = EdgeNetworkPathSnapshot(
                 status: status,
                 interfaceTypes: types,
@@ -405,12 +559,17 @@ final class EdgeCoordinator {
                 isConstrained: path.isConstrained,
                 supportsIPv4: path.supportsIPv4,
                 supportsIPv6: path.supportsIPv6,
-                networkEpoch: epoch,
+                networkEpoch: newEpoch,
                 observedAtMs: Int64(Date().timeIntervalSince1970 * 1000),
                 backhaulReady: .unknown
             )
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                #if DEBUG
+                if self.isDemoMode { return }
+                #endif
+                // Invalidate any cached certificate previews whenever network path updates (#6725 ③)
+                self.probedCertByJob.removeAll()
                 let updated = EdgeNetworkPathSnapshot(
                     status: snap.status,
                     interfaceTypes: snap.interfaceTypes,
@@ -475,10 +634,10 @@ final class EdgeCoordinator {
             cancelRequestedAt: nil,
             createdAt: now - 15_000,
             deadlineAt: now + 105_000,
-            effectiveRisk: .scopedRead,
+            effectiveRisk: .mutating,
             method: "GET",
             targetIdentity: "tls_sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
-            canonicalActionPath: "/api/v1/health?detail=summary",
+            canonicalActionPath: "GET /api/v1/health",
             impactSummary: "Read service health summary from approved LAN endpoint (no credentials)",
             credentialRef: "none",
             credentialVersion: "none",

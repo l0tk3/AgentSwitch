@@ -140,7 +140,12 @@ public struct EdgeApprovalReply: Decodable, Sendable, Equatable {
 
 public struct EdgeClaimBody: Encodable, Sendable {
     public let dispatchEpoch: Int
-    public init(dispatchEpoch: Int) { self.dispatchEpoch = dispatchEpoch }
+    public let networkEpoch: String?
+
+    public init(dispatchEpoch: Int, networkEpoch: String? = nil) {
+        self.dispatchEpoch = dispatchEpoch
+        self.networkEpoch = networkEpoch
+    }
 }
 
 public struct EdgeClaimReply: Decodable, Sendable, Equatable {
@@ -220,8 +225,15 @@ public protocol EdgeBackhaulAPI: Sendable {
     func edgeNoticeAck(jobId: String) async throws -> EdgeNoticeAckReply
     func edgeSubmitApproval(jobId: String, body: EdgeApprovalBody) async throws -> EdgeApprovalReply
     func edgeClaimJob(jobId: String, dispatchEpoch: Int) async throws -> EdgeClaimReply
+    func edgeClaimJob(jobId: String, dispatchEpoch: Int, networkEpoch: String?) async throws -> EdgeClaimReply
     func edgeReportProgress(jobId: String, dispatchEpoch: Int, step: EdgeProgressStep) async throws -> EdgeProgressReply
     func edgeSubmitResult(jobId: String, body: EdgeResultBody) async throws -> EdgeResultReply
+}
+
+public extension EdgeBackhaulAPI {
+    func edgeClaimJob(jobId: String, dispatchEpoch: Int, networkEpoch: String?) async throws -> EdgeClaimReply {
+        try await edgeClaimJob(jobId: jobId, dispatchEpoch: dispatchEpoch)
+    }
 }
 
 extension AgentSwitchAPI: EdgeBackhaulAPI {
@@ -249,9 +261,27 @@ extension AgentSwitchAPI: EdgeBackhaulAPI {
             accept: "text/event-stream",
             timeout: 300
         )
-        let (response, stream) = try await transport.stream(req)
+        let (response, stream): (HTTPURLResponse, AsyncThrowingStream<Data, Error>)
+        do {
+            (response, stream) = try await transport.stream(req)
+        } catch {
+            await endpoints.reportFailure(lease)
+            throw error
+        }
         guard (200..<300).contains(response.statusCode) else {
-            throw APIError.http(status: response.statusCode, message: "edge_stream_http_\(response.statusCode)")
+            var errData = Data()
+            do {
+                for try await chunk in stream {
+                    errData.append(chunk)
+                    if errData.count >= 4096 { break }
+                }
+            } catch {}
+            var codeMsg = "edge_stream_http_\(response.statusCode)"
+            if let obj = try? JSONSerialization.jsonObject(with: errData) as? [String: Any],
+               let errStr = obj["error"] as? String, !errStr.isEmpty {
+                codeMsg = errStr
+            }
+            throw APIError.http(status: response.statusCode, message: codeMsg)
         }
         return (response, stream)
     }
@@ -265,7 +295,11 @@ extension AgentSwitchAPI: EdgeBackhaulAPI {
     }
 
     public func edgeClaimJob(jobId: String, dispatchEpoch: Int) async throws -> EdgeClaimReply {
-        try await post(["edge", "jobs", jobId, "claim"], body: EdgeClaimBody(dispatchEpoch: dispatchEpoch))
+        try await edgeClaimJob(jobId: jobId, dispatchEpoch: dispatchEpoch, networkEpoch: nil)
+    }
+
+    public func edgeClaimJob(jobId: String, dispatchEpoch: Int, networkEpoch: String?) async throws -> EdgeClaimReply {
+        try await post(["edge", "jobs", jobId, "claim"], body: EdgeClaimBody(dispatchEpoch: dispatchEpoch, networkEpoch: networkEpoch))
     }
 
     public func edgeReportProgress(jobId: String, dispatchEpoch: Int, step: EdgeProgressStep) async throws -> EdgeProgressReply {
