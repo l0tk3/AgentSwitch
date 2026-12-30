@@ -445,7 +445,7 @@ describe("what can be installed (docs/browser-v0.md §7.2 第 6 条)", () => {
 
 // ---- the service and its routes ----
 import { Hono } from "hono";
-import { AUTO_CHECK_EVERY_MS, AUTO_CHECK_RETRY_MS, EngineKit } from "../src/browser/engine/kit.js";
+import { AUTO_CHECK_EVERY_MS, AUTO_CHECK_RETRY_MS, EngineKit, formatGitHubHttpError, type ReleasesFetchResult } from "../src/browser/engine/kit.js";
 import { mountBrowserEngine } from "../src/api/browserEngine.js";
 import { bundledPlaywright, firefoxVersion } from "../src/browser/engine/loader.js";
 import type { ApiDeps } from "../src/api/shared.js";
@@ -1137,5 +1137,123 @@ describe("the version table (GET /browser/engine/versions)", () => {
     expect(pruneBody.freedBytes).toBe(1_290_000_000);
     expect(pruneBody.cached.unusedCount).toBe(0);
     expect(readFileSync(profileCookie, "utf8")).toBe("precious-cookie-data");
+  });
+
+  it("caches GitHub releases with ETag/304, formats 403 rate-limit reset ETA, and falls back to disk cache or local cached copies (#6489)", async () => {
+    // 1. formatGitHubHttpError detects rate limit via headers or message, preserves non-rate-limit HTTP status.
+    const hdr = (map: Record<string, string>) => ({ get: (k: string) => map[k.toLowerCase()] ?? null });
+    const nowMs = 1_700_000_000_000;
+    expect(formatGitHubHttpError(403, hdr({ "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(1_700_000_000 + 600) }), nowMs))
+      .toBe("GitHub API 限流（约 10 分钟后恢复，共享代理出口 IP 易触发）");
+    expect(formatGitHubHttpError(429, hdr({ "retry-after": "120" }), nowMs))
+      .toBe("GitHub API 限流（约 2 分钟后恢复，共享代理出口 IP 易触发）");
+    expect(formatGitHubHttpError(403, hdr({}), nowMs, "API rate limit exceeded for 1.2.3.4"))
+      .toBe("GitHub API 限流（请稍后重试，共享代理出口 IP 易触发）");
+    expect(formatGitHubHttpError(403, hdr({}), nowMs, "Forbidden")).toBe("HTTP 403");
+    expect(formatGitHubHttpError(500, hdr({}), nowMs)).toBe("HTTP 500");
+
+    // 2. ETag/304 caching across EngineKit restarts + stale disk cache fallback on 403 rate-limit.
+    const M = Number(MAJOR);
+    const home = realpathSync(mkdtempSync(join(tmpdir(), "agentswitch-6489-")));
+    const engineDir = join(home, "browser", "engine");
+    const releasesCache = join(home, "browser", "camoufox-releases.json");
+    const firefoxCache = join(home, "browser", "playwright-firefox.json");
+    const rawReleases = [
+      { tag_name: "v51", prerelease: false, published_at: "2026-12-20T00:00:00Z", assets: [{ name: `camoucat-${M + 3}.0-beta.51-mac.arm64.zip`, size: 1_305_000_000, digest: sha256("fox51"), browser_download_url: "https://github.test/51.zip" }] },
+      { tag_name: "v39", prerelease: true, published_at: "2026-10-15T00:00:00Z", assets: [{ name: `camoufox-${M}.0.1-beta.39-mac.arm64.zip`, size: 1_290_000_000, digest: sha256("fox39"), browser_download_url: "https://github.test/39.zip" }] },
+    ];
+    const registry = { versions: { "1.65.2": { dist: { tarball: "https://registry.test/playwright-core-1.65.2.tgz", integrity: sha512("pw-1652"), unpackedSize: 12_000_000 } } } };
+
+    let mode: "ok" | "304" | "rateLimit" = "ok";
+    const seenEtags: (string | undefined)[] = [];
+    const downloads: string[] = [];
+    const makeKit = () => new EngineKit({
+      root: engineDir, platform: "darwin", arch: "arm64", now: () => 5000,
+      firefoxCache, releasesCache,
+      fetchJson: async () => registry,
+      fetchReleases: async (_url, etag): Promise<ReleasesFetchResult> => {
+        seenEtags.push(etag);
+        if (mode === "304") return { notModified: true };
+        if (mode === "rateLimit") throw new Error("GitHub API 限流（约 15 分钟后恢复，共享代理出口 IP 易触发）");
+        return { notModified: false, body: rawReleases, etag: "\"etag-v1\"" };
+      },
+      fetchBytes: async () => tarball({ "package/package.json": "{}", "package/browsers.json": browsersFor(`${M + 3}.0`) }),
+      download: async (src, file) => {
+        downloads.push(`${src.part}:${src.version}`);
+        writeFileSync(file, src.part === "playwright" ? "pw-1652" : "fox51");
+      },
+      unpack: async (part, _archive, into) => {
+        if (part === "camoufox") {
+          mkdirSync(join(into, "Camoucat.app", "Contents", "MacOS"), { recursive: true });
+          writeFileSync(join(into, "Camoucat.app", "Contents", "MacOS", "camoucat"), "#!/bin/sh\n");
+        } else {
+          mkdirSync(join(into, "node_modules", "playwright-core"), { recursive: true });
+          writeFileSync(join(into, "node_modules", "playwright-core", "package.json"), JSON.stringify({ name: "playwright-core", version: "1.65.2" }));
+          writeFileSync(join(into, "node_modules", "playwright-core", "browsers.json"), browsersFor(`${M + 3}.0`));
+        }
+      },
+      selfCheck: async () => ({ ok: true }),
+    });
+
+    const k1 = makeKit();
+    const v1 = await k1.versions();
+    expect(v1.rows.map((r) => r.version)).toEqual([`${M + 3}.0-beta.51`, `${M}.0.1-beta.39`]);
+    expect(v1.problem).toBeUndefined();
+    expect(existsSync(releasesCache)).toBe(true);
+
+    // Restarted EngineKit sends If-None-Match and serves 304 cleanly without error.
+    mode = "304";
+    const k2 = makeKit();
+    const v2 = await k2.versions();
+    expect(seenEtags).toEqual([undefined, "\"etag-v1\""]);
+    expect(v2.rows.map((r) => r.version)).toEqual([`${M + 3}.0-beta.51`, `${M}.0.1-beta.39`]);
+    expect(v2.problem).toBeUndefined();
+
+    // When GitHub rate-limits (403), versions() keeps showing cached releases + clear notice, check() still surfaces error,
+    // and update() can still install from the cached verified SHA-256 release metadata!
+    mode = "rateLimit";
+    const v3 = await k2.versions();
+    expect(v3.rows.map((r) => r.version)).toEqual([`${M + 3}.0-beta.51`, `${M}.0.1-beta.39`]);
+    expect(v3.problem).toBe("无法刷新版本列表（GitHub API 限流（约 15 分钟后恢复，共享代理出口 IP 易触发）），当前显示上次缓存");
+
+    const checked = await k2.check();
+    expect(checked.available?.camoufox).toBeNull();
+    expect(checked.available?.problem).toContain("GitHub API 限流");
+
+    expect(await k2.update({ camoufox: `${M + 3}.0-beta.51`, playwright: "1.65.2" })).toEqual({ ok: true });
+    expect(await k2.settled()).toMatchObject({ ok: true });
+    expect(downloads).toEqual([`camoufox:${M + 3}.0-beta.51`, "playwright:1.65.2"]);
+    expect(k2.status().camoufox.installed?.version).toBe(`${M + 3}.0-beta.51`);
+
+    // 3. No disk release cache (or corrupt/wrong-arch cache) + both GitHub 403 and npm offline:
+    //    versions() synthesizes locally installed & cached Camoufox rows paired with bundled/cached Playwright!
+    // Seed a cached beta.39 alongside active beta.51, then corrupt camoufox-releases.json.
+    const oldFox = k2.store.incoming("camoufox");
+    mkdirSync(join(oldFox, "Camoufox.app", "Contents", "MacOS"), { recursive: true });
+    writeFileSync(join(oldFox, "Camoufox.app", "Contents", "MacOS", "camoufox"), "#!/bin/sh\n");
+    k2.store.switchTo([{ part: "camoufox", from: oldFox, note: { version: `${M}.0.1-beta.39`, digest: sha256("fox39"), bytes: 1_290_000_000, installedAt: 100 } }], { keepPrevious: true });
+    // Now beta.39 is active with installed Playwright 1.65.2 (M+3); switch Playwright to bundled so beta.51 + cached 1.65.2 are both unused cached.
+    expect(await k2.update({ playwright: "bundled" })).toEqual({ ok: true });
+    expect(await k2.settled()).toMatchObject({ ok: true });
+    writeFileSync(releasesCache, "{corrupt json");
+
+    const offlineKit = new EngineKit({
+      root: engineDir, platform: "darwin", arch: "arm64", now: () => 6000,
+      firefoxCache, releasesCache,
+      fetchJson: async () => { throw new Error("npm offline"); },
+      fetchReleases: async () => { throw new Error("GitHub API 限流（约 20 分钟后恢复，共享代理出口 IP 易触发）"); },
+      selfCheck: async () => ({ ok: true }),
+    });
+    const localOnly = await offlineKit.versions();
+    expect(localOnly.problem).toBe("无法读取可用的版本：GitHub API 限流（约 20 分钟后恢复，共享代理出口 IP 易触发）（当前仅显示本机已缓存版本）");
+    expect(localOnly.rows.map((r) => [r.version, r.installed, r.cached ?? false, r.playwright])).toEqual([
+      [`${M}.0.1-beta.39`, true, false, "current"],
+      [`${M + 3}.0-beta.51`, false, true, "1.65.2"],
+    ]);
+    // Switching back to cached (beta.51, 1.65.2) works 100% offline/rate-limited with zero network calls!
+    expect(await offlineKit.update({ camoufox: `${M + 3}.0-beta.51`, playwright: "1.65.2" })).toEqual({ ok: true });
+    expect(await offlineKit.settled()).toMatchObject({ ok: true });
+    expect(offlineKit.status().camoufox.installed?.version).toBe(`${M + 3}.0-beta.51`);
+    expect(offlineKit.status().playwright.version).toBe("1.65.2");
   });
 });

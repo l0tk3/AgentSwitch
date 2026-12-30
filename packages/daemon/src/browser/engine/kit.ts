@@ -103,6 +103,10 @@ export type EngineUpdateRequest = {
 
 export type EngineUpdateAnswer = { readonly ok: true } | { readonly ok: false; readonly status: 400 | 409 | 502; readonly error: string };
 
+export type ReleasesFetchResult =
+  | { readonly notModified: true }
+  | { readonly notModified: false; readonly body: unknown; readonly etag?: string };
+
 export type EngineKitOptions = {
   /** `$AGENTSWITCH_HOME/browser/engine`. */
   readonly root: string;
@@ -110,6 +114,8 @@ export type EngineKitOptions = {
   readonly arch?: string;
   readonly now?: () => number;
   readonly fetchJson?: (url: string) => Promise<unknown>;
+  /** Conditional GitHub releases fetcher supporting `If-None-Match` / `304` and rate-limit error formatting (#6489). */
+  readonly fetchReleases?: (url: string, etag?: string) => Promise<ReleasesFetchResult>;
   readonly download?: UpdateDeps["download"];
   readonly unpack?: UpdateDeps["unpack"];
   readonly selfCheck?: UpdateDeps["selfCheck"];
@@ -123,6 +129,9 @@ export type EngineKitOptions = {
   /** Which Firefox each playwright-core drives, as found: asked once per version. Default: beside the engine's folder
    *  (`<home>/browser/playwright-firefox.json`), where the engine's own sweep does not reach. */
   readonly firefoxCache?: string;
+  /** Persistent ETag + releases cache file beside `<home>/browser/` so 304 avoids rate-limit quota and 403/offline
+   *  falls back cleanly (#6489). Default: `<home>/browser/camoufox-releases.json`. */
+  readonly releasesCache?: string;
 };
 
 /** A browser's start asks what is new this often at most… */
@@ -133,6 +142,35 @@ export const AUTO_CHECK_RETRY_MS = 30 * 60 * 1000;
 export const AUTO_SWITCH_POLL_MS = 5000;
 
 const unrefSleep = (ms: number): Promise<void> => new Promise((resolve) => { setTimeout(resolve, ms).unref(); });
+
+/** Turns a non-OK GitHub REST API response into a clear user-facing error message, detecting unauthenticated IP rate
+ *  limits (`x-ratelimit-remaining: 0`, `retry-after`, or rate-limit JSON message) and showing reset ETA (#6489). */
+export function formatGitHubHttpError(
+  status: number,
+  headers: { get(name: string): string | null },
+  nowMs: number,
+  bodyMessage?: string,
+): string {
+  const remaining = headers.get("x-ratelimit-remaining");
+  const retryAfter = headers.get("retry-after");
+  const isRateLimit = (status === 403 || status === 429)
+    && (remaining === "0" || retryAfter !== null || (bodyMessage !== undefined && /rate limit/i.test(bodyMessage)));
+  if (!isRateLimit) return `HTTP ${status}`;
+  let waitSec = 0;
+  if (retryAfter !== null) {
+    const parsed = Number(retryAfter);
+    if (Number.isFinite(parsed) && parsed > 0) waitSec = Math.ceil(parsed);
+  }
+  if (waitSec <= 0) {
+    const reset = Number(headers.get("x-ratelimit-reset") ?? "");
+    if (Number.isFinite(reset) && reset > 0) waitSec = Math.max(0, Math.ceil(reset - nowMs / 1000));
+  }
+  if (waitSec > 0) {
+    const mins = Math.max(1, Math.ceil(waitSec / 60));
+    return `GitHub API 限流（约 ${mins} 分钟后恢复，共享代理出口 IP 易触发）`;
+  }
+  return "GitHub API 限流（请稍后重试，共享代理出口 IP 易触发）";
+}
 
 async function fetchBytes(url: string): Promise<Uint8Array> {
   const res = await fetch(url, { headers: { "User-Agent": "AgentSwitch" }, signal: AbortSignal.timeout(30_000) });
@@ -146,6 +184,34 @@ async function fetchJson(url: string): Promise<unknown> {
   return res.json();
 }
 
+async function defaultFetchReleases(url: string, etag: string | undefined, now: () => number): Promise<ReleasesFetchResult> {
+  const headers: Record<string, string> = { Accept: "application/vnd.github+json", "User-Agent": "AgentSwitch" };
+  if (etag) headers["If-None-Match"] = etag;
+  const res = await fetch(url, { headers, signal: AbortSignal.timeout(20_000) });
+  if (res.status === 304) return { notModified: true };
+  if (!res.ok) {
+    let message: string | undefined;
+    if (res.status === 403 || res.status === 429) {
+      try {
+        const body = await res.json() as { message?: unknown };
+        if (typeof body?.message === "string") message = body.message;
+      } catch { /* non-JSON body */ }
+    }
+    throw new Error(formatGitHubHttpError(res.status, res.headers, now(), message));
+  }
+  const nextEtag = res.headers.get("etag") ?? undefined;
+  return { notModified: false, body: await res.json(), ...(nextEtag ? { etag: nextEtag } : {}) };
+}
+
+type ReleasesCache = {
+  readonly url: string;
+  readonly platform: string;
+  readonly arch: string;
+  readonly etag?: string;
+  readonly fetchedAt: number;
+  readonly releases: readonly CamoufoxRelease[];
+};
+
 export class EngineKit {
   readonly store: EngineStore;
   private readonly updater: EngineUpdater;
@@ -153,6 +219,7 @@ export class EngineKit {
   private readonly arch: string;
   private readonly now: () => number;
   private readonly fetchJson: (url: string) => Promise<unknown>;
+  private readonly fetchReleases: (url: string, etag?: string) => Promise<ReleasesFetchResult>;
   private available: EngineAvailable | undefined;
   private switching: ((apply: () => void) => Promise<void>) | undefined;
   private readonly auto: boolean;
@@ -171,10 +238,12 @@ export class EngineKit {
   private autoCheckAfter = 0;
   private readonly fetchBytes: (url: string) => Promise<Uint8Array>;
   private readonly firefoxCache: string;
+  private readonly releasesCache: string;
 
   constructor(opts: EngineKitOptions) {
     this.fetchBytes = opts.fetchBytes ?? fetchBytes;
     this.firefoxCache = opts.firefoxCache ?? join(dirname(opts.root), "playwright-firefox.json");
+    this.releasesCache = opts.releasesCache ?? join(dirname(opts.root), "camoufox-releases.json");
     this.auto = opts.auto ?? false;
     this.sleep = opts.sleep ?? unrefSleep;
     this.store = new EngineStore(opts.root);
@@ -182,6 +251,10 @@ export class EngineKit {
     this.arch = opts.arch ?? process.arch;
     this.now = opts.now ?? Date.now;
     this.fetchJson = opts.fetchJson ?? fetchJson;
+    this.fetchReleases = opts.fetchReleases
+      ?? (opts.fetchJson
+        ? async (url) => ({ notModified: false as const, body: await opts.fetchJson!(url) })
+        : (url, etag) => defaultFetchReleases(url, etag, this.now));
     this.updater = new EngineUpdater({
       store: this.store, now: this.now,
       download: opts.download ?? downloadArchive,
@@ -379,8 +452,110 @@ export class EngineKit {
     this.updater.cancel();
   }
 
-  private async releases(): Promise<CamoufoxRelease[]> {
-    return camoufoxReleases(await this.fetchJson(CAMOUFOX_RELEASES_URL), { platform: this.platform, arch: this.arch });
+  private readReleasesCache(): ReleasesCache | null {
+    try {
+      const raw = JSON.parse(readFileSync(this.releasesCache, "utf8")) as Record<string, unknown>;
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+      if (raw.url !== CAMOUFOX_RELEASES_URL || raw.platform !== this.platform || raw.arch !== this.arch) return null;
+      if (!Array.isArray(raw.releases)) return null;
+      const valid: CamoufoxRelease[] = [];
+      for (const item of raw.releases) {
+        if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+        const r = item as Record<string, unknown>;
+        if (r.part !== "camoufox" || typeof r.version !== "string" || !r.version
+          || typeof r.url !== "string" || !r.url
+          || typeof r.digest !== "string" || !r.digest.startsWith("sha256:")) continue;
+        valid.push({
+          part: "camoufox",
+          version: r.version,
+          url: r.url,
+          bytes: Number(r.bytes ?? 0),
+          digest: r.digest,
+          prerelease: r.prerelease === true,
+          publishedAt: Number(r.publishedAt ?? 0),
+        });
+      }
+      return {
+        url: CAMOUFOX_RELEASES_URL,
+        platform: this.platform,
+        arch: this.arch,
+        ...(typeof raw.etag === "string" && raw.etag ? { etag: raw.etag } : {}),
+        fetchedAt: Number(raw.fetchedAt ?? 0),
+        releases: valid,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  private writeReleasesCache(cache: ReleasesCache): void {
+    try {
+      mkdirSync(dirname(this.releasesCache), { recursive: true });
+      const part = `${this.releasesCache}.part`;
+      writeFileSync(part, JSON.stringify(cache));
+      renameSync(part, this.releasesCache);
+    } catch {
+      // Refetched next time.
+    }
+  }
+
+  /** Fetches Camoufox/Camoucat releases with `If-None-Match` (`304` uses 0 GitHub quota) and persists verified release
+   *  metadata to disk; when `allowStale` is true, falls back to cached releases on transient errors / 403 rate limits (#6489). */
+  private async fetchCamoufoxReleases(opts: { readonly allowStale?: boolean } = {}): Promise<{
+    readonly list: readonly CamoufoxRelease[];
+    readonly staleProblem?: string;
+  }> {
+    const cached = this.readReleasesCache();
+    try {
+      const res = await this.fetchReleases(CAMOUFOX_RELEASES_URL, cached?.etag);
+      if (res.notModified) {
+        if (cached) {
+          this.writeReleasesCache({ ...cached, fetchedAt: this.now() });
+          return { list: cached.releases };
+        }
+        throw new Error("HTTP 304");
+      }
+      const list = camoufoxReleases(res.body, { platform: this.platform, arch: this.arch });
+      this.writeReleasesCache({
+        url: CAMOUFOX_RELEASES_URL,
+        platform: this.platform,
+        arch: this.arch,
+        ...(res.etag ? { etag: res.etag } : {}),
+        fetchedAt: this.now(),
+        releases: list,
+      });
+      return { list };
+    } catch (err) {
+      if (opts.allowStale && cached && cached.releases.length > 0) {
+        return { list: cached.releases, staleProblem: (err as Error).message || String(err) };
+      }
+      throw err;
+    }
+  }
+
+  private async releases(allowStale = false): Promise<readonly CamoufoxRelease[]> {
+    return (await this.fetchCamoufoxReleases({ allowStale })).list;
+  }
+
+  /** Locally cached Playwright copies on disk indexed by Firefox major so offline/rate-limited switching between already
+   *  cached `(camoufox, playwright)` pairs works without querying npm (#6489). */
+  private cachedPlaywrightPairs(): {
+    readonly any: Map<number, { readonly version: string; readonly bytes: number }>;
+    readonly legacy: Map<number, { readonly version: string; readonly bytes: number }>;
+  } {
+    const any = new Map<number, { readonly version: string; readonly bytes: number }>();
+    const legacy = new Map<number, { readonly version: string; readonly bytes: number }>();
+    const major = (v: string | null | undefined): number => Number((v ?? "").split(".")[0]) || 0;
+    for (const c of this.store.cached("playwright")) {
+      const copy = playwrightIn(join(this.store.root, "playwright", c.folder));
+      if (!copy) continue;
+      const m = major(firefoxVersion(copy));
+      if (m <= 0) continue;
+      const entry = { version: c.installed.version, bytes: c.installed.bytes };
+      if (!any.has(m)) any.set(m, entry);
+      if (!playwrightNeedsCamoufoxSupport(c.installed.version) && !legacy.has(m)) legacy.set(m, entry);
+    }
+    return { any, legacy };
   }
 
   /** Resolves newest compatible Playwright versions from npm for each wanted Firefox major (`any` includes >= 1.65 for
@@ -476,7 +651,8 @@ export class EngineKit {
   }
 
   /** Every Camoufox/Camoucat build this service works with (beta.${MIN_CAMOUFOX_BUILD} or later), newest first, each with
-   *  the Playwright it goes with. Only GitHub and the npm registry are asked. */
+   *  the Playwright it goes with. Uses `ETag/304` + persistent disk cache, and falls back to cached release metadata or
+   *  locally installed/cached copies when GitHub is rate-limited or unreachable (#6489). */
   async versions(): Promise<EngineVersions> {
     const active = this.playwright();
     const bundledCopy = bundledPlaywright();
@@ -484,34 +660,74 @@ export class EngineKit {
     const bundledFirefox = firefoxVersion(bundledCopy);
     const includePrerelease = this.settings().includePrerelease;
     const head = { playwright: { version: active.version, active: active.from, firefox }, checkedAt: this.now(), includePrerelease };
-    let list: CamoufoxRelease[];
-    try {
-      // An `-alpha.N` build is of Camoufox's older line (146–152 on 2026-12-09): its number is not a beta's, so
-      // `camoufoxSupported` cannot tell it is too old; the table leaves it out.
-      list = (await this.releases()).filter((r) => camoufoxSupported(r.version) && !/-alpha\./.test(r.version));
-    } catch (err) {
-      return { ...head, rows: [], problem: `无法读取可用的版本：${(err as Error).message}` };
-    }
     const major = (v: string | null | undefined): number => Number((v ?? "").split(".")[0]) || 0;
     const mine = major(firefox);
     const bundledMajor = major(bundledFirefox);
     const activeNeeds165 = playwrightNeedsCamoufoxSupport(active.version);
     const bundledNeeds165 = playwrightNeedsCamoufoxSupport(bundledCopy.version);
+    const installed = this.store.installed("camoufox")?.version;
+    const localCopies = this.store.cached("camoufox");
+    const cachedVersions = new Set(localCopies.map((c) => c.installed.version));
+    const localPw = this.cachedPlaywrightPairs();
+
+    let list: CamoufoxRelease[];
+    let githubProblem: string | undefined;
+    let localOnly = false;
+    try {
+      // An `-alpha.N` build is of Camoufox's older line (146–152 on 2026-12-09): its number is not a beta's, so
+      // `camoufoxSupported` cannot tell it is too old; the table leaves it out.
+      const got = await this.fetchCamoufoxReleases({ allowStale: true });
+      list = got.list.filter((r) => camoufoxSupported(r.version) && !/-alpha\./.test(r.version));
+      if (got.staleProblem) githubProblem = `无法刷新版本列表（${got.staleProblem}），当前显示上次缓存`;
+    } catch (err) {
+      const reason = (err as Error).message || String(err);
+      // No disk release cache yet: synthesize rows from locally installed/cached executables so switching still works (#6489).
+      const seen = new Set<string>();
+      const localList: CamoufoxRelease[] = [];
+      for (const c of localCopies) {
+        const v = c.installed.version;
+        if (seen.has(v) || !camoufoxSupported(v) || /-alpha\./.test(v)) continue;
+        if (camoufoxExecutable(join(this.store.root, "camoufox", c.folder), this.platform) === null) continue;
+        seen.add(v);
+        localList.push({
+          part: "camoufox",
+          version: v,
+          url: "",
+          bytes: c.installed.bytes,
+          digest: c.installed.digest,
+          prerelease: /-(?:beta|rc)\./.test(v),
+          publishedAt: c.installed.installedAt,
+        });
+      }
+      if (!localList.length) {
+        return { ...head, rows: [], problem: `无法读取可用的版本：${reason}` };
+      }
+      list = localList;
+      localOnly = true;
+      githubProblem = `无法读取可用的版本：${reason}（当前仅显示本机已缓存版本）`;
+    }
     const canUseCurrent = (r: CamoufoxRelease): boolean => major(r.version) === mine && mine > 0 && (!activeNeeds165 || camoufoxSupportsPlaywright165(r.version));
     const canUseBundled = (r: CamoufoxRelease): boolean => !canUseCurrent(r) && active.from === "installed" && major(r.version) === bundledMajor && bundledMajor > 0 && (!bundledNeeds165 || camoufoxSupportsPlaywright165(r.version));
-    const wanted = [...new Set(list.filter((r) => !canUseCurrent(r) && !canUseBundled(r)).map((r) => major(r.version)).filter((m) => m > 0))];
+    const localPairFor = (r: CamoufoxRelease) => {
+      const m = major(r.version);
+      return camoufoxSupportsPlaywright165(r.version) ? localPw.any.get(m) ?? null : localPw.legacy.get(m) ?? null;
+    };
+    const wanted = [...new Set(
+      list
+        .filter((r) => !canUseCurrent(r) && !canUseBundled(r) && !(localOnly && localPairFor(r) !== null))
+        .map((r) => major(r.version))
+        .filter((m) => m > 0),
+    )];
     const resolved = await this.resolvePlaywrightPairs(wanted);
-    const installed = this.store.installed("camoufox")?.version;
-    const cachedVersions = new Set(this.store.cached("camoufox").map((c) => c.installed.version));
     const rows = list.map((r): EngineVersionRow => {
       const m = major(r.version);
       const isCurrent = canUseCurrent(r);
       const isBundled = canUseBundled(r);
       const pair = isCurrent || isBundled
         ? null
-        : (camoufoxSupportsPlaywright165(r.version) ? resolved.any.get(m) ?? null : resolved.legacy.get(m) ?? null);
+        : ((camoufoxSupportsPlaywright165(r.version) ? resolved.any.get(m) ?? null : resolved.legacy.get(m) ?? null) ?? localPairFor(r));
       const blockedBy165 = !isCurrent && !isBundled && !pair && !camoufoxSupportsPlaywright165(r.version)
-        && (resolved.any.has(m) || (m === mine && activeNeeds165) || (m === bundledMajor && bundledNeeds165));
+        && (resolved.any.has(m) || localPw.any.has(m) || (m === mine && activeNeeds165) || (m === bundledMajor && bundledNeeds165));
       const waitReason = blockedBy165 ? WAITING_FOR_CAMOUFOX_REASON : undefined;
       return {
         version: r.version, firefox: m, prerelease: r.prerelease, publishedAt: r.publishedAt, bytes: r.bytes,
@@ -522,7 +738,8 @@ export class EngineKit {
         ...(waitReason ? { reason: waitReason } : {}),
       };
     });
-    return { ...head, rows, ...(resolved.problem ? { problem: resolved.problem } : {}) };
+    const problem = [githubProblem, resolved.problem].filter(Boolean).join("；") || undefined;
+    return { ...head, rows, ...(problem ? { problem } : {}) };
   }
 
   private readFirefoxCache(): Record<string, string> {
@@ -577,7 +794,7 @@ export class EngineKit {
           }
         }
         if (!targetCamoufoxVersion) {
-          const list = await this.releases();
+          const list = await this.releases(true);
           const includePre = req.prerelease ?? this.settings().includePrerelease;
           let source: CamoufoxRelease | null = null;
           if (req.camoufox === "latest") {
