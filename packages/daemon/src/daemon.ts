@@ -691,20 +691,27 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
         return !("reachable" in said && !said.reachable);
       },
       mailNow: (id) => (roomKit.has(id) ? roomDelivery.duringTurn(id) : null),
-      prompted: (id, prompt) => roomDelivery.userTyped(id, prompt),
-      turnSaid: (id, said) => { if (roomKit.has(id)) roomDelivery.turnSaid(id, said); },
+      prompted: (id, prompt, handoff) => (handoff ? roomDelivery.beginHandoff(id, handoff) : roomDelivery.userTyped(id, prompt)),
+      turnSaid: (id, said, handoff) => { if (roomKit.has(id)) roomDelivery.turnSaid(id, said, handoff); },
+      finishHandoff: (id, handoff) => roomDelivery.finishHandoff(id, handoff),
+      droppedHandoffs: (id, ids) => roomDelivery.dropHandoffs(id, ids),
       turnByRoom: (id) => roomDelivery.turnByRoom(id),
       floor: (tool, input, cwd) => { const d = decideTool(tool, input, canonical(cwd), new Set(), termProt); return d.kind === "deny" ? d.reason : null; },
       ...(agents ? {
         onExit: (id: string) => {
+          roomDelivery.clearHandoffs(id);
           agents.end({ kind: "terminal", id });
           for (const key of profileBrowsers?.keys() ?? []) profileBrowsers?.get(key)?.agents.end({ kind: "terminal", id });
         },
         onRemove: (id: string) => {
+          roomDelivery.clearHandoffs(id);
           agents.end({ kind: "terminal", id }, true);
           for (const key of profileBrowsers?.keys() ?? []) profileBrowsers?.get(key)?.agents.end({ kind: "terminal", id }, true);
         },
-      } : {}),
+      } : {
+        onExit: (id: string) => { roomDelivery.clearHandoffs(id); },
+        onRemove: (id: string) => { roomDelivery.clearHandoffs(id); },
+      }),
       // What its program leaves running is ended after a grace (docs/terminal-v0.md §11).
       // Its own folder too (stateFiles.ts): nothing reads it once the program is gone.
       onLeft: (id: string) => { leftovers?.ended(id); forgetTerminalFiles(join(cfg.home, "terminals"), id); },

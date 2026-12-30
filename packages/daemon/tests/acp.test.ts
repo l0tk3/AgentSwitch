@@ -5,7 +5,7 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import { createServer, type ServerResponse } from "node:http";
+import { createServer, request as httpRequest, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -422,5 +422,105 @@ describe("a terminal over ACP, through the service", () => {
       srv.closeAllConnections();
       srv.close();
     }
+  }, 15_000);
+
+  it.each(["late", "active", "idle", "two-rooms"] as const)("keeps ACP room relays strictly scoped to their own handoff turn (%s) (#7069, #7070)", async (mode) => {
+    const home = mkdtempSync(join(tmpdir(), `agentswitch-acp-handoff-${mode}-`));
+    const cwd = mkdtempSync(join(tmpdir(), `agentswitch-acp-handoff-cwd-${mode}-`));
+    let base = "", via = "", localKit = "";
+    const spec: AcpSpec = { command: [process.execPath, FAKE], auth: "key", quirks: { errorText: "^\\s*⚠\\s*agent executor error", emptyIsError: true } };
+    const launcher: Launcher = (req) => ({
+      file: process.execPath,
+      args: [ACP_DRIVER],
+      hooks: true,
+      acp: true,
+      env: { ...(process.env as Record<string, string>), TERM: "xterm-256color", AGENTSWITCH_TERMINAL_ID: req.id, AGENTSWITCH_TERMINAL_URL: via, AGENTSWITCH_TERMINAL_HOOK_TOKEN: (localKit = req.hookToken), AGENTSWITCH_ACP_SPEC: JSON.stringify(spec) },
+    });
+    const daemon = buildDaemon({ home, targetsPath: TARGETS_PATH, port: 0, opencodeBinary: "" }, { terminalLauncher: launcher });
+    const token = ensureLocalToken(home);
+    const port = await new Promise<number>((done) => {
+      const server = listenLocal(daemon, 0, (info: AddressInfo) => done(info.port), new LocalAuth(token));
+      closers.push(() => { daemon.terminals?.closeAll(); server.close(); daemon.close(); });
+    });
+    daemon.setLocalPort(port);
+    base = `http://127.0.0.1:${port}`;
+    const call = async (method: string, path: string, body?: unknown) => {
+      const res = await fetch(base + path, { method, headers: { authorization: `Bearer ${token}`, ...(body ? { "content-type": "application/json" } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}) });
+      return { status: res.status, json: (await res.json().catch(() => ({}))) as Record<string, any> };
+    };
+    let heldEnd = false, release = () => {};
+    const gate = new Promise<void>((r) => { release = r; });
+    const proxy = createServer((req, res) => {
+      const fwd = httpRequest(base + req.url!, { method: "POST", headers: { ...req.headers, host: new URL(base).host } }, (rr) => { res.writeHead(rr.statusCode!, rr.headers); rr.pipe(res); });
+      fwd.on("error", () => { res.destroy(); });
+      if (req.url === "/terminals/room") { req.pipe(fwd); return; }
+      let raw = "";
+      req.on("data", (b: Buffer) => { raw += b.toString(); });
+      req.on("end", async () => {
+        const ev = JSON.parse(raw || "{}") as { event?: string };
+        if ((mode === "late" || mode === "two-rooms") && !heldEnd && ev.event === "AcpTurnEnd") { heldEnd = true; await gate; }
+        fwd.end(raw);
+      });
+    });
+    await new Promise<void>((done) => { proxy.listen(0, "127.0.0.1", done); });
+    via = `http://127.0.0.1:${(proxy.address() as AddressInfo).port}`;
+    closers.push(() => { proxy.closeAllConnections(); proxy.close(); });
+    const started = await call("POST", "/terminals", { harness: "pi", cwd });
+    const id = started.json.terminal.id as string;
+    const host = daemon.terminals!;
+    const info = () => host.get(id)!;
+    const screen = () => host.screenTail(id, 60).join("\n");
+    const say = async (text: string) => expect((await call("POST", `/terminals/${id}/input`, { text })).status).toBe(200);
+    await until(() => info().agentSessionId === "acp-session-1");
+    // Register Room Kit tools so turnSaid auto-relay is active
+    const tools = await fetch(`${base}/terminals/room`, { method: "POST", headers: { "x-agentswitch-terminal": id, authorization: `Bearer ${localKit}`, "content-type": "application/json" }, body: JSON.stringify({ op: "tools" }) });
+    expect(tools.status).toBe(200);
+    await tools.json();
+
+    const roomA = (await call("POST", "/rooms", { name: "room-a", terminals: [id] })).json;
+    const handleA = roomA.seats[1].handle as string;
+
+    if (mode === "two-rooms") {
+      const roomB = (await call("POST", "/rooms", { name: "room-b", terminals: [id] })).json;
+      const handleB = roomB.seats[1].handle as string;
+      const msgA = (await call("POST", `/rooms/${roomA.room.id}/messages`, { text: `@${handleA} room-a-question` })).json.message.seq as number;
+      await until(() => heldEnd);
+      const msgB = (await call("POST", `/rooms/${roomB.room.id}/messages`, { text: `@${handleB} room-b-poke` })).json.message.seq as number;
+      const pokeB = await call("POST", `/rooms/${roomB.room.id}/poke`, { handle: handleB });
+      expect(pokeB.json.results).toEqual([{ handle: handleB, given: true }]);
+      release();
+      await until(async () => {
+        const a = (await call("GET", `/rooms/${roomA.room.id}`)).json.messages as { from: string; replyTo?: number; text: string }[];
+        const b = (await call("GET", `/rooms/${roomB.room.id}`)).json.messages as { from: string; replyTo?: number; text: string }[];
+        return a.some((m) => m.from === handleA && m.replyTo === msgA) && b.some((m) => m.from === handleB && m.replyTo === msgB);
+      });
+      const repliesA = ((await call("GET", `/rooms/${roomA.room.id}`)).json.messages as { from: string; replyTo?: number; text: string }[]).filter((m) => m.from === handleA && m.replyTo === msgA).map((m) => m.text).join(" ");
+      const repliesB = ((await call("GET", `/rooms/${roomB.room.id}`)).json.messages as { from: string; replyTo?: number; text: string }[]).filter((m) => m.from === handleB && m.replyTo === msgB).map((m) => m.text).join(" ");
+      expect(repliesA).toContain("room-a-question");
+      expect(repliesA).not.toContain("room-b-poke");
+      expect(repliesB).toContain("room-b-poke");
+      expect(repliesB).not.toContain("room-a-question");
+      return;
+    }
+
+    if (mode === "late") {
+      await say("private-terminal-text");
+      await until(() => heldEnd);
+    } else if (mode === "active") {
+      await say("slow");
+      await until(() => info().status === "working" && screen().includes("piece2"));
+    }
+    const sent = await call("POST", `/rooms/${roomA.room.id}/messages`, { text: `@${handleA} poke-text` });
+    const msgSeq = sent.json.message.seq as number;
+    const poke = await call("POST", `/rooms/${roomA.room.id}/poke`, { handle: handleA });
+    if (mode !== "idle") expect(poke.json.results).toEqual([{ handle: handleA, given: true }]);
+    release();
+    await until(async () => {
+      const msgs = (await call("GET", `/rooms/${roomA.room.id}`)).json.messages as { from: string; replyTo?: number; text: string }[];
+      return msgs.some((m) => m.from === handleA && m.replyTo === msgSeq);
+    });
+    const replies = ((await call("GET", `/rooms/${roomA.room.id}`)).json.messages as { from: string; replyTo?: number; text: string }[]).filter((m) => m.from === handleA && m.replyTo === msgSeq).map((m) => m.text).join(" ");
+    expect(replies).toContain("poke-text");
+    expect(replies).not.toMatch(/piece0|private-terminal-text/);
   }, 15_000);
 });

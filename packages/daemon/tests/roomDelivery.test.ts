@@ -137,7 +137,11 @@ describe("戳一下: a message given now (user #236)", () => {
     const ans1 = await w1;
     expect("text" in ans1 && ans1.text).toContain("请看下");
     expect("poke" in ans1).toBe(false);
+    expect("handoff" in ans1 && typeof ans1.handoff === "string").toBe(true);
     expect(pushCalls).toBe(0);
+    // Receipt stays queued until AcpTurnStart confirms the handoff (#7069, #7070)
+    expect(store.get(room.id).receipts[1]?.dev).toBe("queued");
+    delivery.beginHandoff("t1", ("handoff" in ans1 ? ans1.handoff : undefined)!);
     expect(store.get(room.id).receipts[1]?.dev).toBe("delivered");
     const ac2 = new AbortController();
     const w2 = delivery.wait("t1", ac2.signal);

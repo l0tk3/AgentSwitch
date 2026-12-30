@@ -318,7 +318,8 @@ async function main(): Promise<void> {
   let hasSetModel = false;           // `session/set_model`, where the model is no config option
   let running = false, prompting = false, stopping = false, exiting = false;
   let said = "", thought = "", tools = 0;
-  const queue: string[] = [];
+  const queue: { readonly text: string; readonly handoff?: string }[] = [];
+  const dropped: string[] = [];
   const asks = new Set<() => void>();   // permission requests open now: each ended when the turn is stopped
 
   // What is being written, to the service: its text so far, at most so often.
@@ -420,7 +421,7 @@ async function main(): Promise<void> {
   // What is typed is read from the start — a terminal not yet in raw mode cuts a long line and takes ^C for its own —
   // and kept until the session is there.
   const early: string[] = [];
-  let submit = (text: string): void => { if (text.trim()) early.push(text); };
+  let submit = (text: string, _handoff?: string): void => { if (text.trim()) early.push(text); };
   let stopTurn = (): void => undefined;
   let control = async (_body: string): Promise<void> => undefined;
   let prompt = (): void => undefined;
@@ -501,9 +502,9 @@ async function main(): Promise<void> {
 
   prompt = () => { if (!running && !exiting) out(`${column ? "\n" : ""}${BOLD}›${OFF} `); };
 
-  const turn = async (text: string): Promise<void> => {
+  const turn = async (text: string, handoff?: string): Promise<void> => {
     running = true; prompting = false; stopping = false; said = ""; thought = ""; tools = 0; section = "";
-    await tell("AcpTurnStart", { prompt: text.slice(0, 4000) });
+    await tell("AcpTurnStart", { prompt: text.slice(0, 4000), ...(handoff ? { handoff } : {}) });
     let error: string | null = null, stop = "";
     if (stopping || exiting) {
       stop = "cancelled";
@@ -525,16 +526,17 @@ async function main(): Promise<void> {
     else if (stop === "cancelled") line(`${DIM}stopped${OFF}`);
     else if (stop && stop !== "end_turn") line(`${DIM}${plain(stop, 40)}${OFF}`);
     const inputClear = !typed && queue.length === 0 && early.length === 0;
-    await tell("AcpTurnEnd", { ...(error ? { error } : {}), ...(stop === "cancelled" ? { cancelled: true } : {}), inputClear, text: said.slice(-4000) });
+    const droppedHandoffs = dropped.splice(0);
+    await tell("AcpTurnEnd", { ...(error ? { error } : {}), ...(stop === "cancelled" ? { cancelled: true } : {}), ...(handoff ? { handoff } : {}), ...(droppedHandoffs.length ? { droppedHandoffs } : {}), inputClear, text: said.slice(-4000) });
     running = false;
     const more = queue.shift();
-    if (more !== undefined && !exiting) { line(`${BOLD}›${OFF} ${plain(more, 2000)}`); void turn(more); } else prompt();
+    if (more !== undefined && !exiting) { line(`${BOLD}›${OFF} ${plain(more.text, 2000)}`); void turn(more.text, more.handoff); } else prompt();
   };
-  submit = (text: string) => { if (!text.trim() || exiting) return; if (running) queue.push(text); else void turn(text); };
+  submit = (text: string, handoff?: string) => { if (!text.trim() || exiting) return; if (running) queue.push({ text, ...(handoff ? { handoff } : {}) }); else void turn(text, handoff); };
   stopTurn = () => {
     if (!running || stopping) return;
     stopping = true;
-    queue.length = 0;
+    for (const q of queue.splice(0)) if (q.handoff) dropped.push(q.handoff);
     for (const s of [...asks]) s();
     if (prompting) agent.notify("session/cancel", { sessionId });
   };
@@ -578,15 +580,16 @@ async function main(): Promise<void> {
         if (res.status === 403) return;
         if (res.status !== 200) { await sleep(4000); continue; }
         if (typeof res.body.text === "string" && res.body.text) {
+          const handoff = typeof res.body.handoff === "string" && res.body.handoff ? res.body.handoff : undefined;
           if (res.body.poke === true && !exiting && res.body.text.trim() && running && asks.size === 0) {
             if (!stopping) {
               stopping = true;
               if (prompting) agent.notify("session/cancel", { sessionId });
             }
-            queue.unshift(res.body.text);
+            queue.unshift({ text: res.body.text, ...(handoff ? { handoff } : {}) });
           } else {
             if (!running) line(`${DIM}${plain(res.body.text, 300)}${OFF}`);
-            submit(res.body.text);
+            submit(res.body.text, handoff);
           }
         }
         else if (res.body.again !== true) await sleep(2000);
@@ -595,7 +598,7 @@ async function main(): Promise<void> {
   })();
 
   const first = early.shift();
-  for (const more of early.splice(0)) queue.push(more);
+  for (const more of early.splice(0)) queue.push({ text: more });
   if (first !== undefined) void turn(first); else prompt();
 }
 

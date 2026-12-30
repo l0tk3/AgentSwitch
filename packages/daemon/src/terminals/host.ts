@@ -476,14 +476,18 @@ export type TerminalHostOptions = {
   readonly turnOver?: (id: string) => void;
   /** A terminal's turn ended with these words of its agent's last (Claude Code's and Codex's end of turn say them):
    *  told before `mail`, which may give it more (a room posts them for it when it posted nothing; user #586). */
-  readonly turnSaid?: (id: string, said: unknown) => void;
+  readonly turnSaid?: (id: string, said: unknown, handoff?: string) => void;
+  /** Called when an ACP turn ends without relaying text, or after relaying, to clear matching handoff state (#7069). */
+  readonly finishHandoff?: (id: string, handoff?: string) => void;
+  /** Called when an ACP terminal discards queued room handoffs on user Esc (`stopTurn`), re-opening those receipts (#7069). */
+  readonly droppedHandoffs?: (id: string, ids: readonly string[]) => void;
   /** Whether a room's message started the terminal's turn now ending: kept with the turn's end (`TurnEnd.byRoom`). */
   readonly turnByRoom?: (id: string) => boolean;
   /** What a session in the middle of a turn is given at once, between two of its tool calls; null: nothing. */
   readonly mailNow?: (id: string) => string | null;
   /** The user typed a prompt into the terminal itself (not a room's delivery): a word to give the session with it,
    *  or null (docs/chatroom-v0.md: a member the user talks to directly is reminded to tell its room). */
-  readonly prompted?: (id: string, prompt: string) => string | null;
+  readonly prompted?: (id: string, prompt: string, handoff?: string) => string | null;
   /** Whether text not sent in an agent's input holds back what a room types in (rooms/settings.ts `holdForDraft`, user
    *  #4150). Absent: it does. */
   readonly holdForDraft?: () => boolean;
@@ -1343,7 +1347,7 @@ export class TerminalHost {
   private readonly workListeners = new Set<(cwd: string) => void>();
   /** Each program's own commands, by its kind and path, as read off a terminal running it. */
   private readonly learned = new Map<string, readonly ListedCommand[]>();
-  private readonly o: Required<Omit<TerminalHostOptions, "launcher" | "now" | "floor" | "mail" | "turnOver" | "turnSaid" | "turnByRoom" | "mailNow" | "prompted" | "onExit" | "onRemove" | "onLeft" | "onSession" | "onTitle" | "modelNamed" | "onRename" | "customTitle" | "saidTitle" | "deviceOf" | "hold" | "failed" | "fellBack" | "agyError" | "modelGate" | "relayProbe" | "currentProgram" | "programPrint" | "holdForDraft" | "allowAsked" | "activeSubagents">> & { now: () => number };
+  private readonly o: Required<Omit<TerminalHostOptions, "launcher" | "now" | "floor" | "mail" | "turnOver" | "turnSaid" | "finishHandoff" | "droppedHandoffs" | "turnByRoom" | "mailNow" | "prompted" | "onExit" | "onRemove" | "onLeft" | "onSession" | "onTitle" | "modelNamed" | "onRename" | "customTitle" | "saidTitle" | "deviceOf" | "hold" | "failed" | "fellBack" | "agyError" | "modelGate" | "relayProbe" | "currentProgram" | "programPrint" | "holdForDraft" | "allowAsked" | "activeSubagents">> & { now: () => number };
   private helperChecked = false;
   /** Which build a program's path stands for, asked again at most every few seconds. */
   private readonly print: { get(file: string): string | null; fresh(file: string): string | null };
@@ -2391,9 +2395,10 @@ export class TerminalHost {
         this.setMainStatus(s, "working");
         if (s.acp) {
           const prompt = typeof p.prompt === "string" ? p.prompt : "";
+          const handoff = typeof p.handoff === "string" && p.handoff ? p.handoff : undefined;
           const claimed = !!s.retryTicket?.claimPrompt && (prompt.trim() === "" || prompt.trim() === AUTO_RETRY_TEXT);
           if (s.retryTicket) s.retryTicket.claimPrompt = false;
-          if (!claimed && prompt.trim()) this.opts.prompted?.(s.id, prompt);
+          if (!claimed && (handoff || prompt.trim())) this.opts.prompted?.(s.id, prompt, handoff);
         }
         return null;
       }
@@ -2402,8 +2407,12 @@ export class TerminalHost {
         const raw = typeof p.error === "string" ? p.error.trim() : "";
         const error = raw ? errorNote(raw) : null;
         const wasBusy = s.mainStatus === "working" || this.hasMainWait(s);
+        const handoff = typeof p.handoff === "string" && p.handoff ? p.handoff : undefined;
+        const dropped = Array.isArray(p.droppedHandoffs) ? p.droppedHandoffs.filter((x): x is string => typeof x === "string" && !!x) : [];
+        if (s.acp && dropped.length) this.opts.droppedHandoffs?.(s.id, dropped);
         this.turnEnded(s, !error, error);
-        if (s.acp && !error && typeof p.text === "string" && p.text.trim()) this.opts.turnSaid?.(s.id, p.text);
+        if (s.acp && !error && p.cancelled !== true && typeof p.text === "string" && p.text.trim()) this.opts.turnSaid?.(s.id, p.text, handoff);
+        if (s.acp) this.opts.finishHandoff?.(s.id, handoff);
         this.setMainStatus(s, "idle");
         // For ACP terminals, require explicit `inputClear: true` from `acpDriver` so a typed draft or queued user
         // message is never concatenated or bypassed by auto-retry (review #2805).

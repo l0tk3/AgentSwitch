@@ -44,7 +44,7 @@ export type DeliveryOptions = {
 
 /** What the program an agent left waiting is told: a text to wake up with; `again`: nothing yet, ask again; `stop`:
  *  another one waits for this terminal now, or the terminal is gone. */
-export type Waited = { readonly text: string; readonly poke?: true } | { readonly again: true } | { readonly stop: true };
+export type Waited = { readonly text: string; readonly poke?: true; readonly handoff?: string } | { readonly again: true } | { readonly stop: true };
 
 /** How long one wait is held before the program is told to ask again (well under any proxy's or client's patience). */
 const WAIT_MS = 3 * 60_000;
@@ -99,6 +99,11 @@ export class RoomDelivery {
   /** What each terminal was last given, while its turn runs: the message it answers, and how far each of its rooms
    *  had gone then — what it posts after that is its answer (user #586: 默认全在群里回复). */
   private readonly lastGiven = new Map<string, { readonly room: string; readonly seat: string; readonly message: Message; readonly upTo: ReadonlyMap<string, number> }>();
+  /** ACP room handoffs staged to `acpDriver` but not yet confirmed by `AcpTurnStart` (#7069, #7070). */
+  private nextHandoff = 0;
+  private readonly pendingHandoffs = new Map<string, { readonly terminal: string; readonly waiting: readonly { room: Room; seat: Seat; message: Message }[]; readonly text: string }>();
+  /** Currently active ACP room handoff ID per terminal (set on `AcpTurnStart`, matched/cleared on `AcpTurnEnd`). */
+  private readonly activeHandoff = new Map<string, string>();
   /** The room whose message started each terminal's turn; null: the user's word in its terminal; `remote:<bindingKey>`:
    *  a cross-node federated room turn (#6229). A room shows a member at work only for the work it gave it (user #636:
    *  不同成员在好几个群里…把对应的群标记成工作中). */
@@ -160,6 +165,7 @@ export class RoomDelivery {
     if (pastProgramWords(prompt).startsWith("[Room ") || isProgramTurn(prompt)) return null;
     this.startedBy.set(terminal, "user");
     this.lastGiven.delete(terminal);
+    this.activeHandoff.delete(terminal);
     this.turnRoom.set(terminal, null);
     const sits = this.o.store.roomsOf(terminal);
     if (!sits.length) return null;
@@ -186,6 +192,12 @@ export class RoomDelivery {
     if (live?.state === "waiting") return { given: false, why: "它在等你回答或批准，先处理那个" };
     const waiter = this.waiters.get(terminal);
     if (waiter) {
+      if (live?.acp) {
+        const text = this.given(terminal, waiting, false);
+        const handoff = this.stageHandoff(terminal, waiting, text);
+        waiter({ text, ...(live.state === "busy" ? { poke: true as const } : {}), handoff });
+        return { given: true };
+      }
       for (const w of waiting) this.o.store.setReceipt(w.room.id, w.message.seq, w.seat.handle, "delivered");
       waiter({ text: this.given(terminal, waiting), ...(live?.state === "busy" ? { poke: true as const } : {}) });
       return { given: true };
@@ -227,6 +239,48 @@ export class RoomDelivery {
     if (!waiter) return false;
     waiter({ text });
     return true;
+  }
+
+  /** Confirms an ACP room handoff when its `AcpTurnStart` arrives, switching turn attribution and marking receipts
+   *  `"delivered"` only once the new turn actually begins so any older turn's late `AcpTurnEnd` cannot leak or clear
+   *  this delivery (#7069, #7070). */
+  beginHandoff(terminal: string, handoff: string): null {
+    const staged = this.pendingHandoffs.get(handoff);
+    if (!staged || staged.terminal !== terminal) return null;
+    this.pendingHandoffs.delete(handoff);
+    this.activeHandoff.set(terminal, handoff);
+    for (const w of staged.waiting) this.o.store.setReceipt(w.room.id, w.message.seq, w.seat.handle, "delivered");
+    this.counted(terminal, staged.waiting, staged.text);
+    return null;
+  }
+
+  /** Drops staged ACP handoffs discarded by user Esc (`stopTurn`), making those messages eligible again (#7069). */
+  dropHandoffs(terminal: string, ids: readonly string[]): void {
+    for (const id of ids) {
+      const staged = this.pendingHandoffs.get(id);
+      if (staged?.terminal === terminal) this.pendingHandoffs.delete(id);
+    }
+  }
+
+  /** Clears all staged and active ACP handoffs when a terminal exits (#7069). */
+  clearHandoffs(terminal: string): void {
+    this.activeHandoff.delete(terminal);
+    for (const [id, staged] of this.pendingHandoffs) if (staged.terminal === terminal) this.pendingHandoffs.delete(id);
+  }
+
+  /** Finishes a matching active ACP handoff when a turn ends without relaying text (cancelled/error/empty; #7069). */
+  finishHandoff(terminal: string, handoff?: string): void {
+    if (!handoff) return;
+    if (this.activeHandoff.get(terminal) === handoff) {
+      this.activeHandoff.delete(terminal);
+      this.lastGiven.delete(terminal);
+    }
+  }
+
+  private stageHandoff(terminal: string, waiting: readonly { room: Room; seat: Seat; message: Message }[], text: string): string {
+    const id = `h-${++this.nextHandoff}`;
+    this.pendingHandoffs.set(id, { terminal, waiting, text });
+    return id;
   }
 
   /** 旁答 (user #529, #538; §13): the user's message names a member that is at work, and waits for an answer. Besides
@@ -342,6 +396,14 @@ export class RoomDelivery {
     const waiter = this.waiters.get(terminal);
     if (waiter) {
       if (live?.sayBlocked && !live.sayBlockedTypingOnly) return;
+      if (live?.acp) {
+        const waiting = this.waitingFor(terminal);
+        if (!waiting.length) return;
+        const text = this.given(terminal, waiting, false);
+        const handoff = this.stageHandoff(terminal, waiting, text);
+        waiter({ text, handoff });
+        return;
+      }
       const text = this.take(terminal);
       if (text) waiter({ text });
       return;
@@ -418,7 +480,12 @@ export class RoomDelivery {
    *  也不在群里回复进度…它自己在终端里回复了). What it said is posted for it, to whoever woke it, in the topic it was
    *  woken in, marked as relayed from its terminal; what is too long for a message goes into the shared folder and
    *  the message is its beginning and the file. Only an answer: a colleague's message that asked none is not. */
-  turnSaid(terminal: string, said: unknown): Message | null {
+  turnSaid(terminal: string, said: unknown, handoff?: string): Message | null {
+    const active = this.activeHandoff.get(terminal);
+    if (active !== undefined || handoff !== undefined) {
+      if (!handoff || active !== handoff) return null;
+      this.activeHandoff.delete(terminal);
+    }
     const given = this.lastGiven.get(terminal);
     this.lastGiven.delete(terminal);
     const text = typeof said === "string" ? said.replace(/\r\n?/g, "\n").trim() : "";
@@ -489,10 +556,17 @@ export class RoomDelivery {
   }
 
   private waitingFor(terminal: string): { room: Room; seat: Seat; message: Message }[] {
+    const stagedKeys = new Set<string>();
+    for (const staged of this.pendingHandoffs.values()) {
+      if (staged.terminal !== terminal) continue;
+      for (const w of staged.waiting) stagedKeys.add(`${w.room.id}:${w.message.seq}:${w.seat.handle}`);
+    }
     const found: { room: Room; seat: Seat; message: Message }[] = [];
     for (const { room, seat } of this.o.store.roomsOf(terminal)) {
       if (room.paused || seat.muted) continue;
-      const seqs = Object.entries(room.receipts).filter(([, of]) => of[seat.handle] === "sent" || of[seat.handle] === "queued").map(([seq]) => Number(seq));
+      const seqs = Object.entries(room.receipts)
+        .filter(([seq, of]) => (of[seat.handle] === "sent" || of[seat.handle] === "queued") && !stagedKeys.has(`${room.id}:${seq}:${seat.handle}`))
+        .map(([seq]) => Number(seq));
       if (!seqs.length) continue;
       const first = Math.min(...seqs), wanted = new Set(seqs);
       for (const message of this.o.store.messages(room.id, { after: first - 1 })) if (wanted.has(message.seq)) found.push({ room, seat, message });
