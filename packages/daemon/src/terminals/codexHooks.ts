@@ -35,30 +35,38 @@ export type CodexHookTrustOptions = {
   readonly log?: (line: string) => void;
 };
 
-const SANDBOX_TO_DEFAULT_PERMISSION: Readonly<Record<string, string>> = {
-  "read-only": ":read-only",
-  "workspace-write": ":workspace",
-  "danger-full-access": ":danger-full-access",
-};
+export type CodexConfigEdit = { readonly keyPath: string; readonly value: unknown; readonly mergeStrategy: "replace" };
+
+const isRecord = (v: unknown): v is Json => Boolean(v && typeof v === "object" && !Array.isArray(v));
 
 /** Computes the minimal `config/batchWrite` edits needed in `$CODEX_HOME/config.toml` so external apps
  *  (e.g. ChatGPT / Codex Desktop App) can resume sessions created by AgentSwitch (`default_permissions="agentswitch"`)
  *  without failing with `Could not load saved permission profile 'agentswitch'` (#7057).
- *  Preserves any existing `[permissions.agentswitch]` or `default_permissions`, and mirrors `sandbox_mode` when
- *  `default_permissions` is unset so the user's own Codex defaults never change. */
-export function codexPermissionFallbackEdits(config: Json): { readonly keyPath: string; readonly value: unknown; readonly mergeStrategy: "replace" }[] {
-  const perms = config.permissions && typeof config.permissions === "object" && !Array.isArray(config.permissions) ? (config.permissions as Json) : null;
+ *  Only emits `[permissions.agentswitch]` when `default_permissions` is already explicitly configured and no
+ *  `agentswitch` profile exists — never writes or alters `default_permissions`, so Codex's native `trust_level`,
+ *  `sandbox_mode`, and `[sandbox_workspace_write]` defaults stay untouched (#7102). */
+export function codexPermissionFallbackEdits(config: Json): CodexConfigEdit[] {
+  const perms = isRecord(config.permissions) ? config.permissions : null;
   if (perms && perms.agentswitch !== undefined && perms.agentswitch !== null) return [];
-  const edits: { readonly keyPath: string; readonly value: unknown; readonly mergeStrategy: "replace" }[] = [];
   const existingDefault = typeof config.default_permissions === "string" && config.default_permissions.trim() ? config.default_permissions.trim() : null;
-  if (!existingDefault) {
-    const rawSandbox = typeof config.sandbox_mode === "string" ? config.sandbox_mode.trim() : "";
-    const mapped = rawSandbox ? SANDBOX_TO_DEFAULT_PERMISSION[rawSandbox] : ":read-only";
-    if (!mapped) return [];
-    edits.push({ keyPath: "default_permissions", value: mapped, mergeStrategy: "replace" });
-  }
-  edits.push({ keyPath: "permissions.agentswitch", value: { extends: ":read-only" }, mergeStrategy: "replace" });
-  return edits;
+  if (!existingDefault) return [];
+  return [{ keyPath: "permissions.agentswitch", value: { extends: ":read-only" }, mergeStrategy: "replace" }];
+}
+
+/** Extracts the CAS-guarded fallback write plan from `config/read({ includeLayers: true })`. Requires both the
+ *  merged config and the user `config.toml` layer to have explicit top-level `default_permissions` with no existing
+ *  `permissions.agentswitch`, plus a non-empty user layer `version` for `expectedVersion` (#7102, #7103). */
+export function codexPermissionFallbackPlan(read: Json): { readonly edits: CodexConfigEdit[]; readonly expectedVersion: string } | null {
+  const cfg = isRecord(read.config) ? read.config : null;
+  if (!cfg || !Array.isArray(read.layers)) return null;
+  const userLayer = read.layers.find((l): l is Json => isRecord(l) && isRecord(l.name) && l.name.type === "user" && !l.name.profile);
+  if (!userLayer) return null;
+  const expectedVersion = typeof userLayer.version === "string" && userLayer.version.trim() ? userLayer.version : null;
+  const userCfg = isRecord(userLayer.config) ? userLayer.config : null;
+  if (!expectedVersion || !userCfg) return null;
+  if (!codexPermissionFallbackEdits(cfg).length) return null;
+  const edits = codexPermissionFallbackEdits(userCfg);
+  return edits.length ? { edits, expectedVersion } : null;
 }
 
 /** Whether the service's own Codex hooks are trusted, making them so once. */
@@ -119,17 +127,17 @@ export class CodexHookTrust {
     }
   }
 
-  /** Ensures `[permissions.agentswitch]` exists in `$CODEX_HOME/config.toml` as a least-privilege fallback so
-   *  sessions started by AgentSwitch can be resumed later in ChatGPT / Codex Desktop App (#7057). Best-effort:
-   *  never fails hook trust on older Codex versions lacking `config/read` or `[permissions]`. */
+  /** Ensures `[permissions.agentswitch]` exists in `$CODEX_HOME/config.toml` as a least-privilege fallback when
+   *  the user's config already opts into explicit `default_permissions`, so sessions started by AgentSwitch can be
+   *  resumed later in ChatGPT / Codex Desktop App (#7057). Guards the write with the user layer's `expectedVersion`
+   *  so concurrent edits are never overwritten (#7103), and never writes `default_permissions` (#7102). Best-effort:
+   *  never fails hook trust on older Codex versions or concurrent conflicts. */
   private async ensurePermissionFallback(client: AppServerClient, timeout: number, log: (line: string) => void): Promise<void> {
     try {
-      const read = await client.request("config/read", {}, timeout);
-      const cfg = read.config && typeof read.config === "object" && !Array.isArray(read.config) ? (read.config as Json) : null;
-      if (!cfg) return;
-      const edits = codexPermissionFallbackEdits(cfg);
-      if (!edits.length) return;
-      await client.request("config/batchWrite", { edits }, timeout);
+      const read = await client.request("config/read", { includeLayers: true }, timeout);
+      const plan = codexPermissionFallbackPlan(read);
+      if (!plan) return;
+      await client.request("config/batchWrite", { edits: plan.edits, expectedVersion: plan.expectedVersion }, timeout);
       log("codex permissions: added fallback permissions.agentswitch for external app resume");
     } catch (err) {
       log(`codex permissions: skipped fallback (${err instanceof Error ? err.message : String(err)})`);

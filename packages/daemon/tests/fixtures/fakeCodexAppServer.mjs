@@ -11,7 +11,9 @@ for (let i = 2; i < process.argv.length; i++) if (process.argv[i] === "-c") flag
 const statePath = process.env.FAKE_CODEX_STATE;
 const configPath = process.env.FAKE_CODEX_CONFIG;
 const state = () => (statePath && existsSync(statePath) ? JSON.parse(readFileSync(statePath, "utf8")) : {});
-const config = () => (configPath && existsSync(configPath) ? JSON.parse(readFileSync(configPath, "utf8")) : {});
+const configRaw = () => (configPath && existsSync(configPath) ? readFileSync(configPath, "utf8") : "{}");
+const config = () => JSON.parse(configRaw());
+const configVersion = () => "sha256:" + createHash("sha256").update(configRaw()).digest("hex");
 const snake = (e) => e.replace(/[A-Z]/g, (c, i) => (i ? "_" : "") + c.toLowerCase());
 const hooks = () => (process.env.FAKE_CODEX_MODE === "old" ? [] : flags.filter((f) => f.startsWith("hooks.")).map((f) => {
   const event = f.slice("hooks.".length, f.indexOf("="));
@@ -29,14 +31,30 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     if (process.env.FAKE_CODEX_NO_CONFIG_READ === "1") {
       send({ id: m.id, error: { code: -32601, message: "config/read not supported" } });
     } else if (!configPath) {
-      // Legacy hook-only tests without FAKE_CODEX_CONFIG: report fallback already present so no extra write/log occurs.
-      send({ id: m.id, result: { config: { default_permissions: ":read-only", permissions: { agentswitch: { extends: ":read-only" } } } } });
+      // Legacy hook-only tests without FAKE_CODEX_CONFIG: report empty config so no extra write/log occurs.
+      send({ id: m.id, result: { config: {}, ...(m.params?.includeLayers ? { layers: [{ name: { type: "user", file: "/fake/config.toml", profile: null }, version: "sha256:empty", config: {} }] } : {}) } });
     } else {
-      send({ id: m.id, result: { config: config() } });
+      const c = config();
+      const version = process.env.FAKE_CODEX_NO_LAYER_VERSION === "1" ? null : configVersion();
+      if (process.env.FAKE_CODEX_RACE_AFTER_READ) {
+        writeFileSync(configPath, process.env.FAKE_CODEX_RACE_AFTER_READ);
+      }
+      send({
+        id: m.id,
+        result: {
+          config: c,
+          ...(m.params?.includeLayers ? { layers: [{ name: { type: "user", file: configPath, profile: null }, version, config: c }] } : {}),
+        },
+      });
     }
   } else if (m.method === "config/batchWrite") {
     const s = state();
     let hookWrote = false;
+    const isPermEdit = m.params.edits.some((e) => e.keyPath === "default_permissions" || e.keyPath === "permissions.agentswitch");
+    if (isPermEdit && configPath && m.params.expectedVersion !== undefined && m.params.expectedVersion !== configVersion()) {
+      send({ id: m.id, error: { code: -32600, message: "configVersionConflict" } });
+      return;
+    }
     const c = config();
     let cfgWrote = false;
     for (const e of m.params.edits) {
