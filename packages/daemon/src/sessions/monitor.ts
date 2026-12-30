@@ -201,6 +201,15 @@ export class SessionMonitor {
     return harness === "opencode" ? this.sources.opencodeDb : this.files.get(`${harness}:${id}`) ?? null;
   }
 
+  /** True when Codex session `id` lives under the Mac's default Codex sessions folder (not an isolated profile's). */
+  isDefaultCodexSession(id: string): boolean {
+    const path = this.files.get(`codex:${id}`) ?? this.locate("codex", id);
+    if (!path) return false;
+    const at = this.canon(path);
+    const root = this.canon(this.sources.codexSessions);
+    return at === root || at.startsWith(root === "/" ? "/" : `${root}/`);
+  }
+
   /** A listed session by its agent and id, wherever it falls in the list; null for one not listed. */
   find(harness: SessionHarness, id: string): SessionSummary | null {
     return this.list().find((s) => s.harness === harness && s.id === id) ?? null;

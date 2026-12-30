@@ -91,6 +91,8 @@ export type ApiDeps = {
   readonly sessionFolders?: ShownFoldersStore;
   /** AgentSwitch's own terminals, the manual entry (docs/terminal-v0.md); absent = off. */
   readonly terminals?: Terminals;
+  /** Local-only per-session Codex -> ChatGPT read-only handoff helper (#7204, #7228); absent = unavailable. */
+  readonly codexHandoff?: (req: { readonly threadId: string; readonly cwd: string }) => Promise<import("../terminals/codexHandoff.js").CodexHandoffResult>;
   /** The shared browser (docs/browser-v0.md); absent = off. */
   readonly browser?: SharedBrowser;
   /** The browser engine — Camoufox and its Playwright — on disk and its updates (docs/browser-v0.md §7); absent = off. */

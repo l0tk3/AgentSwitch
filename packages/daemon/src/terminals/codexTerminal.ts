@@ -32,6 +32,22 @@ const THREAD_WAIT_MS = 8_000;
 /** How often the companion looks which thread the TUI is on, to follow what it writes. */
 const FOLLOW_MS = 1_500;
 
+/** Extracts the resumed Codex thread id when `args` starts with `resume` and defines `default_permissions="agentswitch"`. */
+function resumedAgentswitchThreadId(args: readonly string[]): string | null {
+  if (args[0] !== "resume") return null;
+  if (!args.includes('default_permissions="agentswitch"')) return null;
+  for (let i = 1; i < args.length; i++) {
+    const a = args[i]!;
+    if (a === "-C" || a === "-c" || a === "-m" || a === "-a" || a === "--ask-for-approval" || a === "-s" || a === "--sandbox") {
+      i++;
+      continue;
+    }
+    if (a.startsWith("-")) continue;
+    return a.trim() || null;
+  }
+  return null;
+}
+
 /** A Codex terminal's command line, split for a server and a TUI attached to it. Configuration (`-c key=value`) goes
  *  to the server; the hooks to the server alone (a TUI attached to a server runs none); `tui.*` and the reasoning
  *  effort the terminal starts at to the TUI alone; everything else — a subcommand and its arguments, `-m`, how it asks
@@ -227,6 +243,41 @@ export class CodexCompanion implements Companion {
       return null;
     }
     if (this.stoppedFlag) { this.stopDone = this.proc?.stop(STOP_GRACE_MS).catch(() => undefined) ?? null; return null; }
+    // When resuming under server mode after a `:read-only` ChatGPT handoff (#7228 §6), process-level
+    // `default_permissions="agentswitch"` does NOT override a thread's saved permission profile. Explicitly rebind
+    // the resumed thread to `agentswitch` + `on-request` before the TUI attaches; on failure fall back to direct CLI
+    // TUI so AgentSwitch protections are never silently downgraded.
+    const rebindId = !this.o.restored ? resumedAgentswitchThreadId(this.o.args) : null;
+    if (rebindId) {
+      try {
+        const rpc = await this.rpc();
+        const resumed = await rpc.request("thread/resume", { threadId: rebindId, permissions: "agentswitch", approvalPolicy: "on-request", excludeTurns: true }, CALL_TIMEOUT_MS);
+        const profile = (resumed.activePermissionProfile && typeof resumed.activePermissionProfile === "object" && !Array.isArray(resumed.activePermissionProfile))
+          ? (resumed.activePermissionProfile as Json).id
+          : null;
+        if (profile !== "agentswitch") {
+          throw new Error(`expected activePermissionProfile=agentswitch, got ${String(profile ?? "missing")}`);
+        }
+        const unsub = await rpc.request("thread/unsubscribe", { threadId: rebindId }, CALL_TIMEOUT_MS);
+        if (unsub.status !== "unsubscribed") {
+          throw new Error(`thread/unsubscribe returned ${String(unsub.status ?? "unknown")}`);
+        }
+      } catch (err) {
+        log(`codex terminal: server permission rebind failed, falling back to CLI TUI: ${(err as Error).message}`);
+        this.client?.ws.close();
+        this.client = null;
+        await this.proc?.stop(STOP_GRACE_MS).catch(() => undefined);
+        this.server = null;
+        this.proc = null;
+        return null;
+      }
+      if (this.stoppedFlag) {
+        this.client?.ws.close();
+        this.client = null;
+        this.stopDone = this.proc?.stop(STOP_GRACE_MS).catch(() => undefined) ?? null;
+        return null;
+      }
+    }
     this.proc?.onExit(() => { if (!this.stoppedFlag) log("codex terminal: its server exited"); });
     return { args: [...tui, "--remote", this.server.url, "--remote-auth-token-env", CODEX_REMOTE_TOKEN_ENV], env: { ...this.o.env, [CODEX_REMOTE_TOKEN_ENV]: this.server.token } };
   }
