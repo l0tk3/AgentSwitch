@@ -1642,5 +1642,77 @@ class EdgeHardeningRegressionTests {
         assertEquals(0, runSessionGateCase("pending", 403))
         assertEquals(0, runSessionGateCase("repaired", 503))
         assertEquals(1, runSessionGateCase("pending", 503))
+
+        // 8. #6984: Sibling job receiving 403 `edge_disabled` on `/notice-ack`, `/approval`, or post-409 `/pending` MUST stop job A before field I/O!
+        suspend fun runSiblingGateCase(route: String, statusCode: Int): Int {
+            val dnsCount = java.util.concurrent.atomic.AtomicInteger(0)
+            var stepCount = 0
+            var during = false
+            lateinit var triggerSibling: suspend () -> Unit
+            val trS = FakeTransport({ req, _ ->
+                var code = 200
+                val body = when {
+                    during && route == "post-claim" && req.path.endsWith("/claim") -> {
+                        code = 409; """{"error":"edge_expired"}"""
+                    }
+                    during && (req.path.endsWith("/$route") || (route == "post-claim" && req.path.endsWith("/pending"))) -> {
+                        code = statusCode
+                        if (statusCode == 403) """{"error":"edge_disabled"}""" else """{"error":"unavailable"}"""
+                    }
+                    req.path.endsWith("/register") -> """{"provider":{"providerId":"device:d","pairingEpoch":"p","manifestHash":"$hash"}}"""
+                    req.path.endsWith("/pending") -> """{"snapshot":true,"cursor":6,"pairingEpoch":"p","jobs":[]}"""
+                    req.path.endsWith("/approval") -> """{"ok":true,"jobId":"j-sib-a","executionState":"accepted","dispatchEpoch":1,"lease":{"jobId":"j-sib-a","approvalDigest":"ad","pairingEpoch":"p","dispatchEpoch":1,"networkEpoch":"netA","leaseExpiresAt":220000,"canonicalParamsJson":${JsonPrimitive(canon)}}}"""
+                    req.path.endsWith("/progress") -> {
+                        stepCount++
+                        if (stepCount == 2) {
+                            during = true
+                            try { triggerSibling() } finally { during = false }
+                        }
+                        """{"ok":true,"jobId":"j-sib-a","executionState":"running"}"""
+                    }
+                    req.path.endsWith("/result") -> """{"ok":true,"jobId":"j-sib-a","executionState":"failed","deliveryAcked":true}"""
+                    else -> """{"ok":true}"""
+                }
+                body.toByteArray() to httpResponse(req.url, code)
+            })
+            val apiS = AgentSwitchAPI(FixedEndpoint(APIEndpoint("192.168.1.5", 4713, EndpointKind.Lan)), trS, "fake")
+            val coS = EdgeCoordinator(
+                store = MemoryEdgePartitionStore(),
+                networkProvider = {
+                    object : EdgeNetworkBinding {
+                        override val networkEpoch = "netA"
+                        override val socketFactory: SocketFactory = SocketFactory.getDefault()
+                        override fun resolveAll(hostname: String): List<InetAddress> { dnsCount.incrementAndGet(); return emptyList() }
+                        override fun isLost() = false
+                        override fun observeNetPath() = JsonObject(emptyMap())
+                    }
+                },
+                availabilityProvider = { EdgeRuntimeAvailability("available") to EdgeRuntimeAvailability("available") },
+                nowMs = { 100_000L },
+                ioDispatcher = Dispatchers.Unconfined,
+            )
+            coS.updateGate(gate)
+            val (ks, _) = coS.syncAndReconcile(apiS, "fp", "d", this)
+            coS.handleStreamEvent(apiS, ks, EdgeStreamEvent.Heartbeat(EdgeHeartbeatChallenge("d", "p", "conn", 100_000L)), this)
+            coS.handleStreamEvent(apiS, ks, EdgeStreamEvent.JobPendingApproval(7L, baseJob.copy(jobId = "j-sib-a"), "d", "p"), this)
+            triggerSibling = {
+                if (route == "post-claim") {
+                    coS.handleStreamEvent(apiS, ks, EdgeStreamEvent.JobQueued(8L, baseJob.copy(jobId = "j-sib-b", executionState = "queued", dispatchEpoch = 1, grantId = "g"), deviceId = "d", pairingEpoch = "p"), this)
+                    runCatching { coS.approveJob("j-sib-b", this, confirmedTargetIdentity = pin) }
+                } else {
+                    coS.handleStreamEvent(apiS, ks, EdgeStreamEvent.JobPendingApproval(8L, baseJob.copy(jobId = "j-sib-b"), "d", "p"), this)
+                    if (route == "approval") runCatching { coS.approveJob("j-sib-b", this, confirmedTargetIdentity = pin) }
+                }
+            }
+            coS.approveJob("j-sib-a", this, confirmedTargetIdentity = pin)
+            advanceUntilIdle()
+            return dnsCount.get()
+        }
+        assertEquals(0, runSiblingGateCase("notice-ack", 403))
+        assertEquals(0, runSiblingGateCase("approval", 403))
+        assertEquals(0, runSiblingGateCase("post-claim", 403))
+        assertEquals(1, runSiblingGateCase("notice-ack", 503))
+        assertEquals(1, runSiblingGateCase("approval", 503))
+        assertEquals(1, runSiblingGateCase("post-claim", 503))
     }
 }

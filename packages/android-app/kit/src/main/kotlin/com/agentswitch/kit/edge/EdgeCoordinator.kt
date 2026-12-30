@@ -217,6 +217,52 @@ class EdgeCoordinator(
         return EdgeErrorCode.entries.firstOrNull { it.wire == norm }
     }
 
+    /**
+     * Unified Edge control-plane wrapper (#6984): every control request routes through here so any authoritative
+     * `401` (`APIError.Unauthorized`) or `403` (`edge_disabled` / `edge_forbidden`) immediately invalidates the
+     * matching active partition & sessionGeneration (stopping sibling unsent jobs before field I/O), while late errors
+     * from an old partition or superseded session NEVER disturb the active new partition.
+     */
+    private suspend fun <T> callEdgeControl(
+        api: AgentSwitchAPI,
+        key: EdgePartitionKey?,
+        expectedSessionGen: Long? = null,
+        expectedConnEpoch: String? = null,
+        excludeJobId: String? = null,
+        onlyIfSyncGen: Long? = null,
+        block: suspend () -> T,
+    ): T {
+        return try {
+            block()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: APIError.Unauthorized) {
+            if (onlyIfSyncGen == null || syncGeneration.get() == onlyIfSyncGen) {
+                invalidateIfSameSession(
+                    api = api,
+                    key = key,
+                    expectedSessionGen = expectedSessionGen,
+                    expectedConnEpoch = expectedConnEpoch,
+                    errorCode = EdgeErrorCode.EDGE_UNAUTHORIZED.wire,
+                    excludeJobId = excludeJobId,
+                )
+            }
+            throw e
+        } catch (e: APIError.Http) {
+            if (e.status == 403 && (onlyIfSyncGen == null || syncGeneration.get() == onlyIfSyncGen)) {
+                invalidateIfSameSession(
+                    api = api,
+                    key = key,
+                    expectedSessionGen = expectedSessionGen,
+                    expectedConnEpoch = expectedConnEpoch,
+                    errorCode = extractEdgeErrorCode(e)?.wire ?: EdgeErrorCode.EDGE_DISABLED.wire,
+                    excludeJobId = excludeJobId,
+                )
+            }
+            throw e
+        }
+    }
+
     fun currentSnapshot(): EdgeUiSnapshot {
         val part = activePartition?.let(store::load)
         val (pathAvail, localAvail) = availabilityProvider()
@@ -352,7 +398,12 @@ class EdgeCoordinator(
         }
 
         val preSessionGen = sessionGeneration.get()
-        val registerReply = try {
+        val registerReply = callEdgeControl(
+            api = api,
+            key = activePartition,
+            expectedSessionGen = preSessionGen,
+            onlyIfSyncGen = mySyncGen,
+        ) {
             api.registerEdgeProvider(
                 EdgeRegisterRequest(
                     platform = "android",
@@ -362,21 +413,6 @@ class EdgeCoordinator(
                     networkEpoch = netEpoch,
                 ),
             )
-        } catch (e: APIError.Unauthorized) {
-            if (syncGeneration.get() == mySyncGen) {
-                invalidateIfSameSession(api, activePartition, expectedSessionGen = preSessionGen, errorCode = EdgeErrorCode.EDGE_UNAUTHORIZED.wire)
-            }
-            throw e
-        } catch (e: APIError.Http) {
-            if (e.status == 403 && syncGeneration.get() == mySyncGen) {
-                invalidateIfSameSession(
-                    api,
-                    activePartition,
-                    expectedSessionGen = preSessionGen,
-                    errorCode = extractEdgeErrorCode(e)?.wire ?: EdgeErrorCode.EDGE_DISABLED.wire,
-                )
-            }
-            throw e
         }
         // If server already reports a rotated pairingEpoch (P1 -> P2), freeze P1 BEFORE `/pending` so a subsequent
         // `/pending` 503 NEVER lets stale P1 work proceed, while keeping `mySyncGen` valid for P2 commit (#6975).
@@ -428,23 +464,13 @@ class EdgeCoordinator(
             }
         }
         val pendingSessionGen = sessionGeneration.get()
-        val pendingSnap = try {
+        val pendingSnap = callEdgeControl(
+            api = api,
+            key = activePartition,
+            expectedSessionGen = pendingSessionGen,
+            onlyIfSyncGen = mySyncGen,
+        ) {
             api.edgePendingJobs()
-        } catch (e: APIError.Unauthorized) {
-            if (syncGeneration.get() == mySyncGen) {
-                invalidateIfSameSession(api, activePartition, expectedSessionGen = pendingSessionGen, errorCode = EdgeErrorCode.EDGE_UNAUTHORIZED.wire)
-            }
-            throw e
-        } catch (e: APIError.Http) {
-            if (e.status == 403 && syncGeneration.get() == mySyncGen) {
-                invalidateIfSameSession(
-                    api,
-                    activePartition,
-                    expectedSessionGen = pendingSessionGen,
-                    errorCode = extractEdgeErrorCode(e)?.wire ?: EdgeErrorCode.EDGE_DISABLED.wire,
-                )
-            }
-            throw e
         }
         val regEpoch = registerReply.pairingEpoch?.takeIf { it.isNotBlank() }
         val snapEpoch = pendingSnap.pairingEpoch.takeIf { it.isNotBlank() }
@@ -624,9 +650,14 @@ class EdgeCoordinator(
         }
 
         // Notice-ack ONLY AFTER pending jobs have been atomically persisted (§1.1 #3, #6738).
+        val postSyncSessionGen = sessionGeneration.get()
         for (jobId in newlyNoticed) {
             if (syncGeneration.get() != mySyncGen) return key to committedState.cursor
-            runCatching { api.edgeNoticeAck(jobId) }
+            runCatching {
+                callEdgeControl(api, key, expectedSessionGen = postSyncSessionGen, onlyIfSyncGen = mySyncGen) {
+                    api.edgeNoticeAck(jobId)
+                }
+            }
         }
         // Flush any terminal results (including atomically queued `unknown` orphans & `interrupted` lost-reply intents) until `deliveryAcked`!
         if (syncGeneration.get() == mySyncGen) {
@@ -653,9 +684,12 @@ class EdgeCoordinator(
         scope: CoroutineScope,
     ) {
         val (key, cursor) = syncAndReconcile(api, nodeFingerprint, deviceId, scope)
+        val streamSessionGen = sessionGeneration.get()
         try {
-            api.edgeStream(afterSeq = cursor) { event ->
-                handleStreamEvent(api, key, event, scope)
+            callEdgeControl(api, key, expectedSessionGen = streamSessionGen) {
+                api.edgeStream(afterSeq = cursor) { event ->
+                    handleStreamEvent(api, key, event, scope)
+                }
             }
         } finally {
             mutex.withLock {
@@ -725,20 +759,13 @@ class EdgeCoordinator(
                 }
                 try {
                     val snap = try {
-                        api.edgePendingJobs()
+                        callEdgeControl(api, key, expectedSessionGen = mySessionGen, onlyIfSyncGen = mySyncGen) {
+                            api.edgePendingJobs()
+                        }
                     } catch (e: APIError.Unauthorized) {
-                        invalidateIfSameSession(api, key, expectedSessionGen = mySessionGen, errorCode = EdgeErrorCode.EDGE_UNAUTHORIZED.wire)
                         return false
                     } catch (e: APIError.Http) {
-                        if (e.status == 403) {
-                            invalidateIfSameSession(
-                                api,
-                                key,
-                                expectedSessionGen = mySessionGen,
-                                errorCode = extractEdgeErrorCode(e)?.wire ?: EdgeErrorCode.EDGE_DISABLED.wire,
-                            )
-                            return false
-                        }
+                        if (e.status == 403) return false
                         throw e
                     }
                     if (snap.pairingEpoch != key.pairingEpoch) return false
@@ -875,7 +902,13 @@ class EdgeCoordinator(
                     }
                     if (!committed) return false
                     publish()
-                    for (id in toNotice) runCatching { api.edgeNoticeAck(id) }
+                    for (id in toNotice) {
+                        runCatching {
+                            callEdgeControl(api, key, expectedSessionGen = mySessionGen, onlyIfSyncGen = mySyncGen) {
+                                api.edgeNoticeAck(id)
+                            }
+                        }
+                    }
                     flushPendingResults(api, key)
                     if (gate.canAcceptNewJob && !sessionRevoked) {
                         for (j in toClaim) claimAndExecuteQueued(api, key, j, scope)
@@ -948,9 +981,14 @@ class EdgeCoordinator(
                     applied
                 }
                 if (!accepted) return true
+                val noticeSessionGen = sessionGeneration.get()
                 publish()
-                runCatching { api.edgeNoticeAck(event.job.jobId) }
-                return true
+                runCatching {
+                    callEdgeControl(api, key, expectedSessionGen = noticeSessionGen) {
+                        api.edgeNoticeAck(event.job.jobId)
+                    }
+                }
+                return !sessionRevoked && activeApi === api && activePartition == key
             }
             is EdgeStreamEvent.JobQueued -> {
                 if (event.job != null && event.job.pairingEpoch.isNotBlank() && event.job.pairingEpoch != key.pairingEpoch) {
@@ -1107,8 +1145,11 @@ class EdgeCoordinator(
             throw EdgeException(EdgeErrorCode.EDGE_DENIED, "device and app must be unlocked in foreground")
         }
         val existing = store.load(key).pendingJobs[jobId]
+        val denySessionGen = sessionGeneration.get()
         if (existing?.state != EdgeExecutionState.QUEUED) {
-            api.edgeSubmitApproval(jobId, EdgeApprovalRequest(decision = "deny"))
+            callEdgeControl(api, key, expectedSessionGen = denySessionGen) {
+                api.edgeSubmitApproval(jobId, EdgeApprovalRequest(decision = "deny"))
+            }
         }
         mutex.withLock {
             store.update(key) { prev ->
@@ -1376,7 +1417,9 @@ class EdgeCoordinator(
         val reply = try {
             if (isQueuedConfirmation) {
                 val claimReply = try {
-                    api.edgeClaimJob(jobId, expectedDispatchEpoch, pinnedNetworkEpoch)
+                    callEdgeControl(api, key, expectedSessionGen = pinned.sessionGeneration) {
+                        api.edgeClaimJob(jobId, expectedDispatchEpoch, pinnedNetworkEpoch)
+                    }
                 } catch (e: Exception) {
                     withContext(NonCancellable) {
                         if (isClaimExpired409(e)) {
@@ -1416,14 +1459,16 @@ class EdgeCoordinator(
                 )
             } else {
                 val res = try {
-                    api.edgeSubmitApproval(
-                        jobId,
-                        EdgeApprovalRequest(
-                            decision = "approve",
-                            grantTtlSec = grantTtlSec?.takeIf { it > 0 },
-                            snapshot = snapshot,
-                        ),
-                    )
+                    callEdgeControl(api, key, expectedSessionGen = pinned.sessionGeneration) {
+                        api.edgeSubmitApproval(
+                            jobId,
+                            EdgeApprovalRequest(
+                                decision = "approve",
+                                grantTtlSec = grantTtlSec?.takeIf { it > 0 },
+                                snapshot = snapshot,
+                            ),
+                        )
+                    }
                 } catch (e: Exception) {
                     val definiteClientRejection = e is APIError.Http && e.status in 400..499
                     // Roll back unsent/rejected savedApproval; keep pendingLeaseRequests on 5xx/IO so lost-reply reconciliation closes it (#6742/#6802/#6818).
@@ -1624,7 +1669,9 @@ class EdgeCoordinator(
         // Keep `(key to job.jobId)` in `inFlightLeaseRequests` until AFTER atomic handoff to `activeLeases`/`pendingResults` or exit (#6850).
         try {
             val reply = try {
-                api.edgeClaimJob(job.jobId, job.dispatchEpoch, pinnedNetworkEpoch)
+                callEdgeControl(api, key, expectedSessionGen = pinned.sessionGeneration) {
+                    api.edgeClaimJob(job.jobId, job.dispatchEpoch, pinnedNetworkEpoch)
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -1912,7 +1959,12 @@ class EdgeCoordinator(
         }
         publish()
 
-        val authoritative = runCatching { api.edgePendingJobs() }.getOrNull()
+        val pre409SessionGen = sessionGeneration.get()
+        val authoritative = runCatching {
+            callEdgeControl(api, key, expectedSessionGen = pre409SessionGen) {
+                api.edgePendingJobs()
+            }
+        }.getOrNull()
         val currentState = runCatching { store.load(key) }.getOrNull()
         val snapshotValid = authoritative != null &&
             currentState != null &&
@@ -2144,32 +2196,25 @@ class EdgeCoordinator(
         val effectiveDeadlineMs = effectiveDeadline(lease, job, snapshot)
         suspend fun step(s: EdgeProgressStep) {
             try {
-                api.edgeReportProgress(job.jobId, lease.dispatchEpoch, s)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: APIError.Unauthorized) {
-                invalidateIfSameSession(
+                callEdgeControl(
                     api = api,
                     key = key,
                     expectedSessionGen = pinned.sessionGeneration,
-                    errorCode = EdgeErrorCode.EDGE_UNAUTHORIZED.wire,
                     excludeJobId = job.jobId,
-                )
+                ) {
+                    api.edgeReportProgress(job.jobId, lease.dispatchEpoch, s)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: APIError.Unauthorized) {
                 if (s != EdgeProgressStep.UPLOADING) {
                     throw EdgeException(EdgeErrorCode.EDGE_UNAUTHORIZED, "edge unauthorized during ${s.wire}")
                 }
             } catch (e: APIError.Http) {
                 when (e.status) {
                     403 -> {
-                        val code = extractEdgeErrorCode(e) ?: EdgeErrorCode.EDGE_DISABLED
-                        invalidateIfSameSession(
-                            api = api,
-                            key = key,
-                            expectedSessionGen = pinned.sessionGeneration,
-                            errorCode = code.wire,
-                            excludeJobId = job.jobId,
-                        )
                         if (s != EdgeProgressStep.UPLOADING) {
+                            val code = extractEdgeErrorCode(e) ?: EdgeErrorCode.EDGE_DISABLED
                             throw EdgeException(code, "edge disabled/forbidden during ${s.wire}")
                         }
                     }
@@ -2409,8 +2454,11 @@ class EdgeCoordinator(
                 )
             }
         }
+        val resultSessionGen = sessionGeneration.get()
         try {
-            val reply = api.edgeSubmitResult(jobId, request)
+            val reply = callEdgeControl(api, key, expectedSessionGen = resultSessionGen, excludeJobId = jobId) {
+                api.edgeSubmitResult(jobId, request)
+            }
             if (reply.deliveryAcked && reply.jobId == jobId) {
                 mutex.withLock {
                     store.update(key) { prev ->
@@ -2444,9 +2492,12 @@ class EdgeCoordinator(
         val outbox = store.load(key).pendingResults.values.filter { !it.reconcileNeeded }
         if (outbox.isEmpty()) return
         mutex.withLock { lastFlushAtByPartition[key.storageId] = nowMs() }
+        val flushSessionGen = sessionGeneration.get()
         for (item in outbox) {
             try {
-                val reply = api.edgeSubmitResult(item.jobId, item.request)
+                val reply = callEdgeControl(api, key, expectedSessionGen = flushSessionGen) {
+                    api.edgeSubmitResult(item.jobId, item.request)
+                }
                 if (reply.deliveryAcked && reply.jobId == item.jobId) {
                     mutex.withLock {
                         store.update(key) { prev ->
@@ -2479,26 +2530,11 @@ class EdgeCoordinator(
     private suspend fun reconcilePendingOutbox(api: AgentSwitchAPI, key: EdgePartitionKey) {
         val mySessionGen = sessionGeneration.get()
         mutex.withLock { lastFlushAtByPartition[key.storageId] = nowMs() }
-        val snap = try {
-            api.edgePendingJobs()
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: APIError.Unauthorized) {
-            invalidateIfSameSession(api, key, expectedSessionGen = mySessionGen, errorCode = EdgeErrorCode.EDGE_UNAUTHORIZED.wire)
-            return
-        } catch (e: APIError.Http) {
-            if (e.status == 403) {
-                invalidateIfSameSession(
-                    api,
-                    key,
-                    expectedSessionGen = mySessionGen,
-                    errorCode = extractEdgeErrorCode(e)?.wire ?: EdgeErrorCode.EDGE_DISABLED.wire,
-                )
+        val snap = runCatching {
+            callEdgeControl(api, key, expectedSessionGen = mySessionGen) {
+                api.edgePendingJobs()
             }
-            return
-        } catch (_: Exception) {
-            return
-        }
+        }.getOrNull() ?: return
         if (snap.pairingEpoch != key.pairingEpoch) return
         val serverActive = snap.jobs.mapTo(HashSet()) { it.jobId to it.dispatchEpoch }
         mutex.withLock {
@@ -2531,16 +2567,19 @@ class EdgeCoordinator(
                 hasLocalDeviceSecrets = credentialProvider?.hasEnrolledCredentials() == true,
             )
             val corrupted = store.load(key).corrupted
+            val capSessionGen = sessionGeneration.get()
             val ok = runCatching {
-                api.registerEdgeProvider(
-                    EdgeRegisterRequest(
-                        platform = "android",
-                        capabilities = caps,
-                        canAcceptNewJob = gate.canAcceptNewJob && !corrupted,
-                        activeJobs = currentActiveJobSummaries(key),
-                        networkEpoch = networkProvider()?.networkEpoch,
-                    ),
-                )
+                callEdgeControl(api, key, expectedSessionGen = capSessionGen) {
+                    api.registerEdgeProvider(
+                        EdgeRegisterRequest(
+                            platform = "android",
+                            capabilities = caps,
+                            canAcceptNewJob = gate.canAcceptNewJob && !corrupted,
+                            activeJobs = currentActiveJobSummaries(key),
+                            networkEpoch = networkProvider()?.networkEpoch,
+                        ),
+                    )
+                }
             }.isSuccess
             if (ok) {
                 mutex.withLock {
@@ -2597,26 +2636,11 @@ class EdgeCoordinator(
         }
         if (targetIntents.isEmpty()) return
 
-        val snap = try {
-            api.edgePendingJobs()
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: APIError.Unauthorized) {
-            invalidateIfSameSession(api, key, expectedSessionGen = mySessionGen, errorCode = EdgeErrorCode.EDGE_UNAUTHORIZED.wire)
-            return
-        } catch (e: APIError.Http) {
-            if (e.status == 403) {
-                invalidateIfSameSession(
-                    api,
-                    key,
-                    expectedSessionGen = mySessionGen,
-                    errorCode = extractEdgeErrorCode(e)?.wire ?: EdgeErrorCode.EDGE_DISABLED.wire,
-                )
+        val snap = runCatching {
+            callEdgeControl(api, key, expectedSessionGen = mySessionGen, onlyIfSyncGen = mySyncGen) {
+                api.edgePendingJobs()
             }
-            return
-        } catch (_: Exception) {
-            return
-        }
+        }.getOrNull() ?: return
         if (snap.pairingEpoch != key.pairingEpoch) return
 
         val expectedProviderId = activeProviderId ?: "device:${key.deviceId}"
@@ -2727,15 +2751,17 @@ class EdgeCoordinator(
         var shouldReconcileIntents = false
         try {
             val corrupted = store.load(key).corrupted
-            val reply = api.edgeHeartbeat(
-                EdgeHeartbeatRequest(
-                    pairingEpoch = key.pairingEpoch,
-                    connectionEpoch = connEpoch,
-                    canAcceptNewJob = gate.canAcceptNewJob && !corrupted && !sessionRevoked,
-                    activeJobs = currentActiveJobSummaries(key),
-                    networkEpoch = networkProvider()?.networkEpoch,
-                ),
-            )
+            val reply = callEdgeControl(api, key, expectedConnEpoch = connEpoch) {
+                api.edgeHeartbeat(
+                    EdgeHeartbeatRequest(
+                        pairingEpoch = key.pairingEpoch,
+                        connectionEpoch = connEpoch,
+                        canAcceptNewJob = gate.canAcceptNewJob && !corrupted && !sessionRevoked,
+                        activeJobs = currentActiveJobSummaries(key),
+                        networkEpoch = networkProvider()?.networkEpoch,
+                    ),
+                )
+            }
             // Require HTTP 200 AND `reply.ok == true` before marking `backhaulReady = "ready"` (#6699/#6733).
             if (!reply.ok) {
                 mutex.withLock {
@@ -2776,23 +2802,9 @@ class EdgeCoordinator(
         } catch (e: CancellationException) {
             throw e
         } catch (e: APIError.Unauthorized) {
-            invalidateIfSameSession(
-                api = api,
-                key = key,
-                expectedConnEpoch = connEpoch,
-                errorCode = EdgeErrorCode.EDGE_UNAUTHORIZED.wire,
-            )
             return
         } catch (e: APIError.Http) {
-            if (e.status == 403) {
-                invalidateIfSameSession(
-                    api = api,
-                    key = key,
-                    expectedConnEpoch = connEpoch,
-                    errorCode = extractEdgeErrorCode(e)?.wire ?: EdgeErrorCode.EDGE_DISABLED.wire,
-                )
-                return
-            }
+            if (e.status == 403) return
             mutex.withLock {
                 if (activeApi === api && activeConnectionEpoch == connEpoch) {
                     backhaulReady = "unknown"
