@@ -9,6 +9,7 @@ import { Hono } from "hono";
 import { describe, expect, it } from "vitest";
 import { SeatRewind, type RewindDeps } from "../src/api/roomRewind.js";
 import { mountSessions } from "../src/api/sessions.js";
+import { follow } from "../src/rooms/follow.js";
 import {
   agyCutAtPoint,
   agyCutBeforeHanded,
@@ -850,6 +851,49 @@ describe("SeatRewind end-to-end for agy", () => {
         terminal: "t-agy-2",
         session: { id: NEW_ID },
       });
+    }
+  });
+
+  it("notes un-noted third-room seats added mid-fork before stop so follow() cannot misbind and OLD_ID is retained (#6926)", async () => {
+    for (const via of ["terminal", "recall"] as const) {
+      for (const noted of [true, false]) {
+        let thirdRoomId = "";
+        let thirdMember = "";
+        const s = setupSeat(async () => {
+          thirdRoomId = s.store.create({ name: "new-third" }).id;
+          const st = s.store.seat(thirdRoomId, { terminal: "t-agy-1", was: s.was });
+          thirdMember = st.member!;
+          if (noted) s.store.note(thirdRoomId, st.handle, { id: OLD_ID, cwd: "/work" });
+          return { id: NEW_ID };
+        });
+        const d = (s.rewind as unknown as { d: { callLocal: (m: string, p: string, b?: unknown) => Promise<{ status: number; body: unknown }> } }).d;
+        const origCall = d.callLocal;
+        d.callLocal = async (m, p, b) => {
+          if (m === "DELETE" && p.split("?")[0] === "/terminals/t-agy-1") s.infos.delete("t-agy-1");
+          if (m === "POST" && p === "/terminals/resume") {
+            follow(s.store, [{
+              id: "unrelated",
+              session: "another-session",
+              cwd: "/work",
+              exited: false,
+              resumedFrom: null,
+              forked: false,
+              was: s.was,
+            }]);
+          }
+          return origCall(m, p, b);
+        };
+        if (via === "terminal") {
+          await s.rewind.rewindTerminal("t-agy-1", (await s.rewind.pointsOf("t-agy-1")).points[0]!.id);
+        } else {
+          await s.rewind.recall(s.room.id, 4);
+        }
+        await s.rewind.dropping;
+        const after = s.store.get(thirdRoomId).seats.find((row) => row.member === thirdMember)!;
+        expect(after.terminal).not.toBe("unrelated");
+        expect(after.session?.id).toBe(OLD_ID);
+        expect(s.events).not.toContain(`DELETE /sessions/agy/${OLD_ID}`);
+      }
     }
   });
 });

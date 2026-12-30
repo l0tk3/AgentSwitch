@@ -159,6 +159,21 @@ export class SeatRewind {
     return this.seatStillMatches(roomId, handle, expectedTerminal, session.id, expectedMember);
   }
 
+  /** Immediately before stopping `oldTerminal`, scan every live local room seat currently bound to `oldTerminal`
+   *  (including seats added mid-fork outside the initial snapshot) and persist `session` onto any un-noted seat so
+   *  `follow()` cannot misbind it after `host.remove` and `sourceStillReferenced` preserves `session.id` (#6909, #6926). */
+  private persistAllSeatsOnTerminal(oldTerminal: string, session: SeatSession): boolean {
+    if (!this.terminalStillMatches(oldTerminal, session.id)) return false;
+    for (const r of this.d.rooms.list()) {
+      for (const s of this.d.rooms.get(r.id).seats) {
+        if (s.kind !== "session" || s.left !== undefined || s.remote) continue;
+        if (s.terminal !== oldTerminal) continue;
+        if (!this.ensureSeatNoted(r.id, s.handle, oldTerminal, s.session ?? session, s.member)) return false;
+      }
+    }
+    return true;
+  }
+
   /** Whether any active room seat or live terminal still references `sessionId` or `oldTerminal`. */
   private sourceStillReferenced(sessionId: string, oldTerminal: string | undefined): boolean {
     for (const r of this.d.rooms.list()) {
@@ -306,9 +321,14 @@ export class SeatRewind {
           await this.cleanupOrphanFork("agy", made.id);
           return { handle, ok: false, error: "终端会话已变更，已取消退回" };
         }
-        // Persist verified session onto any un-noted local seats before `org.stop` removes the terminal from `host` (#6909).
+        // Persist verified session onto ALL live local seats on `seat.terminal` (including mid-fork joins) before
+        // `org.stop` removes the terminal from `host` (#6909, #6926).
         try {
           if (!this.ensureSeatNoted(roomId, handle, seat.terminal, session, seat.member)) {
+            await this.cleanupOrphanFork("agy", made.id);
+            return { handle, ok: false, error: "成员会话已变更，已取消退回" };
+          }
+          if (seat.terminal && info && info.status !== "exited" && !this.persistAllSeatsOnTerminal(seat.terminal, session)) {
             await this.cleanupOrphanFork("agy", made.id);
             return { handle, ok: false, error: "成员会话已变更，已取消退回" };
           }
@@ -639,18 +659,15 @@ export class SeatRewind {
           await this.cleanupOrphanFork("agy", made.id);
           throw new RoomError(409, "终端会话已变更，已取消退回");
         }
-        // Persist verified session onto un-noted local seats before `org.stop` removes `terminal` from `host` (#6909).
-        for (const { room, seat } of sits) {
-          if (!this.seatStillMatches(room.id, seat.handle, terminal, session.id, seat.member)) continue;
-          try {
-            if (!this.ensureSeatNoted(room.id, seat.handle, terminal, seat.session ?? session, seat.member)) {
-              await this.cleanupOrphanFork("agy", made.id);
-              throw new RoomError(409, "成员会话已变更，已取消退回");
-            }
-          } catch (err) {
-            await this.cleanupOrphanFork("agy", made.id);
-            throw err instanceof RoomError ? err : new RoomError(409, "写入成员会话失败，已取消退回");
+        // Persist verified session onto ALL live local seats on `terminal` (including mid-fork joins) before
+        // `org.stop` removes `terminal` from `host` (#6909, #6926).
+        try {
+          if (!this.persistAllSeatsOnTerminal(terminal, session)) {
+            throw new RoomError(409, "成员会话已变更，已取消退回");
           }
+        } catch (err) {
+          await this.cleanupOrphanFork("agy", made.id);
+          throw err instanceof RoomError ? err : new RoomError(409, "写入成员会话失败，已取消退回");
         }
         this.d.noteProfile(made.id, session.profile ?? null, "agy");
         if (info.status !== "exited") {
