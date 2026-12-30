@@ -199,6 +199,8 @@ export type ExecLease = {
   readonly approvalDigest: string;
   readonly pairingEpoch: string;
   readonly dispatchEpoch: number;
+  /** Approved/claimed field network epoch echoed by Daemon (non-null for all network-targeted mobile leases; #6736). */
+  readonly networkEpoch?: string | null;
   /** Strictly `<= min(job.deadlineAt, snapshot.expiresAt, grant.expiresAt)`. */
   readonly leaseExpiresAt: number;
   readonly params?: Record<string, unknown>;

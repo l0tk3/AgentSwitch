@@ -416,9 +416,10 @@ describe("Edge API Role Matrix, Cross-Node Isolation, Vault Rotation, Mobile Flo
     );
     expect(appRes.status).toBe(200);
     const appBody = await appRes.json() as {
-      lease: { jobId: string; dispatchEpoch: number; leaseExpiresAt: number; params?: Record<string, unknown>; canonicalParamsJson?: string };
+      lease: { jobId: string; dispatchEpoch: number; leaseExpiresAt: number; networkEpoch?: string | null; params?: Record<string, unknown>; canonicalParamsJson?: string };
     };
     expect(appBody.lease.jobId).toBe(inv.job.id);
+    expect(appBody.lease.networkEpoch).toBe("wifi-office-1");
     expect(appBody.lease.leaseExpiresAt).toBeLessThanOrEqual(inv.job.deadlineAt);
     expect(appBody.lease.params).toEqual({ method: "GET", path: "/health" });
     expect(appBody.lease.canonicalParamsJson).toBe('{"method":"GET","path":"/health"}');

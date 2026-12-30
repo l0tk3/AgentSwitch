@@ -117,6 +117,7 @@ const ApprovalSchema = z.object({
 
 const ClaimSchema = z.object({
   dispatchEpoch: z.number().int().min(0),
+  networkEpoch: z.string().max(128).nullable().optional(),
 });
 
 const ProgressSchema = z.object({
@@ -464,7 +465,12 @@ export function mountEdge(app: Hono, deps: EdgeApiDeps): void {
     const parsed = ClaimSchema.safeParse(raw);
     if (!parsed.success) return c.json({ error: "edge_bad_request" }, 400);
     try {
-      const out = engine.mobileClaimQueued(caller.deviceId, c.req.param("id"), parsed.data.dispatchEpoch);
+      const out = engine.mobileClaimQueued(
+        caller.deviceId,
+        c.req.param("id"),
+        parsed.data.dispatchEpoch,
+        parsed.data.networkEpoch,
+      );
       return c.json({ ok: true, jobId: out.job.id, executionState: out.job.executionState, lease: out.lease });
     } catch (err) {
       return safeError(c, err, true);

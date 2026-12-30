@@ -438,12 +438,22 @@ export class EdgeStore {
     return true;
   }
 
-  /** True iff an attached grant (when present) is still unrevoked and unexpired (#6635 ②). */
-  private isGrantStillValidInTx(grantId: string | null, now: number): { readonly ok: boolean; readonly expiresAt: number | null } {
-    if (!grantId) return { ok: true, expiresAt: null };
-    const r = this.db.prepare("SELECT expires_at, revoked_at FROM edge_grants WHERE id = ?").get(grantId) as RawRow | undefined;
-    if (!r || r.revoked_at !== null || Number(r.expires_at) <= now) return { ok: false, expiresAt: null };
-    return { ok: true, expiresAt: Number(r.expires_at) };
+  /** True iff an attached grant (when present) is still unrevoked and unexpired (#6635 ②, #6736). */
+  private isGrantStillValidInTx(grantId: string | null, now: number): {
+    readonly ok: boolean;
+    readonly expiresAt: number | null;
+    readonly networkEpoch: string | null;
+  } {
+    if (!grantId) return { ok: true, expiresAt: null, networkEpoch: null };
+    const r = this.db.prepare("SELECT expires_at, revoked_at, network_epoch FROM edge_grants WHERE id = ?").get(grantId) as RawRow | undefined;
+    if (!r || r.revoked_at !== null || Number(r.expires_at) <= now) {
+      return { ok: false, expiresAt: null, networkEpoch: null };
+    }
+    return {
+      ok: true,
+      expiresAt: Number(r.expires_at),
+      networkEpoch: r.network_epoch == null ? null : String(r.network_epoch),
+    };
   }
 
   // ---------------------------------------------------------------------------
@@ -737,6 +747,7 @@ export class EdgeStore {
     readonly approvalDigest: string;
     readonly grantExpiresAt: number;
     readonly grantInput?: GrantInsertInput;
+    readonly networkEpoch?: string | null;
     readonly params?: Record<string, unknown>;
     readonly canonicalParamsJson?: string;
     readonly actor: string;
@@ -782,6 +793,7 @@ export class EdgeStore {
         approvalDigest: opts.approvalDigest,
         pairingEpoch: job.pairingEpoch,
         dispatchEpoch: job.dispatchEpoch,
+        ...(opts.networkEpoch !== undefined ? { networkEpoch: opts.networkEpoch } : {}),
         leaseExpiresAt: finalLeaseExpiresAt,
         ...(opts.params ? { params: opts.params } : {}),
         ...(opts.canonicalParamsJson !== undefined ? { canonicalParamsJson: opts.canonicalParamsJson } : {}),
@@ -791,11 +803,13 @@ export class EdgeStore {
     });
   }
 
-  /** CAS 2b: `queued → accepted` (re-checks active origin & unrevoked grant before issuing `ExecLease`; #6635 ②). */
+  /** CAS 2b: `queued → accepted` (re-checks active origin, unrevoked grant, & grant networkEpoch before issuing `ExecLease`; #6635 ②, #6736). */
   claimQueued(jobId: string, opts: {
     readonly dispatchEpoch: number;
     readonly pairingEpoch: string;
     readonly grantExpiresAt?: number;
+    readonly expectedNetworkEpoch?: string | null;
+    readonly networkEpoch?: string | null;
     readonly params?: Record<string, unknown>;
     readonly canonicalParamsJson?: string;
     readonly now?: number;
@@ -806,6 +820,10 @@ export class EdgeStore {
       if (!existing || !this.isOriginStillValidInTx(existing)) return null;
       const grantCheck = this.isGrantStillValidInTx(existing.grantId, now);
       if (!grantCheck.ok) return null;
+      if (existing.targetOrigin !== null && existing.providerId.startsWith("device:")) {
+        if (!opts.expectedNetworkEpoch || !opts.expectedNetworkEpoch.trim()) return null;
+        if (existing.grantId !== null && grantCheck.networkEpoch !== opts.expectedNetworkEpoch) return null;
+      }
 
       const capExpires = Math.min(
         existing.deadlineAt,
@@ -837,6 +855,7 @@ export class EdgeStore {
         approvalDigest: job.approvalDigest!,
         pairingEpoch: job.pairingEpoch,
         dispatchEpoch: job.dispatchEpoch,
+        ...(opts.networkEpoch !== undefined ? { networkEpoch: opts.networkEpoch } : {}),
         leaseExpiresAt: capExpires,
         ...(opts.params ? { params: opts.params } : {}),
         ...(opts.canonicalParamsJson !== undefined ? { canonicalParamsJson: opts.canonicalParamsJson } : {}),

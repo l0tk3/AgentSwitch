@@ -471,27 +471,36 @@ describe("Edge Phase 1 Security & Protocol Regressions (#6635–#6639, A1–A5)"
     expect(() => f.e.mobileApproval("d", jInc.id, reqValid)).toThrow();
     heartbeat("office");
 
-    // 4) Establish grant + queued job; verify claim delivers canonicalParamsJson once, then test heartbeat(null) & unavailable cap
+    // 4) Establish grant + queued job; verify claim requires matching networkEpoch, echoes networkEpoch, delivers canonicalParamsJson once, then test heartbeat(null) & unavailable cap (#6736)
     const r1 = f.e.mobileApproval("d", jInc.id, reqValid);
+    expect(r1.lease?.networkEpoch).toBe("office");
     f.e.mobileResult("d", jInc.id, { dispatchEpoch: r1.lease!.dispatchEpoch, state: "succeeded", result: { status: 200 } });
 
     const { job: q1 } = await f.e.invoke({ ...mob, idempotencyKey: "q-ok" });
     expect(q1.executionState).toBe("queued");
-    const claimed = f.e.mobileClaimQueued("d", q1.id, q1.dispatchEpoch);
+    // Missing or mismatched networkEpoch MUST reject 409 without consuming lease (#6736)
+    expect(() => f.e.mobileClaimQueued("d", q1.id, q1.dispatchEpoch)).toThrow();
+    expect(() => f.e.mobileClaimQueued("d", q1.id, q1.dispatchEpoch, null)).toThrow();
+    expect(() => f.e.mobileClaimQueued("d", q1.id, q1.dispatchEpoch, "field")).toThrow();
+    expect(f.e.store.getJob(q1.id)?.executionState).toBe("queued");
+    expect(f.e.store.getJob(q1.id)?.execLeaseIssued).toBe(false);
+
+    const claimed = f.e.mobileClaimQueued("d", q1.id, q1.dispatchEpoch, "office");
+    expect(claimed.lease.networkEpoch).toBe("office");
     expect(claimed.lease.params).toEqual(mob.params);
     expect(claimed.lease.canonicalParamsJson).toBe(canonicalJson(mob.params));
-    expect(() => f.e.mobileClaimQueued("d", q1.id, q1.dispatchEpoch)).toThrow();
+    expect(() => f.e.mobileClaimQueued("d", q1.id, q1.dispatchEpoch, "office")).toThrow();
 
     const { job: q2 } = await f.e.invoke({ ...mob, idempotencyKey: "q-null-net" });
     expect(q2.executionState).toBe("queued");
     heartbeat(null);
-    expect(() => f.e.mobileClaimQueued("d", q2.id, q2.dispatchEpoch)).toThrow();
+    expect(() => f.e.mobileClaimQueued("d", q2.id, q2.dispatchEpoch, "office")).toThrow();
     heartbeat("office");
 
     const { job: q3 } = await f.e.invoke({ ...mob, idempotencyKey: "q-unavail" });
     expect(q3.executionState).toBe("queued");
     f.register("office", { ...cap, runtimeAvailability: { status: "unavailable" } });
-    expect(() => f.e.mobileClaimQueued("d", q3.id, q3.dispatchEpoch)).toThrow();
+    expect(() => f.e.mobileClaimQueued("d", q3.id, q3.dispatchEpoch, "office")).toThrow();
   });
 
   it("#6646 ④: getJobForScope hides expired resultSummary before periodic sweep", async () => {
@@ -868,7 +877,7 @@ describe("Edge Phase 1 Security & Protocol Regressions (#6635–#6639, A1–A5)"
     // Same-millisecond /claim on queued job o2 has higher monotonic issueSeq than o1
     const { job: o2 } = await f2.e.invoke({ ...mob, idempotencyKey: "ord-2" });
     expect(o2.executionState).toBe("queued");
-    const l2 = f2.e.mobileClaimQueued("d", o2.id, o2.dispatchEpoch).lease;
+    const l2 = f2.e.mobileClaimQueued("d", o2.id, o2.dispatchEpoch, "office").lease;
     f2.e.mobileResult("d", o2.id, { dispatchEpoch: l2.dispatchEpoch, state: "failed", errorCode: "edge_internal_error", targetReachable: { origin, status: "unreachable", networkEpoch: "office" } });
     const afterO2 = f2.e.registry.get("device:d")?.availability.targetReachable[origin];
     expect(afterO2?.status).toBe("unreachable");

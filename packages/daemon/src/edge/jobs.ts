@@ -1188,13 +1188,14 @@ export class EdgeEngine {
     }
     const frozenCopy = JSON.parse(ctx.canonicalParamsJson) as Record<string, unknown>;
 
-    // Atomic CAS + optional grant insert + ExecLease carrying frozen `canonicalParamsJson` & matching `params` (#6641, #6646 ②, #6653 ③, A1)
+    // Atomic CAS + optional grant insert + ExecLease carrying frozen `canonicalParamsJson`, `networkEpoch` & matching `params` (#6641, #6646 ②, #6653 ③, #6736, A1)
     const issued = this.store.approveAndIssueLease(jobId, {
       providerId,
       pairingEpoch: setting.pairingEpoch,
       approvalDigest,
       grantExpiresAt: Math.min(effectiveExpiresAt, grantExpiresAt),
       ...(grantInput ? { grantInput } : {}),
+      networkEpoch,
       params: frozenCopy,
       canonicalParamsJson: ctx.canonicalParamsJson,
       actor: providerId,
@@ -1208,8 +1209,14 @@ export class EdgeEngine {
     return { job: issued.job, lease: issued.lease, ...(issued.grant ? { grant: issued.grant } : {}) };
   }
 
-  /** Mobile claim for a pre-approved `queued` job: verifies non-null matching networkEpoch, available capability & frozen params digest (#6646 ③, #6648 ②, #6653 ③). */
-  mobileClaimQueued(deviceId: string, jobId: string, dispatchEpoch: number): { readonly job: EdgeJobRow; readonly lease: ExecLease } {
+  /** Mobile claim for a pre-approved `queued` job: verifies caller-bound `networkEpoch` matches job, grant, and registered networkEpoch,
+   *  capability is available, & frozen params digest matches; never consumes lease on mismatch (#6646 ③, #6648 ②, #6653 ③, #6736). */
+  mobileClaimQueued(
+    deviceId: string,
+    jobId: string,
+    dispatchEpoch: number,
+    claimedNetworkEpoch?: string | null,
+  ): { readonly job: EdgeJobRow; readonly lease: ExecLease } {
     const setting = this.requireEnabledDevice(deviceId);
     const job = this.store.getJob(jobId);
     if (!job || job.providerId !== `device:${deviceId}`) throw new EdgeError(404, "edge_not_found");
@@ -1223,13 +1230,16 @@ export class EdgeEngine {
     if (!currentCap || currentCap.runtimeAvailability.status !== "available") {
       throw new EdgeError(409, "edge_capability_unavailable");
     }
-    let claimNetworkEpoch: string | null = null;
+    let claimNetworkEpoch: string | null = claimedNetworkEpoch ?? currentProvider.availability.networkEpoch;
     if (ctx.targetOrigin !== null) {
       const currentNet = currentProvider.availability.networkEpoch;
-      if (!currentNet || !ctx.networkEpoch || currentNet !== ctx.networkEpoch) {
-        throw new EdgeError(409, "edge_stale_epoch");
+      const reqNet = typeof claimedNetworkEpoch === "string" && claimedNetworkEpoch.trim().length > 0
+        ? claimedNetworkEpoch.trim()
+        : null;
+      if (!reqNet || !currentNet || !ctx.networkEpoch || reqNet !== currentNet || reqNet !== ctx.networkEpoch) {
+        throw new EdgeError(409, "edge_stale_epoch", "claimed networkEpoch missing or mismatched with active/job network");
       }
-      claimNetworkEpoch = currentNet;
+      claimNetworkEpoch = reqNet;
     }
     if (sha256Hex(ctx.canonicalParamsJson) !== ctx.paramsDigest) {
       throw new EdgeError(409, "edge_conflict", "frozen canonical params digest mismatch");
@@ -1239,6 +1249,8 @@ export class EdgeEngine {
     const claimed = this.store.claimQueued(jobId, {
       dispatchEpoch,
       pairingEpoch: setting.pairingEpoch,
+      ...(ctx.targetOrigin !== null ? { expectedNetworkEpoch: claimNetworkEpoch } : {}),
+      networkEpoch: claimNetworkEpoch,
       params: JSON.parse(ctx.canonicalParamsJson) as Record<string, unknown>,
       canonicalParamsJson: ctx.canonicalParamsJson,
       now,
