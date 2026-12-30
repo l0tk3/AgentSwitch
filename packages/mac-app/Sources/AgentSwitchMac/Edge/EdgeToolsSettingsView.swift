@@ -144,23 +144,18 @@ struct EdgeToolsSettingsView: View {
                 Text("Peer Nodes Allowed to Call This Mac")
                     .font(look.isClassic ? .subheadline.weight(.medium) : .system(size: 11.5, weight: .semibold, design: .monospaced))
                     .foregroundStyle(look.isClassic ? .primary : Look.ink)
-                switch support {
-                case .supported:
-                    Text("Paired PCs stay off by default. Turning a node on allows its requests on this Mac without approval prompts (Vault passwords still ask). Turning off stops active peer requests immediately.")
-                        .font(look.isClassic ? .caption : .system(size: 10.5, design: .monospaced))
-                        .foregroundStyle(look.isClassic ? .secondary : Look.ink2)
-                        .fixedSize(horizontal: false, vertical: true)
-                case .unknown:
-                    Text(checking
-                         ? "Checking daemon support for per-node Edge access…"
-                         : "Daemon support for per-node Edge access is not confirmed yet. Refresh to retry.")
-                        .font(look.isClassic ? .caption : .system(size: 10.5, design: .monospaced))
-                        .foregroundStyle(store.peerNodes.isEmpty || checking ? (look.isClassic ? .secondary : Look.ink2) : Color.waiting)
-                case .unsupported:
-                    Text("Update the local daemon to control per-node Edge access. Older daemons do not enforce per-node blocking.")
-                        .font(look.isClassic ? .caption : .system(size: 10.5, design: .monospaced))
-                        .foregroundStyle(store.peerNodes.isEmpty ? (look.isClassic ? .secondary : Look.ink2) : Color.waiting)
-                }
+                Text(Self.peerNodesHelperText(
+                    support: support,
+                    localAutoApproveSupported: store.localAutoApproveSupported,
+                    checking: checking
+                ))
+                    .font(look.isClassic ? .caption : .system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(
+                        support == .supported || store.peerNodes.isEmpty || (support == .unknown && checking)
+                            ? (look.isClassic ? .secondary : Look.ink2)
+                            : Color.waiting
+                    )
+                    .fixedSize(horizontal: false, vertical: true)
             }
             .padding(.vertical, 2)
 
@@ -191,6 +186,7 @@ struct EdgeToolsSettingsView: View {
             EdgeRemotePhoneApprovalRowView(
                 remotePhoneApprovals: store.settings.remotePhoneApprovals,
                 support: support,
+                localAutoApproveSupported: store.localAutoApproveSupported,
                 checking: checking,
                 busy: store.busySettings,
                 syncVersion: store.syncVersion
@@ -199,6 +195,26 @@ struct EdgeToolsSettingsView: View {
             }
         } header: {
             SectionLabel("This Mac's Edge Tools")
+        }
+    }
+
+    static func peerNodesHelperText(
+        support: EdgeToolsStore.SettingsSupport,
+        localAutoApproveSupported: Bool,
+        checking: Bool
+    ) -> String {
+        switch support {
+        case .supported:
+            if localAutoApproveSupported {
+                return "Paired PCs stay off by default. Turning a node on allows its requests (including LAN/private targets) on this Mac without approval prompts (Vault passwords still ask). Turning off stops active peer requests immediately."
+            }
+            return "Paired PCs stay off by default until enabled here. On this daemon version, peer requests may still ask for approval. Turning off revokes peer grants immediately."
+        case .unknown:
+            return checking
+                ? "Checking daemon support for per-node Edge access…"
+                : "Daemon support for per-node Edge access is not confirmed yet. Refresh to retry."
+        case .unsupported:
+            return "Update the local daemon to control per-node Edge access. Older daemons do not enforce per-node blocking."
         }
     }
 
@@ -486,7 +502,7 @@ private struct EdgeLocalAutoApproveRowView: View {
 
     private var helperText: String {
         if canToggle {
-            return "Run local agent requests on this Mac without approval popups. Requests using Vault passwords still ask before running."
+            return "Run local agent requests (including LAN/private targets) on this Mac without approval popups. Requests using Vault passwords still ask before running."
         }
         switch support {
         case .unknown:
@@ -563,6 +579,7 @@ private struct EdgeLocalAutoApproveRowView: View {
 private struct EdgeRemotePhoneApprovalRowView: View {
     let remotePhoneApprovals: Bool
     let support: EdgeToolsStore.SettingsSupport
+    let localAutoApproveSupported: Bool
     let checking: Bool
     let busy: Bool
     let syncVersion: Int
@@ -574,6 +591,7 @@ private struct EdgeRemotePhoneApprovalRowView: View {
     init(
         remotePhoneApprovals: Bool,
         support: EdgeToolsStore.SettingsSupport,
+        localAutoApproveSupported: Bool = true,
         checking: Bool = false,
         busy: Bool,
         syncVersion: Int,
@@ -581,6 +599,7 @@ private struct EdgeRemotePhoneApprovalRowView: View {
     ) {
         self.remotePhoneApprovals = remotePhoneApprovals
         self.support = support
+        self.localAutoApproveSupported = localAutoApproveSupported
         self.checking = checking
         self.busy = busy
         self.syncVersion = syncVersion
@@ -591,7 +610,10 @@ private struct EdgeRemotePhoneApprovalRowView: View {
     private var helperText: String {
         switch support {
         case .supported:
-            return "Optional: let paired phones approve Vault requests or manual requests when local auto-approve is off."
+            if localAutoApproveSupported {
+                return "Optional: let paired phones approve Vault requests or manual requests when local auto-approve is off."
+            }
+            return "Optional: let paired phones approve or deny this Mac's local requests remotely. Off by default."
         case .unknown:
             return checking
                 ? "Checking daemon support…"

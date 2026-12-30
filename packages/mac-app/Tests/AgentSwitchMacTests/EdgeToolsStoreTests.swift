@@ -1122,5 +1122,21 @@ final class EdgeToolsStoreTests: XCTestCase {
         XCTAssertEqual(store.settingsSupport, .unsupported)
         XCTAssertFalse(store.localAutoApproveSupported)
         XCTAssertNil(store.statusMessage)
+
+        // 6) Peer nodes helper copy distinguishes v1.8.3 auto-approve (incl. LAN/private) vs v1.8.2 manual-approval daemon (#7437).
+        let v183Copy = EdgeToolsSettingsView.peerNodesHelperText(
+            support: .supported,
+            localAutoApproveSupported: true,
+            checking: false
+        )
+        XCTAssertTrue(v183Copy.contains("without approval prompts"))
+        XCTAssertTrue(v183Copy.contains("LAN/private"))
+        let v182Copy = EdgeToolsSettingsView.peerNodesHelperText(
+            support: .supported,
+            localAutoApproveSupported: false,
+            checking: false
+        )
+        XCTAssertFalse(v182Copy.contains("without approval prompts"))
+        XCTAssertTrue(v182Copy.contains("may still ask for approval"))
     }
 }
