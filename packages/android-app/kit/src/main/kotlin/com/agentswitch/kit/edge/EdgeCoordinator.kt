@@ -211,6 +211,68 @@ class EdgeCoordinator(
         return invalidated
     }
 
+    /**
+     * When an active-session `/pending` (or `/register`) response returns a different non-blank `pairingEpoch`,
+     * immediately freeze/invalidate the old partition (rotate `sessionGeneration`, cancel old running jobs, clear
+     * active partition) so unsent old-epoch tasks NEVER execute — while late old-request responses never harm a new
+     * partition (#6975/#6995).
+     */
+    private suspend fun freezeOnPairingEpochChange(
+        api: AgentSwitchAPI,
+        expectedKey: EdgePartitionKey?,
+        expectedSessionGen: Long,
+        observedPairingEpoch: String?,
+        onlyIfSyncGen: Long? = null,
+        bumpSyncGen: Boolean = true,
+    ): Boolean {
+        val observed = observedPairingEpoch?.takeIf { it.isNotBlank() } ?: return false
+        val toCancel = ArrayList<Job>()
+        val froze = mutex.withLock {
+            val syncOk = onlyIfSyncGen == null || syncGeneration.get() == onlyIfSyncGen
+            val cur = activePartition
+            val keyMatch = expectedKey == null || cur == expectedKey
+            if (!syncOk ||
+                sessionGeneration.get() != expectedSessionGen ||
+                activeApi !== api ||
+                cur == null ||
+                !keyMatch ||
+                cur.pairingEpoch == observed
+            ) {
+                false
+            } else {
+                sessionGeneration.incrementAndGet()
+                if (bumpSyncGen) {
+                    syncGeneration.incrementAndGet()
+                    activeApi = null
+                }
+                activePartition = null
+                activeProviderId = null
+                activeConnectionEpoch = null
+                lastRegisteredAvailability = null
+                lastRegisteredKey = null
+                backhaulReady = "offline"
+                lastHeartbeatAt = null
+                lastErrorCode = EdgeErrorCode.EDGE_STALE_EPOCH.wire
+                reconciling = false
+                gapBuffer.clear()
+                val iter = runningJobs.entries.iterator()
+                while (iter.hasNext()) {
+                    val entry = iter.next()
+                    if (entry.key.first == cur) {
+                        toCancel.add(entry.value)
+                        iter.remove()
+                    }
+                }
+                true
+            }
+        }
+        if (froze) {
+            for (j in toCancel) j.cancel()
+            publish()
+        }
+        return froze
+    }
+
     private fun extractEdgeErrorCode(error: APIError.Http): EdgeErrorCode? {
         val raw = error.code?.takeIf { it.isNotBlank() } ?: error.message?.takeIf { it.isNotBlank() } ?: return null
         val norm = raw.trim().lowercase()
@@ -474,6 +536,16 @@ class EdgeCoordinator(
         }
         val regEpoch = registerReply.pairingEpoch?.takeIf { it.isNotBlank() }
         val snapEpoch = pendingSnap.pairingEpoch.takeIf { it.isNotBlank() }
+        if (snapEpoch != null) {
+            freezeOnPairingEpochChange(
+                api = api,
+                expectedKey = activePartition,
+                expectedSessionGen = pendingSessionGen,
+                observedPairingEpoch = snapEpoch,
+                onlyIfSyncGen = mySyncGen,
+                bumpSyncGen = regEpoch != null && regEpoch != snapEpoch,
+            )
+        }
         if (regEpoch != null && snapEpoch != null && regEpoch != snapEpoch) {
             throw EdgeException(EdgeErrorCode.EDGE_STALE_EPOCH, "pending snapshot pairingEpoch does not match register pairingEpoch")
         }
@@ -768,7 +840,16 @@ class EdgeCoordinator(
                         if (e.status == 403) return false
                         throw e
                     }
-                    if (snap.pairingEpoch != key.pairingEpoch) return false
+                    if (snap.pairingEpoch != key.pairingEpoch) {
+                        freezeOnPairingEpochChange(
+                            api = api,
+                            expectedKey = key,
+                            expectedSessionGen = mySessionGen,
+                            observedPairingEpoch = snap.pairingEpoch,
+                            onlyIfSyncGen = mySyncGen,
+                        )
+                        return false
+                    }
                     val toNotice = ArrayList<String>()
                     val toClaim = ArrayList<EdgePendingJob>()
                     val crashedOrphans = ArrayList<EdgeActiveLeaseRecord>()
@@ -922,10 +1003,23 @@ class EdgeCoordinator(
                 return true
             }
             is EdgeStreamEvent.Revoked -> {
-                // Rotate entire session generation, drop active session/cards, close new jobs, cancel queued/running jobs (#6733).
+                // Drop already-consumed/stale sequenced revoked/device_disabled events (`seq <= cursor`) inside lock (#6995).
+                // Otherwise rotate entire session generation, drop active session/cards, close new jobs, cancel running jobs (#6733).
                 val toCancel = ArrayList<Job>()
+                var ignoredStale = false
                 mutex.withLock {
                     if (activeApi === null || (activeApi === api && (activePartition == null || activePartition == key))) {
+                        val seq = event.seq
+                        if (seq != null && seq > 0L) {
+                            val prev = store.load(key)
+                            if (seq <= prev.cursor) {
+                                ignoredStale = true
+                                return@withLock
+                            }
+                            if (!prev.corrupted) {
+                                runCatching { store.save(prev.copy(cursor = maxOf(prev.cursor, seq))) }
+                            }
+                        }
                         sessionGeneration.incrementAndGet()
                         syncGeneration.incrementAndGet()
                         activeApi = null
@@ -950,6 +1044,7 @@ class EdgeCoordinator(
                         }
                     }
                 }
+                if (ignoredStale) return true
                 for (j in toCancel) j.cancel()
                 publish()
                 return false
@@ -1965,6 +2060,15 @@ class EdgeCoordinator(
                 api.edgePendingJobs()
             }
         }.getOrNull()
+        if (authoritative != null && authoritative.pairingEpoch.isNotBlank() && authoritative.pairingEpoch != key.pairingEpoch) {
+            freezeOnPairingEpochChange(
+                api = api,
+                expectedKey = key,
+                expectedSessionGen = pre409SessionGen,
+                observedPairingEpoch = authoritative.pairingEpoch,
+            )
+            return
+        }
         val currentState = runCatching { store.load(key) }.getOrNull()
         val snapshotValid = authoritative != null &&
             currentState != null &&
@@ -2535,7 +2639,15 @@ class EdgeCoordinator(
                 api.edgePendingJobs()
             }
         }.getOrNull() ?: return
-        if (snap.pairingEpoch != key.pairingEpoch) return
+        if (snap.pairingEpoch != key.pairingEpoch) {
+            freezeOnPairingEpochChange(
+                api = api,
+                expectedKey = key,
+                expectedSessionGen = mySessionGen,
+                observedPairingEpoch = snap.pairingEpoch,
+            )
+            return
+        }
         val serverActive = snap.jobs.mapTo(HashSet()) { it.jobId to it.dispatchEpoch }
         mutex.withLock {
             store.update(key) { prev ->
@@ -2568,7 +2680,7 @@ class EdgeCoordinator(
             )
             val corrupted = store.load(key).corrupted
             val capSessionGen = sessionGeneration.get()
-            val ok = runCatching {
+            val regReply = runCatching {
                 callEdgeControl(api, key, expectedSessionGen = capSessionGen) {
                     api.registerEdgeProvider(
                         EdgeRegisterRequest(
@@ -2580,10 +2692,20 @@ class EdgeCoordinator(
                         ),
                     )
                 }
-            }.isSuccess
-            if (ok) {
+            }.getOrNull()
+            if (regReply != null) {
+                val observedEpoch = regReply.pairingEpoch?.takeIf { it.isNotBlank() }
+                if (observedEpoch != null && observedEpoch != key.pairingEpoch) {
+                    freezeOnPairingEpochChange(
+                        api = api,
+                        expectedKey = key,
+                        expectedSessionGen = capSessionGen,
+                        observedPairingEpoch = observedEpoch,
+                    )
+                    return
+                }
                 mutex.withLock {
-                    if (activeApi === api && activePartition == key) {
+                    if (activeApi === api && activePartition == key && sessionGeneration.get() == capSessionGen) {
                         lastRegisteredAvailability = pathAvail to localAvail
                         lastRegisteredKey = key
                     }
@@ -2641,7 +2763,16 @@ class EdgeCoordinator(
                 api.edgePendingJobs()
             }
         }.getOrNull() ?: return
-        if (snap.pairingEpoch != key.pairingEpoch) return
+        if (snap.pairingEpoch != key.pairingEpoch) {
+            freezeOnPairingEpochChange(
+                api = api,
+                expectedKey = key,
+                expectedSessionGen = mySessionGen,
+                observedPairingEpoch = snap.pairingEpoch,
+                onlyIfSyncGen = mySyncGen,
+            )
+            return
+        }
 
         val expectedProviderId = activeProviderId ?: "device:${key.deviceId}"
         val snapJobsById = LinkedHashMap<String, EdgePendingJob>()

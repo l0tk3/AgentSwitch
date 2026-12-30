@@ -13,6 +13,7 @@ import com.agentswitch.kit.edge.EdgeCoordinator
 import com.agentswitch.kit.edge.EdgeException
 import com.agentswitch.kit.edge.EdgeFieldCredentialProvider
 import com.agentswitch.kit.edge.EdgeFieldTransport
+import com.agentswitch.kit.edge.EdgeGapNotice
 import com.agentswitch.kit.edge.EdgeGateState
 import com.agentswitch.kit.edge.EdgeHeartbeatChallenge
 import com.agentswitch.kit.edge.EdgeLocalGrant
@@ -1714,5 +1715,75 @@ class EdgeHardeningRegressionTests {
         assertEquals(1, runSiblingGateCase("notice-ack", 503))
         assertEquals(1, runSiblingGateCase("approval", 503))
         assertEquals(1, runSiblingGateCase("post-claim", 503))
+
+        // 9. #6995: `/pending` returning rotated pairingEpoch P2 during sync or Gap MUST freeze P1 before field I/O,
+        //    and stale/duplicate sequenced `Revoked` (`seq <= cursor`) MUST be dropped without cancelling active job!
+        suspend fun runEpochAndRevokeSeqCase(mode: String): Int {
+            val dnsCount = java.util.concurrent.atomic.AtomicInteger(0)
+            var stepCount = 0
+            var during = false
+            lateinit var triggerEvent: suspend () -> Unit
+            val jobE = baseJob.copy(jobId = "j-ep")
+            val trE = FakeTransport({ req, _ ->
+                val body = when {
+                    during && req.path.endsWith("/pending") -> {
+                        val ep = if (mode == "changed" || mode == "gapChanged") "p2" else "p"
+                        """{"snapshot":true,"cursor":7,"pairingEpoch":"$ep","jobs":[]}"""
+                    }
+                    req.path.endsWith("/register") -> """{"provider":{"providerId":"device:d","pairingEpoch":"p","manifestHash":"$hash"}}"""
+                    req.path.endsWith("/pending") -> """{"snapshot":true,"cursor":7,"pairingEpoch":"p","jobs":[${KitJson.encodeToString(EdgePendingJob.serializer(), jobE)}]}"""
+                    req.path.endsWith("/approval") -> """{"ok":true,"jobId":"j-ep","executionState":"accepted","dispatchEpoch":1,"lease":{"jobId":"j-ep","approvalDigest":"ad","pairingEpoch":"p","dispatchEpoch":1,"networkEpoch":"netA","leaseExpiresAt":220000,"canonicalParamsJson":${JsonPrimitive(canon)}}}"""
+                    req.path.endsWith("/progress") -> {
+                        stepCount++
+                        if (stepCount == 2) {
+                            during = true
+                            try { triggerEvent() } finally { during = false }
+                        }
+                        """{"ok":true,"jobId":"j-ep","executionState":"running"}"""
+                    }
+                    req.path.endsWith("/result") -> """{"ok":true,"jobId":"j-ep","executionState":"failed","deliveryAcked":true}"""
+                    else -> """{"ok":true}"""
+                }
+                body.toByteArray() to httpResponse(req.url)
+            })
+            val apiE = AgentSwitchAPI(FixedEndpoint(APIEndpoint("192.168.1.5", 4713, EndpointKind.Lan)), trE, "fake")
+            val coE = EdgeCoordinator(
+                store = MemoryEdgePartitionStore(),
+                networkProvider = {
+                    object : EdgeNetworkBinding {
+                        override val networkEpoch = "netA"
+                        override val socketFactory: SocketFactory = SocketFactory.getDefault()
+                        override fun resolveAll(hostname: String): List<InetAddress> { dnsCount.incrementAndGet(); return emptyList() }
+                        override fun isLost() = false
+                        override fun observeNetPath() = JsonObject(emptyMap())
+                    }
+                },
+                availabilityProvider = { EdgeRuntimeAvailability("available") to EdgeRuntimeAvailability("available") },
+                nowMs = { 100_000L },
+                ioDispatcher = Dispatchers.Unconfined,
+            )
+            coE.updateGate(gate)
+            val (ke, _) = coE.syncAndReconcile(apiE, "fp", "d", this)
+            coE.handleStreamEvent(apiE, ke, EdgeStreamEvent.Heartbeat(EdgeHeartbeatChallenge("d", "p", "conn", 100_000L)), this)
+            triggerEvent = {
+                when (mode) {
+                    "changed", "unchanged" -> runCatching { coE.syncAndReconcile(apiE, "fp", "d", this) }
+                    "gapChanged", "gapUnchanged" -> coE.handleStreamEvent(apiE, ke, EdgeStreamEvent.Gap(EdgeGapNotice(7L, "p")), this)
+                    "oldSeq" -> coE.handleStreamEvent(apiE, ke, EdgeStreamEvent.Revoked(5L, "d", "p"), this)
+                    "dupSeq" -> coE.handleStreamEvent(apiE, ke, EdgeStreamEvent.Revoked(7L, "d", "p"), this)
+                    "freshSeq" -> coE.handleStreamEvent(apiE, ke, EdgeStreamEvent.Revoked(8L, "d", "p"), this)
+                }
+            }
+            coE.approveJob("j-ep", this, confirmedTargetIdentity = pin)
+            advanceUntilIdle()
+            return dnsCount.get()
+        }
+        assertEquals(0, runEpochAndRevokeSeqCase("changed"))
+        assertEquals(1, runEpochAndRevokeSeqCase("unchanged"))
+        assertEquals(0, runEpochAndRevokeSeqCase("gapChanged"))
+        assertEquals(1, runEpochAndRevokeSeqCase("gapUnchanged"))
+        assertEquals(1, runEpochAndRevokeSeqCase("oldSeq"))
+        assertEquals(1, runEpochAndRevokeSeqCase("dupSeq"))
+        assertEquals(0, runEpochAndRevokeSeqCase("freshSeq"))
     }
 }
