@@ -633,7 +633,6 @@ import { camoufoxExecutable, downloadArchive, unpackArchive } from "../src/brows
 import { playwrightIn } from "../src/browser/engine/loader.js";
 
 describe("the engine looks after itself as browsers start (docs/browser-v0.md §7.2 第 6 条, 2026-11-11)", () => {
-  const settle = () => new Promise((r) => setTimeout(r, 20));
 
   it("does nothing unless the service asked for it", async () => {
     const { kit: k, asked } = kit();
@@ -676,18 +675,16 @@ describe("the engine looks after itself as browsers start (docs/browser-v0.md §
     // Nothing newer: asked once, and not again at the next start.
     const before = asked.length;
     await k.ensure();
-    await settle();
+    await expect.poll(() => k.status().available?.checkedAt, { timeout: 3000 }).toBe(at);
     await k.ensure();
-    await settle();
     expect(asked.length).toBe(before + 1);
     expect(k.status().update.running).toBe(false);
     // A newer build is out by the time it asks again.
     releases.unshift(release(`${MAJOR}.0.1-beta.41`, false, 7));
     at += AUTO_CHECK_EVERY_MS;
     await k.ensure();
-    await settle();
+    await expect.poll(() => k.notice(), { timeout: 3000 }).toBe("held");
     expect(k.status().update).toMatchObject({ running: true, phase: "switch", held: "tabs" });
-    expect(k.notice()).toBe("held");
     expect(k.status().camoufox.installed?.version).toBe(`${MAJOR}.0.1-beta.39`);
     expect(stopped).toBe(0);
     open = 0;
@@ -711,8 +708,7 @@ describe("the engine looks after itself as browsers start (docs/browser-v0.md §
     expect(k.notice()).toBe("available");
     at += AUTO_CHECK_EVERY_MS;
     await k.ensure();
-    await settle();
-    expect(k.notice()).toBe("held");
+    await expect.poll(() => k.notice(), { timeout: 3000 }).toBe("held");
     expect(k.switchNow()).toBe(true);
     expect(await k.settled()).toMatchObject({ ok: true });
     expect(stopped).toBe(1);
@@ -730,7 +726,7 @@ describe("the engine looks after itself as browsers start (docs/browser-v0.md §
     releases.unshift(release(`${MAJOR}.0.1-beta.41`, false, 7));
     at += AUTO_CHECK_EVERY_MS;
     await k.ensure();
-    await settle();
+    await expect.poll(() => k.notice(), { timeout: 3000 }).toBe("held");
     k.cancel();
     expect(await k.settled()).toMatchObject({ ok: false, cancelled: true });
     expect(k.status().camoufox.installed?.version).toBe(`${MAJOR}.0.1-beta.39`);
@@ -738,7 +734,6 @@ describe("the engine looks after itself as browsers start (docs/browser-v0.md §
 });
 
 describe("an update cancelled at the switch (review #1180)", () => {
-  const settle = () => new Promise((r) => setTimeout(r, 20));
   it("cancelled while it waited for the tabs, the last one closing before the next look: nothing switches", async () => {
     let at = 5000;
     const { kit: k, releases, release } = kit({ auto: true, now: () => at });
@@ -749,8 +744,7 @@ describe("an update cancelled at the switch (review #1180)", () => {
     releases.unshift(release(`${MAJOR}.0.1-beta.41`, false, 7));
     at += AUTO_CHECK_EVERY_MS;
     await k.ensure();
-    await settle();
-    expect(k.notice()).toBe("held");
+    await expect.poll(() => k.notice(), { timeout: 3000 }).toBe("held");
     k.cancel();
     open = 0;
     expect(await k.settled()).toMatchObject({ ok: false, cancelled: true });
