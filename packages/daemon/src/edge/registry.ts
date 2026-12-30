@@ -13,6 +13,7 @@ import {
 } from "./types.js";
 
 const DEFAULT_HEARTBEAT_TTL_MS = 45_000;
+const DEFAULT_TARGET_REACHABLE_TTL_MS = 5 * 60_000;
 
 type RegisteredEntry = {
   providerId: string;
@@ -36,10 +37,16 @@ export class EdgeRegistry {
   private readonly providers = new Map<string, RegisteredEntry>();
   private readonly now: () => number;
   private readonly heartbeatTtlMs: number;
+  private readonly targetReachableTtlMs: number;
 
-  constructor(opts: { readonly now?: () => number; readonly heartbeatTtlMs?: number } = {}) {
+  constructor(opts: {
+    readonly now?: () => number;
+    readonly heartbeatTtlMs?: number;
+    readonly targetReachableTtlMs?: number;
+  } = {}) {
     this.now = opts.now ?? Date.now;
     this.heartbeatTtlMs = opts.heartbeatTtlMs ?? DEFAULT_HEARTBEAT_TTL_MS;
+    this.targetReachableTtlMs = opts.targetReachableTtlMs ?? DEFAULT_TARGET_REACHABLE_TTL_MS;
   }
 
   /** Register or refresh a provider (local PC, mobile device, or 1-hop node). */
@@ -62,6 +69,8 @@ export class EdgeRegistry {
     const manifestHash = computeManifestHash(input.capabilities);
     const nextConn = input.connectionEpoch !== undefined ? input.connectionEpoch : (samePairing ? prev?.connectionEpoch ?? null : null);
     const connChanged = nextConn !== prev?.connectionEpoch;
+    const nextNet = input.networkEpoch !== undefined ? input.networkEpoch : (samePairing ? prev?.networkEpoch ?? null : null);
+    const prevReach = samePairing ? { ...(prev?.targetReachable ?? {}) } : {};
     const entry: RegisteredEntry = {
       providerId: input.providerId,
       kind: input.kind,
@@ -73,8 +82,8 @@ export class EdgeRegistry {
       manifestHash,
       canAcceptNewJob: input.canAcceptNewJob,
       activeJobs: input.activeJobs ?? [],
-      targetReachable: samePairing ? { ...(prev?.targetReachable ?? {}) } : {},
-      networkEpoch: input.networkEpoch !== undefined ? input.networkEpoch : (samePairing ? prev?.networkEpoch ?? null : null),
+      targetReachable: prevReach,
+      networkEpoch: nextNet,
       connectionEpoch: nextConn,
       lastHeartbeatAt: input.transport === "inproc"
         ? this.now()
@@ -82,6 +91,9 @@ export class EdgeRegistry {
       online: input.online ?? (input.transport === "inproc" || (samePairing && Boolean(prev?.online))),
     };
     this.providers.set(input.providerId, entry);
+    if (samePairing && prev && nextNet !== prev.networkEpoch) {
+      this.invalidateNetworkEpoch(input.providerId, nextNet);
+    }
     return this.snapshot(entry);
   }
 
@@ -103,7 +115,9 @@ export class EdgeRegistry {
     entry.lastHeartbeatAt = input.now ?? this.now();
     entry.canAcceptNewJob = input.canAcceptNewJob;
     if (input.activeJobs) entry.activeJobs = input.activeJobs;
-    if (input.networkEpoch !== undefined) entry.networkEpoch = input.networkEpoch;
+    if (input.networkEpoch !== undefined && input.networkEpoch !== entry.networkEpoch) {
+      this.invalidateNetworkEpoch(input.providerId, input.networkEpoch);
+    }
     return this.snapshot(entry);
   }
 
@@ -134,7 +148,9 @@ export class EdgeRegistry {
     return true;
   }
 
-  /** Record target-scoped reachability for `(providerId, targetOrigin, networkEpoch)` (§1.3). */
+  /** Record target-scoped reachability for `(providerId, targetOrigin, networkEpoch)` (§1.3, #6678):
+   *  - Requires non-empty current `entry.networkEpoch` matching `reach.networkEpoch` (stale results from prior networks never overwrite).
+   *  - Rejects older `checkedAt` timestamps than already-recorded evidence on the same network epoch. */
   noteTargetReachability(
     providerId: string,
     targetOrigin: string,
@@ -142,17 +158,20 @@ export class EdgeRegistry {
   ): void {
     const entry = this.providers.get(providerId);
     if (!entry) return;
+    if (!entry.networkEpoch || !reach.networkEpoch || reach.networkEpoch !== entry.networkEpoch) return;
+    const prev = entry.targetReachable[targetOrigin];
+    if (prev && prev.networkEpoch === entry.networkEpoch && reach.checkedAt < prev.checkedAt) return;
     entry.targetReachable[targetOrigin] = reach;
   }
 
-  /** Invalidate cached target reachability when a device changes network epoch. */
-  invalidateNetworkEpoch(providerId: string, newNetworkEpoch: string): void {
+  /** Invalidate cached target reachability when a device changes network epoch or drops to `null` (#6678). */
+  invalidateNetworkEpoch(providerId: string, newNetworkEpoch: string | null): void {
     const entry = this.providers.get(providerId);
     if (!entry) return;
     entry.networkEpoch = newNetworkEpoch;
     const now = this.now();
     for (const [origin, prev] of Object.entries(entry.targetReachable)) {
-      if (prev.networkEpoch !== newNetworkEpoch) {
+      if (newNetworkEpoch === null || prev.networkEpoch !== newNetworkEpoch) {
         entry.targetReachable[origin] = {
           status: "unverified",
           networkEpoch: newNetworkEpoch,
@@ -202,11 +221,20 @@ export class EdgeRegistry {
       backhaulReady = "unknown";
     }
 
+    const projectedReachable: Record<string, TargetReachability> = {};
+    for (const [origin, rec] of Object.entries(entry.targetReachable)) {
+      const staleEpoch = !entry.networkEpoch || rec.networkEpoch !== entry.networkEpoch;
+      const expired = rec.status !== "unverified" && now - rec.checkedAt > this.targetReachableTtlMs;
+      projectedReachable[origin] = staleEpoch || expired
+        ? { status: "unverified", networkEpoch: entry.networkEpoch, checkedAt: rec.checkedAt }
+        : { ...rec };
+    }
+
     const availability: ProviderHealth = {
       backhaulReady,
       canAcceptNewJob: entry.transport === "inproc" ? true : (backhaulReady === "ready" && entry.canAcceptNewJob),
       activeJobs: [...entry.activeJobs],
-      targetReachable: { ...entry.targetReachable },
+      targetReachable: projectedReachable,
       networkEpoch: entry.networkEpoch,
       lastHeartbeatAt: entry.lastHeartbeatAt,
       connectionEpoch: entry.connectionEpoch,

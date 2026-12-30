@@ -632,10 +632,11 @@ export async function pinnedHttpRequest(
       res.on("data", (chunk: Buffer) => {
         total += chunk.byteLength;
         if (total > maxBytes) {
+          // Settle `edge_withheld` BEFORE `res.destroy()` so synchronous `aborted` cannot overwrite errorCode (#6665)
+          done(() => reject(new EdgeError(413, "edge_withheld", "response exceeded maxResponseBytes", { responseReceived: true })));
           res.destroy();
           conn.socket.destroy();
           agent.destroy();
-          done(() => reject(new EdgeError(413, "edge_withheld", "response exceeded maxResponseBytes", { responseReceived: true })));
           return;
         }
         chunks.push(chunk);

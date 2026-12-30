@@ -746,7 +746,12 @@ describe("Edge Phase 1 Security & Protocol Regressions (#6635–#6639, A1–A5)"
         return sock;
       }) as unknown as typeof net.connect);
       const reqSpy = vi.spyOn(http, "request").mockImplementation(((_opts: unknown, cb: (r: EventEmitter) => void) => {
-        const resp = Object.assign(new EventEmitter(), { headers: { "content-type": "text/plain" }, statusCode: 200, destroy: vi.fn() });
+        const resp = Object.assign(new EventEmitter(), {
+          headers: { "content-type": "text/plain" },
+          statusCode: 200,
+          // Simulate Node 26 synchronous `aborted` on `res.destroy()` (#6665)
+          destroy: vi.fn(() => { resp.emit("aborted"); }),
+        });
         return Object.assign(new EventEmitter(), {
           end: () => {
             cb(resp);
@@ -761,6 +766,94 @@ describe("Edge Phase 1 Security & Protocol Regressions (#6635–#6639, A1–A5)"
       const { job: done } = await e4.adminDecide(job.id, { decision: "approve", allowApprovedPrivate: true });
       expect(reqSpy).toHaveBeenCalledOnce();
       expect(done.executionState, mode).toBe(mode === "ok" ? "succeeded" : "unknown");
+      if (mode === "oversize" || mode === "invalid") {
+        expect(done.errorCode, mode).toBe("edge_withheld");
+      }
     }
+  });
+
+  it("#6678: late result from network A ACKs without overwriting network B evidence; null epoch & TTL expiry project unverified", async () => {
+    const f = fixture();
+    const s = f.stream();
+    const heartbeat = (networkEpoch: string | null) =>
+      f.e.heartbeatMobileProvider({
+        deviceId: "d",
+        pairingEpoch: s.pairingEpoch,
+        connectionEpoch: s.connectionEpoch,
+        networkEpoch,
+        canAcceptNewJob: true,
+      });
+
+    // 1) Approve jobA on network A ("office")
+    heartbeat("office");
+    const { job: jobA } = await f.e.invoke({ ...mob, idempotencyKey: "reach-A" });
+    const leaseA = f.e.mobileApproval("d", jobA.id, fullDecision(f.e, jobA.id)).lease!;
+
+    // 2) Switch to network B ("field") and report origin unreachable on B
+    f.register("field");
+    heartbeat("field");
+    const { job: jobB } = await f.e.invoke({ ...mob, idempotencyKey: "reach-B" });
+    const leaseB = f.e.mobileApproval("d", jobB.id, fullDecision(f.e, jobB.id, { grantTtlSec: 0, snapshotOverrides: { networkEpoch: "field" } })).lease!;
+    const resB = f.e.mobileResult("d", jobB.id, {
+      dispatchEpoch: leaseB.dispatchEpoch,
+      state: "failed",
+      errorCode: "edge_internal_error",
+      targetReachable: { origin, status: "unreachable", networkEpoch: "field" },
+    });
+    expect(resB.deliveryAcked).toBe(true);
+    expect(f.e.registry.get("device:d")?.availability.targetReachable[origin]).toMatchObject({
+      status: "unreachable",
+      networkEpoch: "field",
+    });
+
+    // 3) Late receipt from jobA on network A MUST ACK normally AND MUST NOT overwrite B's unreachable
+    const resA = f.e.mobileResult("d", jobA.id, {
+      dispatchEpoch: leaseA.dispatchEpoch,
+      state: "succeeded",
+      result: { status: 200 },
+      targetReachable: { origin, status: "reachable", networkEpoch: "office" },
+    });
+    expect(resA.deliveryAcked).toBe(true);
+    expect(f.e.registry.get("device:d")?.availability.targetReachable[origin]).toMatchObject({
+      status: "unreachable",
+      networkEpoch: "field",
+    });
+
+    // 4) Unrelated origin in targetReachable MUST NOT pollute other origins
+    const { job: jobC } = await f.e.invoke({ ...mob, idempotencyKey: "reach-C" });
+    const leaseC = f.e.mobileApproval("d", jobC.id, fullDecision(f.e, jobC.id, { grantTtlSec: 0, snapshotOverrides: { networkEpoch: "field" } })).lease!;
+    f.e.mobileResult("d", jobC.id, {
+      dispatchEpoch: leaseC.dispatchEpoch,
+      state: "succeeded",
+      result: { status: 200 },
+      targetReachable: { origin: "https://other.invalid", status: "reachable", networkEpoch: "field" },
+    });
+    expect(f.e.registry.get("device:d")?.availability.targetReachable["https://other.invalid"]).toBeUndefined();
+
+    // 5) Heartbeat with networkEpoch: null immediately projects unverified
+    heartbeat(null);
+    expect(f.e.registry.get("device:d")?.availability.targetReachable[origin]).toMatchObject({
+      status: "unverified",
+      networkEpoch: null,
+    });
+
+    // 6) Same network evidence expires to unverified after TTL even when heartbeats continue
+    f.register("field");
+    heartbeat("field");
+    const { job: jobD } = await f.e.invoke({ ...mob, idempotencyKey: "reach-D" });
+    const leaseD = f.e.mobileApproval("d", jobD.id, fullDecision(f.e, jobD.id, { grantTtlSec: 0, snapshotOverrides: { networkEpoch: "field" } })).lease!;
+    f.e.mobileResult("d", jobD.id, {
+      dispatchEpoch: leaseD.dispatchEpoch,
+      state: "succeeded",
+      result: { status: 200 },
+      targetReachable: { origin, status: "reachable", networkEpoch: "field" },
+    });
+    expect(f.e.registry.get("device:d")?.availability.targetReachable[origin]?.status).toBe("reachable");
+    f.advance(6 * 60_000);
+    heartbeat("field");
+    expect(f.e.registry.get("device:d")?.availability.targetReachable[origin]).toMatchObject({
+      status: "unverified",
+      networkEpoch: "field",
+    });
   });
 });

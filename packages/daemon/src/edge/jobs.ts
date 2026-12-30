@@ -835,6 +835,8 @@ export class EdgeEngine {
     if (input.networkEpoch) {
       this.store.revokeGrantsByNetworkChange(`device:${input.deviceId}`, input.networkEpoch);
       this.registry.invalidateNetworkEpoch(`device:${input.deviceId}`, input.networkEpoch);
+    } else if (input.networkEpoch === null) {
+      this.registry.invalidateNetworkEpoch(`device:${input.deviceId}`, null);
     }
     return this.registry.register({
       providerId: `device:${input.deviceId}`,
@@ -873,10 +875,12 @@ export class EdgeEngine {
       now: this.now(),
     });
     if (!updated) throw new EdgeError(409, "edge_stale_epoch", "provider not registered or stale connectionEpoch");
-    // Only revoke grants AFTER active connectionEpoch heartbeat succeeded (#6636 ③)
+    // Only revoke grants AFTER active connectionEpoch heartbeat succeeded (#6636 ③, #6678)
     if (input.networkEpoch) {
       this.store.revokeGrantsByNetworkChange(`device:${input.deviceId}`, input.networkEpoch);
       this.registry.invalidateNetworkEpoch(`device:${input.deviceId}`, input.networkEpoch);
+    } else if (input.networkEpoch === null) {
+      this.registry.invalidateNetworkEpoch(`device:${input.deviceId}`, null);
     }
     return this.registry.get(`device:${input.deviceId}`) ?? updated;
   }
@@ -1334,8 +1338,17 @@ export class EdgeEngine {
     if (!done.job) throw new EdgeError(404, "edge_not_found");
     if (!done.applied && !done.alreadyTerminal) throw new EdgeError(409, "edge_stale_epoch");
 
-    if (done.applied && input.targetReachable) {
-      this.registry.noteTargetReachability(providerId, input.targetReachable.origin, {
+    // Only update reachability for the job's frozen `targetOrigin` with a non-empty matching execution networkEpoch;
+    // late receipts from prior networks still ACK normally without overwriting current network evidence (#6678).
+    if (
+      done.applied &&
+      input.targetReachable &&
+      existing.targetOrigin !== null &&
+      input.targetReachable.origin === existing.targetOrigin &&
+      typeof input.targetReachable.networkEpoch === "string" &&
+      input.targetReachable.networkEpoch.trim().length > 0
+    ) {
+      this.registry.noteTargetReachability(providerId, existing.targetOrigin, {
         status: input.targetReachable.status,
         networkEpoch: input.targetReachable.networkEpoch,
         checkedAt: this.now(),
