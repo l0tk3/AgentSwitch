@@ -251,4 +251,50 @@ final class PaletteTests: XCTestCase {
         XCTAssertEqual(cache.resolved(classic: true, dark: false).signal, 0xC82848)
         XCTAssertEqual(loads, 4)
     }
+
+    func testNewYearHolidayPalettesWCAGAndDecorationsOnly() {
+        for classic in [true, false] {
+            let light = PaletteResolver.resolve(
+                classic: classic, dark: false, lightID: .winterFrost, darkID: .midnightSlate,
+                customLight: nil, customDark: nil, activeHoliday: .newYear, decorationsOnly: false
+            )
+            let dark = PaletteResolver.resolve(
+                classic: classic, dark: true, lightID: .winterFrost, darkID: .midnightSlate,
+                customLight: nil, customDark: nil, activeHoliday: .newYear, decorationsOnly: false
+            )
+            XCTAssertGreaterThanOrEqual(light.textContrast, 7.0)
+            XCTAssertGreaterThanOrEqual(light.accentContrast, 4.5)
+            XCTAssertEqual(light.onFill, 0xFFFFFF)
+
+            XCTAssertGreaterThanOrEqual(dark.textContrast, 7.0)
+            XCTAssertGreaterThanOrEqual(dark.accentContrast, 4.5)
+            XCTAssertEqual(dark.terminalGround, 0x000000)
+            // Bright champagne gold signal must use dark ink on filled buttons.
+            XCTAssertEqual(dark.onFill, 0x151B22)
+        }
+
+        // Exact token spot-check (Dark Midnight Gold + Light L1 Morning Frost) + Decorations Only preserves user palettes.
+        let classicDark = PaletteResolver.newYearHoliday(classic: true, dark: true)
+        XCTAssertEqual(classicDark.ground, 0x0B0F1A)
+        XCTAssertEqual(classicDark.signal, 0xE8B949)
+        let classicLight = PaletteResolver.newYearHoliday(classic: true, dark: false)
+        XCTAssertEqual(classicLight.ground, 0xF7F9FC)
+        XCTAssertEqual(classicLight.signal, 0x24468E)
+        XCTAssertEqual(classicLight.onFill, 0xFFFFFF)
+        let pixelDark = PaletteResolver.newYearHoliday(classic: false, dark: true)
+        XCTAssertEqual(pixelDark.ground, 0x060810)
+        XCTAssertEqual(pixelDark.signal, 0xF5C451)
+        XCTAssertEqual(pixelDark.busy, 0x5AD2FF)
+        let pixelLight = PaletteResolver.newYearHoliday(classic: false, dark: false)
+        XCTAssertEqual(pixelLight.ground, 0xF5F7FB)
+        XCTAssertEqual(pixelLight.signal, 0x1E3F8A)
+        XCTAssertEqual(pixelLight.busy, 0x147299)
+
+        let decorOnly = PaletteResolver.resolve(
+            classic: true, dark: true, lightID: .warmPaper, darkID: .midnightSlate,
+            customLight: nil, customDark: nil, activeHoliday: .newYear, decorationsOnly: true
+        )
+        XCTAssertEqual(decorOnly.ground, 0x0E1621)
+        XCTAssertEqual(decorOnly.signal, 0x4EA4F6)
+    }
 }

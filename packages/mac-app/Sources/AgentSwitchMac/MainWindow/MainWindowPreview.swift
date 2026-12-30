@@ -186,6 +186,59 @@ enum MainWindowPreview {
                                                to: directory.appendingPathComponent("settings-appearance-classic-light.png"))
     }
 
+    /// `-designPreviewOnly newyear`: real SwiftUI New Year's Day screenshots across Classic Dark/Light, Pixel Dark/Light
+    /// (Rooms), Decorations Only (Pixel Dark), and Settings › Appearance › Holiday Themes (Classic Dark & Light).
+    static func renderNewYear(model: AppModel, into directory: URL) async throws {
+        let keptArgs = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)
+        let std = UserDefaults.standard
+        let savedDecorOnly = std.object(forKey: HolidayTheme.decorationsOnlyKey)
+        func setPreview(look: InterfaceLook, decorationsOnly: Bool = false) {
+            var merged = keptArgs
+            merged[InterfaceLook.key] = look.rawValue
+            merged[AppTheme.key] = AppTheme.system.rawValue
+            merged[HolidayTheme.activeKey] = HolidayTheme.newYear.rawValue
+            UserDefaults.standard.setVolatileDomain(merged, forName: UserDefaults.argumentDomain)
+            std.set(decorationsOnly, forKey: HolidayTheme.decorationsOnlyKey)
+            PaletteCache.shared.forget()
+            NotificationCenter.default.post(name: AppTheme.changed, object: nil)
+            NotificationCenter.default.post(name: HolidayTheme.changed, object: nil)
+            NotificationCenter.default.post(name: PaletteStore.changed, object: nil)
+        }
+        defer {
+            UserDefaults.standard.setVolatileDomain(keptArgs, forName: UserDefaults.argumentDomain)
+            if let savedDecorOnly { std.set(savedDecorOnly, forKey: HolidayTheme.decorationsOnlyKey) }
+            else { std.removeObject(forKey: HolidayTheme.decorationsOnlyKey) }
+            PaletteCache.shared.forget()
+            NotificationCenter.default.post(name: AppTheme.changed, object: nil)
+            NotificationCenter.default.post(name: HolidayTheme.changed, object: nil)
+            NotificationCenter.default.post(name: PaletteStore.changed, object: nil)
+            RoomsDemo.instead = nil
+        }
+
+        let light = NSAppearance(named: .aqua)
+        let dark = NSAppearance(named: .darkAqua)
+        let roomSize = NSSize(width: 1440, height: 900)
+        RoomsDemo.instead = .showcase
+
+        for (look, lookName) in [(InterfaceLook.classic, "classic"), (.pixel, "pixel")] {
+            setPreview(look: look)
+            try await shot(model: model, page: .rooms, system: dark, size: roomSize,
+                           to: directory.appendingPathComponent("mac-newyear-rooms-\(lookName)-dark.png"))
+            try await shot(model: model, page: .rooms, system: light, size: roomSize,
+                           to: directory.appendingPathComponent("mac-newyear-rooms-\(lookName)-light.png"))
+        }
+
+        setPreview(look: .pixel, decorationsOnly: true)
+        try await shot(model: model, page: .rooms, system: dark, size: roomSize,
+                       to: directory.appendingPathComponent("mac-newyear-rooms-pixel-dark-decor-only.png"))
+
+        setPreview(look: .classic, decorationsOnly: false)
+        try await DesignPreview.renderSettings(.appearance, appearanceSubpage: .holidays, model: model, appearance: dark, height: 680,
+                                               to: directory.appendingPathComponent("mac-newyear-settings-holidays-dark.png"))
+        try await DesignPreview.renderSettings(.appearance, appearanceSubpage: .holidays, model: model, appearance: light, height: 680,
+                                               to: directory.appendingPathComponent("mac-newyear-settings-holidays-light.png"))
+    }
+
     /// `-designPreviewOnly palettes`: `#5564` Mac Color Palettes, Holiday Themes submenu, Light/Dark preset switch,
     /// and Telegram-style Custom Palette Editor screenshots.
     static func renderPalettes(model: AppModel, into directory: URL) async throws {

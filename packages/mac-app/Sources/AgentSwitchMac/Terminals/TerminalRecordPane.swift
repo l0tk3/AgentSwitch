@@ -277,7 +277,11 @@ struct TerminalRecordPane: View {
         .background {
             ZStack(alignment: .top) {
                 Look.ground
-                if holidayTheme.isChristmas { ChristmasSnowfallBand(height: 96, density: 28) }
+                if holidayTheme.isChristmas {
+                    ChristmasSnowfallBand(height: 96, density: 28)
+                } else if holidayTheme.isNewYear {
+                    ChristmasWinterSky(height: 96)
+                }
             }
         }
         // Files dropped anywhere on the record are the reply's (on a terminal's screen they are typed at once).

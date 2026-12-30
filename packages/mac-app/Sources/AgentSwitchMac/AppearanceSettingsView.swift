@@ -71,10 +71,10 @@ private struct AppearanceRootPage: View {
 
     private var holidaySummaryBadge: String {
         switch (holidayTheme, holidayAuto) {
-        case (.christmas, true): return "Christmas · Auto"
-        case (.christmas, false): return "Christmas"
         case (.none, true): return "Off · Auto"
         case (.none, false): return "Off"
+        case (let active, true): return "\(active.displayName) · Auto"
+        case (let active, false): return active.displayName
         }
     }
 
@@ -279,7 +279,7 @@ private struct AppearanceRootPage: View {
                     Text("Holiday Themes")
                         .font(look.isClassic ? .body.weight(.medium) : .system(size: 12.5, weight: .semibold, design: .monospaced))
                         .foregroundStyle(Look.ink)
-                    Text("Seasonal snowfall, fairy lights, and member avatar hats")
+                    Text("Seasonal decorations, festive palettes, and member avatar accents")
                         .font(look.isClassic ? .caption : .system(size: 11, design: .monospaced))
                         .foregroundStyle(Look.faint)
                         .lineLimit(2)
@@ -289,25 +289,28 @@ private struct AppearanceRootPage: View {
                     if holidayTheme.isChristmas {
                         Image(systemName: "snowflake")
                             .font(.system(size: 10, weight: .semibold))
+                    } else if holidayTheme.isNewYear {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 10, weight: .semibold))
                     }
                     Text(holidaySummaryBadge)
                         .font(look.isClassic ? .caption.weight(.medium) : .system(size: 11, weight: .medium, design: .monospaced))
                 }
-                .foregroundStyle(holidayTheme.isChristmas ? Color.signal : Look.ink2)
+                .foregroundStyle(holidayTheme.decorationsActive ? Color.signal : Look.ink2)
                 .padding(.horizontal, 9)
                 .padding(.vertical, 4)
                 .background(
                     Group {
                         if look.isClassic {
-                            Capsule().fill(holidayTheme.isChristmas ? Color.signal.opacity(0.12) : Look.raised)
+                            Capsule().fill(holidayTheme.decorationsActive ? Color.signal.opacity(0.12) : Look.raised)
                         } else {
-                            Rectangle().fill(holidayTheme.isChristmas ? Color.signal.opacity(0.14) : Look.raised)
+                            Rectangle().fill(holidayTheme.decorationsActive ? Color.signal.opacity(0.14) : Look.raised)
                         }
                     }
                 )
                 .overlay {
                     if !look.isClassic {
-                        Rectangle().strokeBorder(holidayTheme.isChristmas ? Color.signal.opacity(0.6) : Look.line, lineWidth: 1)
+                        Rectangle().strokeBorder(holidayTheme.decorationsActive ? Color.signal.opacity(0.6) : Look.line, lineWidth: 1)
                     }
                 }
                 .fixedSize()
@@ -516,7 +519,7 @@ struct HolidayThemesPage: View {
             Section {
                 VStack(alignment: .leading, spacing: 5) {
                     Toggle("Auto-Enable on Holidays", isOn: autoBinding)
-                    Text("Automatically turns on Dec 25 at 08:00 local time and restores your Light/Dark palette on Dec 26 at 00:00. Manual switches are always respected.")
+                    Text("Automatically enables seasonal themes on their dates (Christmas Dec 25, New Year's Day Dec 31 20:00 – Jan 2) and restores your Light/Dark palette afterward. Manual switches are always respected.")
                         .font(look.isClassic ? .caption : .system(size: 11, design: .monospaced))
                         .foregroundStyle(Look.faint)
                         .fixedSize(horizontal: false, vertical: true)
@@ -571,7 +574,7 @@ struct HolidayThemesPage: View {
             Section {
                 VStack(alignment: .leading, spacing: 5) {
                     Toggle("Decorations Only", isOn: decorationsOnlyBinding)
-                    Text("Keep my Light/Dark color palette and only add seasonal snowfall, fairy lights, and avatar hats.")
+                    Text("Keep my Light/Dark color palette and only add seasonal decorations, sky accents, and member avatar accents.")
                         .font(look.isClassic ? .caption : .system(size: 11, design: .monospaced))
                         .foregroundStyle(Look.faint)
                         .fixedSize(horizontal: false, vertical: true)
@@ -586,41 +589,61 @@ struct HolidayThemesPage: View {
 
     private var holidayBannerCard: some View {
         let dark = scheme == .dark
-        let bulbs = dark ? ChristmasPalette.bulbsDark : ChristmasPalette.bulbsLight
-        let skyTop = (dark ? ChristmasPalette.skyTopDark : ChristmasPalette.skyTopLight).opacity(dark ? 0.72 : 0.78)
-        let skyMid = (dark ? ChristmasPalette.skyMidDark : ChristmasPalette.skyMidLight).opacity(dark ? 0.35 : 0.40)
+        let showNewYear = holidayTheme.isNewYear || (holidayTheme == .none && HolidaySchedule.activeHoliday() == .newYear)
+        let dots = showNewYear
+            ? (dark ? NewYearPalette.charmsDark : NewYearPalette.charmsLight)
+            : (dark ? ChristmasPalette.bulbsDark : ChristmasPalette.bulbsLight)
+        let skyTop = (showNewYear
+            ? (dark ? NewYearPalette.skyTopDark : NewYearPalette.skyTopLight)
+            : (dark ? ChristmasPalette.skyTopDark : ChristmasPalette.skyTopLight)
+        ).opacity(dark ? 0.78 : 0.82)
+        let skyMid = (showNewYear
+            ? (dark ? NewYearPalette.skyMidDark : NewYearPalette.skyMidLight)
+            : (dark ? ChristmasPalette.skyMidDark : ChristmasPalette.skyMidLight)
+        ).opacity(dark ? 0.42 : 0.45)
+        let bannerTitle = showNewYear ? "New Year's Day Edition" : "Christmas Edition"
+        let bannerSubtitle = showNewYear
+            ? "Aerial fireworks, champagne-gold garland, avatar starlight, and midnight gold & morning frost palettes — or use Decorations Only over your own palette."
+            : "Snowfall, fairy lights, Santa hats, and festive colors — or use Winter Frost / Pine Night year-round under Color Palettes."
 
         return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 12) {
                 ForEach(0..<10, id: \.self) { idx in
-                    Circle()
-                        .fill(bulbs[idx % bulbs.count])
-                        .frame(width: 6, height: 6)
+                    if showNewYear {
+                        Image(systemName: idx % 2 == 0 ? "sparkle" : "circle.fill")
+                            .font(.system(size: idx % 2 == 0 ? 8 : 5, weight: .semibold))
+                            .foregroundStyle(dots[idx % dots.count])
+                            .frame(width: 8, height: 8)
+                    } else {
+                        Circle()
+                            .fill(dots[idx % dots.count])
+                            .frame(width: 6, height: 6)
+                    }
                 }
                 Spacer(minLength: 0)
             }
             HStack(alignment: .center, spacing: 12) {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("Christmas Edition")
+                    Text(bannerTitle)
                         .font(look.isClassic ? .headline : .system(size: 13.5, weight: .semibold, design: .monospaced))
                         .foregroundStyle(Look.ink)
-                    Text("Snowfall, fairy lights, Santa hats, and festive colors — or use Winter Frost / Pine Night year-round under Color Palettes.")
+                    Text(bannerSubtitle)
                         .font(look.isClassic ? .caption : .system(size: 11, design: .monospaced))
                         .foregroundStyle(Look.ink2)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 8)
-                Text(holidayTheme.isChristmas ? "Active" : (autoEnabled ? "Scheduled" : "Off"))
+                Text(holidayTheme.decorationsActive ? "Active" : (autoEnabled ? "Scheduled" : "Off"))
                     .font(look.isClassic ? .caption.weight(.semibold) : .system(size: 11, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(holidayTheme.isChristmas ? Color.onSignal : Look.ink2)
+                    .foregroundStyle(holidayTheme.decorationsActive ? Color.onSignal : Look.ink2)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 4)
                     .background(
                         Group {
                             if look.isClassic {
-                                Capsule().fill(holidayTheme.isChristmas ? Color.signal : Look.raised)
+                                Capsule().fill(holidayTheme.decorationsActive ? Color.signal : Look.raised)
                             } else {
-                                Rectangle().fill(holidayTheme.isChristmas ? Color.signal : Look.raised)
+                                Rectangle().fill(holidayTheme.decorationsActive ? Color.signal : Look.raised)
                             }
                         }
                     )

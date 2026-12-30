@@ -352,8 +352,15 @@ public enum PaletteResolver {
         activeHoliday: HolidayTheme,
         decorationsOnly: Bool
     ) -> ResolvedPalette {
-        if activeHoliday == .christmas && !decorationsOnly {
-            return christmasHoliday(classic: classic, dark: dark)
+        if !decorationsOnly {
+            switch activeHoliday {
+            case .christmas:
+                return christmasHoliday(classic: classic, dark: dark)
+            case .newYear:
+                return newYearHoliday(classic: classic, dark: dark)
+            case .none:
+                break
+            }
         }
         if dark {
             if darkID == .custom, let customDark {
@@ -413,6 +420,55 @@ public enum PaletteResolver {
                 hover: hover, said: said, line: line, ring: ring, deck: deck, pixelShadow: shadow,
                 ink: ink, ink2: ink2, inkDim: inkDim, signal: signal, busy: busy,
                 waiting: classic ? 0xC47F00 : 0xB87000, ok: 0x1E874B, failed: 0xD9381E
+            )
+        }
+    }
+
+    /// Unified New Year's Day holiday palette (Dark: Midnight Champagne Gold; Light L1: Morning Frost & Midnight Blue).
+    public static func newYearHoliday(classic: Bool, dark: Bool) -> ResolvedPalette {
+        if dark {
+            let ground: UInt32 = classic ? 0x0B0F1A : 0x060810
+            let chrome: UInt32 = classic ? 0x121829 : 0x0E1322
+            let panel: UInt32 = classic ? 0x151D30 : 0x111728
+            let raised: UInt32 = classic ? 0x1E2840 : 0x192138
+            let hover: UInt32 = classic ? 0x222E49 : 0x171F34
+            let said: UInt32 = classic ? 0x222A42 : 0x1A223A
+            let line: UInt32 = classic ? 0x283450 : 0x26314C
+            let ring: UInt32 = 0x334266
+            let deck: UInt32 = classic ? 0x121829 : 0x0E1322
+            let shadow: UInt32 = 0x080B14
+            let ink: UInt32 = classic ? 0xF4EFE6 : 0xF2EDE4
+            let ink2: UInt32 = classic ? 0xAEB5C7 : 0xA8B0C4
+            let inkDim: UInt32 = classic ? 0x7A839B : 0x76809A
+            let signal: UInt32 = classic ? 0xE8B949 : 0xF5C451
+            let busy: UInt32 = classic ? 0xE8B949 : 0x5AD2FF
+            return makeResolved(
+                ground: ground, terminalGround: 0x000000, chrome: chrome, panel: panel, raised: raised,
+                hover: hover, said: said, line: line, ring: ring, deck: deck, pixelShadow: shadow,
+                ink: ink, ink2: ink2, inkDim: inkDim, signal: signal, busy: busy,
+                waiting: classic ? 0xF58B2E : 0xFFB020, ok: classic ? 0x38C985 : 0x5EE088, failed: classic ? 0xF25C54 : 0xFF5A52
+            )
+        } else {
+            let ground: UInt32 = classic ? 0xF7F9FC : 0xF5F7FB
+            let chrome: UInt32 = classic ? 0xEEF2F8 : 0xEBF0F7
+            let panel: UInt32 = classic ? 0xFFFFFF : 0xFCFDFE
+            let raised: UInt32 = classic ? 0xE4EAF4 : 0xE1E8F3
+            let hover: UInt32 = classic ? 0xDCE4F0 : 0xDAE2EF
+            let said: UInt32 = classic ? 0xF0F4FA : 0xEDF2F9
+            let line: UInt32 = classic ? 0xD5DFEE : 0xCCD7E8
+            let ring: UInt32 = 0xC4D1E4
+            let deck: UInt32 = classic ? 0xEEF2F8 : 0xEBF0F7
+            let shadow: UInt32 = classic ? 0xC4D1E4 : 0xBCC9DC
+            let ink: UInt32 = classic ? 0x151B28 : 0x141926
+            let ink2: UInt32 = classic ? 0x465066 : 0x444E63
+            let inkDim: UInt32 = classic ? 0x626E85 : 0x606B82
+            let signal: UInt32 = classic ? 0x24468E : 0x1E3F8A
+            let busy: UInt32 = classic ? 0x24468E : 0x147299
+            return makeResolved(
+                ground: ground, terminalGround: ground, chrome: chrome, panel: panel, raised: raised,
+                hover: hover, said: said, line: line, ring: ring, deck: deck, pixelShadow: shadow,
+                ink: ink, ink2: ink2, inkDim: inkDim, signal: signal, busy: busy,
+                waiting: classic ? 0xB85E0B : 0xB55808, ok: classic ? 0x1B7F4B : 0x1C7D47, failed: classic ? 0xC9352E : 0xC72E28
             )
         }
     }

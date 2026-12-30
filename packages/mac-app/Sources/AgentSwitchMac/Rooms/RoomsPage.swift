@@ -327,7 +327,11 @@ private struct RoomsColumns: View {
         }
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
         .background(alignment: .top) {
-            if holidayTheme.isChristmas { ChristmasSnowfallBand(height: 96, density: 34) }
+            if holidayTheme.isChristmas {
+                ChristmasSnowfallBand(height: 96, density: 34)
+            } else if holidayTheme.isNewYear {
+                ChristmasWinterSky(height: 96)
+            }
         }
         // The bar's Members button is the Chat Room page's (the Dispatch page has none).
         .onChange(of: membersFit, initial: true) { _, fit in
@@ -2066,7 +2070,7 @@ private struct RoomMembers: View {
                         Text("还没有会话。").font(.system(size: 12)).foregroundStyle(Look.faint).padding(.horizontal, 12).padding(.top, 10)
                     }
                 }
-                .padding(.top, holidayTheme.isChristmas ? 10 : 4)
+                .padding(.top, holidayTheme.decorationsActive ? 10 : 4)
                 .padding(.bottom, 10)
             }
         }

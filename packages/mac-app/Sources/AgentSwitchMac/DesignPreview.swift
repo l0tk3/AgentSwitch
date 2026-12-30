@@ -36,6 +36,11 @@ enum DesignPreview {
                     FileHandle.standardError.write(Data("design preview (Christmas) written to \(directory.path)\n".utf8))
                     exit(0)
                 }
+                if UserDefaults.standard.string(forKey: "designPreviewOnly") == "newyear" {
+                    try await MainWindowPreview.renderNewYear(model: model, into: directory)
+                    FileHandle.standardError.write(Data("design preview (New Year's Day) written to \(directory.path)\n".utf8))
+                    exit(0)
+                }
                 if UserDefaults.standard.string(forKey: "designPreviewOnly") == "palettes" {
                     try await MainWindowPreview.renderPalettes(model: model, into: directory)
                     FileHandle.standardError.write(Data("design preview (Palettes) written to \(directory.path)\n".utf8))

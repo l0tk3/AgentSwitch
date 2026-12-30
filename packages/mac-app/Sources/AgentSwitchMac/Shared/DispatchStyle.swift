@@ -153,6 +153,67 @@ enum ChristmasPalette {
     static let pixelHatShade = Color(nsColor: .rgb(0xDBD5C7))
 }
 
+/// Named colour tokens for New Year's Day decorative accents (Dark: Midnight Champagne; Light L1: Morning Frost & Gold).
+enum NewYearPalette {
+    static func cg(_ hex: UInt32, alpha: CGFloat = 1) -> CGColor {
+        ChristmasPalette.cg(hex, alpha: alpha)
+    }
+
+    // Midnight / Morning Frost sky wash (zero yellow tint in Light L1)
+    static let skyTopLight = Color(nsColor: .rgb(0xD9E4F5))
+    static let skyMidLight = Color(nsColor: .rgb(0xECF1FA))
+    static let skyTopDark = Color(nsColor: .rgb(0x162242))
+    static let skyMidDark = Color(nsColor: .rgb(0x0E152B))
+
+    // Aerial fireworks & starlight bursts (sRGB hex)
+    static let fireworkCoreDarkHex: UInt32 = 0xFFF7DC
+    static let fireworkGoldDarkHex: UInt32 = 0xF5C451
+    static let fireworkCrimsonDarkHex: UInt32 = 0xFF5A6E
+    static let fireworkCyanDarkHex: UInt32 = 0x6AD8FF
+    static let fireworkCoreLightHex: UInt32 = 0xFFF9E6
+    static let fireworkGoldLightHex: UInt32 = 0xC68A1C
+    static let fireworkCrimsonLightHex: UInt32 = 0xC93545
+    static let fireworkCyanLightHex: UInt32 = 0x24468E
+
+    // Champagne garland charms (hex + SwiftUI Color)
+    static let wireLightHex: UInt32 = 0xB89342
+    static let wireDarkHex: UInt32 = 0xD4AF5A
+    static let pixelWireLightHex: UInt32 = 0xCCD7E8
+    static let pixelWireDarkHex: UInt32 = 0x334266
+    static let charmsLightHex: [UInt32] = [0xC68A1C, 0xC93545, 0x24468E, 0xD49B24]
+    static let charmsDarkHex: [UInt32] = [0xF5C451, 0xFFF5D8, 0xFF5A6E, 0x6AD8FF]
+    static let charmsLight: [Color] = charmsLightHex.map { Color(nsColor: .rgb($0)) }
+    static let charmsDark: [Color] = charmsDarkHex.map { Color(nsColor: .rgb($0)) }
+
+    // Subtle card gold hairline cap
+    static let capGoldLight = Color(nsColor: .rgb(0xC68A1C))
+    static let capGoldDark = Color(nsColor: .rgb(0xF5C451))
+    static let capSparkDark = Color(nsColor: .rgb(0xFFF6DC))
+
+    // S1 Avatar Sparkle Hairpin Duo (Classic & Pixel 8×5)
+    static let starHalo = Color(nsColor: .rgb(0xF8CE56))
+    static let starShadow = Color(nsColor: .rgb(0x140E04))
+    static let starTopDark = Color(nsColor: .rgb(0xFFF8D6))
+    static let starMidDark = Color(nsColor: .rgb(0xF5C64C))
+    static let starBotDark = Color(nsColor: .rgb(0xCE921E))
+    static let starTopLight = Color(nsColor: .rgb(0xFFE88A))
+    static let starMidLight = Color(nsColor: .rgb(0xE8AE2A))
+    static let starBotLight = Color(nsColor: .rgb(0xBC7E12))
+    static let starCompTop = Color(nsColor: .rgb(0xFFFAE0))
+    static let starCompMid = Color(nsColor: .rgb(0xF4C452))
+    static let starCompBot = Color(nsColor: .rgb(0xC88E20))
+    static let starCore = Color(nsColor: .rgb(0xFFFDF0))
+    static let starDotDark = Color(nsColor: .rgb(0xFFECA8))
+    static let starDotLight = Color(nsColor: .rgb(0xD6981C))
+    static let pixelStarW = Color(nsColor: .rgb(0xFFFDF0))
+    static let pixelStarHDark = Color(nsColor: .rgb(0xFFE999))
+    static let pixelStarHLight = Color(nsColor: .rgb(0xFFE07A))
+    static let pixelStarGDark = Color(nsColor: .rgb(0xF5C451))
+    static let pixelStarGLight = Color(nsColor: .rgb(0xE5AC2E))
+    static let pixelStarDDark = Color(nsColor: .rgb(0xC98D1E))
+    static let pixelStarDLight = Color(nsColor: .rgb(0xB57A10))
+}
+
 /// Pure sRGB bridge for palette swatches & the Custom Palette Editor (kept in DispatchStyle so views hold zero raw hex literals).
 extension PaletteColor {
     var swiftUIColor: Color { Color(nsColor: .rgb(hex)) }
@@ -259,7 +320,7 @@ private struct SideCard: ViewModifier {
             content
                 .background(Look.sidebar)
                 .overlay(alignment: .top) {
-                    if holidayTheme.isChristmas { ChristmasSnowdriftCap() }
+                    if holidayTheme.decorationsActive { ChristmasSnowdriftCap() }
                 }
                 .clipShape(shape)
                 .overlay(shape.strokeBorder(Look.ring, lineWidth: 0.5))

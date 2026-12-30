@@ -84,12 +84,12 @@ private struct MainWindowLayout: View {
                         .environment(model)
                         .frame(height: state.barHeight)
                         .background(BarGround(side: side))
-                    if holidayTheme.isChristmas {
+                    if holidayTheme.decorationsActive {
                         ChristmasFairyLightsStrip()
                     }
                 }
                 .background(alignment: .top) {
-                    if holidayTheme.isChristmas {
+                    if holidayTheme.decorationsActive {
                         ChristmasSnowfallBand(height: state.barHeight + (look.isClassic ? 14 : 8), density: 22)
                     }
                 }
@@ -259,7 +259,7 @@ struct MainBar: View {
                     ToolbarPixelButton(rows: PixelArt.toolbarList, help: state.page.hasList ? "List ⌘B" : "No List on This Page",
                                        enabled: state.page.hasList, action: actions.toggleList)
                     NodeChoice(state: state, nodes: nodes, ownName: ownName, actions: actions)
-                    if holidayTheme.isChristmas {
+                    if holidayTheme.decorationsActive {
                         ChristmasBarPill()
                             .padding(.leading, 4)
                     }

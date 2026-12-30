@@ -382,7 +382,7 @@ struct SettingsView: View {
             .toolbar(removing: .sidebarToggle)
         } detail: {
             VStack(spacing: 0) {
-                if holidayTheme.isChristmas {
+                if holidayTheme.decorationsActive {
                     ChristmasFairyLightsStrip()
                         .background(ChristmasWinterSky(height: 18))
                 }
@@ -390,7 +390,7 @@ struct SettingsView: View {
                 page(navigation.tab)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .overlay(alignment: .top) {
-                        if holidayTheme.isChristmas {
+                        if holidayTheme.decorationsActive {
                             ChristmasSnowfallBand(height: 36, density: 20)
                         }
                     }
@@ -443,9 +443,9 @@ struct SettingsView: View {
                 }
                 .frame(height: 44)
                 .background(alignment: .top) {
-                    if holidayTheme.isChristmas { ChristmasWinterSky(height: 44) }
+                    if holidayTheme.decorationsActive { ChristmasWinterSky(height: 44) }
                 }
-                if holidayTheme.isChristmas {
+                if holidayTheme.decorationsActive {
                     ChristmasFairyLightsStrip()
                 }
                 HairRule(color: Look.line)
@@ -454,7 +454,7 @@ struct SettingsView: View {
                     .id(navigation.tab)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(alignment: .top) {
-                        if holidayTheme.isChristmas { ChristmasSnowfallBand(height: 72, density: 22) }
+                        if holidayTheme.decorationsActive { ChristmasSnowfallBand(height: 72, density: 22) }
                     }
             }
             .background(Look.ground)
