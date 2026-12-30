@@ -129,13 +129,13 @@ public struct EdgeSavedGrant: Codable, Sendable, Equatable {
             return false
         }
         if let origin = targetOrigin, !origin.isEmpty {
+            // Plaintext `http://` targets NEVER qualify for persistent TTL grants (§2.2, #6789 P0-3)
+            guard origin.lowercased().hasPrefix("https://") else { return false }
             guard let grantNet = networkEpoch, !grantNet.isEmpty, grantNet == currentNetworkEpoch else {
                 return false
             }
-            if origin.lowercased().hasPrefix("https://") {
-                guard let grantPin = targetIdentity, grantPin.lowercased().hasPrefix("tls_sha256:") else {
-                    return false
-                }
+            guard let grantPin = targetIdentity, grantPin.lowercased().hasPrefix("tls_sha256:") else {
+                return false
             }
             if let jobIdentity = job.targetIdentity, !jobIdentity.isEmpty, targetIdentity != jobIdentity {
                 return false
@@ -243,6 +243,33 @@ public struct EdgePendingResultRecord: Codable, Sendable, Equatable {
     }
 }
 
+/// Durable pre-submit intent persisted BEFORE calling `/approval` or `/claim` so a lost lease reply (503/crash after
+/// server issued lease, #6802/#6803) can be safely reconciled against fixed server fields without ever re-executing.
+public struct EdgeLeaseRequestIntent: Codable, Sendable, Equatable {
+    public let jobId: String
+    public let providerId: String
+    public let pairingEpoch: String
+    public let expectedDispatchEpoch: Int
+    public let kind: String // "approval" | "claim"
+    public let recordedAtMs: Int64
+
+    public init(
+        jobId: String,
+        providerId: String,
+        pairingEpoch: String,
+        expectedDispatchEpoch: Int,
+        kind: String,
+        recordedAtMs: Int64
+    ) {
+        self.jobId = jobId
+        self.providerId = providerId
+        self.pairingEpoch = pairingEpoch
+        self.expectedDispatchEpoch = expectedDispatchEpoch
+        self.kind = kind
+        self.recordedAtMs = recordedAtMs
+    }
+}
+
 /// All durable state belonging strictly to one `(fullNodeFingerprint, deviceId, pairingEpoch)` partition.
 public struct EdgePartitionState: Codable, Sendable, Equatable {
     /// Last durable event cursor ONLY advanced after full event parsing & atomic disk write (NEVER `SSEParser.lastId`).
@@ -251,6 +278,8 @@ public struct EdgePartitionState: Codable, Sendable, Equatable {
     public var pendingJobs: [String: EdgePendingJob] = [:]
     /// Persisted foreground approvals keyed by `jobId`.
     public var approvedSnapshots: [String: EdgeSavedApproval] = [:]
+    /// Persisted pre-submit `/approval` & `/claim` intents awaiting lease reply (#6802, #6803).
+    public var inflightLeaseRequests: [String: EdgeLeaseRequestIntent] = [:]
     /// Persisted active TTL grants for matching subsequent `queued` jobs with new `jobId`s (#6728, #6732 ①).
     public var savedGrants: [EdgeSavedGrant] = []
     /// In-flight claimed/running jobs on this phone.
@@ -265,19 +294,22 @@ public struct EdgePartitionState: Codable, Sendable, Equatable {
     public init() {}
 
     private enum CodingKeys: String, CodingKey {
-        case cursor, pendingJobs, approvedSnapshots, savedGrants, activeJobs, pendingResults, completedJobIds, canceledJobIds
+        case cursor, pendingJobs, approvedSnapshots, inflightLeaseRequests, savedGrants, activeJobs, pendingResults, completedJobIds, canceledJobIds
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        cursor = (try? c.decodeIfPresent(Int.self, forKey: .cursor)) ?? 0
-        pendingJobs = (try? c.decodeIfPresent([String: EdgePendingJob].self, forKey: .pendingJobs)) ?? [:]
-        approvedSnapshots = (try? c.decodeIfPresent([String: EdgeSavedApproval].self, forKey: .approvedSnapshots)) ?? [:]
-        savedGrants = (try? c.decodeIfPresent([EdgeSavedGrant].self, forKey: .savedGrants)) ?? []
-        activeJobs = (try? c.decodeIfPresent([String: EdgeActiveJobRecord].self, forKey: .activeJobs)) ?? [:]
-        pendingResults = (try? c.decodeIfPresent([String: EdgePendingResultRecord].self, forKey: .pendingResults)) ?? [:]
-        completedJobIds = (try? c.decodeIfPresent(Set<String>.self, forKey: .completedJobIds)) ?? []
-        canceledJobIds = (try? c.decodeIfPresent(Set<String>.self, forKey: .canceledJobIds)) ?? []
+        // Use `try decodeIfPresent` (NEVER `try?`) so missing fields default cleanly while corrupted entries fail closed
+        // instead of silently erasing healthy sibling receipts (#6793 ③).
+        cursor = try c.decodeIfPresent(Int.self, forKey: .cursor) ?? 0
+        pendingJobs = try c.decodeIfPresent([String: EdgePendingJob].self, forKey: .pendingJobs) ?? [:]
+        approvedSnapshots = try c.decodeIfPresent([String: EdgeSavedApproval].self, forKey: .approvedSnapshots) ?? [:]
+        inflightLeaseRequests = try c.decodeIfPresent([String: EdgeLeaseRequestIntent].self, forKey: .inflightLeaseRequests) ?? [:]
+        savedGrants = try c.decodeIfPresent([EdgeSavedGrant].self, forKey: .savedGrants) ?? []
+        activeJobs = try c.decodeIfPresent([String: EdgeActiveJobRecord].self, forKey: .activeJobs) ?? [:]
+        pendingResults = try c.decodeIfPresent([String: EdgePendingResultRecord].self, forKey: .pendingResults) ?? [:]
+        completedJobIds = try c.decodeIfPresent(Set<String>.self, forKey: .completedJobIds) ?? []
+        canceledJobIds = try c.decodeIfPresent(Set<String>.self, forKey: .canceledJobIds) ?? []
     }
 }
 

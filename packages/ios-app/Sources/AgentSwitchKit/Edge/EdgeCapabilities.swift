@@ -220,6 +220,7 @@ public struct EdgeExecutionContext: Sendable {
     public let timeoutSec: TimeInterval
     public let networkEpoch: String?
     public let preWriteCheck: (@Sendable () async throws -> Void)?
+    public let onBeforeSend: (@Sendable () async throws -> Void)?
 
     public init(
         jobId: String,
@@ -232,7 +233,8 @@ public struct EdgeExecutionContext: Sendable {
         params: [String: EdgeJSONValue],
         timeoutSec: TimeInterval = 20,
         networkEpoch: String?,
-        preWriteCheck: (@Sendable () async throws -> Void)? = nil
+        preWriteCheck: (@Sendable () async throws -> Void)? = nil,
+        onBeforeSend: (@Sendable () async throws -> Void)? = nil
     ) {
         self.jobId = jobId
         self.capabilityId = capabilityId
@@ -245,6 +247,7 @@ public struct EdgeExecutionContext: Sendable {
         self.timeoutSec = timeoutSec
         self.networkEpoch = networkEpoch
         self.preWriteCheck = preWriteCheck
+        self.onBeforeSend = onBeforeSend
     }
 }
 
@@ -416,6 +419,12 @@ public final class DefaultEdgeCapabilityExecutor: EdgeCapabilityExecuting {
             }
         }
 
+        guard ctx.timeoutSec > 0 else {
+            throw EdgeFailure(.edgeExpired, localDetail: "http lease expired")
+        }
+        // Shared absolute deadline covering DNS + connect + TLS + send + read (#6800 ⑤)
+        let overallDeadline = ContinuousClock.now + .milliseconds(max(1, Int((min(ctx.timeoutSec, 30) * 1000).rounded())))
+
         // Plaintext HTTP allowed ONLY for unauthenticated single-shot requests (§2.2)
         let allowHttp = ctx.credentialRef == "none"
         let policy = EdgeSSRFPolicy(
@@ -433,6 +442,11 @@ public final class DefaultEdgeCapabilityExecutor: EdgeCapabilityExecuting {
             let online = pathProvider().status == "satisfied"
             throw EdgeFailure(err.code, localDetail: err.localDetail, responseReceived: err.responseReceived, targetUnreachable: online)
         }
+        let remAfterDns = overallDeadline - ContinuousClock.now
+        let remSecAfterDns = Double(remAfterDns.components.seconds) + Double(remAfterDns.components.attoseconds) / 1e18
+        guard remSecAfterDns > 0 else {
+            throw EdgeFailure(.edgeExpired, localDetail: "http deadline expired during DNS", targetUnreachable: pathProvider().status == "satisfied")
+        }
 
         var reqHeaders: [String: String] = [:]
         if let rawHeaders = ctx.params["headers"]?.objectValue {
@@ -449,9 +463,6 @@ public final class DefaultEdgeCapabilityExecutor: EdgeCapabilityExecuting {
             bodyData = bytes
         }
 
-        guard ctx.timeoutSec > 0 else {
-            throw EdgeFailure(.edgeExpired, localDetail: "http lease expired")
-        }
         let expectedPin = ctx.targetIdentity ?? ctx.params["expectedTlsIdentity"]?.stringValue
         let injectedSecretsBox = LockedBox<[EdgeInjectedSecret]>([])
         let vault = credentialVault
@@ -496,7 +507,8 @@ public final class DefaultEdgeCapabilityExecutor: EdgeCapabilityExecuting {
                 body: bodyData,
                 expectedTlsIdentity: expectedPin,
                 beforeWrite: beforeWrite,
-                timeoutSec: min(ctx.timeoutSec, 30),
+                onBeforeSend: ctx.onBeforeSend,
+                timeoutSec: remSecAfterDns,
                 maxResponseBytes: EdgeConstants.maxResultBytes,
                 onStep: onStep
             )

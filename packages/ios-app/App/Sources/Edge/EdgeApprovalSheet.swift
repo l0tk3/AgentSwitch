@@ -18,6 +18,7 @@ struct EdgeApprovalSheet: View {
 
     @State private var allowApprovedPrivate = false
     @State private var selectedGrantTTL: Int? = nil
+    @State private var frozenCredentialVersion: String? = nil
 
     private var edge: EdgeCoordinator { model.edge }
     private var busy: Bool { edge.busyJobId == job.jobId }
@@ -38,14 +39,22 @@ struct EdgeApprovalSheet: View {
     /// Show private/LAN opt-in for private IP literals AND non-IP hostnames (e.g. `nas.local`) so LAN domains can be authorized (#6735 B2).
     private var showPrivateTargetToggle: Bool { job.targetOrigin != nil && !isPublicIpLiteral }
     private var isExpired: Bool { Int64(Date().timeIntervalSince1970 * 1000) >= job.deadlineAt }
+    private var displayedCredentialVersion: String {
+        if job.resolvedCredentialVersion == "pending_device" {
+            return frozenCredentialVersion ?? edge.credentialVersion(ref: job.resolvedCredentialRef) ?? "Not enrolled on device"
+        }
+        return job.resolvedCredentialVersion
+    }
     private var missingLocalCredential: Bool {
         job.resolvedCredentialVersion == "pending_device"
-            && edge.credentialVersion(ref: job.resolvedCredentialRef) == nil
+            && (frozenCredentialVersion ?? edge.credentialVersion(ref: job.resolvedCredentialRef)) == nil
     }
     private var needsCertProbe: Bool { isHttpsTarget && (resolvedIdentity?.lowercased().hasPrefix("tls_sha256:") != true) }
     private var needsLocalNetAuth: Bool { job.targetOrigin != nil && edge.localNetwork.state == .undetermined }
     private var localNetDenied: Bool { job.targetOrigin != nil && edge.localNetwork.state == .denied }
     private var canGrantTTL: Bool {
+        // Queued manual confirmation never creates a new TTL grant (#6789 P0-3); plaintext http:// never gets a grant
+        guard job.executionState == .pendingApproval else { return false }
         guard job.targetOrigin == nil || (isHttpsTarget && resolvedIdentity?.lowercased().hasPrefix("tls_sha256:") == true) else {
             return false
         }
@@ -85,6 +94,11 @@ struct EdgeApprovalSheet: View {
             }
             .safeAreaInset(edge: .bottom) {
                 pinnedActionBar
+            }
+            .onAppear {
+                if job.resolvedCredentialVersion == "pending_device" {
+                    frozenCredentialVersion = edge.credentialVersion(ref: job.resolvedCredentialRef)
+                }
             }
             .navigationTitle("Edge Approval")
             .navigationBarTitleDisplayMode(.inline)
@@ -153,7 +167,7 @@ struct EdgeApprovalSheet: View {
             detailRow("Target Origin", value: job.targetOrigin ?? "None (local observation)", mono: true)
             detailRow("Target Identity", value: resolvedIdentity ?? (isHttpsTarget ? "Unpinned (verify required)" : "None"), mono: true, tone: needsCertProbe ? Theme.waiting : Theme.secondaryInk)
             detailRow("Credential Ref", value: job.resolvedCredentialRef, mono: true)
-            detailRow("Credential Ver.", value: job.resolvedCredentialVersion, mono: true)
+            detailRow("Credential Ver.", value: displayedCredentialVersion, mono: true, tone: missingLocalCredential ? Theme.failed : Theme.secondaryInk)
             detailRow("Network Epoch", value: edge.pathSnapshot.networkEpoch ?? "Unknown", mono: true)
         } header: {
             SectionLabel("Target & Credentials")
@@ -233,7 +247,14 @@ struct EdgeApprovalSheet: View {
                     }
                 }
                 .tint(look.isClassic ? Theme.signal : Theme.ink)
-                .disabled(edge.probingCertJobId != nil || (isPrivateIpLiteral && !allowApprovedPrivate))
+                .disabled(
+                    edge.probingCertJobId != nil
+                        || isExpired
+                        || localNetDenied
+                        || lock.locked
+                        || !edge.currentGate.canAcceptNewJob
+                        || (isPrivateIpLiteral && !allowApprovedPrivate)
+                )
             }
         } header: {
             SectionLabel("Pre-Execution Checks")
@@ -302,7 +323,14 @@ struct EdgeApprovalSheet: View {
                 .disabled(busy || lock.locked)
 
                 Button {
-                    Task { await edge.approve(job: job, grantTtlSec: selectedGrantTTL, allowApprovedPrivate: allowApprovedPrivate) }
+                    Task {
+                        await edge.approve(
+                            job: job,
+                            grantTtlSec: canGrantTTL ? selectedGrantTTL : nil,
+                            allowApprovedPrivate: allowApprovedPrivate,
+                            expectedCredentialVersion: frozenCredentialVersion
+                        )
+                    }
                 } label: {
                     HStack(spacing: 6) {
                         if busy {

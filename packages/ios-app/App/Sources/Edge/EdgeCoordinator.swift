@@ -42,6 +42,7 @@ final class EdgeCoordinator {
 
     @ObservationIgnored private var runtime: EdgeRuntime?
     @ObservationIgnored private var streamTask: Task<Void, Never>?
+    @ObservationIgnored private var probeTask: Task<Void, Never>?
     @ObservationIgnored private var monitor: NWPathMonitor?
     @ObservationIgnored private let pathBox: OSAllocatedUnfairLock<EdgeNetworkPathSnapshot>
     @ObservationIgnored private let portsBox: OSAllocatedUnfairLock<Set<Int>>
@@ -246,6 +247,12 @@ final class EdgeCoordinator {
                     guard let self, self.bindingGen == gen else { return }
                     self.applySnapshot(next)
                 }
+            },
+            onLocalNetworkPolicyDenied: { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, self.bindingGen == gen else { return }
+                    self.localNetwork.markPolicyDenied()
+                }
             }
         )
         runtime = rt
@@ -266,6 +273,11 @@ final class EdgeCoordinator {
             rotateNetworkEpoch(satisfied: true)
         }
         syncGate()
+        if !currentGate.canAcceptNewJob {
+            probeTask?.cancel()
+            probeTask = nil
+            probingCertJobId = nil
+        }
         if foreground && !appLocked && isDeviceUnlocked && enabled {
             if let rt = runtime, streamTask == nil {
                 startStreamLoop(runtime: rt, gen: bindingGen)
@@ -295,6 +307,12 @@ final class EdgeCoordinator {
             lastError = nil
         } catch let err as EdgeFailure where err.code == .edgeDisabled {
             lastError = "Mac 端未开启此手机的 Edge Tools"
+        } catch let err as EdgeFailure where err.localNetworkPolicyDenied {
+            localNetwork.markPolicyDenied()
+            if let rt = runtime {
+                await rt.updateNetwork(localNetwork: .denied, networkEpoch: pathSnapshot.networkEpoch)
+            }
+            lastError = "系统已拒绝本地网络权限，请在 iOS 设置 › AgentSwitch › 本地网络中开启"
         } catch {
             lastError = error.localizedDescription
         }
@@ -322,40 +340,83 @@ final class EdgeCoordinator {
     }
 
     /// Foreground one-tap certificate probe for unpinned `https://` targets so user sees exact `tls_sha256:` before approving.
-    /// Bound to current `networkEpoch` and `bindingGen`; discarded if network or Mac changes mid-probe (#6725 ①③).
+    /// Bound to current foreground/unlocked gate, job deadline, local network permission, `networkEpoch`, and `bindingGen` (#6725 ①③, #6800 ①).
     func probeCertificate(for job: EdgePendingJob, allowApprovedPrivate: Bool) async {
         guard let origin = job.targetOrigin, origin.lowercased().hasPrefix("https://") else { return }
+        guard currentGate.canAcceptNewJob else {
+            lastError = "请在前台解锁状态下核验 TLS 证书"
+            return
+        }
+        guard localNetwork.state != .denied else {
+            lastError = "本地网络权限已被拒绝，请先在 iOS 设置中开启"
+            return
+        }
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        guard nowMs < job.deadlineAt else {
+            lastError = "该审批请求已过期"
+            return
+        }
+        guard snapshot.pendingApprovals.contains(where: { $0.jobId == job.jobId }) else {
+            lastError = "该审批请求已失效"
+            return
+        }
         guard let epochAtStart = pathSnapshot.networkEpoch else {
             lastError = "当前网络代次未知，无法核验 TLS 证书"
             return
         }
         let genAtStart = bindingGen
+        let remSec = min(10.0, Double(job.deadlineAt - nowMs) / 1000.0)
+        probeTask?.cancel()
         probingCertJobId = job.jobId
         lastError = nil
-        defer { if probingCertJobId == job.jobId { probingCertJobId = nil } }
-        do {
-            let pBox = portsBox
-            let policy = EdgeSSRFPolicy(
-                forbiddenPorts: { pBox.withLock { $0 } },
-                allowApprovedPrivate: allowApprovedPrivate,
-                allowHttp: false
-            )
-            let diag = try await EdgeFieldClient().diagnose(origin: origin, policy: policy, timeoutSec: 10)
-            guard bindingGen == genAtStart, pathSnapshot.networkEpoch == epochAtStart else {
-                lastError = "网络或节点已切换，请重新核验 TLS 证书"
-                return
+
+        let pBox = portsBox
+        let task = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.probingCertJobId == job.jobId { self.probingCertJobId = nil }
+                self.probeTask = nil
             }
-            if let identity = diag.tlsIdentity {
-                probedCertByJob[job.jobId] = identity
-            } else {
-                lastError = "未能读取服务器 TLS 证书指纹"
+            do {
+                let policy = EdgeSSRFPolicy(
+                    forbiddenPorts: { pBox.withLock { $0 } },
+                    allowApprovedPrivate: allowApprovedPrivate,
+                    allowHttp: false
+                )
+                let diag = try await EdgeFieldClient().diagnose(origin: origin, policy: policy, timeoutSec: remSec)
+                let nowAfter = Int64(Date().timeIntervalSince1970 * 1000)
+                guard !Task.isCancelled,
+                      self.currentGate.canAcceptNewJob,
+                      self.localNetwork.state != .denied,
+                      nowAfter < job.deadlineAt,
+                      self.snapshot.pendingApprovals.contains(where: { $0.jobId == job.jobId }),
+                      self.bindingGen == genAtStart,
+                      self.pathSnapshot.networkEpoch == epochAtStart else {
+                    self.lastError = "状态、网络或请求已变化，请重新核验 TLS 证书"
+                    return
+                }
+                if let identity = diag.tlsIdentity {
+                    self.probedCertByJob[job.jobId] = identity
+                } else {
+                    self.lastError = "未能读取服务器 TLS 证书指纹"
+                }
+            } catch is CancellationError {
+                // Cancelled cleanly on lock/background/switch
+            } catch let err as EdgeFailure where err.localNetworkPolicyDenied {
+                self.localNetwork.markPolicyDenied()
+                if let rt = self.runtime {
+                    await rt.updateNetwork(localNetwork: .denied, networkEpoch: self.pathSnapshot.networkEpoch)
+                }
+                self.lastError = "系统已拒绝本地网络权限，请在 iOS 设置 › AgentSwitch › 本地网络中开启"
+            } catch {
+                self.lastError = error.localizedDescription
             }
-        } catch {
-            lastError = error.localizedDescription
         }
+        probeTask = task
+        await task.value
     }
 
-    func approve(job: EdgePendingJob, grantTtlSec: Int?, allowApprovedPrivate: Bool) async {
+    func approve(job: EdgePendingJob, grantTtlSec: Int?, allowApprovedPrivate: Bool, expectedCredentialVersion: String? = nil) async {
         #if DEBUG
         if isDemoMode {
             snapshot = EdgeRuntimeSnapshot(
@@ -382,10 +443,14 @@ final class EdgeCoordinator {
         defer { if busyJobId == job.jobId { busyJobId = nil } }
         do {
             let identity = job.targetIdentity ?? probedCertByJob[job.jobId]
-            // Non-secret version lookup ONLY — NEVER unseals Keychain plaintext before approval/TLS (#6725 ②)
+            // Non-secret version lookup ONLY — verify matches version displayed to user (#6725 ②, #6800 ③)
             let resolvedCredVer: String?
             if job.resolvedCredentialVersion == "pending_device" {
-                resolvedCredVer = try? KeychainEdgeCredentialVault().version(ref: job.resolvedCredentialRef)
+                let liveVer = try? KeychainEdgeCredentialVault().version(ref: job.resolvedCredentialRef)
+                if let expected = expectedCredentialVersion, liveVer != expected {
+                    throw EdgeFailure(.edgeStaleEpoch, localDetail: "本地凭据版本已变更，请重新核对后再批准")
+                }
+                resolvedCredVer = liveVer
             } else {
                 resolvedCredVer = nil
             }
@@ -398,6 +463,12 @@ final class EdgeCoordinator {
             )
             probedCertByJob.removeValue(forKey: job.jobId)
             if presentedApproval?.jobId == job.jobId { presentedApproval = nil }
+        } catch let err as EdgeFailure where err.localNetworkPolicyDenied {
+            localNetwork.markPolicyDenied()
+            if let rt = runtime {
+                await rt.updateNetwork(localNetwork: .denied, networkEpoch: pathSnapshot.networkEpoch)
+            }
+            lastError = "系统已拒绝本地网络权限，请在 iOS 设置 › AgentSwitch › 本地网络中开启"
         } catch {
             lastError = error.localizedDescription
         }
@@ -429,6 +500,12 @@ final class EdgeCoordinator {
             try await rt.deny(jobId: job.jobId)
             probedCertByJob.removeValue(forKey: job.jobId)
             if presentedApproval?.jobId == job.jobId { presentedApproval = nil }
+        } catch let err as EdgeFailure where err.localNetworkPolicyDenied {
+            localNetwork.markPolicyDenied()
+            if let rt = runtime {
+                await rt.updateNetwork(localNetwork: .denied, networkEpoch: pathSnapshot.networkEpoch)
+            }
+            lastError = "系统已拒绝本地网络权限，请在 iOS 设置 › AgentSwitch › 本地网络中开启"
         } catch {
             lastError = error.localizedDescription
         }
@@ -440,6 +517,8 @@ final class EdgeCoordinator {
         bindingGen += 1
         streamTask?.cancel()
         streamTask = nil
+        probeTask?.cancel()
+        probeTask = nil
         if let old = runtime {
             runtime = nil
             Task { await old.invalidate() }

@@ -515,6 +515,7 @@ public final class EdgeFieldClient: Sendable {
         body: Data? = nil,
         expectedTlsIdentity: String? = nil,
         beforeWrite: (@Sendable () async throws -> String?)? = nil,
+        onBeforeSend: (@Sendable () async throws -> Void)? = nil,
         timeoutSec: TimeInterval = 15,
         maxResponseBytes: Int = EdgeConstants.maxResultBytes,
         onStep: (@Sendable (EdgeProgressStep) -> Void)? = nil
@@ -598,6 +599,8 @@ public final class EdgeFieldClient: Sendable {
             body: body
         )
 
+        // Synchronous durable persistence hook BEFORE first byte hits the socket (#6789 P0-2)
+        try await onBeforeSend?()
         onStep?(.requestSent)
         try await Self.sendAll(conn: conn, data: reqBytes, deadline: deadline)
 
@@ -613,7 +616,7 @@ public final class EdgeFieldClient: Sendable {
         if (300...399).contains(parsed.status),
            let loc = parsed.headers["location"],
            !loc.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            throw EdgeFailure(.edgeRedirectBlocked, localDetail: "HTTP \(parsed.status) redirect blocked", responseReceived: true)
+            throw EdgeFailure(.edgeRedirectBlocked, localDetail: "HTTP \(parsed.status) redirect blocked", responseReceived: true, requestSent: true)
         }
 
         return EdgeFieldHTTPResponse(
@@ -634,12 +637,16 @@ public final class EdgeFieldClient: Sendable {
         timeoutSec: TimeInterval = 15,
         onStep: (@Sendable (EdgeProgressStep) -> Void)? = nil
     ) async throws -> EdgeFieldDiagResult {
+        // Shared absolute deadline covering DNS + TCP + TLS (#6800 ⑤)
+        let deadline = ContinuousClock.now + .milliseconds(max(1, Int((timeoutSec * 1000).rounded())))
         let dnsStart = ContinuousClock.now
         let plan = try await EdgeSSRF.resolveAndVerifyTarget(origin: origin, relativePath: "/", policy: policy)
+        guard ContinuousClock.now < deadline else {
+            throw EdgeFailure(.edgeExpired, localDetail: "diagnostic deadline expired during DNS", targetUnreachable: true)
+        }
         let dnsMs = Self.elapsedMs(since: dnsStart)
         onStep?(.dnsResolved)
 
-        let deadline = ContinuousClock.now + .milliseconds(max(1, Int((timeoutSec * 1000).rounded())))
         let tcpStart = ContinuousClock.now
         let isTLS = plan.target.scheme == "https"
         let normalizedPin = expectedTlsIdentity?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -774,6 +781,11 @@ public final class EdgeFieldClient: Sendable {
         return tlsOptions
     }
 
+    private static func isPolicyDenied(_ err: NWError) -> Bool {
+        if case .dns(let code) = err, code == -65570 { return true }
+        return err.localizedDescription.contains("-65570")
+    }
+
     private static func waitForReady(
         conn: NWConnection,
         queue: DispatchQueue,
@@ -784,38 +796,49 @@ public final class EdgeFieldClient: Sendable {
         guard rem > 0 else {
             throw EdgeFailure(.edgeExpired, localDetail: "deadline expired before connect")
         }
-        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-            let done = LockedBox(false)
-            @Sendable func finish(_ result: Result<Void, Error>) {
-                let first = done.withLock { v -> Bool in
-                    if v { return false }; v = true; return true
-                }
-                guard first else { return }
-                cont.resume(with: result)
-            }
-
-            queue.asyncAfter(deadline: .now() + rem) {
-                conn.cancel()
-                finish(.failure(EdgeFailure(.edgeExpired, localDetail: "connection timed out", targetUnreachable: true)))
-            }
-
-            conn.stateUpdateHandler = { state in
-                switch state {
-                case .ready:
-                    finish(.success(()))
-                case .failed(let err):
-                    if let tf = trustFailure.withLock({ $0 }) {
-                        finish(.failure(tf))
-                    } else {
-                        finish(.failure(EdgeFailure(.edgeInternalError, localDetail: "connect failed: \(err)", targetUnreachable: true)))
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                let done = LockedBox(false)
+                @Sendable func finish(_ result: Result<Void, Error>) {
+                    let first = done.withLock { v -> Bool in
+                        if v { return false }; v = true; return true
                     }
-                case .cancelled:
-                    finish(.failure(CancellationError()))
-                default:
-                    break
+                    guard first else { return }
+                    cont.resume(with: result)
                 }
+
+                queue.asyncAfter(deadline: .now() + rem) {
+                    conn.cancel()
+                    finish(.failure(EdgeFailure(.edgeExpired, localDetail: "connection timed out", targetUnreachable: true)))
+                }
+
+                conn.stateUpdateHandler = { state in
+                    switch state {
+                    case .ready:
+                        finish(.success(()))
+                    case .waiting(let err):
+                        if isPolicyDenied(err) {
+                            conn.cancel()
+                            finish(.failure(EdgeFailure(.edgeCapabilityUnavailable, localDetail: "local network permission denied (-65570)", localNetworkPolicyDenied: true)))
+                        }
+                    case .failed(let err):
+                        if let tf = trustFailure.withLock({ $0 }) {
+                            finish(.failure(tf))
+                        } else if isPolicyDenied(err) {
+                            finish(.failure(EdgeFailure(.edgeCapabilityUnavailable, localDetail: "local network permission denied (-65570)", localNetworkPolicyDenied: true)))
+                        } else {
+                            finish(.failure(EdgeFailure(.edgeInternalError, localDetail: "connect failed: \(err)", targetUnreachable: true)))
+                        }
+                    case .cancelled:
+                        finish(.failure(CancellationError()))
+                    default:
+                        break
+                    }
+                }
+                conn.start(queue: queue)
             }
-            conn.start(queue: queue)
+        } onCancel: {
+            conn.cancel()
         }
     }
 
@@ -847,6 +870,9 @@ public final class EdgeFieldClient: Sendable {
         }
         if let body, !body.isEmpty {
             lines.append("Content-Length: \(body.count)")
+        } else if method == "POST" || method == "PUT" || method == "PATCH" {
+            // Explicit Content-Length: 0 for empty write bodies to avoid HTTP 411 (#6789 P0-1)
+            lines.append("Content-Length: 0")
         }
         var data = Data((lines.joined(separator: "\r\n") + "\r\n\r\n").utf8)
         if let body, !body.isEmpty {
@@ -856,17 +882,35 @@ public final class EdgeFieldClient: Sendable {
     }
 
     private static func sendAll(conn: NWConnection, data: Data, deadline: ContinuousClock.Instant) async throws {
-        guard remainingSeconds(until: deadline) > 0 else {
-            throw EdgeFailure(.edgeExpired, localDetail: "deadline expired before send")
+        let rem = remainingSeconds(until: deadline)
+        guard rem > 0 else {
+            throw EdgeFailure(.edgeExpired, localDetail: "deadline expired before send", requestSent: true)
         }
-        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-            conn.send(content: data, completion: .contentProcessed { err in
-                if let err {
-                    cont.resume(throwing: EdgeFailure(.edgeInternalError, localDetail: "socket send failed: \(err)"))
-                } else {
-                    cont.resume(returning: ())
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                let done = LockedBox(false)
+                let queue = DispatchQueue(label: "com.agentswitch.edge.field.send")
+                @Sendable func finish(_ result: Result<Void, Error>) {
+                    let first = done.withLock { v -> Bool in
+                        if v { return false }; v = true; return true
+                    }
+                    guard first else { return }
+                    cont.resume(with: result)
                 }
-            })
+                queue.asyncAfter(deadline: .now() + rem) {
+                    conn.cancel()
+                    finish(.failure(EdgeFailure(.edgeExpired, localDetail: "socket send timed out", requestSent: true)))
+                }
+                conn.send(content: data, completion: .contentProcessed { err in
+                    if let err {
+                        finish(.failure(EdgeFailure(.edgeInternalError, localDetail: "socket send failed: \(err)", requestSent: true)))
+                    } else {
+                        finish(.success(()))
+                    }
+                })
+            }
+        } onCancel: {
+            conn.cancel()
         }
     }
 
@@ -892,22 +936,22 @@ public final class EdgeFieldClient: Sendable {
                     throw EdgeFailure(.edgeWithheld, localDetail: "response headers exceeded 64 KiB", responseReceived: true)
                 }
                 if isEOF {
-                    throw EdgeFailure(.edgeInternalError, localDetail: "connection closed before HTTP response headers")
+                    throw EdgeFailure(.edgeInternalError, localDetail: "connection closed before HTTP response headers", requestSent: true)
                 }
             }
         }
 
         let range = headerRange!
         guard let headText = String(data: buffer[..<range.lowerBound], encoding: .utf8) else {
-            throw EdgeFailure(.edgeWithheld, localDetail: "non-UTF8 HTTP response headers", responseReceived: true)
+            throw EdgeFailure(.edgeWithheld, localDetail: "non-UTF8 HTTP response headers", responseReceived: true, requestSent: true)
         }
         let headerLines = headText.components(separatedBy: "\r\n")
         guard let statusLine = headerLines.first, statusLine.hasPrefix("HTTP/1.") else {
-            throw EdgeFailure(.edgeInternalError, localDetail: "malformed HTTP/1.1 status line")
+            throw EdgeFailure(.edgeInternalError, localDetail: "malformed HTTP/1.1 status line", requestSent: true)
         }
         let statusParts = statusLine.split(separator: " ", maxSplits: 2)
         guard statusParts.count >= 2, let status = Int(statusParts[1]) else {
-            throw EdgeFailure(.edgeInternalError, localDetail: "malformed HTTP status code")
+            throw EdgeFailure(.edgeInternalError, localDetail: "malformed HTTP status code", requestSent: true)
         }
         var headers: [String: String] = [:]
         for line in headerLines.dropFirst() {
@@ -956,6 +1000,10 @@ public final class EdgeFieldClient: Sendable {
                 }
                 if isEOF { break }
             }
+            // Reject truncated body before Content-Length instead of returning partial 200 (#6789 P0-1)
+            guard bodyBuf.count >= expectedLen else {
+                throw EdgeFailure(.edgeInternalError, localDetail: "truncated HTTP response body before Content-Length", responseReceived: true, requestSent: true)
+            }
             if bodyBuf.count > expectedLen {
                 bodyBuf = bodyBuf.prefix(expectedLen)
             }
@@ -999,14 +1047,23 @@ public final class EdgeFieldClient: Sendable {
             return true
         }
 
+        let maxChunkHeaderLineBytes = 4096
         while true {
             var crlfRange = raw.range(of: crlf)
             while crlfRange == nil {
+                if raw.count > maxChunkHeaderLineBytes {
+                    throw EdgeFailure(.edgeWithheld, localDetail: "chunked size line exceeded cap", responseReceived: true, requestSent: true)
+                }
                 let (chunk, isEOF) = try await receiveChunk(conn: conn, deadline: deadline)
                 if let chunk { raw.append(chunk) }
                 crlfRange = raw.range(of: crlf)
-                if crlfRange == nil && isEOF {
-                    throw EdgeFailure(.edgeWithheld, localDetail: "truncated chunked response", responseReceived: true)
+                if crlfRange == nil {
+                    if raw.count > maxChunkHeaderLineBytes {
+                        throw EdgeFailure(.edgeWithheld, localDetail: "chunked size line exceeded cap", responseReceived: true, requestSent: true)
+                    }
+                    if isEOF {
+                        throw EdgeFailure(.edgeWithheld, localDetail: "truncated chunked response", responseReceived: true, requestSent: true)
+                    }
                 }
             }
             let r = crlfRange!
@@ -1032,29 +1089,33 @@ public final class EdgeFieldClient: Sendable {
     private static func receiveChunk(conn: NWConnection, deadline: ContinuousClock.Instant) async throws -> (Data?, Bool) {
         let rem = remainingSeconds(until: deadline)
         guard rem > 0 else {
-            throw EdgeFailure(.edgeExpired, localDetail: "response read timed out", responseReceived: true)
+            throw EdgeFailure(.edgeExpired, localDetail: "response read timed out", responseReceived: true, requestSent: true)
         }
-        return try await withCheckedThrowingContinuation { cont in
-            let done = LockedBox(false)
-            let queue = DispatchQueue(label: "com.agentswitch.edge.field.recv")
-            @Sendable func finish(_ result: Result<(Data?, Bool), Error>) {
-                let first = done.withLock { v -> Bool in
-                    if v { return false }; v = true; return true
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                let done = LockedBox(false)
+                let queue = DispatchQueue(label: "com.agentswitch.edge.field.recv")
+                @Sendable func finish(_ result: Result<(Data?, Bool), Error>) {
+                    let first = done.withLock { v -> Bool in
+                        if v { return false }; v = true; return true
+                    }
+                    guard first else { return }
+                    cont.resume(with: result)
                 }
-                guard first else { return }
-                cont.resume(with: result)
-            }
-            queue.asyncAfter(deadline: .now() + rem) {
-                conn.cancel()
-                finish(.failure(EdgeFailure(.edgeExpired, localDetail: "response read timed out", responseReceived: true)))
-            }
-            conn.receive(minimumIncompleteLength: 1, maximumLength: 32_768) { data, _, isComplete, err in
-                if let err {
-                    finish(.failure(EdgeFailure(.edgeInternalError, localDetail: "receive failed: \(err)", responseReceived: true)))
-                } else {
-                    finish(.success((data, isComplete)))
+                queue.asyncAfter(deadline: .now() + rem) {
+                    conn.cancel()
+                    finish(.failure(EdgeFailure(.edgeExpired, localDetail: "response read timed out", responseReceived: true, requestSent: true)))
+                }
+                conn.receive(minimumIncompleteLength: 1, maximumLength: 32_768) { data, _, isComplete, err in
+                    if let err {
+                        finish(.failure(EdgeFailure(.edgeInternalError, localDetail: "receive failed: \(err)", responseReceived: true, requestSent: true)))
+                    } else {
+                        finish(.success((data, isComplete)))
+                    }
                 }
             }
+        } onCancel: {
+            conn.cancel()
         }
     }
 

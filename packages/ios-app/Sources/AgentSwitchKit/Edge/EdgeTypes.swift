@@ -109,18 +109,24 @@ public struct EdgeFailure: Error, Equatable, Sendable, LocalizedError {
     public let code: EdgeErrorCode
     public let localDetail: String?
     public let responseReceived: Bool
+    public let requestSent: Bool
     public let targetUnreachable: Bool
+    public let localNetworkPolicyDenied: Bool
 
     public init(
         _ code: EdgeErrorCode,
         localDetail: String? = nil,
         responseReceived: Bool = false,
-        targetUnreachable: Bool = false
+        requestSent: Bool = false,
+        targetUnreachable: Bool = false,
+        localNetworkPolicyDenied: Bool = false
     ) {
         self.code = code
         self.localDetail = localDetail
         self.responseReceived = responseReceived
+        self.requestSent = requestSent || responseReceived
         self.targetUnreachable = targetUnreachable
+        self.localNetworkPolicyDenied = localNetworkPolicyDenied
     }
 
     public var errorDescription: String? {

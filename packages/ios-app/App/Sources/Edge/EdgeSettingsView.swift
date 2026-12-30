@@ -38,9 +38,10 @@ struct EdgeSettingsView: View {
                         .foregroundStyle(backhaulColor)
                 }
                 LabeledContent("Can Accept New Jobs") {
-                    Text(edge.currentGate.canAcceptNewJob ? "Ready" : "Paused")
+                    let ready = edge.snapshot.canAcceptNewJob && edge.currentGate.canAcceptNewJob
+                    Text(ready ? "Ready" : "Paused")
                         .mono(13)
-                        .foregroundStyle(edge.currentGate.canAcceptNewJob ? Theme.done : Theme.inkDim)
+                        .foregroundStyle(ready ? Theme.done : Theme.inkDim)
                 }
                 LabeledContent("Network Path") {
                     let iface = edge.pathSnapshot.interfaceTypes.isEmpty ? "Offline" : edge.pathSnapshot.interfaceTypes.joined(separator: ", ")
@@ -68,20 +69,20 @@ struct EdgeSettingsView: View {
                             .foregroundStyle(Theme.secondaryInk)
                     }
                     Spacer(minLength: 8)
-                    if edge.localNetwork.state == .undetermined {
+                    if edge.localNetwork.state == .granted {
+                        Text("Available")
+                            .mono(13)
+                            .foregroundStyle(Theme.done)
+                    } else {
                         Button {
                             Task { await edge.requestLocalNetworkPermission() }
                         } label: {
-                            Text(edge.localNetwork.probing ? "Checking…" : "Allow")
+                            Text(edge.localNetwork.probing ? "Checking…" : (edge.localNetwork.state == .denied ? "Recheck" : "Allow"))
                                 .mono(13, weight: .medium)
                         }
                         .buttonStyle(.plain)
-                        .foregroundStyle(look.isClassic ? Theme.signal : Theme.ink)
+                        .foregroundStyle(edge.localNetwork.state == .denied ? Theme.failed : (look.isClassic ? Theme.signal : Theme.ink))
                         .disabled(edge.localNetwork.probing)
-                    } else {
-                        Text(edge.localNetwork.state == .granted ? "Available" : "Denied")
-                            .mono(13)
-                            .foregroundStyle(edge.localNetwork.state == .granted ? Theme.done : Theme.failed)
                     }
                 }
             } header: {
