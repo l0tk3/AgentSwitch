@@ -67,7 +67,9 @@ struct EdgeApprovalSheet: View {
         return [("Once", nil), ("10m", 600), ("30m", 1800)]
     }
     private var approveDisabled: Bool {
-        busy || lock.locked || !edge.currentGate.canAcceptNewJob || isExpired || missingLocalCredential
+        busy || lock.locked || !edge.currentGate.canAcceptNewJob || !edge.snapshot.canAcceptNewJob
+            || edge.snapshot.disabledByMac || edge.snapshot.pairingEpoch != job.pairingEpoch
+            || isExpired || missingLocalCredential
             || needsCertProbe || localNetDenied
             || (isPrivateIpLiteral && !allowApprovedPrivate)
     }
@@ -258,6 +260,9 @@ struct EdgeApprovalSheet: View {
                         || localNetDenied
                         || lock.locked
                         || !edge.currentGate.canAcceptNewJob
+                        || !edge.snapshot.canAcceptNewJob
+                        || edge.snapshot.disabledByMac
+                        || edge.snapshot.pairingEpoch != job.pairingEpoch
                         || (isPrivateIpLiteral && !allowApprovedPrivate)
                 )
             }

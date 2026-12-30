@@ -114,7 +114,11 @@ public actor EdgeRuntime {
         inMemoryCanceledJobIdsByPartition[key, default: []].insert(jobId)
     }
 
-    private func retireObsoletePartition() {
+    private func retireObsoletePartition(invalidateInFlightReconcile: Bool = false) {
+        if invalidateInFlightReconcile {
+            reconcileGen += 1
+            reconciling = false
+        }
         partitionKey = nil
         connectionEpoch = nil
         backhaulReady = .offline
@@ -214,9 +218,13 @@ public actor EdgeRuntime {
         } else {
             effectiveBackhaul = backhaulReady
         }
-        let pending = state.pendingJobs.values
+        // Hide old approval cards whenever runtime is invalidated, disabled, retired (`partitionKey == nil`),
+        // or awaiting gap reconcile so stale cards cannot linger or trigger TLS probes (#7020).
+        let hideApprovals = invalidated || disabledByMac || gapPendingReconcile || partitionKey == nil
+        let pending: [EdgePendingJob] = hideApprovals ? [] : state.pendingJobs.values
             .filter { job in
-                guard job.cancelRequestedAt == nil,
+                guard job.pairingEpoch == partitionKey?.pairingEpoch,
+                      job.cancelRequestedAt == nil,
                       !isCanceled(job.jobId),
                       !state.completedJobIds.contains(job.jobId),
                       state.pendingResults[job.jobId] == nil,
@@ -367,7 +375,6 @@ public actor EdgeRuntime {
             guard !invalidated, reconcileGen == gen else {
                 throw EdgeFailure(.edgeStaleEpoch, localDetail: "superseded by newer reconcile")
             }
-            disabledByMac = false
         } catch {
             if Self.isExplicitDisabledError(error) {
                 guard !invalidated, reconcileGen == gen else {
@@ -428,7 +435,7 @@ public actor EdgeRuntime {
         // If this still-current reconcile observed a newer pairingEpoch from `/pending`, immediately retire obsolete P1.
         guard pending.pairingEpoch == provider.pairingEpoch else {
             if let active = partitionKey, active.pairingEpoch != pending.pairingEpoch {
-                retireObsoletePartition()
+                retireObsoletePartition(invalidateInFlightReconcile: true)
             }
             throw EdgeFailure(.edgeStaleEpoch, localDetail: "register and pending pairingEpoch mismatch")
         }
@@ -618,6 +625,7 @@ public actor EdgeRuntime {
         partitionKey = key
         registeredProviderId = provider.providerId
         state = nextState
+        disabledByMac = false
         dirtyStateNeedsPersist = false
         gapPendingReconcile = false
 
@@ -1874,7 +1882,7 @@ public actor EdgeRuntime {
                     let pending = try await api.edgePendingJobs()
                     guard !invalidated, partitionKey == expectedKey else { return }
                     if pending.pairingEpoch != expectedKey.pairingEpoch {
-                        retireObsoletePartition()
+                        retireObsoletePartition(invalidateInFlightReconcile: true)
                         return
                     }
                     let serverJob = pending.jobs.first { $0.jobId == rec.jobId }

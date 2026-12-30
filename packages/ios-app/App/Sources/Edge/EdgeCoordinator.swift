@@ -396,7 +396,10 @@ final class EdgeCoordinator {
             lastError = "该审批请求已过期"
             return
         }
-        guard snapshot.pendingApprovals.contains(where: { $0.jobId == job.jobId }) else {
+        guard snapshot.canAcceptNewJob,
+              !snapshot.disabledByMac,
+              snapshot.pairingEpoch == job.pairingEpoch,
+              snapshot.pendingApprovals.contains(where: { $0.jobId == job.jobId }) else {
             lastError = "该审批请求已失效"
             return
         }
@@ -432,6 +435,9 @@ final class EdgeCoordinator {
                 guard !Task.isCancelled,
                       self.probeGen == myProbeGen,
                       self.currentGate.canAcceptNewJob,
+                      self.snapshot.canAcceptNewJob,
+                      !self.snapshot.disabledByMac,
+                      self.snapshot.pairingEpoch == job.pairingEpoch,
                       self.localNetwork.state != .denied,
                       nowAfter < job.deadlineAt,
                       self.snapshot.pendingApprovals.contains(where: { $0.jobId == job.jobId }),
@@ -605,10 +611,13 @@ final class EdgeCoordinator {
         pathSnapshot = updated
         pathBox.withLock { $0 = updated }
 
-        if let shown = presentedApproval, !next.pendingApprovals.contains(where: { $0.jobId == shown.jobId }) {
+        let runtimeUnavailable = !next.canAcceptNewJob || next.disabledByMac || next.pairingEpoch == nil
+        if let shown = presentedApproval,
+           (runtimeUnavailable || next.pairingEpoch != shown.pairingEpoch || !next.pendingApprovals.contains(where: { $0.jobId == shown.jobId })) {
             presentedApproval = nil
         }
-        if let probingId = probingCertJobId, !next.pendingApprovals.contains(where: { $0.jobId == probingId }) {
+        if let probingId = probingCertJobId,
+           (runtimeUnavailable || !next.pendingApprovals.contains(where: { $0.jobId == probingId })) {
             probeGen += 1
             probeTask?.cancel()
             probeTask = nil
