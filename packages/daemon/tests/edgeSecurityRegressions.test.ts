@@ -855,5 +855,47 @@ describe("Edge Phase 1 Security & Protocol Regressions (#6635–#6639, A1–A5)"
       status: "unverified",
       networkEpoch: "field",
     });
+
+    // 7) #6685 ①–③ & #6687: out-of-order same-network probe, mislabeled submission network, 24h delayed probe, and same-ms /claim vs /approval order
+    const f2 = fixture();
+    const s2 = f2.stream();
+    const hb2 = (net: string | null) => f2.e.heartbeatMobileProvider({
+      deviceId: "d", pairingEpoch: s2.pairingEpoch, connectionEpoch: s2.connectionEpoch, networkEpoch: net, canAcceptNewJob: true,
+    });
+    hb2("office");
+    const { job: o1 } = await f2.e.invoke({ ...mob, idempotencyKey: "ord-1" });
+    const l1 = f2.e.mobileApproval("d", o1.id, fullDecision(f2.e, o1.id, { grantTtlSec: 30 })).lease!;
+    // Same-millisecond /claim on queued job o2 has higher monotonic issueSeq than o1
+    const { job: o2 } = await f2.e.invoke({ ...mob, idempotencyKey: "ord-2" });
+    expect(o2.executionState).toBe("queued");
+    const l2 = f2.e.mobileClaimQueued("d", o2.id, o2.dispatchEpoch).lease;
+    f2.e.mobileResult("d", o2.id, { dispatchEpoch: l2.dispatchEpoch, state: "failed", errorCode: "edge_internal_error", targetReachable: { origin, status: "unreachable", networkEpoch: "office" } });
+    const afterO2 = f2.e.registry.get("device:d")?.availability.targetReachable[origin];
+    expect(afterO2?.status).toBe("unreachable");
+    f2.advance(100);
+    // Older o1 delivered later MUST NOT overwrite o2's unreachable
+    expect(f2.e.mobileResult("d", o1.id, { dispatchEpoch: l1.dispatchEpoch, state: "succeeded", result: { status: 200 }, targetReachable: { origin, status: "reachable", networkEpoch: "office" } }).deliveryAcked).toBe(true);
+    expect(f2.e.registry.get("device:d")?.availability.targetReachable[origin]).toEqual(afterO2);
+
+    // Mislabeled submission network: job leased on office, switched to field, late receipt falsely labeled "field" MUST NOT overwrite field's unreachable
+    const { job: mis } = await f2.e.invoke({ ...mob, idempotencyKey: "mis-1", params: { ...mob.params, path: "/mis" } });
+    const lMis = f2.e.mobileApproval("d", mis.id, fullDecision(f2.e, mis.id, { grantTtlSec: 0 })).lease!;
+    f2.advance(100);
+    hb2("field");
+    const { job: fld } = await f2.e.invoke({ ...mob, idempotencyKey: "fld-1", params: { ...mob.params, path: "/fld" } });
+    const lFld = f2.e.mobileApproval("d", fld.id, fullDecision(f2.e, fld.id, { grantTtlSec: 0, snapshotOverrides: { networkEpoch: "field" } })).lease!;
+    f2.e.mobileResult("d", fld.id, { dispatchEpoch: lFld.dispatchEpoch, state: "failed", errorCode: "edge_internal_error", targetReachable: { origin, status: "unreachable", networkEpoch: "field" } });
+    const curField = f2.e.registry.get("device:d")?.availability.targetReachable[origin];
+    f2.advance(100);
+    expect(f2.e.mobileResult("d", mis.id, { dispatchEpoch: lMis.dispatchEpoch, state: "succeeded", result: { status: 200 }, targetReachable: { origin, status: "reachable", networkEpoch: "field" } }).deliveryAcked).toBe(true);
+    expect(f2.e.registry.get("device:d")?.availability.targetReachable[origin]).toEqual(curField);
+
+    // 24h delayed submission ACKs but NEVER makes an old probe look fresh
+    const { job: oldJob } = await f2.e.invoke({ ...mob, idempotencyKey: "old-24h", params: { ...mob.params, path: "/old" } });
+    const lOld = f2.e.mobileApproval("d", oldJob.id, fullDecision(f2.e, oldJob.id, { grantTtlSec: 0, snapshotOverrides: { networkEpoch: "field" } })).lease!;
+    f2.advance(86_400_000);
+    hb2("field");
+    expect(f2.e.mobileResult("d", oldJob.id, { dispatchEpoch: lOld.dispatchEpoch, state: "succeeded", result: { status: 200 }, targetReachable: { origin, status: "reachable", networkEpoch: "field" } }).deliveryAcked).toBe(true);
+    expect(f2.e.registry.get("device:d")?.availability.targetReachable[origin]?.status ?? "unverified").toBe("unverified");
   });
 });

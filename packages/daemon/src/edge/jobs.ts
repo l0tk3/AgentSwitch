@@ -142,6 +142,9 @@ export class EdgeEngine {
   private readonly now: () => number;
   private readonly localPairingEpoch: string;
   private readonly pendingContexts = new Map<string, PendingJobContext>();
+  /** Server-side lease issuance evidence for reachability updates (shared monotonic seq across `/approval` & `/claim`; #6685, #6687). */
+  private readonly leaseEvidence = new Map<string, { readonly networkEpoch: string; readonly issuedAt: number; readonly issueSeq: number }>();
+  private leaseIssueSeq = 0;
   private readonly waiters = new Map<string, Set<() => void>>();
   private readonly runningAborts = new Map<string, AbortController>();
   private readonly streams = new Set<StreamListener>();
@@ -1198,6 +1201,9 @@ export class EdgeEngine {
       now,
     });
     if (!issued) throw new EdgeError(409, "edge_expired");
+    if (ctx.targetOrigin !== null && networkEpoch && networkEpoch.trim().length > 0) {
+      this.leaseEvidence.set(jobId, { networkEpoch, issuedAt: now, issueSeq: ++this.leaseIssueSeq });
+    }
     this.notifyJob(jobId);
     return { job: issued.job, lease: issued.lease, ...(issued.grant ? { grant: issued.grant } : {}) };
   }
@@ -1217,24 +1223,30 @@ export class EdgeEngine {
     if (!currentCap || currentCap.runtimeAvailability.status !== "available") {
       throw new EdgeError(409, "edge_capability_unavailable");
     }
+    let claimNetworkEpoch: string | null = null;
     if (ctx.targetOrigin !== null) {
       const currentNet = currentProvider.availability.networkEpoch;
       if (!currentNet || !ctx.networkEpoch || currentNet !== ctx.networkEpoch) {
         throw new EdgeError(409, "edge_stale_epoch");
       }
+      claimNetworkEpoch = currentNet;
     }
     if (sha256Hex(ctx.canonicalParamsJson) !== ctx.paramsDigest) {
       throw new EdgeError(409, "edge_conflict", "frozen canonical params digest mismatch");
     }
 
+    const now = this.now();
     const claimed = this.store.claimQueued(jobId, {
       dispatchEpoch,
       pairingEpoch: setting.pairingEpoch,
       params: JSON.parse(ctx.canonicalParamsJson) as Record<string, unknown>,
       canonicalParamsJson: ctx.canonicalParamsJson,
-      now: this.now(),
+      now,
     });
     if (!claimed) throw new EdgeError(409, "edge_expired");
+    if (ctx.targetOrigin !== null && claimNetworkEpoch && claimNetworkEpoch.trim().length > 0) {
+      this.leaseEvidence.set(jobId, { networkEpoch: claimNetworkEpoch, issuedAt: now, issueSeq: ++this.leaseIssueSeq });
+    }
     this.notifyJob(jobId);
     return claimed;
   }
@@ -1338,21 +1350,29 @@ export class EdgeEngine {
     if (!done.job) throw new EdgeError(404, "edge_not_found");
     if (!done.applied && !done.alreadyTerminal) throw new EdgeError(409, "edge_stale_epoch");
 
-    // Only update reachability for the job's frozen `targetOrigin` with a non-empty matching execution networkEpoch;
-    // late receipts from prior networks still ACK normally without overwriting current network evidence (#6678).
+    // Only update reachability when server-side lease evidence exists (lost across restart -> ACK only),
+    // targetOrigin matches, reported networkEpoch matches BOTH lease issuance network AND current provider network,
+    // and monotonic issueSeq / TTL checks pass (#6678, #6685, #6687).
+    const ev = this.leaseEvidence.get(jobId);
+    this.leaseEvidence.delete(jobId);
     if (
       done.applied &&
+      ev &&
       input.targetReachable &&
       existing.targetOrigin !== null &&
       input.targetReachable.origin === existing.targetOrigin &&
-      typeof input.targetReachable.networkEpoch === "string" &&
-      input.targetReachable.networkEpoch.trim().length > 0
+      input.targetReachable.networkEpoch === ev.networkEpoch
     ) {
-      this.registry.noteTargetReachability(providerId, existing.targetOrigin, {
-        status: input.targetReachable.status,
-        networkEpoch: input.targetReachable.networkEpoch,
-        checkedAt: this.now(),
-      });
+      this.registry.noteTargetReachability(
+        providerId,
+        existing.targetOrigin,
+        {
+          status: input.targetReachable.status,
+          networkEpoch: ev.networkEpoch,
+          checkedAt: ev.issuedAt,
+        },
+        ev.issueSeq,
+      );
     }
 
     this.pendingContexts.delete(jobId);

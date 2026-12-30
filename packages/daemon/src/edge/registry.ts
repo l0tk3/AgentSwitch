@@ -27,6 +27,7 @@ type RegisteredEntry = {
   canAcceptNewJob: boolean;
   activeJobs: readonly ActiveJobSummary[];
   targetReachable: Record<string, TargetReachability>;
+  targetReachableOrder: Record<string, number>;
   networkEpoch: string | null;
   connectionEpoch: string | null;
   lastHeartbeatAt: number | null;
@@ -71,6 +72,7 @@ export class EdgeRegistry {
     const connChanged = nextConn !== prev?.connectionEpoch;
     const nextNet = input.networkEpoch !== undefined ? input.networkEpoch : (samePairing ? prev?.networkEpoch ?? null : null);
     const prevReach = samePairing ? { ...(prev?.targetReachable ?? {}) } : {};
+    const prevOrder = samePairing ? { ...(prev?.targetReachableOrder ?? {}) } : {};
     const entry: RegisteredEntry = {
       providerId: input.providerId,
       kind: input.kind,
@@ -83,6 +85,7 @@ export class EdgeRegistry {
       canAcceptNewJob: input.canAcceptNewJob,
       activeJobs: input.activeJobs ?? [],
       targetReachable: prevReach,
+      targetReachableOrder: prevOrder,
       networkEpoch: nextNet,
       connectionEpoch: nextConn,
       lastHeartbeatAt: input.transport === "inproc"
@@ -148,20 +151,28 @@ export class EdgeRegistry {
     return true;
   }
 
-  /** Record target-scoped reachability for `(providerId, targetOrigin, networkEpoch)` (§1.3, #6678):
+  /** Record target-scoped reachability for `(providerId, targetOrigin, networkEpoch)` (§1.3, #6678, #6685, #6687):
    *  - Requires non-empty current `entry.networkEpoch` matching `reach.networkEpoch` (stale results from prior networks never overwrite).
-   *  - Rejects older `checkedAt` timestamps than already-recorded evidence on the same network epoch. */
+   *  - Enforces monotonic `orderSeq` (shared across `/approval` & `/claim`) and non-decreasing `checkedAt` on the same network epoch.
+   *  - Ignores probes whose `checkedAt` (lease issuance time) is already past `targetReachableTtlMs`. */
   noteTargetReachability(
     providerId: string,
     targetOrigin: string,
     reach: TargetReachability,
+    orderSeq?: number,
   ): void {
     const entry = this.providers.get(providerId);
     if (!entry) return;
     if (!entry.networkEpoch || !reach.networkEpoch || reach.networkEpoch !== entry.networkEpoch) return;
+    if (reach.status !== "unverified" && this.now() - reach.checkedAt > this.targetReachableTtlMs) return;
     const prev = entry.targetReachable[targetOrigin];
-    if (prev && prev.networkEpoch === entry.networkEpoch && reach.checkedAt < prev.checkedAt) return;
+    const prevOrder = entry.targetReachableOrder[targetOrigin];
+    if (prev && prev.networkEpoch === entry.networkEpoch) {
+      if (orderSeq !== undefined && prevOrder !== undefined && orderSeq < prevOrder) return;
+      if (reach.checkedAt < prev.checkedAt) return;
+    }
     entry.targetReachable[targetOrigin] = reach;
+    if (orderSeq !== undefined) entry.targetReachableOrder[targetOrigin] = orderSeq;
   }
 
   /** Invalidate cached target reachability when a device changes network epoch or drops to `null` (#6678). */
@@ -177,6 +188,7 @@ export class EdgeRegistry {
           networkEpoch: newNetworkEpoch,
           checkedAt: now,
         };
+        delete entry.targetReachableOrder[origin];
       }
     }
   }
