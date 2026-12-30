@@ -319,9 +319,26 @@ async function main(): Promise<void> {
   let running = false, prompting = false, stopping = false, exiting = false;
   let said = "", thought = "", tools = 0;
   const queue: { readonly text: string; readonly handoff?: string }[] = [];
-  const dropped: string[] = [];
+  const pendingDropped = new Set<string>();
+  let flushingDropped = false;
   let activeHandoffId: string | null = null;
   const asks = new Set<() => void>();   // permission requests open now: each ended when the turn is stopped
+  const flushDropped = (): void => {
+    if (flushingDropped || exiting || !pendingDropped.size || !URL_ || !ID || !TOKEN) return;
+    flushingDropped = true;
+    void (async () => {
+      try {
+        while (!exiting && pendingDropped.size) {
+          const batch = [...pendingDropped];
+          try {
+            const r = await post("/terminals/hook", { event: "AcpHandoffsDropped", payload: { ...(sessionId ? { session_id: sessionId } : {}), droppedHandoffs: batch } }, TELL_MS);
+            if (r.status === 200 || r.status === 403) { for (const id of batch) pendingDropped.delete(id); continue; }
+          } catch { /* retry until confirmed */ }
+          await new Promise<void>((r) => { setTimeout(r, 200).unref?.(); });
+        }
+      } finally { flushingDropped = false; }
+    })();
+  };
 
   // What is being written, to the service: its text so far, at most so often.
   let writingTimer: NodeJS.Timeout | null = null;
@@ -548,8 +565,7 @@ async function main(): Promise<void> {
     else if (stop === "cancelled") line(`${DIM}stopped${OFF}`);
     else if (stop && stop !== "end_turn") line(`${DIM}${plain(stop, 40)}${OFF}`);
     const inputClear = !typed && queue.length === 0 && early.length === 0;
-    const droppedHandoffs = dropped.splice(0);
-    await tell("AcpTurnEnd", { ...(error ? { error } : {}), ...(stop === "cancelled" ? { cancelled: true } : {}), ...(handoff ? { handoff } : {}), ...(droppedHandoffs.length ? { droppedHandoffs } : {}), inputClear, text: said.slice(-4000) });
+    await tell("AcpTurnEnd", { ...(error ? { error } : {}), ...(stop === "cancelled" ? { cancelled: true } : {}), ...(handoff ? { handoff } : {}), inputClear, text: said.slice(-4000) });
     activeHandoffId = null;
     running = false;
     const more = queue.shift();
@@ -559,7 +575,9 @@ async function main(): Promise<void> {
   stopTurn = () => {
     if (!running || stopping) return;
     stopping = true;
-    for (const q of queue.splice(0)) if (q.handoff) dropped.push(q.handoff);
+    let anyDropped = false;
+    for (const q of queue.splice(0)) if (q.handoff) { pendingDropped.add(q.handoff); anyDropped = true; }
+    if (anyDropped) flushDropped();
     for (const s of [...asks]) s();
     if (prompting) agent.notify("session/cancel", { sessionId });
   };

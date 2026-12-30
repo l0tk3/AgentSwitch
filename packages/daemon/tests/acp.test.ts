@@ -618,4 +618,88 @@ describe("a terminal over ACP, through the service", () => {
       expect(ends).toBe(1);
     }
   }, 15_000);
+
+  it("immediately releases queued room handoffs dropped by user Esc while previous AcpTurnEnd response is delayed (#7079)", async () => {
+    const home = mkdtempSync(join(tmpdir(), "agentswitch-acp-7079-"));
+    const cwd = mkdtempSync(join(tmpdir(), "agentswitch-acp-7079-cwd-"));
+    let base = "", via = "", localKit = "";
+    const spec: AcpSpec = { command: [process.execPath, FAKE], auth: "key", quirks: { errorText: "^\\s*⚠\\s*agent executor error", emptyIsError: true } };
+    const launcher: Launcher = (req) => ({
+      file: process.execPath,
+      args: [ACP_DRIVER],
+      hooks: true,
+      acp: true,
+      env: { ...(process.env as Record<string, string>), TERM: "xterm-256color", AGENTSWITCH_TERMINAL_ID: req.id, AGENTSWITCH_TERMINAL_URL: via, AGENTSWITCH_TERMINAL_HOOK_TOKEN: (localKit = req.hookToken), AGENTSWITCH_ACP_SPEC: JSON.stringify(spec) },
+    });
+    const daemon = buildDaemon({ home, targetsPath: TARGETS_PATH, port: 0, opencodeBinary: "" }, { terminalLauncher: launcher });
+    const token = ensureLocalToken(home);
+    const port = await new Promise<number>((done) => {
+      const server = listenLocal(daemon, 0, (info: AddressInfo) => done(info.port), new LocalAuth(token));
+      closers.push(() => { daemon.terminals?.closeAll(); server.close(); daemon.close(); });
+    });
+    daemon.setLocalPort(port);
+    base = `http://127.0.0.1:${port}`;
+    const call = async (method: string, path: string, body?: unknown) => {
+      const res = await fetch(base + path, { method, headers: { authorization: `Bearer ${token}`, ...(body ? { "content-type": "application/json" } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}) });
+      return { status: res.status, json: (await res.json().catch(() => ({}))) as Record<string, any> };
+    };
+    let waits = 0, ends = 0, heldEnd = false, release = () => {};
+    const gate = new Promise<void>((r) => { release = r; });
+    const proxy = createServer((req, res) => {
+      let event = "";
+      const fwd = httpRequest(base + req.url!, { method: "POST", headers: { ...req.headers, host: new URL(base).host } }, (rr) => {
+        if (event === "AcpTurnEnd" && !heldEnd) {
+          heldEnd = true;
+          void gate.then(() => { res.writeHead(rr.statusCode!, rr.headers); rr.pipe(res); });
+          return;
+        }
+        res.writeHead(rr.statusCode!, rr.headers);
+        rr.pipe(res);
+      });
+      fwd.on("error", () => { res.destroy(); });
+      if (req.url === "/terminals/room") { waits++; req.pipe(fwd); return; }
+      let raw = "";
+      req.on("data", (b: Buffer) => { raw += b.toString(); });
+      req.on("end", () => {
+        const ev = JSON.parse(raw || "{}") as { event?: string };
+        event = ev.event ?? "";
+        if (event === "AcpTurnEnd") ends++;
+        fwd.end(raw);
+      });
+    });
+    await new Promise<void>((done) => { proxy.listen(0, "127.0.0.1", done); });
+    via = `http://127.0.0.1:${(proxy.address() as AddressInfo).port}`;
+    closers.push(() => { proxy.closeAllConnections(); proxy.close(); });
+    const started = await call("POST", "/terminals", { harness: "pi", cwd });
+    const id = started.json.terminal.id as string;
+    const host = daemon.terminals!;
+    await until(() => host.get(id)?.agentSessionId === "acp-session-1");
+    const tools = await fetch(`${base}/terminals/room`, { method: "POST", headers: { "x-agentswitch-terminal": id, authorization: `Bearer ${localKit}`, "content-type": "application/json" }, body: JSON.stringify({ op: "tools" }) });
+    expect(tools.status).toBe(200);
+    await tools.json();
+    const created = (await call("POST", "/rooms", { name: "r", terminals: [id] })).json;
+    const roomUrl = `/rooms/${created.room.id}`;
+    const handle = created.seats[1].handle as string;
+    await until(() => waits > 0);
+    // Run a user turn whose AcpTurnEnd response is delayed after daemon already marked idle
+    host.write(id, "plain control\r");
+    await until(() => heldEnd && host.get(id)?.status === "idle");
+    const sent = await call("POST", `${roomUrl}/messages`, { text: `@${handle} handoff-7079` });
+    const msgSeq = sent.json.message.seq as number;
+    await until(() => waits >= 2);
+    // Press Esc while AcpTurnEnd response is still held: drops the queued room handoff
+    host.write(id, "\x1b");
+    await new Promise((r) => setTimeout(r, 150));
+    release();
+    await new Promise((r) => setTimeout(r, 250));
+    // Re-poking must succeed because AcpHandoffsDropped released the dropped handoff immediately
+    const again = await call("POST", `${roomUrl}/poke`, { handle });
+    expect(again.json.results).toEqual([{ handle, given: true }]);
+    await until(async () => {
+      const snap = (await call("GET", roomUrl)).json;
+      return ends === 2
+        && (snap.messages as { from: string; replyTo?: number }[]).some((m) => m.from === handle && m.replyTo === msgSeq)
+        && snap.receipts[msgSeq]?.[handle] === undefined;
+    });
+  }, 15_000);
 });

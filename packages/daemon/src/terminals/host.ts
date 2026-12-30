@@ -2433,6 +2433,12 @@ export class TerminalHost {
         this.settleRetryTicket(s, "send-failed", false);
         return null;
       }
+      // ACP driver discarded queued room handoffs on user Esc (`stopTurn`), even after AcpTurnEnd was already sent (#7079).
+      case "AcpHandoffsDropped": {
+        const dropped = Array.isArray(p.droppedHandoffs) ? p.droppedHandoffs.filter((x): x is string => typeof x === "string" && !!x) : [];
+        if (s.acp && dropped.length) this.opts.droppedHandoffs?.(s.id, dropped);
+        return null;
+      }
       // ACP driver's answer to a Retry of the user's (`askAcpRetry`).
       case "AcpRetry": {
         if (s.acpRetry && p.ask === s.acpRetry.ask) s.acpRetry.answer(p.ok === true ? null : p.why === "draft" ? SAY_BLOCK_REASONS.draft : SAY_BLOCK_REASONS.working);
