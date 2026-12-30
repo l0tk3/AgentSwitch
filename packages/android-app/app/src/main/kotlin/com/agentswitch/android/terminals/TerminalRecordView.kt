@@ -220,11 +220,17 @@ fun TerminalRecordView(
                     )
                 }
             }
-            // What it is writing now, as its answer will read (docs/simple-view-v0.md §5.14).
+            // What it is writing now, as its answer will read (docs/simple-view-v0.md §5.14, #6951).
             page.writing?.let { writing ->
                 item(key = "writing") {
                     val said = if (writing.thinking) "Thinking" else "Writing"
-                    MarkdownView(writing.text + " ▍", Modifier.fillMaxWidth().alpha(if (writing.thinking) 0.62f else 1f).semantics { contentDescription = said })
+                    if (writing.thinking) {
+                        ThinkingRail(Modifier.semantics { contentDescription = said }) {
+                            MarkdownView(writing.text + " ▍")
+                        }
+                    } else {
+                        MarkdownView(writing.text + " ▍", Modifier.fillMaxWidth().semantics { contentDescription = said })
+                    }
                 }
             }
             val activeActivity = page.activity ?: terminal.activity

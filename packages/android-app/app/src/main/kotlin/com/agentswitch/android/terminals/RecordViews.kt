@@ -107,6 +107,8 @@ import com.agentswitch.kit.api.sessionStep
 import com.agentswitch.kit.api.subagentChanges
 import com.agentswitch.kit.feed.MessageDisplay
 import com.agentswitch.kit.feed.RecordDisplay
+import com.agentswitch.kit.feed.RecordTaskItem
+import com.agentswitch.kit.feed.RecordTaskSummary
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -225,6 +227,21 @@ private fun PeerRow(item: RecordItem) {
     }
 }
 
+/** Subtle left guide rail + indent for `thinking` process summaries so they read distinct from Worked & final prose (`#6951`). */
+@Composable
+internal fun ThinkingRail(modifier: Modifier = Modifier, content: @Composable () -> Unit) {
+    val lineColor = Theme.line
+    Box(
+        modifier
+            .fillMaxWidth()
+            .drawBehind { drawRect(lineColor, Offset.Zero, Size(1.5.dp.toPx(), size.height)) }
+            .padding(start = 11.dp, top = 2.dp, bottom = 2.dp)
+            .alpha(0.68f),
+    ) {
+        content()
+    }
+}
+
 /** An answer: Markdown, its file chips, `Show More` where it is long. */
 @Composable
 private fun AnswerRow(item: RecordItem) {
@@ -233,10 +250,14 @@ private fun AnswerRow(item: RecordItem) {
     val openMacFile = LocalOpenMacFile.current
     val head = if (whole) null else RecordDisplay.preview(item.text)
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        // What it thought on the way reads quieter than what it has to say to you.
+        // Process summary (`thinking`) sits behind a subtle left guide rail and slight indent (#6951).
         if (item.text.isNotEmpty()) {
             SelectionContainer {
-                MarkdownView(head ?: item.text, Modifier.alpha(if (item.thinking) 0.62f else 1f))
+                if (item.thinking) {
+                    ThinkingRail { MarkdownView(head ?: item.text) }
+                } else {
+                    MarkdownView(head ?: item.text)
+                }
             }
         }
         if (item.files.isNotEmpty()) {
@@ -269,8 +290,10 @@ private fun WorkRow(
     onOpenSubagent: ((id: String, peerIds: List<String>) -> Unit)?,
     defaultExpandWork: Boolean,
 ) {
-    // The sample screen `simplestep` shows a step opened (the iPhone's `-uiDemoOpenTools`).
-    val demoOpen = BuildConfig.DEBUG && LocalDemoScreen.current == "simplestep"
+    val classic = LocalLook.current.isClassic
+    val demoScreen = if (BuildConfig.DEBUG) LocalDemoScreen.current else null
+    // The sample screen `simplestep` shows a step opened; `simplerecordui` opens the expanded-steps item (`ru-w2`).
+    val demoOpen = demoScreen == "simplestep" || (demoScreen == "simplerecordui" && item.id == "ru-w2")
     var open by remember(item.id) { mutableStateOf(demoOpen || defaultExpandWork) }
     // Each with its place among the run's steps: that is how one is asked for whole.
     val steps = remember(item.steps, verbose) { item.steps.withIndex().filter { verbose || it.value.kind != RecordStep.Kind.Think } }
@@ -291,22 +314,19 @@ private fun WorkRow(
         SubagentInlineList(matchedSubagents, onOpen = { id -> onOpenSubagent(id, peerIds) })
         return
     }
+    val shown = open || verbose
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                 val toggles = !(verbose || steps.isEmpty())
-                Row(
-                    Modifier.weight(1f).then(
-                        if (toggles) Modifier.clickable(remember { MutableInteractionSource() }, null, role = Role.Button) { open = !open } else Modifier,
-                    ),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    FoldGlyph(open || verbose)
-                    Text(
-                        RecordDisplay.summary(item, running = running), Modifier.weight(1f, fill = false).shimmer(running),
-                        color = Theme.secondaryInk, style = mono(12), maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    )
-                }
+                RecordWorkSummaryPill(
+                    summary = RecordDisplay.summary(item, running = running),
+                    open = shown,
+                    running = running,
+                    expandable = toggles,
+                    modifier = Modifier.weight(1f, fill = false),
+                    onClick = { open = !open },
+                )
                 val stat = RecordDisplay.stat(item.steps)
                 if (stat != null) {
                     Box(Modifier.then(if (changes != null) Modifier.clickable(remember { MutableInteractionSource() }, null, role = Role.Button) { changes() } else Modifier).semantics { contentDescription = "changes" }) {
@@ -314,15 +334,83 @@ private fun WorkRow(
                     }
                 }
             }
-            if (open || verbose) {
-                for ((index, step) in steps) {
-                    val linked = if (onOpenSubagent != null && step.kind == RecordStep.Kind.Agent) SubagentDisplay.matchStep(step, subagents) else null
-                    StepRow(step, verbose, source, item.id, index, demoOpen, onOpenLinkedSubagent = linked?.let { sub -> { onOpenSubagent?.invoke(sub.id, peerIds) } })
+            if (shown) {
+                val boxShape = lookShape(Theme.Radius.control)
+                val lineColor = Theme.line
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(start = 4.dp)
+                        .clip(boxShape)
+                        .background(Theme.panel.copy(alpha = if (classic) 0.55f else 0.75f))
+                        .drawBehind { drawRect(lineColor, Offset.Zero, Size(1.5.dp.toPx(), size.height)) }
+                        .border(1.dp, lineColor.copy(alpha = if (classic) 0.65f else 1f), boxShape)
+                        .padding(start = 12.dp, end = 10.dp, top = 8.dp, bottom = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    for ((index, step) in steps) {
+                        val linked = if (onOpenSubagent != null && step.kind == RecordStep.Kind.Agent) SubagentDisplay.matchStep(step, subagents) else null
+                        StepRow(
+                            step,
+                            verbose,
+                            source,
+                            item.id,
+                            index,
+                            demoOpen,
+                            indented = false,
+                            onOpenLinkedSubagent = linked?.let { sub -> { onOpenSubagent?.invoke(sub.id, peerIds) } },
+                        )
+                    }
                 }
             }
         }
-        if (onOpenSubagent != null && matchedSubagents.isNotEmpty() && !(open || verbose)) {
+        if (onOpenSubagent != null && matchedSubagents.isNotEmpty() && !shown) {
             SubagentInlineList(matchedSubagents, onOpen = { id -> onOpenSubagent(id, peerIds) })
+        }
+    }
+}
+
+/**
+ * Compact, restrained clickable bar for a `Worked ...` tool run (`#6951`, `c5081095`): clearly separated from process
+ * summary prose without heavy color fills (Classic: subtle rounded chip; Pixel: square hairline bar).
+ */
+@Composable
+private fun RecordWorkSummaryPill(
+    summary: String,
+    open: Boolean,
+    running: Boolean,
+    expandable: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    val classic = LocalLook.current.isClassic
+    val shape = lookShape(Theme.Radius.control)
+    val borderColor = if (open) Theme.ink.copy(alpha = if (classic) 0.22f else 0.45f) else Theme.line
+    Row(
+        modifier
+            .clip(shape)
+            .background(Theme.panel)
+            .border(1.dp, borderColor, shape)
+            .then(if (expandable) Modifier.clickable(remember { MutableInteractionSource() }, null, role = Role.Button, onClick = onClick) else Modifier)
+            .padding(horizontal = 9.dp, vertical = 5.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (!classic) {
+            FoldGlyph(open)
+        } else {
+            KindIcon(if (running) "arrow.clockwise" else "wrench.and.screwdriver", Theme.inkDim, side = 11.dp)
+        }
+        Text(
+            summary,
+            Modifier.weight(1f, fill = false).shimmer(running),
+            color = Theme.secondaryInk,
+            style = mono(12, FontWeight.Medium),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        if (classic && expandable) {
+            FoldGlyph(open)
         }
     }
 }
@@ -395,12 +483,16 @@ private fun StepRow(
     work: String,
     index: Int,
     demoOpen: Boolean,
+    indented: Boolean = true,
     onOpenLinkedSubagent: (() -> Unit)? = null,
 ) {
     val model = LocalAppModel.current
     val customLoader = LocalStepLoader.current
     val classic = LocalLook.current.isClassic
     val isFile = step.kind in listOf(RecordStep.Kind.Read, RecordStep.Kind.Edit, RecordStep.Kind.Write, RecordStep.Kind.List)
+    val parsedTasks = remember(step.kind, step.text) {
+        if (step.kind == RecordStep.Kind.Todo) RecordDisplay.parseTasks(step.text) else null
+    }
     // A command opens into itself whole (including via a sub-agent's customLoader), while a step that brought pictures
     // back only opens when a real session picture source exists (never fetching parent-session images for a sub-agent).
     val opens = (step.kind == RecordStep.Kind.Run && (source != null || customLoader != null)) || (step.images > 0 && source != null)
@@ -429,13 +521,18 @@ private fun StepRow(
         }
     }
 
-    Column(Modifier.fillMaxWidth().padding(start = 18.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+    Column(Modifier.fillMaxWidth().padding(start = if (indented) 18.dp else 0.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
         val headModifier = when {
             onOpenLinkedSubagent != null -> Modifier.clickable(remember { MutableInteractionSource() }, null, role = Role.Button) { onOpenLinkedSubagent() }
             opens -> Modifier.clickable(remember { MutableInteractionSource() }, null, role = Role.Button) { whole = !whole }
             else -> Modifier
         }
-        Box(headModifier) { StepHead(step, verbose, classic, isFile, opens, isCommand, whole, linkedSubagent = onOpenLinkedSubagent != null) }
+        Box(headModifier) {
+            StepHead(step, verbose, classic, isFile, opens, isCommand, whole, linkedSubagent = onOpenLinkedSubagent != null, parsedTasks = parsedTasks)
+        }
+        if (parsedTasks != null) {
+            TaskChecklist(parsedTasks, classic)
+        }
         if (whole && opens) {
             if (isCommand) {
                 CommandBlock(detail?.text ?: step.text)
@@ -466,6 +563,7 @@ private fun StepHead(
     isCommand: Boolean,
     whole: Boolean,
     linkedSubagent: Boolean = false,
+    parsedTasks: RecordTaskSummary? = null,
 ) {
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.Top) {
         // The classic look puts a small picture of the kind before the line; the pixel look's word is its mark.
@@ -481,7 +579,16 @@ private fun StepHead(
         val note = step.note
         val text = MessageDisplay.readable(step.text)
         Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.Top) {
-            if (note != null) {
+            if (parsedTasks != null) {
+                Text(
+                    parsedTasks.headline,
+                    Modifier.weight(1f, fill = false),
+                    color = Theme.secondaryInk,
+                    style = if (classic) plain(12) else code(11),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            } else if (note != null) {
                 Text(note, Modifier.weight(1f, fill = false), color = Theme.ink.copy(alpha = 0.85f), style = plain(13), maxLines = 2, overflow = TextOverflow.Ellipsis)
             } else if (opens && isCommand) {
                 Text(text, Modifier.weight(1f, fill = false), color = Theme.secondaryInk, style = code(12), maxLines = if (verbose) 6 else 2, overflow = TextOverflow.Ellipsis)
@@ -498,6 +605,97 @@ private fun StepHead(
             else if (linkedSubagent) FoldGlyph(false, Modifier.padding(top = 2.dp))
         }
         if (step.added != null || step.removed != null) DiffStat(step.added ?: 0, step.removed ?: 0, plain = true, modifier = Modifier.padding(top = 1.dp))
+    }
+}
+
+/** Parsed human-readable checklist for `.todo` (`Tasks`) steps (`#6931`, `#6951`, `c5081095`). */
+@Composable
+private fun TaskChecklist(summary: RecordTaskSummary, classic: Boolean) {
+    Column(
+        Modifier.fillMaxWidth().padding(start = if (classic) 24.dp else 12.dp, top = 2.dp),
+        verticalArrangement = Arrangement.spacedBy(3.dp),
+    ) {
+        for (task in summary.items) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.Top) {
+                TaskStatusMark(task.status, classic)
+                Text(
+                    task.title,
+                    Modifier.weight(1f),
+                    color = when (task.status) {
+                        RecordTaskItem.Status.Done, RecordTaskItem.Status.Skipped -> Theme.inkDim
+                        RecordTaskItem.Status.InProgress -> Theme.ink
+                        RecordTaskItem.Status.Failed -> Theme.failed
+                        RecordTaskItem.Status.Pending -> Theme.secondaryInk
+                    },
+                    style = if (classic) plain(12) else code(11),
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        if (summary.truncated) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    if (classic) "…" else "[…]",
+                    Modifier.then(if (classic) Modifier.width(12.dp) else Modifier),
+                    color = Theme.inkDim,
+                    style = code(11),
+                    textAlign = if (classic) TextAlign.Center else TextAlign.Start,
+                )
+                Text(
+                    if (summary.trailingInProgress) "More steps in progress…" else "More steps…",
+                    color = Theme.inkDim,
+                    style = if (classic) plain(11) else code(11),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun TaskStatusMark(status: RecordTaskItem.Status, classic: Boolean) {
+    if (classic) {
+        val color = when (status) {
+            RecordTaskItem.Status.Done -> Theme.done
+            RecordTaskItem.Status.InProgress -> Theme.signal
+            RecordTaskItem.Status.Failed -> Theme.failed
+            RecordTaskItem.Status.Skipped, RecordTaskItem.Status.Pending -> Theme.inkDim
+        }
+        Box(Modifier.width(12.dp).padding(top = 3.dp), contentAlignment = Alignment.Center) {
+            androidx.compose.foundation.Canvas(Modifier.size(10.dp)) {
+                val w = size.width
+                val stroke = Stroke(1.4.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+                when (status) {
+                    RecordTaskItem.Status.Done -> {
+                        val p = Path().apply { moveTo(w * 0.12f, w * 0.54f); lineTo(w * 0.4f, w * 0.82f); lineTo(w * 0.88f, w * 0.2f) }
+                        drawPath(p, color, style = stroke)
+                    }
+                    RecordTaskItem.Status.InProgress -> {
+                        val p = Path().apply { moveTo(w * 0.22f, w * 0.14f); lineTo(w * 0.84f, w * 0.5f); lineTo(w * 0.22f, w * 0.86f); close() }
+                        drawPath(p, color)
+                    }
+                    RecordTaskItem.Status.Failed -> {
+                        drawLine(color, Offset(w * 0.18f, w * 0.18f), Offset(w * 0.82f, w * 0.82f), 1.4.dp.toPx(), StrokeCap.Round)
+                        drawLine(color, Offset(w * 0.82f, w * 0.18f), Offset(w * 0.18f, w * 0.82f), 1.4.dp.toPx(), StrokeCap.Round)
+                    }
+                    RecordTaskItem.Status.Skipped -> {
+                        drawLine(color, Offset(w * 0.15f, w * 0.5f), Offset(w * 0.85f, w * 0.5f), 1.4.dp.toPx(), StrokeCap.Round)
+                    }
+                    RecordTaskItem.Status.Pending -> {
+                        drawCircle(color, w * 0.38f, Offset(w * 0.5f, w * 0.5f), style = stroke)
+                    }
+                }
+            }
+        }
+    } else {
+        val (glyph, color) = when (status) {
+            RecordTaskItem.Status.Done -> "[x]" to Theme.done
+            RecordTaskItem.Status.InProgress -> "[>]" to Theme.signal
+            RecordTaskItem.Status.Failed -> "[!]" to Theme.failed
+            RecordTaskItem.Status.Skipped -> "[-]" to Theme.inkDim
+            RecordTaskItem.Status.Pending -> "[ ]" to Theme.inkDim
+        }
+        Text(glyph, color = color, style = code(11))
     }
 }
 

@@ -12,12 +12,158 @@ import com.agentswitch.kit.api.cFixed
 import com.agentswitch.kit.api.graphemeCount
 import com.agentswitch.kit.api.graphemePrefix
 import com.agentswitch.kit.api.isHorizontalSpace
+import com.agentswitch.kit.support.KitJson
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+
+/** One parsed step inside a `.todo` (`Tasks` / `update_steps` / `TodoWrite`) record line (`#6931`, `#6951`, `c5081095`). */
+data class RecordTaskItem(
+    val id: Int,
+    val status: Status,
+    val title: String,
+) {
+    enum class Status(val wire: String) {
+        Done("done"),
+        InProgress("in_progress"),
+        Pending("pending"),
+        Skipped("skipped"),
+        Failed("failed");
+
+        companion object {
+            fun fromRaw(raw: String): Status = when (raw.trim().lowercase()) {
+                "done", "completed", "complete" -> Done
+                "in_progress", "in-progress", "active", "running" -> InProgress
+                "skipped" -> Skipped
+                "failed", "error" -> Failed
+                else -> Pending
+            }
+        }
+    }
+}
+
+/** Structured summary parsed from raw `steps: [...]` / `todos: [...]` / `tasks: [...]` JSON in `.todo` steps (`#6931`, `#6951`). */
+data class RecordTaskSummary(
+    val items: List<RecordTaskItem>,
+    val truncated: Boolean = false,
+    val trailingInProgress: Boolean = false,
+) {
+    val doneCount: Int get() = items.count { it.status == RecordTaskItem.Status.Done }
+    val totalCount: Int get() = items.size
+    val activeTitle: String? get() = items.firstOrNull { it.status == RecordTaskItem.Status.InProgress }?.title
+
+    val headline: String
+        get() = if (truncated) {
+            val suffix = activeTitle?.let { " · $it" } ?: if (trailingInProgress) " · in progress…" else "…"
+            "$doneCount/$totalCount+ done$suffix"
+        } else if (activeTitle != null) {
+            "$doneCount/$totalCount done · $activeTitle"
+        } else {
+            "$doneCount/$totalCount done"
+        }
+}
 
 /**
  * How the simple view words a session's record (docs/simple-view-v0.md §2, §5): a run of work as one line, each step's
  * label, how full the context is, the mode. Short English words in title case (ui-v0 §7.2.7).
  */
 object RecordDisplay {
+    /**
+     * Parses `agy` `update_steps` (`steps: [{"status":"done","title":"..."}]`) and `TodoWrite` (`todos: [...]`)
+     * JSON payloads — including strings truncated mid-JSON with `...` — into a human-readable [RecordTaskSummary].
+     * Returns `null` for plain human-readable text so non-JSON `.todo` lines render verbatim (`#6951`, `c5081095`).
+     */
+    fun parseTasks(raw: String): RecordTaskSummary? {
+        var s = raw.trim()
+        if (s.isEmpty()) return null
+        val lower = s.lowercase()
+        for (prefix in listOf("steps:", "todos:", "tasks:")) {
+            if (lower.startsWith(prefix)) {
+                s = s.substring(prefix.length).trim()
+                break
+            }
+        }
+        if (!s.startsWith("[") && !s.startsWith("{")) return null
+
+        // 1) Fast path: complete valid JSON array or wrapper object.
+        val parsed = runCatching { KitJson.parseToJsonElement(s) }.getOrNull()
+        if (parsed != null) {
+            val rawArray: JsonArray? = when (parsed) {
+                is JsonArray -> parsed
+                is JsonObject -> (parsed["steps"] as? JsonArray)
+                    ?: (parsed["todos"] as? JsonArray)
+                    ?: (parsed["tasks"] as? JsonArray)
+                else -> null
+            }
+            if (rawArray != null) {
+                val items = decodeTaskItems(rawArray.mapNotNull { it as? JsonObject })
+                if (items.isNotEmpty()) return RecordTaskSummary(items = items, truncated = false, trailingInProgress = false)
+            }
+        }
+
+        // 2) Truncated JSON recovery (e.g. `[{"status":"done","title":"..."},{"status":"in_progress",...`).
+        val openBracket = s.indexOf('[')
+        if (openBracket < 0) return null
+        val slice = s.substring(openBracket + 1)
+        val objects = ArrayList<JsonObject>()
+        var depth = 0
+        var inString = false
+        var escaped = false
+        var objStart = -1
+        var lastConsumed = 0
+
+        for (i in slice.indices) {
+            val ch = slice[i]
+            if (inString) {
+                if (escaped) escaped = false
+                else if (ch == '\\') escaped = true
+                else if (ch == '"') inString = false
+            } else {
+                when (ch) {
+                    '"' -> inString = true
+                    '{' -> {
+                        if (depth == 0) objStart = i
+                        depth++
+                    }
+                    '}' -> {
+                        if (depth > 0) {
+                            depth--
+                            if (depth == 0 && objStart >= 0) {
+                                val end = i + 1
+                                val obj = runCatching { KitJson.parseToJsonElement(slice.substring(objStart, end)) as? JsonObject }.getOrNull()
+                                if (obj != null) objects.add(obj)
+                                lastConsumed = end
+                                objStart = -1
+                            }
+                        }
+                    }
+                    ']' -> if (depth == 0) break
+                }
+            }
+        }
+
+        val items = decodeTaskItems(objects)
+        if (items.isEmpty()) return null
+        val tail = slice.substring(lastConsumed).lowercase()
+        val trailingActive = "\"in_progress\"" in tail || "\"in-progress\"" in tail || "\"running\"" in tail
+        return RecordTaskSummary(items = items, truncated = true, trailingInProgress = trailingActive)
+    }
+
+    private fun decodeTaskItems(objects: List<JsonObject>): List<RecordTaskItem> {
+        val out = ArrayList<RecordTaskItem>(objects.size)
+        for (obj in objects) {
+            val title = ((obj["title"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+                ?: (obj["content"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+                ?: (obj["text"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+                ?: (obj["subject"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+                ?: "").trim()
+            if (title.isEmpty()) continue
+            val rawStatus = (obj["status"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull ?: "pending"
+            out.add(RecordTaskItem(id = out.size, status = RecordTaskItem.Status.fromRaw(rawStatus), title = title))
+        }
+        return out
+    }
     /** What a picture is, by its first bytes: the extension the system's viewer opens it by (`png` when unknown). */
     fun pictureExtension(data: ByteArray): String {
         val head = data.take(12).map { it.toInt() and 0xFF }

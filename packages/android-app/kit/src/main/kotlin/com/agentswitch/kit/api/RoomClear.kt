@@ -166,12 +166,15 @@ object RoomPicks {
         return if (to in chosen) null else Reach(to, up)
     }
 
-    /** Agents whose session can be rewound by the daemon (`agy` and `grok` cannot). */
-    fun canRewind(agent: String?): Boolean = agent.isNullOrEmpty() || agent.lowercase() !in setOf("agy", "antigravity", "grok")
+    /** Agents whose session can be rewound by the daemon (`grok` cannot; local `agy` enabled per `#6813`/`#7019`). */
+    fun canRewind(agent: String?): Boolean = agent.isNullOrEmpty() || agent.lowercase() != "grok"
+
+    /** Whether a room seat supports rewinding in place: local non-`grok` seats only (cross-node remote seats excluded per `#6834`). */
+    fun canRewind(seat: RoomSeat): Boolean = !seat.isRemote && seat.nodeId.isNullOrBlank() && canRewind(seat.card?.agent)
 
     /**
      * The members seated that recalling [messages] takes back, by the service's rule: who sent one, whom one has reached
-     * (not one still on its way, which is withdrawn), who read one by itself — excluding agents that cannot rewind.
+     * (not one still on its way, which is withdrawn), who read one by itself — excluding remote and non-rewindable seats.
      * In the order of the room's seats.
      */
     fun takenBack(detail: RoomDetail, messages: List<RoomMessage>): List<String> {
@@ -183,7 +186,7 @@ object RoomPicks {
             who += m.to.filter { it !in waiting }
             who += detail.reads[m.seq.toString()].orEmpty()
         }
-        return detail.sessions.filter { canRewind(it.card?.agent) }.map { it.handle }.filter { it in who }
+        return detail.sessions.filter { canRewind(it) }.map { it.handle }.filter { it in who }
     }
 
     private fun names(who: List<String>): String = who.joinToString("、") { "@$it" }

@@ -138,22 +138,48 @@ class RoomClearTests {
         assertTrue("其中 3 条没加载到手机上" in picks.asks(com.agentswitch.kit.api.RoomDeedKind.Recall, 5, listOf("web"), unread = 3))
     }
 
-    /** Agents that cannot rewind (`agy`, `grok`) are excluded from recall targets and do not offer recall alone. */
+    /** Local `agy` seats rewind in place, while `grok` and cross-node remote seats stay excluded (`#6813`, `#6834`, `7ef5e052`). */
     @Test
-    fun recallExcludesAgyAndGrok() {
-        val agy = RoomSeat(handle = "agy", card = com.agentswitch.kit.api.SeatCard(agent = "agy"))
-        val grok = RoomSeat(handle = "grok", card = com.agentswitch.kit.api.SeatCard(agent = "grok"))
-        val claude = RoomSeat(handle = "claude", card = com.agentswitch.kit.api.SeatCard(agent = "claude-code"))
+    fun recallAllowsLocalAgyAndExcludesGrokAndRemoteSeats() {
+        val agy = RoomSeat(handle = "agy", terminal = "t-a", card = com.agentswitch.kit.api.SeatCard(agent = "agy"))
+        val agyRemote = RoomSeat(handle = "agy-remote", terminal = "t-r", nodeId = "peer-b", from = "Mac B", card = com.agentswitch.kit.api.SeatCard(agent = "agy", node = "Mac B"))
+        val grok = RoomSeat(handle = "grok", terminal = "t-g", card = com.agentswitch.kit.api.SeatCard(agent = "grok"))
+        val claude = RoomSeat(handle = "claude", terminal = "t-c", card = com.agentswitch.kit.api.SeatCard(agent = "claude-code"))
+
+        assertTrue(RoomPicks.canRewind(agy))
+        assertFalse(RoomPicks.canRewind(grok))
+        assertTrue(agyRemote.isRemote)
+        assertFalse(RoomPicks.canRewind(agyRemote))
+        assertTrue(RoomPicks.canRewind(claude))
+
+        // Local agy alone offers Recall and is included in takenBack.
         val mAgy = RoomMessage(seq = 1, from = "agy", to = listOf("you"))
-        val mBoth = RoomMessage(seq = 2, from = "you", to = listOf("agy", "grok", "claude"))
-        val d = RoomDetail(RoomInfo("r"), listOf(agy, grok, claude), listOf(mAgy, mBoth))
+        val dLocalAgy = RoomDetail(RoomInfo("r1"), listOf(agy), listOf(mAgy))
+        val agyBack = RoomPicks.takenBack(dLocalAgy, listOf(mAgy))
+        assertEquals(listOf("agy"), agyBack)
+        assertTrue(RoomPicks.offers(RoomDeedKind.Recall, listOf(mAgy), agyBack))
 
-        val agyBack = RoomPicks.takenBack(d, listOf(mAgy))
-        assertEquals(emptyList(), agyBack)
-        assertFalse(RoomPicks.offers(RoomDeedKind.Recall, listOf(mAgy), agyBack))
+        // Local grok alone does not offer Recall.
+        val mGrok = RoomMessage(seq = 2, from = "grok", to = listOf("you"))
+        val dGrok = RoomDetail(RoomInfo("r2"), listOf(grok), listOf(mGrok))
+        val grokBack = RoomPicks.takenBack(dGrok, listOf(mGrok))
+        assertEquals(emptyList(), grokBack)
+        assertFalse(RoomPicks.offers(RoomDeedKind.Recall, listOf(mGrok), grokBack))
 
-        val bothBack = RoomPicks.takenBack(d, listOf(mBoth))
-        assertEquals(listOf("claude"), bothBack)
-        assertTrue(RoomPicks.offers(RoomDeedKind.Recall, listOf(mBoth), bothBack))
+        // Remote agy alone omits Recall and is excluded from takenBack.
+        val mRemote = RoomMessage(seq = 3, from = "you", to = listOf("agy-remote"))
+        val dRemote = RoomDetail(RoomInfo("r3"), listOf(agyRemote), listOf(mRemote))
+        val remoteBack = RoomPicks.takenBack(dRemote, listOf(mRemote))
+        assertEquals(emptyList(), remoteBack)
+        assertFalse(RoomPicks.offers(RoomDeedKind.Recall, listOf(mRemote), remoteBack))
+
+        // Mixed local agy + remote agy + local grok + local claude rewinds ONLY local agy & local claude.
+        val mAll = RoomMessage(seq = 4, from = "you", to = listOf("agy", "agy-remote", "grok", "claude"))
+        val dMixed = RoomDetail(RoomInfo("r4"), listOf(agy, agyRemote, grok, claude), listOf(mAll))
+        val mixedBack = RoomPicks.takenBack(dMixed, listOf(mAll))
+        assertEquals(listOf("agy", "claude"), mixedBack)
+        assertTrue(RoomPicks.offers(RoomDeedKind.Recall, listOf(mAll), mixedBack))
+        assertFalse("@agy-remote" in RoomPicks.asks(RoomDeedKind.Recall, 1, mixedBack))
+        assertFalse("@grok" in RoomPicks.asks(RoomDeedKind.Recall, 1, mixedBack))
     }
 }

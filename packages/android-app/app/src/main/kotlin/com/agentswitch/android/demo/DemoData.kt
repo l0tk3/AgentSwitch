@@ -175,7 +175,7 @@ object DemoData {
         val busy = screen == "simplebusy" || compact || subagentDemo
         val prompt = screen == "simpleprompt"
         val idle = daybreak || screen == "simpleidle" || screen == "simpleeffort" || screen == "simplepaste" || screen == "simplestep" || screen == "simplesuggest" ||
-            screen == "simpleerrors" || screen == "simpleerrorsdark"
+            screen == "simpleerrors" || screen == "simpleerrorsdark" || screen == "simplerecordui"
         val five = listOf("low", "medium", "high", "xhigh", "max")
         // `terminalsoutdated`, `terminalrestart`, `terminalrestartmenu`: an agent updated while its terminals ran
         // (docs/terminal-v0.md「agent 更新后重启到新版本」) — two on the older build, one of them to restart once it rests.
@@ -421,6 +421,48 @@ object DemoData {
             items.add(RecordItem(id = "600", kind = RecordItem.Kind.User, at = ago(5), text = "顺便把确认框的文案也看一下", queued = true))
         } else {
             items.add(RecordItem(id = "550", kind = RecordItem.Kind.Answer, at = ago(250), text = "改好了：换成应用里已有的红字删除按钮，禁用时变淡。接下来跑一遍测试确认。"))
+        }
+        // Demo screen for #6951 / c5081095 visual hierarchy: Worked pill, expanded steps box, thinking guide rail, and parsed Tasks checklist.
+        if (screen == "simplerecordui") {
+            val hierarchyItems = listOf(
+                RecordItem(id = "ru-u1", kind = RecordItem.Kind.User, at = ago(180), text = "把 Mach-O HTTP hook 和 UDP ASSOCIATE 一起补完并跑回归"),
+                RecordItem(
+                    id = "ru-t1", kind = RecordItem.Kind.Answer, at = ago(170), thinking = true,
+                    text = "先核对 GOT 入口和现有代理配置，再分段更新任务清单并运行回归测试，确保旧路径不受影响。",
+                ),
+                RecordItem(
+                    id = "ru-w1", kind = RecordItem.Kind.Work, at = ago(150), seconds = 24,
+                    steps = listOf(
+                        RecordStep(kind = RecordStep.Kind.Read, text = "packages/daemon/src/proxy/got.ts"),
+                        RecordStep(kind = RecordStep.Kind.Search, text = "udpAssociate"),
+                        RecordStep(kind = RecordStep.Kind.Edit, text = "packages/daemon/src/proxy/httpHook.ts", added = 14, removed = 2),
+                    ),
+                ),
+                RecordItem(
+                    id = "ru-w2", kind = RecordItem.Kind.Work, at = ago(90), seconds = 46,
+                    steps = listOf(
+                        RecordStep(
+                            kind = RecordStep.Kind.Todo,
+                            text = """steps: [{"status":"done","title":"Inspect Mach-O GOT"},{"status":"done","title":"Implement HTTP hook"},{"status":"in_progress","title":"Implement UDP ASSOCIATE"},{"status":"pending","title":"Run regression suite"}]""",
+                        ),
+                        RecordStep(
+                            kind = RecordStep.Kind.Todo,
+                            text = """steps: [{"status":"done","title":"Inspect Mach-O GOT and build toolchain"},{"status":"done","title":"Implement config, HTTP hook, and model override"},{"status":"in_progress",...""",
+                        ),
+                        RecordStep(kind = RecordStep.Kind.Edit, text = "packages/daemon/src/proxy/udpAssociate.ts", added = 48, removed = 5),
+                    ),
+                ),
+                RecordItem(
+                    id = "ru-a1", kind = RecordItem.Kind.Answer, at = ago(30),
+                    text = "已完成 Mach-O GOT 入口核对与 HTTP hook，正在推进 UDP ASSOCIATE 实现，随后运行全量回归测试。",
+                ),
+            )
+            return SessionRecord(
+                session = summary, items = hierarchyItems, more = false, cursor = 0, rev = "demo-record-ui",
+                plan = emptyList(),
+                usage = RecordUsage(model = "gemini-4-neon-high", used = 64_000, window = 200_000, effort = "high"),
+                mode = "acceptEdits",
+            )
         }
         // Demo screens for #5884/#5887/#5984 Sub-Agent Simple View Entry + Scoped Option A Bottom Sheet.
         if (screen == "simplesubagents" || screen == "simplesubagentsheet" || screen == "simplesubagentsheetturn" || screen == "simplesubagent404") {

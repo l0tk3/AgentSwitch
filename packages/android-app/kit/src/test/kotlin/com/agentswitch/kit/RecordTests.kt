@@ -35,6 +35,7 @@ import com.agentswitch.kit.api.ToolDisplay
 import com.agentswitch.kit.api.TurnProgress
 import com.agentswitch.kit.feed.EffortDisplay
 import com.agentswitch.kit.feed.RecordDisplay
+import com.agentswitch.kit.feed.RecordTaskItem
 import com.agentswitch.kit.support.KitJson
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.builtins.MapSerializer
@@ -751,6 +752,69 @@ class RecordTests {
         assertEquals("Opus 5.5", RecordDisplay.modelDisplay("claude-opus-5-5", options))
         assertEquals("GPT-6 Luna", RecordDisplay.modelDisplay("gpt-6-luna", options))
         assertNull(RecordDisplay.modelDisplay(null, options))
+    }
+
+    @Test
+    fun testParsesCompleteAgyUpdateStepsJSON() {
+        val raw = """steps: [{"status":"done","title":"Inspect Mach-O GOT"},{"status":"done","title":"Implement HTTP hook"},{"status":"in_progress","title":"Implement UDP ASSOCIATE"},{"status":"pending","title":"Run regression suite"}]"""
+        val summary = assertNotNull(RecordDisplay.parseTasks(raw))
+        assertFalse(summary.truncated)
+        assertEquals(2, summary.doneCount)
+        assertEquals(4, summary.totalCount)
+        assertEquals("Implement UDP ASSOCIATE", summary.activeTitle)
+        assertEquals("2/4 done · Implement UDP ASSOCIATE", summary.headline)
+        assertEquals(
+            listOf(RecordTaskItem.Status.Done, RecordTaskItem.Status.Done, RecordTaskItem.Status.InProgress, RecordTaskItem.Status.Pending),
+            summary.items.map { it.status },
+        )
+    }
+
+    @Test
+    fun testRecoversTruncatedAgyStepsJSON() {
+        val raw = """steps: [{"status":"done","title":"Inspect Mach-O GOT and build toolchain"},{"status":"done","title":"Implement config, HTTP hook, and model override"},{"status":"in_progress",..."""
+        val summary = assertNotNull(RecordDisplay.parseTasks(raw))
+        assertTrue(summary.truncated)
+        assertTrue(summary.trailingInProgress)
+        assertEquals(2, summary.doneCount)
+        assertEquals(2, summary.totalCount)
+        assertEquals("2/2+ done · in progress…", summary.headline)
+        assertEquals("Inspect Mach-O GOT and build toolchain", summary.items[0].title)
+        assertEquals("Implement config, HTTP hook, and model override", summary.items[1].title)
+    }
+
+    @Test
+    fun testParsesTodoWriteAndRejectsPlainHumanText() {
+        val todoWrite = """todos: [{"status":"completed","content":"Fix parser"},{"status":"failed","content":"Verify CI"},{"status":"skipped","content":"Legacy path"}]"""
+        val summary = assertNotNull(RecordDisplay.parseTasks(todoWrite))
+        assertFalse(summary.truncated)
+        assertEquals(1, summary.doneCount)
+        assertEquals(3, summary.totalCount)
+        assertEquals("1/3 done", summary.headline)
+        assertEquals(
+            listOf(RecordTaskItem.Status.Done, RecordTaskItem.Status.Failed, RecordTaskItem.Status.Skipped),
+            summary.items.map { it.status },
+        )
+
+        assertNull(RecordDisplay.parseTasks("3/5 tasks completed"))
+        assertNull(RecordDisplay.parseTasks(""))
+    }
+
+    @Test
+    fun testParsesWrapperObjectAndEscapedBracesInTruncatedJSON() {
+        val wrapped = """{"steps":[{"status":"done","title":"Fix {foo} and \"bar\""},{"status":"in_progress","title":"Ship patch"}]}"""
+        val complete = assertNotNull(RecordDisplay.parseTasks(wrapped))
+        assertFalse(complete.truncated)
+        assertEquals(2, complete.items.size)
+        assertEquals("""Fix {foo} and "bar"""", complete.items[0].title)
+        assertEquals("1/2 done · Ship patch", complete.headline)
+
+        val truncatedWrapped = """{"steps":[{"status":"done","title":"Handle {a} and \"b\""},{"status":"pending","title":"Next""""
+        val partial = assertNotNull(RecordDisplay.parseTasks(truncatedWrapped))
+        assertTrue(partial.truncated)
+        assertFalse(partial.trailingInProgress)
+        assertEquals(1, partial.items.size)
+        assertEquals("""Handle {a} and "b"""", partial.items[0].title)
+        assertEquals("1/1+ done…", partial.headline)
     }
 }
 
