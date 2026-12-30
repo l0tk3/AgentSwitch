@@ -807,4 +807,101 @@ describe("a terminal over ACP, through the service", () => {
       if (mode !== "ackRejoin") expect(Object.keys(snapB.receipts as Record<string, unknown>)).toHaveLength(0);
     }
   }, 15_000);
+
+  it.each(["ackDelete", "ackRemove", "ackMute", "ackClear", "ackOk"] as const)("re-validates deleted messages and restores still-valid sibling room receipts on rejected idempotent retry (%s) (#7091)", async (mode) => {
+    const home = mkdtempSync(join(tmpdir(), `agentswitch-acp-7091-${mode}-`));
+    const cwd = mkdtempSync(join(tmpdir(), `agentswitch-acp-7091-cwd-${mode}-`));
+    let base = "", via = "", localKit = "";
+    const spec: AcpSpec = { command: [process.execPath, FAKE], auth: "key", quirks: { errorText: "^\\s*⚠\\s*agent executor error", emptyIsError: true } };
+    const launcher: Launcher = (req) => ({
+      file: process.execPath,
+      args: [ACP_DRIVER],
+      hooks: true,
+      acp: true,
+      env: { ...(process.env as Record<string, string>), TERM: "xterm-256color", AGENTSWITCH_TERMINAL_ID: req.id, AGENTSWITCH_TERMINAL_URL: via, AGENTSWITCH_TERMINAL_HOOK_TOKEN: (localKit = req.hookToken), AGENTSWITCH_ACP_SPEC: JSON.stringify(spec) },
+    });
+    const daemon = buildDaemon({ home, targetsPath: TARGETS_PATH, port: 0, opencodeBinary: "" }, { terminalLauncher: launcher });
+    const token = ensureLocalToken(home);
+    const port = await new Promise<number>((done) => {
+      const server = listenLocal(daemon, 0, (info: AddressInfo) => done(info.port), new LocalAuth(token));
+      closers.push(() => { daemon.terminals?.closeAll(); server.close(); daemon.close(); });
+    });
+    daemon.setLocalPort(port);
+    base = `http://127.0.0.1:${port}`;
+    const call = async (method: string, path: string, body?: unknown) => {
+      const res = await fetch(base + path, { method, headers: { authorization: `Bearer ${token}`, ...(body ? { "content-type": "application/json" } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}) });
+      return { status: res.status, json: (await res.json().catch(() => ({}))) as Record<string, any> };
+    };
+    const texts: string[] = [];
+    let open = false, waits = 0, ends = 0, held = false, release = () => {};
+    const gate = new Promise<void>((r) => { release = r; });
+    const proxy = createServer((req, res) => {
+      if (!open && req.url === "/terminals/room") { waits++; req.resume(); res.writeHead(503); res.end("{}"); return; }
+      let event = "";
+      const fwd = httpRequest(base + req.url!, { method: "POST", headers: { ...req.headers, host: new URL(base).host } }, (rr) => {
+        if (event === "AcpTurnStart" && !held) {
+          rr.resume();
+          rr.on("end", async () => { held = true; await gate; res.writeHead(503); res.end("{}"); });
+          return;
+        }
+        res.writeHead(rr.statusCode!, rr.headers);
+        rr.pipe(res);
+      });
+      fwd.on("error", () => { res.destroy(); });
+      if (req.url === "/terminals/room") { waits++; req.pipe(fwd); return; }
+      let raw = "";
+      req.on("data", (b: Buffer) => { raw += b.toString(); });
+      req.on("end", () => {
+        const ev = JSON.parse(raw || "{}") as { event?: string; payload?: { text?: string } };
+        event = ev.event ?? "";
+        if (event === "AcpTurnEnd") { ends++; texts.push(ev.payload?.text ?? ""); }
+        fwd.end(raw);
+      });
+    });
+    await new Promise<void>((done) => { proxy.listen(0, "127.0.0.1", done); });
+    via = `http://127.0.0.1:${(proxy.address() as AddressInfo).port}`;
+    closers.push(() => { proxy.closeAllConnections(); proxy.close(); });
+    const started = await call("POST", "/terminals", { harness: "pi", cwd });
+    const id = started.json.terminal.id as string;
+    const host = daemon.terminals!;
+    await until(() => host.get(id)?.agentSessionId === "acp-session-1");
+    const tools = await fetch(`${base}/terminals/room`, { method: "POST", headers: { "x-agentswitch-terminal": id, authorization: `Bearer ${localKit}`, "content-type": "application/json" }, body: JSON.stringify({ op: "tools" }) });
+    expect(tools.status).toBe(200);
+    await tools.json();
+    const roomA = (await call("POST", "/rooms", { name: "r", terminals: [id] })).json;
+    const handleA = roomA.seats[1].handle as string;
+    const roomB = (await call("POST", "/rooms", { name: "B", terminals: [id] })).json;
+    const handleB = roomB.seats[1].handle as string;
+    await until(() => waits > 0);
+    expect((await call("POST", `/rooms/${roomA.room.id}/messages`, { text: `@${handleA} only-A` })).status).toBe(201);
+    expect((await call("POST", `/rooms/${roomB.room.id}/messages`, { text: `@${handleB} only-B` })).status).toBe(201);
+    open = true;
+    await until(() => held);
+    try {
+      if (mode === "ackRemove") expect((await call("DELETE", `/rooms/${roomB.room.id}/seats/${handleB}`)).status).toBe(200);
+      if (mode === "ackMute") expect((await call("PATCH", `/rooms/${roomB.room.id}/seats/${handleB}`, { muted: true })).status).toBe(200);
+      if (mode === "ackDelete") expect((await call("POST", `/rooms/${roomB.room.id}/messages/delete`, { seqs: [1] })).status).toBe(200);
+      if (mode === "ackClear") expect((await call("POST", `/rooms/${roomB.room.id}/clear`, {})).status).toBe(200);
+    } finally { release(); }
+    await until(async () => {
+      const snapA = (await call("GET", `/rooms/${roomA.room.id}`)).json;
+      const snapB = (await call("GET", `/rooms/${roomB.room.id}`)).json;
+      const relayedA = (snapA.messages as { relayed?: boolean; text: string }[]).filter((m) => m.relayed).map((m) => m.text).join(" ");
+      const relayedB = (snapB.messages as { relayed?: boolean; text: string }[]).filter((m) => m.relayed).map((m) => m.text).join(" ");
+      return mode === "ackOk" ? relayedB.includes("only-B") : (relayedA.includes("only-A") && snapA.receipts[1]?.[handleA] === undefined);
+    });
+    const snapA = (await call("GET", `/rooms/${roomA.room.id}`)).json;
+    const snapB = (await call("GET", `/rooms/${roomB.room.id}`)).json;
+    const relayedA = (snapA.messages as { relayed?: boolean; text: string }[]).filter((m) => m.relayed).map((m) => m.text).join(" ");
+    const relayedB = (snapB.messages as { relayed?: boolean; text: string }[]).filter((m) => m.relayed).map((m) => m.text).join(" ");
+    expect(relayedA).not.toContain("only-B");
+    if (mode === "ackOk") {
+      expect(relayedB).toContain("only-B");
+      expect(ends).toBe(1);
+    } else {
+      expect(texts.some((t) => t.includes("only-B"))).toBe(false);
+      expect(relayedA).toContain("only-A");
+      expect(snapA.receipts[1]?.[handleA]).toBeUndefined();
+    }
+  }, 15_000);
 });

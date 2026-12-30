@@ -253,12 +253,10 @@ export class RoomDelivery {
         if (w.message.seq <= (room.cleared?.seq ?? 0)) return false;
         const seat = room.seats.find((s) => s.member === w.seat.member && s.handle === w.seat.handle && s.left === undefined && s.terminal === terminal);
         if (!seat || seat.muted) return false;
-        if (this.o.store.messages(w.room.id, { after: w.message.seq - 1, limit: 1 })[0]?.seq !== w.message.seq) return false;
-        if (requirePendingReceipt) {
-          const receipt = room.receipts[w.message.seq]?.[w.seat.handle];
-          if (receipt !== "sent" && receipt !== "queued") return false;
-        }
-        return true;
+        const msg = this.o.store.messages(w.room.id, { after: w.message.seq - 1, limit: 1 })[0];
+        if (!msg || msg.seq !== w.message.seq || msg.deleted) return false;
+        const receipt = room.receipts[w.message.seq]?.[w.seat.handle];
+        return requirePendingReceipt ? (receipt === "sent" || receipt === "queued") : receipt === "delivered";
       } catch {
         return false;
       }
@@ -268,6 +266,9 @@ export class RoomDelivery {
       if (active.waiting.length > 0 && active.waiting.every((w) => validEntry(w, false))) return { handoff, accepted: true };
       this.activeHandoff.delete(terminal);
       this.lastGiven.delete(terminal);
+      for (const w of active.waiting) {
+        if (validEntry(w, false)) this.o.store.setReceipt(w.room.id, w.message.seq, w.seat.handle, "sent");
+      }
       queueMicrotask(() => this.look());
       return { handoff, accepted: false };
     }
