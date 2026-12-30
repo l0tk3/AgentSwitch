@@ -162,7 +162,7 @@ class AndroidEdgeSovereignTest {
 
     @Test
     fun remoteLocalApprovalsWorkWhenMobileToolsOffHandle403404QuietlyAndClearOnMacSwitch() = runBlocking {
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val scope = CoroutineScope(coroutineContext + SupervisorJob())
         try {
             val prefs = linkedMapOf<String, String?>()
             val macA = server("Mac Studio", "AA".repeat(32), "dev-a")
@@ -280,7 +280,7 @@ class AndroidEdgeSovereignTest {
 
     @Test
     fun mobileProvider403SetsPausedByMacAndRecoversCleanlyWhenReEnabled() = runBlocking {
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val scope = CoroutineScope(coroutineContext + SupervisorJob())
         try {
             val prefs = linkedMapOf<String, String?>()
             val macA = server("Mac A", "AA".repeat(32), "dev-a")
@@ -338,7 +338,7 @@ class AndroidEdgeSovereignTest {
 
     @Test
     fun remoteLocalApprovalGuardsStaleCardsLockRepairNonLocal404ExpiryAndPreDecisionPollRace() = runBlocking {
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val scope = CoroutineScope(coroutineContext + SupervisorJob())
         try {
             val macA = server("Mac A", "AA".repeat(32), "dev-a")
             val macARepaired = server("Mac A", "AA".repeat(32), "dev-a-new")
@@ -508,7 +508,8 @@ class AndroidEdgeSovereignTest {
 
             // 6) Same Mac re-paired P1 -> P2 returning an identical PC pending card MUST reject stale P1 card on open & decide (#7282/#7285).
             val rebindSent = CopyOnWriteArrayList<String>()
-            fun rebindApi(tag: String) = AgentSwitchAPI(
+            val p2PollRelease = kotlinx.coroutines.CompletableDeferred<Unit>()
+            fun rebindApi(tag: String, gate: kotlinx.coroutines.CompletableDeferred<Unit>? = null) = AgentSwitchAPI(
                 FixedEndpoint(lan),
                 ScriptedTransport { req, path ->
                     if (req.method == "POST") {
@@ -517,6 +518,7 @@ class AndroidEdgeSovereignTest {
                     } else if (rebindSent.isNotEmpty()) {
                         jsonResp(200, """{"enabled":true,"pending":[]}""")
                     } else {
+                        gate?.await()
                         jsonResp(200, pendingJson("job-same"))
                     }
                 },
@@ -526,8 +528,10 @@ class AndroidEdgeSovereignTest {
             awaitCondition { controller.activeRemoteLocalApproval?.jobId == "job-same" }
             val oldP1Card = assertNotNull(controller.activeRemoteLocalApproval)
 
-            controller.syncRuntime(rebindApi("P2"), server("Same Mac", "CC".repeat(32), "P2"), connected = true, inFront = true, locked = false)
+            // Hold P2's initial poll until we assert the stale P1 card was cleared synchronously on re-pair (#7374/#7375).
+            controller.syncRuntime(rebindApi("P2", p2PollRelease), server("Same Mac", "CC".repeat(32), "P2"), connected = true, inFront = true, locked = false)
             assertNull(controller.activeRemoteLocalApproval)
+            p2PollRelease.complete(Unit)
             awaitCondition { controller.activeRemoteLocalApproval?.jobId == "job-same" }
             val freshP2Card = assertNotNull(controller.activeRemoteLocalApproval)
             assertEquals(oldP1Card, freshP2Card)
