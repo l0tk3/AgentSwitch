@@ -54,7 +54,7 @@ struct EdgeSettingsView: View {
             } header: {
                 SectionLabel("Share Edge Tools With Nodes")
             } footer: {
-                Text("Each paired Mac stays off until you enable it on this phone. Re-pairing or rotating credentials resets access to off.")
+                Text("Turning a Mac on lets it run this phone's Edge Tools automatically while AgentSwitch is open. Requests using local credentials still ask before running; turning a Mac off or re-pairing stops access immediately.")
             }
 
             if !edge.remoteLocalApprovals.isEmpty {
@@ -173,7 +173,7 @@ struct EdgeSettingsView: View {
 
             Section {
                 if edge.snapshot.pendingApprovals.isEmpty {
-                    Text("No pending mobile Edge approval requests.")
+                    Text("No manual approvals pending. Enabled Macs run non-credentialed requests automatically while AgentSwitch is open.")
                         .font(.subheadline)
                         .foregroundStyle(Theme.inkDim)
                 } else {

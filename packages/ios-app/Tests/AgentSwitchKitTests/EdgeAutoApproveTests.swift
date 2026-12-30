@@ -1,0 +1,663 @@
+import Foundation
+import os
+import XCTest
+@testable import AgentSwitchKit
+
+final class EdgeAutoApproveTests: XCTestCase {
+    private let fp = String(repeating: "a1", count: 32)
+    private let canonPath = "{}"
+    private var pathDigest: String { EdgeCanonical.sha256Hex(canonPath) }
+    private let canonDiag = #"{"origin":"https://192.168.1.50:8443"}"#
+    private var diagDigest: String { EdgeCanonical.sha256Hex(canonDiag) }
+
+    private func makePathJob(
+        jobId: String,
+        pairingEpoch: String = "pe-1",
+        dispatchEpoch: Int = 0,
+        credentialRef: String = "none",
+        credentialVersion: String = "none",
+        deadlineAt: Int64 = 90_000
+    ) -> EdgePendingJob {
+        EdgePendingJob(
+            jobId: jobId,
+            providerId: "device:dev-1",
+            pairingEpoch: pairingEpoch,
+            dispatchEpoch: dispatchEpoch,
+            execLeaseIssued: false,
+            capabilityId: EdgeMobileCapabilities.pathId,
+            manifestHash: "mh-1",
+            requesterScope: "local:terminal:t1:s1",
+            targetOrigin: nil,
+            executionState: .pendingApproval,
+            deliveryState: .delivered,
+            createdAt: 1_000,
+            deadlineAt: deadlineAt,
+            effectiveRisk: .observe,
+            method: nil,
+            targetIdentity: nil,
+            canonicalActionPath: "mobile.net.path",
+            impactSummary: "Observe network path",
+            credentialRef: credentialRef,
+            credentialVersion: credentialVersion,
+            paramsDigest: pathDigest
+        )
+    }
+
+    private func makeHttpsDiagJob(
+        jobId: String,
+        origin: String = "https://192.168.1.50:8443",
+        pairingEpoch: String = "pe-1",
+        dispatchEpoch: Int = 0,
+        targetIdentity: String? = nil,
+        credentialRef: String = "none",
+        credentialVersion: String = "none"
+    ) -> EdgePendingJob {
+        EdgePendingJob(
+            jobId: jobId,
+            providerId: "device:dev-1",
+            pairingEpoch: pairingEpoch,
+            dispatchEpoch: dispatchEpoch,
+            execLeaseIssued: false,
+            capabilityId: EdgeMobileCapabilities.diagId,
+            manifestHash: "mh-1",
+            requesterScope: "local:terminal:t1:s1",
+            targetOrigin: origin,
+            executionState: .pendingApproval,
+            deliveryState: .delivered,
+            createdAt: 1_000,
+            deadlineAt: 90_000,
+            effectiveRisk: .scopedRead,
+            method: nil,
+            targetIdentity: targetIdentity,
+            canonicalActionPath: "mobile.net.diag",
+            impactSummary: "Diagnose LAN target",
+            credentialRef: credentialRef,
+            credentialVersion: credentialVersion,
+            paramsDigest: diagDigest
+        )
+    }
+
+    // MARK: - 1. No-credential mobile.net.path & HTTPS mobile.net.diag auto-approve and execute
+
+    func testAutoApproveExecutesNoCredentialPathJobImmediatelyWithNilTtlAndNoManualSheet() async throws {
+        let job = makePathJob(jobId: "auto-path-1")
+        let api = AutoApproveMockAPI(epoch: "pe-1", pendingJobs: [job], canonicalParams: canonPath)
+        let exec = AutoApproveMockExecutor()
+
+        let rt = EdgeRuntime(
+            nodeFingerprint: fp,
+            deviceId: "dev-1",
+            api: api,
+            store: MemoryEdgePartitionStore(),
+            executor: exec,
+            gate: EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true),
+            localNetwork: .granted,
+            networkEpoch: "net-A",
+            nowMs: { 2_000 }
+        )
+
+        _ = try await rt.registerAndReconcile()
+        let snapImmediate = await rt.currentSnapshot
+        XCTAssertTrue(snapImmediate.pendingApprovals.isEmpty, "Auto-eligible no-credential job must not pop manual sheet")
+
+        await rt.waitForAllRunningJobs()
+
+        XCTAssertEqual(api.approvals.count, 1)
+        XCTAssertEqual(api.approvals.first?.jobId, "auto-path-1")
+        XCTAssertNil(api.approvals.first?.body.grantTtlSec, "Auto-approve must pass grantTtlSec: nil")
+        XCTAssertEqual(exec.records.count, 1)
+        XCTAssertEqual(exec.records.first?.allowApprovedPrivate, true)
+        XCTAssertEqual(api.results.last?.state, .succeeded)
+    }
+
+    func testAutoApproveProbesHttpsTargetIdentityAndExecutesWithAllowApprovedPrivateTrue() async throws {
+        let job = makeHttpsDiagJob(jobId: "auto-https-1", origin: "https://192.168.1.50:8443", targetIdentity: nil)
+        let api = AutoApproveMockAPI(epoch: "pe-1", pendingJobs: [job], canonicalParams: canonDiag, networkEpoch: "net-A")
+        let exec = AutoApproveMockExecutor()
+        let probed = OSAllocatedUnfairLock<[(origin: String, allowPrivate: Bool)]>(initialState: [])
+
+        let rt = EdgeRuntime(
+            nodeFingerprint: fp,
+            deviceId: "dev-1",
+            api: api,
+            store: MemoryEdgePartitionStore(),
+            executor: exec,
+            gate: EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true),
+            localNetwork: .granted,
+            networkEpoch: "net-A",
+            targetIdentityProber: { origin, allowPrivate, _ in
+                probed.withLock { $0.append((origin, allowPrivate)) }
+                return "tls_sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+            },
+            nowMs: { 2_000 }
+        )
+
+        _ = try await rt.registerAndReconcile()
+        await rt.waitForAllRunningJobs()
+
+        let probeCalls = probed.withLock { $0 }
+        XCTAssertEqual(probeCalls.count, 1)
+        XCTAssertEqual(probeCalls.first?.origin, "https://192.168.1.50:8443")
+        XCTAssertEqual(probeCalls.first?.allowPrivate, true)
+
+        XCTAssertEqual(api.approvals.count, 1)
+        XCTAssertNil(api.approvals.first?.body.grantTtlSec)
+        XCTAssertEqual(
+            api.approvals.first?.body.snapshot?.targetIdentity,
+            "tls_sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+        )
+        XCTAssertEqual(exec.records.count, 1)
+        XCTAssertEqual(exec.records.first?.allowApprovedPrivate, true)
+        XCTAssertEqual(api.results.last?.state, .succeeded)
+    }
+
+    // MARK: - 2. SSE Arrival & Unlock Transition Triggers
+
+    func testAutoApproveTriggersOnSSEPendingEventAndOnUnlockTransition() async throws {
+        // Case A: Arrives while locked -> 0 approvals until unlocked via updateGate
+        let lockedJob = makePathJob(jobId: "auto-unlock-1")
+        let api = AutoApproveMockAPI(epoch: "pe-1", pendingJobs: [lockedJob], canonicalParams: canonPath)
+        let exec = AutoApproveMockExecutor()
+
+        let rt = EdgeRuntime(
+            nodeFingerprint: fp,
+            deviceId: "dev-1",
+            api: api,
+            store: MemoryEdgePartitionStore(),
+            executor: exec,
+            gate: EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: false, edgeEnabled: true),
+            localNetwork: .granted,
+            networkEpoch: "net-A",
+            nowMs: { 2_000 }
+        )
+
+        _ = try await rt.registerAndReconcile()
+        await rt.waitForAllRunningJobs()
+        XCTAssertEqual(api.approvals.count, 0, "Must not auto-approve while locked")
+        XCTAssertEqual(exec.records.count, 0)
+
+        // Unlock -> auto-approves immediately
+        await rt.updateGate(EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true))
+        await rt.waitForAllRunningJobs()
+        XCTAssertEqual(api.approvals.map(\.jobId), ["auto-unlock-1"])
+        XCTAssertEqual(exec.records.count, 1)
+        XCTAssertEqual(api.results.last?.state, .succeeded)
+
+        // Case B: New job arrives over SSE while unlocked -> auto-approves immediately
+        let ssePayload = """
+        {
+          "seq": 12,
+          "deviceId": "dev-1",
+          "pairingEpoch": "pe-1",
+          "eventType": "job_pending_approval",
+          "jobId": "auto-sse-2",
+          "createdAt": 2500,
+          "payload": {
+            "jobId": "auto-sse-2",
+            "providerId": "device:dev-1",
+            "pairingEpoch": "pe-1",
+            "dispatchEpoch": 0,
+            "execLeaseIssued": false,
+            "capabilityId": "mobile.net.path",
+            "manifestHash": "mh-1",
+            "requesterScope": "local:terminal:t1:s1",
+            "targetOrigin": null,
+            "executionState": "pending_approval",
+            "deliveryState": "pending",
+            "createdAt": 2500,
+            "deadlineAt": 90000,
+            "effectiveRisk": "observe",
+            "canonicalActionPath": "mobile.net.path",
+            "impactSummary": "Observe path",
+            "credentialRef": "none",
+            "credentialVersion": "none",
+            "paramsDigest": "\(pathDigest)"
+          }
+        }
+        """
+        await rt.handleSSEMessage(SSEMessage(id: "12", event: "job_pending_approval", data: ssePayload))
+        await rt.waitForAllRunningJobs()
+        XCTAssertEqual(api.approvals.map(\.jobId), ["auto-unlock-1", "auto-sse-2"])
+        XCTAssertEqual(exec.records.count, 2)
+    }
+
+    // MARK: - 3. Disabled / Background / Invalidated Gates Block Auto-Approve
+
+    func testAutoApproveBlockedWhenBackgroundedDisabledOrInvalidated() async throws {
+        let job = makePathJob(jobId: "auto-blocked-1")
+
+        // Backgrounded
+        let apiBg = AutoApproveMockAPI(epoch: "pe-1", pendingJobs: [job], canonicalParams: canonPath)
+        let rtBg = EdgeRuntime(
+            nodeFingerprint: fp,
+            deviceId: "dev-1",
+            api: apiBg,
+            store: MemoryEdgePartitionStore(),
+            executor: AutoApproveMockExecutor(),
+            gate: EdgeExecutionGate(isForeground: false, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true),
+            localNetwork: .granted,
+            networkEpoch: "net-A",
+            nowMs: { 2_000 }
+        )
+        _ = try await rtBg.registerAndReconcile()
+        await rtBg.waitForAllRunningJobs()
+        XCTAssertEqual(apiBg.approvals.count, 0)
+
+        // Edge disabled in gate
+        let apiOff = AutoApproveMockAPI(epoch: "pe-1", pendingJobs: [job], canonicalParams: canonPath)
+        let rtOff = EdgeRuntime(
+            nodeFingerprint: fp,
+            deviceId: "dev-1",
+            api: apiOff,
+            store: MemoryEdgePartitionStore(),
+            executor: AutoApproveMockExecutor(),
+            gate: EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: false),
+            localNetwork: .granted,
+            networkEpoch: "net-A",
+            nowMs: { 2_000 }
+        )
+        _ = try await rtOff.registerAndReconcile()
+        await rtOff.waitForAllRunningJobs()
+        XCTAssertEqual(apiOff.approvals.count, 0)
+
+        // Invalidated
+        let apiInv = AutoApproveMockAPI(epoch: "pe-1", pendingJobs: [job], canonicalParams: canonPath)
+        let rtInv = EdgeRuntime(
+            nodeFingerprint: fp,
+            deviceId: "dev-1",
+            api: apiInv,
+            store: MemoryEdgePartitionStore(),
+            executor: AutoApproveMockExecutor(),
+            gate: EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true),
+            localNetwork: .granted,
+            networkEpoch: "net-A",
+            nowMs: { 2_000 }
+        )
+        rtInv.invalidateNow()
+        _ = try? await rtInv.registerAndReconcile()
+        await rtInv.waitForAllRunningJobs()
+        XCTAssertEqual(apiInv.approvals.count, 0)
+    }
+
+    // MARK: - 4. Credentialed Job NEVER Auto-Approves & Stays Visible for Manual Approval Sheet
+
+    func testCredentialedJobNeverAutoApprovesAndSurfacesForManualApprovalSheet() async throws {
+        let credJob = makeHttpsDiagJob(
+            jobId: "cred-job-1",
+            origin: "https://192.168.1.50:8443",
+            targetIdentity: "tls_sha256:aaaa",
+            credentialRef: "local:lan_api",
+            credentialVersion: "pending_device"
+        )
+        let api = AutoApproveMockAPI(epoch: "pe-1", pendingJobs: [credJob], canonicalParams: canonDiag, networkEpoch: "net-A")
+        let exec = AutoApproveMockExecutor()
+        let probeCount = OSAllocatedUnfairLock<Int>(initialState: 0)
+
+        let rt = EdgeRuntime(
+            nodeFingerprint: fp,
+            deviceId: "dev-1",
+            api: api,
+            store: MemoryEdgePartitionStore(),
+            executor: exec,
+            gate: EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true),
+            localNetwork: .granted,
+            networkEpoch: "net-A",
+            targetIdentityProber: { _, _, _ in
+                probeCount.withLock { $0 += 1 }
+                return "tls_sha256:aaaa"
+            },
+            nowMs: { 2_000 }
+        )
+
+        _ = try await rt.registerAndReconcile()
+        await rt.waitForAllRunningJobs()
+
+        XCTAssertEqual(probeCount.withLock { $0 }, 0, "Credentialed job must not trigger auto-probe")
+        XCTAssertEqual(api.approvals.count, 0, "Credentialed job must NEVER auto-approve")
+        XCTAssertEqual(exec.records.count, 0)
+        let snap = await rt.currentSnapshot
+        XCTAssertEqual(snap.pendingApprovals.map(\.jobId), ["cred-job-1"], "Credentialed job must surface for manual EdgeApprovalSheet")
+    }
+
+    // MARK: - 5. Mid-Probe Toggle OFF / Partition Rotation Aborts Cleanly (0 Approval to P2)
+
+    func testToggleOffOrPartitionRotationMidProbeAbortsWithZeroApprovals() async throws {
+        // Case A: Toggle OFF / invalidateNow() while TLS probe is suspended
+        do {
+            let job = makeHttpsDiagJob(jobId: "mid-off-1")
+            let api = AutoApproveMockAPI(epoch: "pe-1", pendingJobs: [job], canonicalParams: canonDiag, networkEpoch: "net-A")
+            let gate = ProbeSuspendGate()
+
+            let rt = EdgeRuntime(
+                nodeFingerprint: fp,
+                deviceId: "dev-1",
+                api: api,
+                store: MemoryEdgePartitionStore(),
+                executor: AutoApproveMockExecutor(),
+                gate: EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true),
+                localNetwork: .granted,
+                networkEpoch: "net-A",
+                targetIdentityProber: { _, _, _ in
+                    try await gate.suspend()
+                    return "tls_sha256:1111111111111111"
+                },
+                nowMs: { 2_000 }
+            )
+
+            _ = try await rt.registerAndReconcile()
+            await gate.waitUntilEntered()
+
+            // Toggle OFF -> immediate invalidateNow() + invalidate()
+            rt.invalidateNow()
+            await rt.invalidate()
+            gate.resume()
+            await rt.waitForAllRunningJobs()
+
+            XCTAssertEqual(api.approvals.count, 0, "Toggle OFF mid-probe must send 0 /approval")
+        }
+
+        // Case B: Partition rotation P1 -> P2 mid-probe -> 0 /approval sent to P2
+        do {
+            let jobP1 = makeHttpsDiagJob(jobId: "mid-rot-1", pairingEpoch: "P1")
+            let api = AutoApproveMockAPI(epoch: "P1", pendingJobs: [jobP1], canonicalParams: canonDiag, networkEpoch: "net-A")
+            let gate = ProbeSuspendGate()
+            let allowList = EdgeNodeAllowList(store: MemoryEdgeNodeAllowListStore())
+            let nodeFp = fp
+            allowList.setEnabled(true, fingerprint: nodeFp, deviceId: "dev-1")
+
+            let rt = EdgeRuntime(
+                nodeFingerprint: nodeFp,
+                deviceId: "dev-1",
+                api: api,
+                store: MemoryEdgePartitionStore(),
+                executor: AutoApproveMockExecutor(),
+                gate: EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true),
+                localNetwork: .granted,
+                networkEpoch: "net-A",
+                targetIdentityProber: { _, _, _ in
+                    try await gate.suspend()
+                    return "tls_sha256:2222222222222222"
+                },
+                nowMs: { 2_000 },
+                onVerifyPairingEpoch: { observed in
+                    switch allowList.reconcilePairingEpoch(observed, fingerprint: nodeFp, deviceId: "dev-1") {
+                    case .bound, .matched: return true
+                    case .rotated, .notEnabled: return false
+                    }
+                }
+            )
+
+            _ = try await rt.registerAndReconcile()
+            await gate.waitUntilEntered()
+
+            // Server rotates to P2 while P1 probe is in flight
+            api.setEpoch("P2")
+            _ = try? await rt.registerAndReconcile()
+            gate.resume()
+            await rt.waitForAllRunningJobs()
+
+            XCTAssertFalse(allowList.isEnabled(fingerprint: nodeFp, deviceId: "dev-1"))
+            XCTAssertEqual(api.approvals.count, 0, "Partition rotation mid-probe must send 0 /approval to P2")
+        }
+    }
+
+    // MARK: - 6. Anti-Retry-Storm on 409 / 403 / Probe Failure & Real SSRF Hard-Block
+
+    func testNoRetryStormOn409Or403OrProbeFailure() async throws {
+        // 409 edge_expired: attempted at most ONCE across repeated reconciles & heartbeats
+        do {
+            let job = makePathJob(jobId: "storm-409")
+            let api = AutoApproveMockAPI(epoch: "pe-1", pendingJobs: [job], canonicalParams: canonPath)
+            api.setApprovalError(APIError.http(status: 409, message: "edge_expired"))
+
+            let rt = EdgeRuntime(
+                nodeFingerprint: fp,
+                deviceId: "dev-1",
+                api: api,
+                store: MemoryEdgePartitionStore(),
+                executor: AutoApproveMockExecutor(),
+                gate: EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true),
+                localNetwork: .granted,
+                networkEpoch: "net-A",
+                nowMs: { 2_000 }
+            )
+
+            _ = try await rt.registerAndReconcile()
+            await rt.waitForAllRunningJobs()
+            _ = try await rt.registerAndReconcile()
+            await rt.handleSSEMessage(SSEMessage(id: nil, event: "heartbeat", data: #"{"deviceId":"dev-1","pairingEpoch":"pe-1","connectionEpoch":"c1","ts":2500}"#))
+            await rt.waitForAllRunningJobs()
+
+            XCTAssertEqual(api.approvals.count, 1, "409 must be attempted at most once per (pairingEpoch, jobId, dispatchEpoch)")
+        }
+
+        // 403 edge_disabled: attempted once, marks disabledByMac, stops
+        do {
+            let job = makePathJob(jobId: "storm-403")
+            let api = AutoApproveMockAPI(epoch: "pe-1", pendingJobs: [job], canonicalParams: canonPath)
+            api.setApprovalError(APIError.http(status: 403, message: "edge_disabled"))
+
+            let rt = EdgeRuntime(
+                nodeFingerprint: fp,
+                deviceId: "dev-1",
+                api: api,
+                store: MemoryEdgePartitionStore(),
+                executor: AutoApproveMockExecutor(),
+                gate: EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true),
+                localNetwork: .granted,
+                networkEpoch: "net-A",
+                nowMs: { 2_000 }
+            )
+
+            _ = try await rt.registerAndReconcile()
+            await rt.waitForAllRunningJobs()
+            let snap = await rt.currentSnapshot
+            XCTAssertTrue(snap.disabledByMac)
+            XCTAssertEqual(api.approvals.count, 1)
+        }
+
+        // Real SSRF hard-block on loopback & cloud metadata under default prober (allowApprovedPrivate: true)
+        do {
+            let loopbackJob = makeHttpsDiagJob(jobId: "ssrf-loopback", origin: "https://127.0.0.1:8443")
+            let metadataJob = makeHttpsDiagJob(jobId: "ssrf-meta", origin: "https://169.254.169.254")
+            let api = AutoApproveMockAPI(epoch: "pe-1", pendingJobs: [loopbackJob, metadataJob], canonicalParams: canonDiag, networkEpoch: "net-A")
+            let exec = AutoApproveMockExecutor()
+
+            let rt = EdgeRuntime(
+                nodeFingerprint: fp,
+                deviceId: "dev-1",
+                api: api,
+                store: MemoryEdgePartitionStore(),
+                executor: exec,
+                gate: EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true),
+                localNetwork: .granted,
+                networkEpoch: "net-A",
+                nowMs: { 2_000 }
+            )
+
+            _ = try await rt.registerAndReconcile()
+            await rt.waitForAllRunningJobs()
+            _ = try await rt.registerAndReconcile()
+            await rt.waitForAllRunningJobs()
+
+            XCTAssertEqual(api.approvals.count, 0, "SSRF hard-blocked loopback/metadata targets must never be approved")
+            XCTAssertEqual(exec.records.count, 0)
+            let snap = await rt.currentSnapshot
+            XCTAssertTrue(snap.pendingApprovals.isEmpty, "SSRF-blocked auto-job must not fall back to popping manual sheet")
+        }
+    }
+}
+
+// MARK: - Deterministic Test Doubles
+
+private final class ProbeSuspendGate: @unchecked Sendable {
+    private let lock = OSAllocatedUnfairLock(initialState: State())
+
+    private struct State {
+        var entered = false
+        var enterWaiter: CheckedContinuation<Void, Never>?
+        var suspendWaiter: CheckedContinuation<Void, Error>?
+        var resumed = false
+    }
+
+    func waitUntilEntered() async {
+        await withCheckedContinuation { cont in
+            let already: Bool = lock.withLock { s in
+                if s.entered { return true }
+                s.enterWaiter = cont
+                return false
+            }
+            if already { cont.resume() }
+        }
+    }
+
+    func suspend() async throws {
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                let notifyEnter: CheckedContinuation<Void, Never>? = lock.withLock { s in
+                    s.entered = true
+                    let w = s.enterWaiter
+                    s.enterWaiter = nil
+                    if !s.resumed {
+                        s.suspendWaiter = cont
+                    }
+                    return w
+                }
+                notifyEnter?.resume()
+                let alreadyResumed = lock.withLock { $0.resumed }
+                if alreadyResumed {
+                    cont.resume()
+                }
+            }
+        } onCancel: {
+            let cont: CheckedContinuation<Void, Error>? = lock.withLock { s in
+                let w = s.suspendWaiter
+                s.suspendWaiter = nil
+                return w
+            }
+            cont?.resume(throwing: CancellationError())
+        }
+    }
+
+    func resume() {
+        let cont: CheckedContinuation<Void, Error>? = lock.withLock { s in
+            s.resumed = true
+            let w = s.suspendWaiter
+            s.suspendWaiter = nil
+            return w
+        }
+        cont?.resume()
+    }
+}
+
+private final class AutoApproveMockExecutor: EdgeCapabilityExecuting, @unchecked Sendable {
+    struct Record: Sendable {
+        let jobId: String
+        let allowApprovedPrivate: Bool
+    }
+
+    private let lock = OSAllocatedUnfairLock<[Record]>(initialState: [])
+    var records: [Record] { lock.withLock { $0 } }
+
+    func execute(
+        _ ctx: EdgeExecutionContext,
+        onStep: @escaping @Sendable (EdgeProgressStep) -> Void
+    ) async throws -> EdgeExecutionOutput {
+        lock.withLock { $0.append(Record(jobId: ctx.jobId, allowApprovedPrivate: ctx.allowApprovedPrivate)) }
+        onStep(.executing)
+        return EdgeExecutionOutput(result: ["ok": .bool(true)])
+    }
+}
+
+private final class AutoApproveMockAPI: EdgeBackhaulAPI, @unchecked Sendable {
+    struct ApprovalRecord: Sendable {
+        let jobId: String
+        let body: EdgeApprovalBody
+    }
+
+    private let lock: OSAllocatedUnfairLock<State>
+
+    private struct State {
+        var epoch: String
+        var pendingJobs: [EdgePendingJob]
+        var canonicalParams: String
+        var networkEpoch: String?
+        var approvalError: Error?
+        var approvals: [ApprovalRecord] = []
+        var results: [EdgeResultBody] = []
+    }
+
+    init(epoch: String, pendingJobs: [EdgePendingJob], canonicalParams: String, networkEpoch: String? = nil) {
+        self.lock = OSAllocatedUnfairLock(initialState: State(
+            epoch: epoch,
+            pendingJobs: pendingJobs,
+            canonicalParams: canonicalParams,
+            networkEpoch: networkEpoch,
+            approvalError: nil
+        ))
+    }
+
+    func setEpoch(_ epoch: String) { lock.withLock { $0.epoch = epoch } }
+    func setApprovalError(_ err: Error?) { lock.withLock { $0.approvalError = err } }
+    var approvals: [ApprovalRecord] { lock.withLock { $0.approvals } }
+    var results: [EdgeResultBody] { lock.withLock { $0.results } }
+
+    func edgeRegisterProvider(_ body: EdgeRegisterBody) async throws -> EdgeRegisteredProvider {
+        let ep = lock.withLock { $0.epoch }
+        return EdgeRegisteredProvider(providerId: "device:dev-1", pairingEpoch: ep, manifestHash: "mh-1")
+    }
+
+    func edgeHeartbeat(_ body: EdgeHeartbeatBody) async throws -> EdgeHeartbeatReply {
+        EdgeHeartbeatReply(ok: true)
+    }
+
+    func edgePendingJobs() async throws -> EdgePendingResponse {
+        let (ep, jobs) = lock.withLock { ($0.epoch, $0.pendingJobs) }
+        return EdgePendingResponse(snapshot: true, cursor: 10, pairingEpoch: ep, jobs: jobs)
+    }
+
+    func edgeStream(after cursor: Int) async throws -> (HTTPURLResponse, AsyncThrowingStream<Data, Error>) {
+        throw APIError.http(status: 500, message: "unused")
+    }
+
+    func edgeNoticeAck(jobId: String) async throws -> EdgeNoticeAckReply {
+        EdgeNoticeAckReply(ok: true, jobId: jobId, deliveryState: .delivered)
+    }
+
+    func edgeSubmitApproval(jobId: String, body: EdgeApprovalBody) async throws -> EdgeApprovalReply {
+        let (ep, canon, net, err) = lock.withLock { state -> (String, String, String?, Error?) in
+            state.approvals.append(ApprovalRecord(jobId: jobId, body: body))
+            return (state.epoch, state.canonicalParams, state.networkEpoch, state.approvalError)
+        }
+        if let err { throw err }
+        let lease = EdgeExecLease(
+            jobId: jobId,
+            approvalDigest: "ad-\(jobId)",
+            pairingEpoch: ep,
+            networkEpoch: body.snapshot?.targetOrigin != nil ? (net ?? body.snapshot?.networkEpoch) : nil,
+            dispatchEpoch: 1,
+            leaseExpiresAt: 90_000,
+            canonicalParamsJson: canon
+        )
+        return EdgeApprovalReply(
+            ok: true,
+            jobId: jobId,
+            executionState: .accepted,
+            dispatchEpoch: 1,
+            lease: lease
+        )
+    }
+
+    func edgeClaimJob(jobId: String, dispatchEpoch: Int) async throws -> EdgeClaimReply {
+        throw APIError.http(status: 500, message: "unused")
+    }
+
+    func edgeReportProgress(jobId: String, dispatchEpoch: Int, step: EdgeProgressStep) async throws -> EdgeProgressReply {
+        EdgeProgressReply(ok: true, jobId: jobId, executionState: .running, lastCompletedStep: step.rawValue)
+    }
+
+    func edgeSubmitResult(jobId: String, body: EdgeResultBody) async throws -> EdgeResultReply {
+        lock.withLock { $0.results.append(body) }
+        return EdgeResultReply(ok: true, deliveryAcked: true, alreadyTerminal: false, jobId: jobId, executionState: body.state)
+    }
+}

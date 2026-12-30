@@ -345,6 +345,8 @@ final class EdgeCoordinator {
             gate: currentGate,
             localNetwork: localNetwork.state,
             networkEpoch: pathSnapshot.networkEpoch,
+            autoApproveNoCredential: true,
+            forbiddenPorts: { pBox.withLock { $0 } },
             onVerifyPairingEpoch: { [weak self] observedEpoch in
                 let outcome = allowListRef.reconcilePairingEpoch(
                     observedEpoch,

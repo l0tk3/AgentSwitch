@@ -460,6 +460,7 @@ final class EdgeTests: XCTestCase {
             gate: EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: false, edgeEnabled: true),
             localNetwork: .granted,
             networkEpoch: "net-abc",
+            autoApproveNoCredential: false,
             nowMs: { 2_000 }
         )
 
@@ -821,7 +822,7 @@ final class EdgeTests: XCTestCase {
             nodeFingerprint: "fp-1", deviceId: "dev-1", api: api, store: MemoryEdgePartitionStore(),
             executor: exec,
             gate: EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true),
-            localNetwork: .granted, networkEpoch: "net-A", nowMs: { 2_000 }
+            localNetwork: .granted, networkEpoch: "net-A", autoApproveNoCredential: false, nowMs: { 2_000 }
         )
         _ = try await runtime.registerAndReconcile()
         _ = try await runtime.approve(jobId: "j-big", targetIdentity: "tls_sha256:aaaa")
@@ -849,7 +850,7 @@ final class EdgeTests: XCTestCase {
             nodeFingerprint: "fp-1", deviceId: "dev-1", api: apiBad, store: MemoryEdgePartitionStore(),
             executor: execBad,
             gate: EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true),
-            localNetwork: .granted, networkEpoch: "net-A", nowMs: { 2_000 }
+            localNetwork: .granted, networkEpoch: "net-A", autoApproveNoCredential: false, nowMs: { 2_000 }
         )
         _ = try await rtBad.registerAndReconcile()
         do {
@@ -880,7 +881,7 @@ final class EdgeTests: XCTestCase {
             nodeFingerprint: "fp-1", deviceId: "dev-1", api: apiGrant, store: MemoryEdgePartitionStore(),
             executor: execGrant,
             gate: EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true),
-            localNetwork: .granted, networkEpoch: "net-A", nowMs: { 2_000 }
+            localNetwork: .granted, networkEpoch: "net-A", autoApproveNoCredential: false, nowMs: { 2_000 }
         )
         _ = try await rtGrant.registerAndReconcile()
         _ = try await rtGrant.approve(jobId: "j-1", grantTtlSec: 300, targetIdentity: "tls_sha256:aaaa")
@@ -946,7 +947,7 @@ final class EdgeTests: XCTestCase {
             nodeFingerprint: "fp-1", deviceId: "dev-1", api: apiFailGrant, store: storeBad,
             executor: StubExecutor { _ in EdgeExecutionOutput(result: [:]) },
             gate: EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true),
-            localNetwork: .granted, networkEpoch: "net-A", nowMs: { 2_000 }
+            localNetwork: .granted, networkEpoch: "net-A", autoApproveNoCredential: false, nowMs: { 2_000 }
         )
         _ = try await rtFailGrant.registerAndReconcile()
         do {
@@ -980,7 +981,7 @@ final class EdgeTests: XCTestCase {
             nodeFingerprint: "fp-1", deviceId: "dev-1", api: apiQueued, store: MemoryEdgePartitionStore(),
             executor: execQueued,
             gate: EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true),
-            localNetwork: .granted, networkEpoch: "net-A", nowMs: { 3_500 }
+            localNetwork: .granted, networkEpoch: "net-A", autoApproveNoCredential: false, nowMs: { 3_500 }
         )
         _ = try await rtQueued.registerAndReconcile()
         let snapQ0 = await rtQueued.currentSnapshot
@@ -1039,7 +1040,7 @@ final class EdgeTests: XCTestCase {
             nodeFingerprint: "fp-lost", deviceId: "dev-1", api: apiDrop, store: lostStore,
             executor: StubExecutor { _ in EdgeExecutionOutput(result: [:]) },
             gate: EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true),
-            localNetwork: .granted, networkEpoch: "net-A", nowMs: { 5_500 }
+            localNetwork: .granted, networkEpoch: "net-A", autoApproveNoCredential: false, nowMs: { 5_500 }
         )
         _ = try await rtBeforeCrash.registerAndReconcile()
         do {
@@ -1096,7 +1097,7 @@ final class EdgeTests: XCTestCase {
             nodeFingerprint: "fp-online", deviceId: "dev-1", api: apiOnline, store: onlineStore,
             executor: execOnline,
             gate: EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true),
-            localNetwork: .granted, networkEpoch: "net-A", nowMs: { 7_500 }
+            localNetwork: .granted, networkEpoch: "net-A", autoApproveNoCredential: false, nowMs: { 7_500 }
         )
         _ = try await rtOnline.registerAndReconcile()
         do { _ = try await rtOnline.approve(jobId: "j-online-drop") } catch {}
@@ -1155,7 +1156,7 @@ final class EdgeTests: XCTestCase {
             nodeFingerprint: "fp-cold", deviceId: "dev-1", api: apiCold, store: coldStore,
             executor: StubExecutor { _ in EdgeExecutionOutput(result: [:]) },
             gate: EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true),
-            localNetwork: .granted, networkEpoch: "net-A", nowMs: { 8_000 }
+            localNetwork: .granted, networkEpoch: "net-A", autoApproveNoCredential: false, nowMs: { 8_000 }
         )
         _ = try await rtCold.registerAndReconcile()
         let coldSnap = await rtCold.currentSnapshot
@@ -1219,7 +1220,7 @@ final class EdgeTests: XCTestCase {
             nodeFingerprint: "fp-scope", deviceId: "dev-1", api: apiScope, store: scopeStore,
             executor: scopeExec,
             gate: EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true),
-            localNetwork: .granted, networkEpoch: "net-A", nowMs: { 2_000 }
+            localNetwork: .granted, networkEpoch: "net-A", autoApproveNoCredential: false, nowMs: { 2_000 }
         )
         _ = try await rtScope.registerAndReconcile()
         _ = try await rtScope.approve(jobId: "j-g1", grantTtlSec: 120, targetIdentity: "tls_sha256:aaaa", allowApprovedPrivate: true)
@@ -1297,7 +1298,7 @@ final class EdgeTests: XCTestCase {
             let rt = EdgeRuntime(
                 nodeFingerprint: "fp-order", deviceId: "dev-1", api: api, store: store, executor: exec,
                 gate: EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true),
-                localNetwork: .granted, networkEpoch: "net-A", nowMs: { 2_000 }
+                localNetwork: .granted, networkEpoch: "net-A", autoApproveNoCredential: false, nowMs: { 2_000 }
             )
             _ = try await rt.registerAndReconcile()
             _ = try await rt.approve(jobId: "once-1", grantTtlSec: 120, targetIdentity: "tls_sha256:aaaa", allowApprovedPrivate: true)
@@ -1367,7 +1368,7 @@ final class EdgeTests: XCTestCase {
             let rt = EdgeRuntime(
                 nodeFingerprint: "fp-order", deviceId: "dev-1", api: api, store: store, executor: exec,
                 gate: EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true),
-                localNetwork: .granted, networkEpoch: "net-A", nowMs: { 2_000 }
+                localNetwork: .granted, networkEpoch: "net-A", autoApproveNoCredential: false, nowMs: { 2_000 }
             )
             _ = try await rt.registerAndReconcile()
             let t1 = Task {
@@ -1422,7 +1423,7 @@ final class EdgeTests: XCTestCase {
             let rt = EdgeRuntime(
                 nodeFingerprint: "fp-order", deviceId: "dev-1", api: api, store: store, executor: exec,
                 gate: EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true),
-                localNetwork: .granted, networkEpoch: "net-A", nowMs: { 5_000 }
+                localNetwork: .granted, networkEpoch: "net-A", autoApproveNoCredential: false, nowMs: { 5_000 }
             )
             _ = try await rt.registerAndReconcile()
             var snap = await rt.currentSnapshot
@@ -1471,7 +1472,7 @@ final class EdgeTests: XCTestCase {
             let rt = EdgeRuntime(
                 nodeFingerprint: "fp-order", deviceId: "dev-1", api: api, store: store, executor: exec,
                 gate: EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true),
-                localNetwork: .granted, networkEpoch: "net-A", nowMs: { 5_000 }
+                localNetwork: .granted, networkEpoch: "net-A", autoApproveNoCredential: false, nowMs: { 5_000 }
             )
             _ = try await rt.registerAndReconcile()
             XCTAssertEqual(api.claimedJobs.count, 1)
@@ -1519,7 +1520,7 @@ final class EdgeTests: XCTestCase {
             let rt = EdgeRuntime(
                 nodeFingerprint: "fp-order", deviceId: "dev-1", api: api, store: store, executor: exec,
                 gate: EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true),
-                localNetwork: .granted, networkEpoch: "net-A", nowMs: { 5_000 }
+                localNetwork: .granted, networkEpoch: "net-A", autoApproveNoCredential: false, nowMs: { 5_000 }
             )
             _ = try await rt.registerAndReconcile()
             await rt.waitForAllRunningJobs()
@@ -1563,7 +1564,7 @@ final class EdgeTests: XCTestCase {
             let rt = EdgeRuntime(
                 nodeFingerprint: "fp-order", deviceId: "dev-1", api: api, store: store, executor: exec,
                 gate: EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true),
-                localNetwork: .granted, networkEpoch: "net-A", nowMs: { 5_000 }
+                localNetwork: .granted, networkEpoch: "net-A", autoApproveNoCredential: false, nowMs: { 5_000 }
             )
             _ = try await rt.registerAndReconcile()
             XCTAssertEqual(api.claimedJobs.count, 1)
@@ -1591,7 +1592,7 @@ final class EdgeTests: XCTestCase {
             let rt = EdgeRuntime(
                 nodeFingerprint: "fp-order", deviceId: "dev-1", api: api, store: store, executor: exec,
                 gate: EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true),
-                localNetwork: .granted, networkEpoch: "net-A", nowMs: { 5_000 }
+                localNetwork: .granted, networkEpoch: "net-A", autoApproveNoCredential: false, nowMs: { 5_000 }
             )
             _ = try await rt.registerAndReconcile()
             _ = try await rt.approve(jobId: "j-unauth", targetIdentity: "tls_sha256:aaaa", allowApprovedPrivate: true)
