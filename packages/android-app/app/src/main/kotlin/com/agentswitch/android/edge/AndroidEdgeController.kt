@@ -45,6 +45,8 @@ class AndroidEdgeController(
 ) {
     private val network: AndroidEdgeNetwork? = context?.let {
         AndroidEdgeNetwork(it) {
+            // Switching or losing field network invalidates cached TLS fingerprints (#6738).
+            verifiedIdentities = emptyMap()
             scope.launch { coordinator.onNetworkChanged() }
         }
     }
@@ -85,11 +87,16 @@ class AndroidEdgeController(
         forbiddenPortsProvider = { EdgeSsrfGuard.DEFAULT_CONTROL_PORTS + pairedServerPorts },
         onStateChanged = { next ->
             snapshot = next
-            val currentId = activeApproval?.jobId
-            if (currentId != null && next.pendingJobs.none { it.jobId == currentId }) {
-                activeApproval = next.pendingJobs.firstOrNull()
-            } else if (currentId == null && next.canAcceptNewJob && next.pendingJobs.isNotEmpty()) {
-                activeApproval = next.pendingJobs.first()
+            if (next.pairingEpoch == null) {
+                activeApproval = null
+                verifiedIdentities = emptyMap()
+            } else {
+                val currentId = activeApproval?.jobId
+                if (currentId != null && next.pendingJobs.none { it.jobId == currentId }) {
+                    activeApproval = next.pendingJobs.firstOrNull()
+                } else if (currentId == null && next.canAcceptNewJob && next.pendingJobs.isNotEmpty()) {
+                    activeApproval = next.pendingJobs.first()
+                }
             }
         },
     )
@@ -149,6 +156,19 @@ class AndroidEdgeController(
         scope.launch { coordinator.onCapabilitiesChanged() }
     }
 
+    /** Enumerate active candidate field networks (Wi-Fi/Ethernet) as `(networkHandle, label)` for multi-network selection (#6742). */
+    fun candidateFieldNetworks(): List<Pair<Long, String>> =
+        network?.candidateFieldNetworks().orEmpty()
+
+    /** Pin a specific field network handle (or `null` for automatic Wi-Fi/Ethernet preference) (#6742). */
+    fun selectFieldNetwork(networkHandle: Long?) {
+        selectedFieldNetworkHandle = networkHandle
+        network?.selectFieldNetworkHandle(networkHandle)
+    }
+
+    var selectedFieldNetworkHandle: Long? by mutableStateOf(null)
+        private set
+
     /** Resolve concrete local credential version for approval UI display without unsealing plaintext (#6703). */
     fun resolveCredentialVersion(job: EdgePendingJob): String {
         if (job.credentialRef == "none" || job.credentialVersion != "pending_device") {
@@ -160,12 +180,21 @@ class AndroidEdgeController(
     fun verifyTlsIdentity(job: EdgePendingJob) {
         val origin = job.targetOrigin ?: return
         if (actionBusy || !origin.startsWith("https://")) return
+        if (!snapshot.canAcceptNewJob || !isDeviceUnlocked) return
+        val startedEpoch = snapshot.networkEpoch
+        val startedPairing = snapshot.pairingEpoch
         scope.launch {
             actionBusy = true
             actionError = null
             try {
                 val id = coordinator.probeTargetIdentity(origin, allowApprovedPrivate = job.allowApprovedPrivate)
-                verifiedIdentities = verifiedIdentities + (job.jobId to id)
+                // Cache probed identity ONLY if session, gate, and network did not change mid-probe (#6738).
+                if (snapshot.canAcceptNewJob && isDeviceUnlocked &&
+                    snapshot.networkEpoch == startedEpoch &&
+                    snapshot.pairingEpoch == startedPairing
+                ) {
+                    verifiedIdentities = verifiedIdentities + (job.jobId to id)
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: EdgeException) {
@@ -285,10 +314,17 @@ class AndroidEdgeController(
         streamJob = null
         currentApi = null
         currentMacFp = null
+        activeApproval = null
+        verifiedIdentities = emptyMap()
+        actionError = null
+        // Rotate coordinator session generation & cancel any queued/running work immediately (#6733).
+        coordinator.invalidateSessionNow()
+        scope.launch { coordinator.invalidateSession() }
     }
 
     companion object {
         const val KEY_ENABLED = "edge.enabled"
+        const val LOCAL_NETWORK_PERMISSION = "android.permission.ACCESS_LOCAL_NETWORK"
     }
 }
 

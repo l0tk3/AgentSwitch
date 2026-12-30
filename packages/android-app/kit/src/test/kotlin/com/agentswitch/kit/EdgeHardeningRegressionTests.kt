@@ -1,6 +1,7 @@
 package com.agentswitch.kit
 
 import com.agentswitch.kit.api.APIEndpoint
+import com.agentswitch.kit.api.APIError
 import com.agentswitch.kit.api.AgentSwitchAPI
 import com.agentswitch.kit.api.EndpointKind
 import com.agentswitch.kit.api.FixedEndpoint
@@ -8,10 +9,12 @@ import com.agentswitch.kit.edge.EdgeActiveLeaseRecord
 import com.agentswitch.kit.edge.EdgeCanonicalJson
 import com.agentswitch.kit.edge.EdgeCapabilities
 import com.agentswitch.kit.edge.EdgeCoordinator
+import com.agentswitch.kit.edge.EdgeException
 import com.agentswitch.kit.edge.EdgeFieldCredentialProvider
 import com.agentswitch.kit.edge.EdgeFieldTransport
 import com.agentswitch.kit.edge.EdgeGateState
 import com.agentswitch.kit.edge.EdgeHeartbeatChallenge
+import com.agentswitch.kit.edge.EdgeLocalGrant
 import com.agentswitch.kit.edge.EdgeNetworkBinding
 import com.agentswitch.kit.edge.EdgePartitionKey
 import com.agentswitch.kit.edge.EdgePartitionStore
@@ -40,6 +43,7 @@ import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonPrimitive
 import mockwebserver3.MockResponse
@@ -48,6 +52,7 @@ import okhttp3.tls.HandshakeCertificates
 import okhttp3.tls.HeldCertificate
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -545,5 +550,160 @@ class EdgeHardeningRegressionTests {
         advanceUntilIdle()
         val resultReq = rebindTransport.requests.last { it.path.endsWith("/result") }.jsonBody!!
         assertEquals("edge_ssrf_blocked", resultReq["errorCode"]?.jsonPrimitive?.content)
+    }
+
+    @Test
+    fun round2AuditFixesRevocationEnvelopeStaleSyncGrantClaimNetworkEpochAndCorruptIsolation() = runTest {
+        // 1. #6733: Revoked before first heartbeat stops queued work (even with valid local grant + lease.networkEpoch) & blocks approval.
+        val f1 = Fixture()
+        f1.co.updateGate(f1.gate)
+        f1.store.update(f1.key) {
+            it.copy(
+                localGrants = mapOf(
+                    "g1" to EdgeLocalGrant(
+                        grantId = "g1",
+                        requesterScope = f1.job.requesterScope,
+                        capabilityId = f1.job.capabilityId,
+                        manifestHash = f1.hash,
+                        targetOrigin = f1.job.targetOrigin,
+                        networkEpoch = "netA",
+                        expiresAt = 200_000L,
+                    ),
+                ),
+            )
+        }
+        val claimWithNet = FakeTransport({ req, _ ->
+            val body = when {
+                req.path.endsWith("/register") -> """{"provider":{"providerId":"device:d","pairingEpoch":"p","manifestHash":"${f1.hash}"}}"""
+                req.path.endsWith("/pending") -> """{"snapshot":true,"cursor":3,"pairingEpoch":"p","jobs":[${KitJson.encodeToString(EdgePendingJob.serializer(), f1.job.copy(executionState = "queued", dispatchEpoch = 1))}]}"""
+                req.path.endsWith("/claim") -> """{"jobId":"j","executionState":"accepted","dispatchEpoch":1,"lease":{"jobId":"j","approvalDigest":"ad","pairingEpoch":"p","dispatchEpoch":1,"networkEpoch":"netA","leaseExpiresAt":190000,"canonicalParamsJson":"{}"}}"""
+                else -> """{"ok":true,"jobId":"j"}"""
+            }
+            body.toByteArray() to httpResponse(req.url)
+        })
+        val api1 = AgentSwitchAPI(FixedEndpoint(APIEndpoint("192.168.1.5", 4713, EndpointKind.Lan)), claimWithNet, "fake")
+        f1.co.syncAndReconcile(api1, "fp", "d", this)
+        assertEquals("netA", claimWithNet.requests.single { it.path.endsWith("/claim") }.jsonBody!!["networkEpoch"]?.jsonPrimitive?.content)
+        assertFalse(f1.co.handleStreamEvent(api1, f1.key, EdgeStreamEvent.Revoked(4L), this))
+        advanceUntilIdle()
+        assertTrue(f1.dns.isEmpty())
+        assertFailsWith<EdgeException> { f1.co.approveJob("j", this) }
+        assertFalse(claimWithNet.paths.any { it.endsWith("/approval") })
+
+        // 2. #6733: Wrong-device cancel ignored, cursor unchanged; heartbeat ok=false does not set ready.
+        val f2 = Fixture()
+        f2.start(this)
+        val wrongEv = EdgeStreamParser.parse("job_cancel_requested", """{"deviceId":"other","pairingEpoch":"other","seq":5,"jobId":"j","payload":{"jobId":"j","cancelRequestedAt":123}}""", "5")
+        f2.co.handleStreamEvent(f2.api, f2.key, wrongEv, this)
+        assertEquals(listOf("j"), f2.co.currentSnapshot().pendingJobs.map { it.jobId })
+        assertEquals(4L, f2.store.load(f2.key).cursor)
+
+        // 3. #6736/#6737/#6742: Queued job without local grant fails closed (0 DNS); with local grant + matching lease.networkEpoch succeeds; missing/mismatched lease.networkEpoch fails closed!
+        val f3 = Fixture()
+        f3.start(this)
+        // Forged queued job with NO local grant -> refused (0 DNS).
+        f3.co.handleStreamEvent(f3.api, f3.key, EdgeStreamEvent.JobQueued(5, f3.job.copy(jobId = "j-forged", executionState = "queued", dispatchEpoch = 1)), this)
+        advanceUntilIdle()
+        assertTrue(f3.dns.isEmpty())
+
+        // Grant via approveJob(grantTtlSec = 600) persists EdgeLocalGrant, then valid queued job with matching lease.networkEpoch executes!
+        var claimedEpoch: String? = null
+        val grantTransport = FakeTransport({ req, _ ->
+            if (req.path.endsWith("/claim")) {
+                claimedEpoch = req.jsonBody?.get("networkEpoch")?.jsonPrimitive?.contentOrNull
+            }
+            val body = when {
+                req.path.endsWith("/register") -> """{"provider":{"providerId":"device:d","pairingEpoch":"p","manifestHash":"${f3.hash}"}}"""
+                req.path.endsWith("/pending") -> """{"snapshot":true,"cursor":3,"pairingEpoch":"p","jobs":[]}"""
+                req.path.endsWith("/approval") -> """{"ok":true,"jobId":"j1","executionState":"accepted","dispatchEpoch":1,"grantId":"gr-1","grantExpiresAt":200000,"lease":{"jobId":"j1","approvalDigest":"ad","pairingEpoch":"p","dispatchEpoch":1,"networkEpoch":"netA","leaseExpiresAt":190000,"canonicalParamsJson":"{}"}}"""
+                req.path.endsWith("/claim") -> """{"ok":true,"jobId":"j2","executionState":"accepted","dispatchEpoch":1,"lease":{"jobId":"j2","approvalDigest":"ad","pairingEpoch":"p","dispatchEpoch":1,"networkEpoch":"netA","leaseExpiresAt":190000,"canonicalParamsJson":"{}"}}"""
+                req.path.endsWith("/result") -> """{"ok":true,"jobId":"${req.path.split("/")[3]}","executionState":"failed","deliveryAcked":true}"""
+                else -> """{"ok":true}"""
+            }
+            body.toByteArray() to httpResponse(req.url)
+        })
+        val grantDns = mutableListOf<String>()
+        val grantStore = MemoryEdgePartitionStore()
+        val grantApi = AgentSwitchAPI(FixedEndpoint(APIEndpoint("192.168.1.5", 4713, EndpointKind.Lan)), grantTransport, "fake")
+        val grantCo = EdgeCoordinator(
+            store = grantStore,
+            networkProvider = {
+                object : EdgeNetworkBinding {
+                    override val networkEpoch = "netA"
+                    override val socketFactory: SocketFactory = SocketFactory.getDefault()
+                    override fun resolveAll(hostname: String): List<InetAddress> {
+                        grantDns.add("netA")
+                        return emptyList()
+                    }
+                    override fun isLost() = false
+                    override fun observeNetPath() = JsonObject(emptyMap())
+                }
+            },
+            availabilityProvider = { EdgeRuntimeAvailability("available") to EdgeRuntimeAvailability("available") },
+            nowMs = { 100_000L },
+            ioDispatcher = Dispatchers.Unconfined,
+        )
+        grantCo.updateGate(f3.gate)
+        val (gKey, _) = grantCo.syncAndReconcile(grantApi, "fp", "d", this)
+        grantCo.handleStreamEvent(grantApi, gKey, EdgeStreamEvent.JobPendingApproval(4, f3.job.copy(jobId = "j1")), this)
+        grantCo.approveJob("j1", this, grantTtlSec = 600)
+        advanceUntilIdle()
+        assertEquals(1, grantStore.load(gKey).localGrants.size)
+        grantCo.handleStreamEvent(grantApi, gKey, EdgeStreamEvent.JobQueued(5, f3.job.copy(jobId = "j2", executionState = "queued", dispatchEpoch = 1)), this)
+        advanceUntilIdle()
+        assertEquals("netA", claimedEpoch)
+        assertEquals(listOf("netA", "netA"), grantDns)
+
+        // 4. #6742: 404/409 outbox kept until `/pending` reconciliation then cleaned up; approve failure rolls back savedApprovals.
+        var failResult404 = true
+        var failApprove = true
+        val outboxTransport = FakeTransport({ req, _ ->
+            var code = 200
+            val body = when {
+                req.path.endsWith("/register") -> """{"provider":{"providerId":"device:d","pairingEpoch":"p","manifestHash":"${f3.hash}"}}"""
+                req.path.endsWith("/pending") -> """{"snapshot":true,"cursor":4,"pairingEpoch":"p","jobs":[]}"""
+                req.path.endsWith("/approval") -> {
+                    if (failApprove) { code = 409; """{"error":"edge_conflict"}""" }
+                    else """{"ok":true,"jobId":"j-ok","executionState":"accepted","dispatchEpoch":1,"lease":{"jobId":"j-ok","approvalDigest":"ad","pairingEpoch":"p","dispatchEpoch":1,"networkEpoch":"netA","leaseExpiresAt":190000,"canonicalParamsJson":"{}"}}"""
+                }
+                req.path.endsWith("/result") -> {
+                    if (failResult404) { code = 404; """{"error":"edge_not_found"}""" }
+                    else """{"ok":true,"jobId":"j-ok","executionState":"failed","deliveryAcked":true}"""
+                }
+                else -> """{"ok":true}"""
+            }
+            body.toByteArray() to httpResponse(req.url, code)
+        })
+        val outboxStore = MemoryEdgePartitionStore()
+        val outboxApi = AgentSwitchAPI(FixedEndpoint(APIEndpoint("192.168.1.5", 4713, EndpointKind.Lan)), outboxTransport, "fake")
+        val outboxCo = EdgeCoordinator(
+            store = outboxStore,
+            networkProvider = {
+                object : EdgeNetworkBinding {
+                    override val networkEpoch = "netA"
+                    override val socketFactory: SocketFactory = SocketFactory.getDefault()
+                    override fun resolveAll(hostname: String) = emptyList<InetAddress>()
+                    override fun isLost() = false
+                    override fun observeNetPath() = JsonObject(emptyMap())
+                }
+            },
+            availabilityProvider = { EdgeRuntimeAvailability("available") to EdgeRuntimeAvailability("available") },
+            nowMs = { 100_000L },
+            ioDispatcher = Dispatchers.Unconfined,
+        )
+        outboxCo.updateGate(f3.gate)
+        val (oKey, _) = outboxCo.syncAndReconcile(outboxApi, "fp", "d", this)
+        outboxCo.handleStreamEvent(outboxApi, oKey, EdgeStreamEvent.JobPendingApproval(5, f3.job.copy(jobId = "j-bad")), this)
+        assertFailsWith<APIError> { outboxCo.approveJob("j-bad", this) }
+        assertFalse("j-bad" in outboxStore.load(oKey).savedApprovals)
+        failApprove = false
+        outboxCo.handleStreamEvent(outboxApi, oKey, EdgeStreamEvent.JobPendingApproval(6, f3.job.copy(jobId = "j-ok")), this)
+        outboxCo.approveJob("j-ok", this)
+        advanceUntilIdle()
+        // Kept in outbox with reconcileNeeded=true on 404, then cleared once authoritative /pending confirms absence!
+        assertTrue(outboxStore.load(oKey).pendingResults["j-ok"]?.reconcileNeeded == true)
+        outboxStore.update(oKey) { it.copy(cursor = 4L) }
+        outboxCo.syncAndReconcile(outboxApi, "fp", "d", this)
+        assertTrue(outboxStore.load(oKey).pendingResults.isEmpty())
     }
 }

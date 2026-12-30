@@ -47,7 +47,7 @@ class EdgeCredentialStore(
         get() = keyguard?.isDeviceLocked != true
 
     /** Whether at least one local field credential is enrolled on this device. */
-    fun hasEnrolledCredentials(): Boolean = prefs.all.keys.any { it.startsWith(RECORD_PREFIX) }
+    override fun hasEnrolledCredentials(): Boolean = prefs.all.keys.any { it.startsWith(RECORD_PREFIX) }
 
     /** Store or rotate a local on-site credential (`local:<id>`). Requires device to be unlocked. */
     fun save(credentialRef: String, secret: String, account: String? = null): String {

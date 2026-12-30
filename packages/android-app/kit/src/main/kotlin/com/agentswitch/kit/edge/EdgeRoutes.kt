@@ -79,6 +79,11 @@ internal fun encodeEdgeHeartbeatBody(request: EdgeHeartbeatRequest): JsonObject 
     put("networkEpoch", request.networkEpoch?.let { JsonPrimitive(it) } ?: JsonNull)
 }
 
+internal fun encodeEdgeClaimBody(request: EdgeClaimRequest): JsonObject = buildJsonObject {
+    put("dispatchEpoch", JsonPrimitive(request.dispatchEpoch))
+    put("networkEpoch", request.networkEpoch?.let { JsonPrimitive(it) } ?: JsonNull)
+}
+
 /** Phone-only `/edge` client routes (`packages/daemon/src/api/edge.ts` §2). */
 suspend fun AgentSwitchAPI.registerEdgeProvider(request: EdgeRegisterRequest): EdgeRegisterReply =
     post(listOf("edge", "providers", "register"), encodeEdgeRegisterBody(request), JsonObject.serializer(), EdgeRegisterReply.serializer())
@@ -95,8 +100,8 @@ suspend fun AgentSwitchAPI.edgeNoticeAck(jobId: String): EdgeNoticeAckReply =
 suspend fun AgentSwitchAPI.edgeSubmitApproval(jobId: String, request: EdgeApprovalRequest): EdgeApprovalReply =
     post(listOf("edge", "jobs", jobId, "approval"), request, EdgeApprovalRequest.serializer(), EdgeApprovalReply.serializer())
 
-suspend fun AgentSwitchAPI.edgeClaimJob(jobId: String, dispatchEpoch: Int): EdgeClaimReply =
-    post(listOf("edge", "jobs", jobId, "claim"), EdgeClaimRequest(dispatchEpoch), EdgeClaimRequest.serializer(), EdgeClaimReply.serializer())
+suspend fun AgentSwitchAPI.edgeClaimJob(jobId: String, dispatchEpoch: Int, networkEpoch: String? = null): EdgeClaimReply =
+    post(listOf("edge", "jobs", jobId, "claim"), encodeEdgeClaimBody(EdgeClaimRequest(dispatchEpoch, networkEpoch)), JsonObject.serializer(), EdgeClaimReply.serializer())
 
 suspend fun AgentSwitchAPI.edgeReportProgress(jobId: String, dispatchEpoch: Int, step: EdgeProgressStep): EdgeProgressReply =
     post(listOf("edge", "jobs", jobId, "progress"), EdgeProgressRequest(dispatchEpoch, step.wire), EdgeProgressRequest.serializer(), EdgeProgressReply.serializer())
@@ -162,7 +167,8 @@ object EdgeStreamParser {
         val topJobId = obj["jobId"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
         val payloadJobId = payload["jobId"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
         val resolvedJobId = payloadJobId ?: topJobId
-        val fallbackPairingEpoch = obj["pairingEpoch"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+        val envelopeDeviceId = obj["deviceId"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+        val envelopePairingEpoch = obj["pairingEpoch"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
 
         return when (eventType) {
             "heartbeat" -> {
@@ -176,29 +182,62 @@ object EdgeStreamParser {
                 EdgeStreamEvent.Gap(notice)
             }
             "job_pending_approval" -> {
-                val job = decodePendingJob(payload, fallbackJobId = resolvedJobId, fallbackPairingEpoch = fallbackPairingEpoch)
+                val job = decodePendingJob(payload, fallbackJobId = resolvedJobId, fallbackPairingEpoch = envelopePairingEpoch)
                     ?: return EdgeStreamEvent.Ignored(eventType, rawElement)
-                EdgeStreamEvent.JobPendingApproval(seq, job)
+                EdgeStreamEvent.JobPendingApproval(
+                    seq = seq,
+                    job = job,
+                    deviceId = envelopeDeviceId,
+                    pairingEpoch = envelopePairingEpoch,
+                )
             }
             "job_queued" -> {
-                val job = decodePendingJob(payload, fallbackJobId = resolvedJobId, fallbackPairingEpoch = fallbackPairingEpoch)
+                val job = decodePendingJob(payload, fallbackJobId = resolvedJobId, fallbackPairingEpoch = envelopePairingEpoch)
                 val jobId = job?.jobId ?: resolvedJobId ?: return EdgeStreamEvent.Ignored(eventType, rawElement)
                 val dispatchEpoch = payload["dispatchEpoch"]?.jsonPrimitive?.intOrNull ?: job?.dispatchEpoch ?: 0
-                EdgeStreamEvent.JobQueued(seq = seq, job = job, jobId = jobId, dispatchEpoch = dispatchEpoch)
+                EdgeStreamEvent.JobQueued(
+                    seq = seq,
+                    job = job,
+                    jobId = jobId,
+                    dispatchEpoch = dispatchEpoch,
+                    deviceId = envelopeDeviceId,
+                    pairingEpoch = envelopePairingEpoch,
+                )
             }
             "job_cancel_requested", "job_canceled" -> {
                 val jobId = resolvedJobId ?: return EdgeStreamEvent.Ignored(eventType, rawElement)
-                EdgeStreamEvent.JobCanceled(seq, jobId)
+                EdgeStreamEvent.JobCanceled(
+                    seq = seq,
+                    jobId = jobId,
+                    deviceId = envelopeDeviceId,
+                    pairingEpoch = envelopePairingEpoch,
+                )
             }
             "job_expired" -> {
                 val jobId = resolvedJobId ?: return EdgeStreamEvent.Ignored(eventType, rawElement)
-                EdgeStreamEvent.JobExpired(seq, jobId)
+                EdgeStreamEvent.JobExpired(
+                    seq = seq,
+                    jobId = jobId,
+                    deviceId = envelopeDeviceId,
+                    pairingEpoch = envelopePairingEpoch,
+                )
             }
             "revoked", "device_disabled" -> {
-                EdgeStreamEvent.Revoked(obj["seq"]?.jsonPrimitive?.longOrNull ?: idHeader?.toLongOrNull())
+                EdgeStreamEvent.Revoked(
+                    seq = obj["seq"]?.jsonPrimitive?.longOrNull ?: idHeader?.toLongOrNull(),
+                    deviceId = envelopeDeviceId,
+                    pairingEpoch = envelopePairingEpoch,
+                )
             }
             else -> {
-                EdgeStreamEvent.JobUpdated(seq, eventType, resolvedJobId, payload)
+                EdgeStreamEvent.JobUpdated(
+                    seq = seq,
+                    eventType = eventType,
+                    jobId = resolvedJobId,
+                    payload = payload,
+                    deviceId = envelopeDeviceId,
+                    pairingEpoch = envelopePairingEpoch,
+                )
             }
         }
     }

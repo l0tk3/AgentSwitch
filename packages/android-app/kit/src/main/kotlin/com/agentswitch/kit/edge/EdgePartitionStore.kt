@@ -43,6 +43,24 @@ data class EdgePendingResult(
     val jobId: String,
     val request: EdgeResultRequest,
     val createdAt: Long,
+    /** Set when Daemon returned 404/409 so next `/pending` reconciliation cleans up confirmed-terminal items (#6742). */
+    val reconcileNeeded: Boolean = false,
+)
+
+/** Locally persisted scoped grant created by foreground user approval so queued jobs are NEVER blindly trusted (#6742). */
+@Serializable
+data class EdgeLocalGrant(
+    val grantId: String,
+    val requesterScope: String,
+    val capabilityId: String,
+    val manifestHash: String,
+    val targetOrigin: String? = null,
+    val targetIdentity: String? = null,
+    val networkEpoch: String? = null,
+    val credentialRef: String = "none",
+    val credentialVersion: String = "none",
+    val allowApprovedPrivate: Boolean = false,
+    val expiresAt: Long,
 )
 
 @Serializable
@@ -51,6 +69,7 @@ data class EdgePartitionState(
     val cursor: Long = 0L,
     val pendingJobs: Map<String, EdgePendingJob> = emptyMap(),
     val savedApprovals: Map<String, EdgeSavedApproval> = emptyMap(),
+    val localGrants: Map<String, EdgeLocalGrant> = emptyMap(),
     val activeLeases: Map<String, EdgeActiveLeaseRecord> = emptyMap(),
     val completedJobIds: Set<String> = emptySet(),
     val canceledJobIds: Set<String> = emptySet(),
@@ -120,6 +139,8 @@ class FileEdgePartitionStore(private val rootDir: File) : EdgePartitionStore {
 
     @Synchronized
     override fun save(state: EdgePartitionState) {
+        // NEVER overwrite an on-disk corrupt partition file (#6738).
+        if (state.corrupted) return
         val file = fileFor(state.key)
         val tmp = File(file.parentFile, "${file.name}.tmp")
         tmp.writeText(KitJson.encodeToString(EdgePartitionState.serializer(), state), Charsets.UTF_8)
@@ -132,8 +153,10 @@ class FileEdgePartitionStore(private val rootDir: File) : EdgePartitionStore {
 
     @Synchronized
     override fun update(key: EdgePartitionKey, transform: (EdgePartitionState) -> EdgePartitionState): EdgePartitionState {
-        val next = transform(load(key))
-        save(next)
+        val current = load(key)
+        if (current.corrupted) return current
+        val next = transform(current)
+        if (!next.corrupted) save(next)
         return next
     }
 

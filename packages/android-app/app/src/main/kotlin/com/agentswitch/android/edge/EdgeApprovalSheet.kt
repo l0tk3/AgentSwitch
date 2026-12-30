@@ -1,5 +1,9 @@
 package com.agentswitch.android.edge
 
+import android.app.Activity
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -19,9 +23,11 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.app.ActivityCompat
 import com.agentswitch.android.LocalAppModel
 import com.agentswitch.android.design.BarWord
 import com.agentswitch.android.design.FormRow
@@ -57,11 +63,34 @@ internal fun EdgeSettingsPage(onOpenApproval: (EdgePendingJob) -> Unit) {
     val model = LocalAppModel.current
     val edge = model.edge
     val snap = edge.snapshot
+    val context = LocalContext.current
+    val activity = context as? Activity
+    // Android 17+ (`targetSdk >= 37`) local network permission request callback (#6738).
+    val askLocalNetwork = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        val permanentlyDenied = !granted && activity != null &&
+            !ActivityCompat.shouldShowRequestPermissionRationale(activity, AndroidEdgeController.LOCAL_NETWORK_PERMISSION)
+        edge.onLocalNetworkPermissionResult(granted = granted, permanentlyDenied = permanentlyDenied)
+    }
+    val needsLocalNetworkAction = snap.capabilities.any {
+        EdgeRuntimeStatus.fromWire(it.runtimeAvailability.status) == EdgeRuntimeStatus.NEEDS_USER_ACTION
+    }
 
     SettingsPage("Edge Tools") {
         FormSection(footer = "Allows the connected Mac to request foreground-approved network diagnostics and scoped HTTPS calls on this phone. Never runs while locked or in background for new jobs.") {
             ToggleRow("Enable Edge Tools", edge.enabled, first = true) { on ->
                 edge.setEnabled(on, model)
+                if (on && Build.VERSION.SDK_INT >= 37 && needsLocalNetworkAction) {
+                    askLocalNetwork.launch(AndroidEdgeController.LOCAL_NETWORK_PERMISSION)
+                }
+            }
+            if (edge.enabled && needsLocalNetworkAction) {
+                NavRow(
+                    label = "Allow Local Network",
+                    value = "Grant",
+                    valueColor = Theme.waiting,
+                ) {
+                    askLocalNetwork.launch(AndroidEdgeController.LOCAL_NETWORK_PERMISSION)
+                }
             }
         }
 
@@ -101,6 +130,26 @@ internal fun EdgeSettingsPage(onOpenApproval: (EdgePendingJob) -> Unit) {
                         value = job.method ?: job.effectiveRisk,
                         valueColor = Theme.waiting,
                     ) { onOpenApproval(job) }
+                }
+            }
+        }
+
+        val candidates = if (edge.enabled) edge.candidateFieldNetworks() else emptyList()
+        if (candidates.size > 1) {
+            val selectedHandle = edge.selectedFieldNetworkHandle
+            FormSection("Field Network", footer = "Prefer a specific local network when multiple interfaces are active.") {
+                NavRow(
+                    label = "Auto (Wi-Fi / LAN)",
+                    first = true,
+                    value = if (selectedHandle == null) "Active" else "",
+                    valueColor = Theme.done,
+                ) { edge.selectFieldNetwork(null) }
+                candidates.forEach { (handle, label) ->
+                    NavRow(
+                        label = label,
+                        value = if (selectedHandle == handle) "Active" else "",
+                        valueColor = Theme.done,
+                    ) { edge.selectFieldNetwork(handle) }
                 }
             }
         }

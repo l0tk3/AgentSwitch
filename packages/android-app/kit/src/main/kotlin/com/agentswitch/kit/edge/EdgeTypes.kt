@@ -99,6 +99,7 @@ class EdgeException(
     val localDetail: String? = null,
     val responseReceived: Boolean = false,
     val requestSent: Boolean = false,
+    val targetUnreachable: Boolean = false,
 ) : Exception(localDetail ?: code.wire)
 
 @Serializable
@@ -252,6 +253,7 @@ data class EdgeExecLease(
     val pairingEpoch: String,
     val dispatchEpoch: Int,
     val leaseExpiresAt: Long,
+    val networkEpoch: String? = null,
     val params: JsonObject? = null,
     val canonicalParamsJson: String? = null,
 )
@@ -270,6 +272,7 @@ data class EdgeApprovalReply(
 @Serializable
 data class EdgeClaimRequest(
     val dispatchEpoch: Int,
+    val networkEpoch: String? = null,
 )
 
 @Serializable
@@ -334,14 +337,55 @@ data class EdgeGapNotice(
 )
 
 sealed interface EdgeStreamEvent {
-    data class Heartbeat(val challenge: EdgeHeartbeatChallenge) : EdgeStreamEvent
-    data class Gap(val notice: EdgeGapNotice) : EdgeStreamEvent
-    data class JobPendingApproval(val seq: Long, val job: EdgePendingJob) : EdgeStreamEvent
-    data class JobQueued(val seq: Long, val job: EdgePendingJob?, val jobId: String = job?.jobId.orEmpty(), val dispatchEpoch: Int = job?.dispatchEpoch ?: 0) : EdgeStreamEvent
-    data class JobCanceled(val seq: Long, val jobId: String) : EdgeStreamEvent
-    data class JobExpired(val seq: Long, val jobId: String) : EdgeStreamEvent
-    data class JobUpdated(val seq: Long, val eventType: String, val jobId: String?, val payload: JsonObject) : EdgeStreamEvent
-    data class Revoked(val seq: Long?) : EdgeStreamEvent
+    val deviceId: String? get() = null
+    val pairingEpoch: String? get() = null
+
+    data class Heartbeat(val challenge: EdgeHeartbeatChallenge) : EdgeStreamEvent {
+        override val deviceId: String get() = challenge.deviceId
+        override val pairingEpoch: String get() = challenge.pairingEpoch
+    }
+    data class Gap(val notice: EdgeGapNotice) : EdgeStreamEvent {
+        override val pairingEpoch: String? get() = notice.pairingEpoch.takeIf { it.isNotBlank() }
+    }
+    data class JobPendingApproval(
+        val seq: Long,
+        val job: EdgePendingJob,
+        override val deviceId: String? = null,
+        override val pairingEpoch: String? = null,
+    ) : EdgeStreamEvent
+    data class JobQueued(
+        val seq: Long,
+        val job: EdgePendingJob?,
+        val jobId: String = job?.jobId.orEmpty(),
+        val dispatchEpoch: Int = job?.dispatchEpoch ?: 0,
+        override val deviceId: String? = null,
+        override val pairingEpoch: String? = null,
+    ) : EdgeStreamEvent
+    data class JobCanceled(
+        val seq: Long,
+        val jobId: String,
+        override val deviceId: String? = null,
+        override val pairingEpoch: String? = null,
+    ) : EdgeStreamEvent
+    data class JobExpired(
+        val seq: Long,
+        val jobId: String,
+        override val deviceId: String? = null,
+        override val pairingEpoch: String? = null,
+    ) : EdgeStreamEvent
+    data class JobUpdated(
+        val seq: Long,
+        val eventType: String,
+        val jobId: String?,
+        val payload: JsonObject,
+        override val deviceId: String? = null,
+        override val pairingEpoch: String? = null,
+    ) : EdgeStreamEvent
+    data class Revoked(
+        val seq: Long?,
+        override val deviceId: String? = null,
+        override val pairingEpoch: String? = null,
+    ) : EdgeStreamEvent
     data class Ignored(val eventType: String, val raw: JsonElement?) : EdgeStreamEvent
 }
 

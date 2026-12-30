@@ -13,6 +13,7 @@ import com.agentswitch.kit.edge.EdgeException
 import com.agentswitch.kit.edge.EdgeGateState
 import com.agentswitch.kit.edge.EdgeHeartbeatChallenge
 import com.agentswitch.kit.edge.EdgeGapNotice
+import com.agentswitch.kit.edge.EdgeLocalGrant
 import com.agentswitch.kit.edge.EdgeNetworkBinding
 import com.agentswitch.kit.edge.EdgePartitionKey
 import com.agentswitch.kit.edge.EdgePendingJob
@@ -412,6 +413,21 @@ class EdgeCoordinatorAndPartitionTests {
 
         val api = AgentSwitchAPI(endpoints = FixedEndpoint(lan), transport = transport, token = "tok")
         val store = MemoryEdgePartitionStore()
+        val expectedKey = EdgePartitionKey("fp-1", "dev-1", "pe-1")
+        // Seed a locally persisted scoped grant so `job-queued-1` passes local grant verification (#6742).
+        store.update(expectedKey) { prev ->
+            prev.copy(
+                localGrants = mapOf(
+                    "grant-path-1" to EdgeLocalGrant(
+                        grantId = "grant-path-1",
+                        requesterScope = "local:terminal:t1:se1",
+                        capabilityId = "mobile.net.path",
+                        manifestHash = manifestHash,
+                        expiresAt = now + 600_000L,
+                    ),
+                ),
+            )
+        }
         val coordinator = EdgeCoordinator(
             store = store,
             networkProvider = { fakeBinding() },

@@ -64,6 +64,9 @@ interface EdgeFieldCredentialProvider {
         val version: String,
     )
 
+    /** Whether at least one local on-site credential is enrolled so manifests advertise auth modes only when ready (#6742). */
+    fun hasEnrolledCredentials(): Boolean = false
+
     /** Non-secret version lookup for approval snapshots (must NOT require unsealing plaintext if avoidable). */
     fun versionOf(credentialRef: String): String?
 
@@ -162,7 +165,11 @@ object EdgeFieldTransport {
         } catch (e: EdgeException) {
             throw e
         } catch (e: Exception) {
-            throw EdgeException(EdgeErrorCode.EDGE_INTERNAL_ERROR, "DNS lookup failed: ${e.javaClass.simpleName}")
+            throw EdgeException(
+                EdgeErrorCode.EDGE_INTERNAL_ERROR,
+                "DNS lookup failed: ${e.javaClass.simpleName}",
+                targetUnreachable = !binding.isLost(),
+            )
         }
         val dnsMs = elapsedMs(dnsStart)
         val validated = EdgeSsrfGuard.validateResolvedAddresses(target, rawAddresses, effectivePolicy)
@@ -241,7 +248,11 @@ object EdgeFieldTransport {
         } catch (e: EdgeException) {
             throw e
         } catch (e: Exception) {
-            throw EdgeException(EdgeErrorCode.EDGE_INTERNAL_ERROR, "net.diag failed: ${e.javaClass.simpleName}")
+            throw EdgeException(
+                EdgeErrorCode.EDGE_INTERNAL_ERROR,
+                "net.diag failed: ${e.javaClass.simpleName}",
+                targetUnreachable = !binding.isLost(),
+            )
         } finally {
             unregisterSocket()
             runCatching { sslSocket?.close() }
@@ -302,7 +313,11 @@ object EdgeFieldTransport {
         } catch (e: EdgeException) {
             throw e
         } catch (e: Exception) {
-            throw EdgeException(EdgeErrorCode.EDGE_INTERNAL_ERROR, "DNS lookup failed: ${e.javaClass.simpleName}")
+            throw EdgeException(
+                EdgeErrorCode.EDGE_INTERNAL_ERROR,
+                "DNS lookup failed: ${e.javaClass.simpleName}",
+                targetUnreachable = !binding.isLost(),
+            )
         }
         val validated = EdgeSsrfGuard.validateResolvedAddresses(target, rawAddresses, effectivePolicy)
         val pinnedAddr = validated.first()
@@ -531,10 +546,16 @@ object EdgeFieldTransport {
                 }
                 originalRetryAfter?.let { ra ->
                     val rh = redactor.redactText(ra)
-                    if (rh is EdgeRedactor.Outcome.Ok) {
-                        redactedCount += rh.redactedCount
-                        safeHeaders["retry-after"] = rh.value
+                    if (rh !is EdgeRedactor.Outcome.Ok) {
+                        throw EdgeException(
+                            EdgeErrorCode.EDGE_WITHHELD,
+                            "response header withheld by redactor",
+                            responseReceived = true,
+                            requestSent = requestSent,
+                        )
                     }
+                    redactedCount += rh.redactedCount
+                    safeHeaders["retry-after"] = rh.value
                 }
 
                 return NetHttpResult(
@@ -552,7 +573,13 @@ object EdgeFieldTransport {
         } catch (e: IOException) {
             // Unwrap EdgeException thrown inside NetworkInterceptor or SocketFactory.
             (e.cause as? EdgeException)?.let { throw it }
-            throw EdgeException(EdgeErrorCode.EDGE_INTERNAL_ERROR, "HTTP transport failed: ${e.javaClass.simpleName}", responseReceived = responseSeen, requestSent = requestSent)
+            throw EdgeException(
+                EdgeErrorCode.EDGE_INTERNAL_ERROR,
+                "HTTP transport failed: ${e.javaClass.simpleName}",
+                responseReceived = responseSeen,
+                requestSent = requestSent,
+                targetUnreachable = !responseSeen && !binding.isLost(),
+            )
         } finally {
             unregisterCall()
             client.connectionPool.evictAll()
