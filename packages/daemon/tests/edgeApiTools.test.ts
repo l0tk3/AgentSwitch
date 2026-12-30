@@ -523,4 +523,244 @@ describe("Edge API Role Matrix, Cross-Node Isolation, Vault Rotation, Mobile Flo
     expect(vOff).not.toBe(vOn);
     expect(kit.tools("term-1", false).map((t) => t.name)).not.toContain("edge_list");
   });
+
+  it("exposes job.grantId on SSE job_queued, /edge/jobs/pending, and /edge/jobs/:id/claim (#6898, #6900)", async () => {
+    const { app, engine, devices } = setup();
+    const phone = devices.createDevice({ name: "iPhone GrantId", platform: "ios", tokenHash: "h-gid-1", role: "phone" });
+    const phoneEnv = markRemote({}, { deviceId: phone.id, platform: "ios", role: "phone" });
+
+    expect((await app.fetch(new Request(`http://local/edge/devices/${phone.id}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ edgeEnabled: true }),
+    }))).status).toBe(200);
+
+    const mobilePathCap: CapabilityManifest = {
+      id: "mobile.net.path",
+      version: "1",
+      title: "Mobile Path Probe",
+      summary: "Read-only path probe",
+      riskFloor: "scoped_read",
+      modes: ["oneshot"],
+      cancelable: true,
+      supportsStream: false,
+      targetSpec: { required: true, kind: "origin", schemes: ["https"], identityPinning: ["tls_sha256"] },
+      authModes: ["none"],
+      limits: { maxTimeoutSec: 30, maxRequestBytes: 65536, maxResponseBytes: 524288 },
+      runtimeAvailability: { status: "available" },
+      paramsSchema: { type: "object", properties: { path: { type: "string" } } },
+      resultSchema: { type: "object" },
+      approvalTemplate: { action: "Probe {{target.origin}}{{path}}", extraFields: [] },
+    };
+
+    expect((await app.fetch(
+      new Request("http://local/edge/providers/register", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          platform: "ios",
+          capabilities: [mobilePathCap],
+          canAcceptNewJob: true,
+          networkEpoch: "wifi-office-1",
+        }),
+      }),
+      phoneEnv,
+    )).status).toBe(200);
+
+    const events: { event: string; data: Record<string, unknown> }[] = [];
+    const stream = engine.attachDeviceStream({
+      deviceId: phone.id,
+      afterSeq: 0,
+      send: (event, data) => { events.push({ event, data: data as Record<string, unknown> }); },
+      close: () => {},
+    });
+
+    try {
+      const targetIdentity = "tls_sha256:" + "a".repeat(64);
+      // First job approved with a 1h grant -> G1
+      const inv1 = await engine.invoke({
+        requesterScope: "local:terminal:t1:s1",
+        requesterTerminalId: "t1",
+        requesterSessionEpoch: "s1",
+        providerId: `device:${phone.id}`,
+        capabilityId: "mobile.net.path",
+        target: "https://192.168.1.50:8443",
+        params: { path: "/health", expectedTlsIdentity: targetIdentity },
+        idempotencyKey: "grant-id-1",
+        waitSec: 0,
+      });
+      expect(inv1.job.executionState).toBe("pending_approval");
+      const pend1 = await (await app.fetch(new Request("http://local/edge/jobs/pending"), phoneEnv)).json() as {
+        pairingEpoch: string;
+        jobs: Record<string, unknown>[];
+      };
+      const item1 = pend1.jobs.find((j) => j.jobId === inv1.job.id)!;
+      expect(item1.grantId).toBeUndefined();
+
+      const appRes1 = await app.fetch(
+        new Request(`http://local/edge/jobs/${inv1.job.id}/approval`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            decision: "approve",
+            grantTtlSec: 3600,
+            snapshot: {
+              requesterScope: item1.requesterScope,
+              providerId: item1.providerId,
+              pairingEpoch: pend1.pairingEpoch,
+              capabilityId: item1.capabilityId,
+              manifestHash: item1.manifestHash,
+              targetOrigin: item1.targetOrigin,
+              paramsDigest: item1.paramsDigest,
+              credentialRef: item1.credentialRef,
+              credentialVersion: item1.credentialVersion,
+              networkEpoch: "wifi-office-1",
+              targetIdentity: "tls_sha256:" + "a".repeat(64),
+            },
+          }),
+        }),
+        phoneEnv,
+      );
+      expect(appRes1.status).toBe(200);
+      const appBody1 = await appRes1.json() as { grantId: string };
+      expect(appBody1.grantId).toBeTruthy();
+
+      // Revoke G1, approve a second job with G2
+      expect(engine.store.revokeGrant(appBody1.grantId)).toBe(true);
+      const inv2 = await engine.invoke({
+        requesterScope: "local:terminal:t1:s1",
+        requesterTerminalId: "t1",
+        requesterSessionEpoch: "s1",
+        providerId: `device:${phone.id}`,
+        capabilityId: "mobile.net.path",
+        target: "https://192.168.1.50:8443",
+        params: { path: "/health", expectedTlsIdentity: targetIdentity },
+        idempotencyKey: "grant-id-2",
+        waitSec: 0,
+      });
+      const pend2 = await (await app.fetch(new Request("http://local/edge/jobs/pending"), phoneEnv)).json() as {
+        pairingEpoch: string;
+        jobs: Record<string, unknown>[];
+      };
+      const item2 = pend2.jobs.find((j) => j.jobId === inv2.job.id)!;
+      const appRes2 = await app.fetch(
+        new Request(`http://local/edge/jobs/${inv2.job.id}/approval`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            decision: "approve",
+            grantTtlSec: 3600,
+            snapshot: {
+              requesterScope: item2.requesterScope,
+              providerId: item2.providerId,
+              pairingEpoch: pend2.pairingEpoch,
+              capabilityId: item2.capabilityId,
+              manifestHash: item2.manifestHash,
+              targetOrigin: item2.targetOrigin,
+              paramsDigest: item2.paramsDigest,
+              credentialRef: item2.credentialRef,
+              credentialVersion: item2.credentialVersion,
+              networkEpoch: "wifi-office-1",
+              targetIdentity: "tls_sha256:" + "a".repeat(64),
+            },
+          }),
+        }),
+        phoneEnv,
+      );
+      expect(appRes2.status).toBe(200);
+      const appBody2 = await appRes2.json() as { grantId: string };
+      expect(appBody2.grantId).toBeTruthy();
+      expect(appBody2.grantId).not.toBe(appBody1.grantId);
+
+      // Third job auto-queues under G2 while SSE stream stays connected (no /pending needed before /claim)
+      events.length = 0;
+      const inv3 = await engine.invoke({
+        requesterScope: "local:terminal:t1:s1",
+        requesterTerminalId: "t1",
+        requesterSessionEpoch: "s1",
+        providerId: `device:${phone.id}`,
+        capabilityId: "mobile.net.path",
+        target: "https://192.168.1.50:8443",
+        params: { path: "/health", expectedTlsIdentity: targetIdentity },
+        idempotencyKey: "grant-id-3",
+        waitSec: 0,
+      });
+      expect(inv3.job.executionState).toBe("queued");
+      expect(inv3.job.grantId).toBe(appBody2.grantId);
+
+      // 1) SSE job_queued carries G2 grantId directly
+      const sseQueued = events.find((e) => e.event === "job_queued" && (e.data.payload as Record<string, unknown>)?.jobId === inv3.job.id);
+      expect(sseQueued).toBeDefined();
+      expect((sseQueued!.data.payload as Record<string, unknown>).grantId).toBe(appBody2.grantId);
+
+      // 2) /edge/jobs/pending snapshot also carries G2 grantId
+      const pend3 = await (await app.fetch(new Request("http://local/edge/jobs/pending"), phoneEnv)).json() as {
+        jobs: Record<string, unknown>[];
+      };
+      const item3 = pend3.jobs.find((j) => j.jobId === inv3.job.id)!;
+      expect(item3.grantId).toBe(appBody2.grantId);
+
+      // 3) /edge/jobs/:id/claim echoes G2 grantId and keeps canonicalParamsJson unchanged
+      const claimRes = await app.fetch(
+        new Request(`http://local/edge/jobs/${inv3.job.id}/claim`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ dispatchEpoch: inv3.job.dispatchEpoch, networkEpoch: "wifi-office-1" }),
+        }),
+        phoneEnv,
+      );
+      expect(claimRes.status).toBe(200);
+      const claimBody = await claimRes.json() as {
+        ok: boolean;
+        jobId: string;
+        grantId?: string;
+        lease: { canonicalParamsJson?: string; networkEpoch?: string | null };
+      };
+      expect(claimBody.grantId).toBe(appBody2.grantId);
+      expect(claimBody.lease.networkEpoch).toBe("wifi-office-1");
+      expect(claimBody.lease.canonicalParamsJson).toBe(`{"expectedTlsIdentity":"${targetIdentity}","path":"/health"}`);
+      expect(claimBody.lease.canonicalParamsJson).not.toContain(appBody2.grantId);
+
+      // 4) approveToQueued simplified job_queued event also carries grantId
+      const inv4 = await engine.invoke({
+        requesterScope: "local:terminal:t2:s2",
+        requesterTerminalId: "t2",
+        requesterSessionEpoch: "s2",
+        providerId: `device:${phone.id}`,
+        capabilityId: "mobile.net.path",
+        target: "https://192.168.1.50:8443",
+        params: { path: "/metrics" },
+        idempotencyKey: "grant-id-4",
+        waitSec: 0,
+      });
+      const queued4 = engine.store.approveToQueued(inv4.job.id, {
+        approvalDigest: "d-4",
+        pairingEpoch: pend1.pairingEpoch,
+        actor: "local",
+        grantInput: {
+          requesterScope: "local:terminal:t2:s2",
+          providerId: `device:${phone.id}`,
+          pairingEpoch: pend1.pairingEpoch,
+          capabilityId: "mobile.net.path",
+          manifestHash: inv4.job.manifestHash,
+          targetOrigin: "https://192.168.1.50:8443",
+          targetIdentity: "tls_sha256:" + "a".repeat(64),
+          allowedMethods: null,
+          actionPathScope: null,
+          paramsScopeDigest: null,
+          networkEpoch: "wifi-office-1",
+          credentialRef: "none",
+          credentialVersion: "none",
+          effectiveRisk: "scoped_read",
+          expiresAt: Date.now() + 3600_000,
+        },
+      });
+      expect(queued4?.grant?.id).toBeTruthy();
+      const ev4 = engine.store.listEventsAfter(phone.id, pend1.pairingEpoch, 0).events
+        .find((e) => e.eventType === "job_queued" && e.jobId === inv4.job.id);
+      expect(ev4?.payload.grantId).toBe(queued4!.grant!.id);
+    } finally {
+      stream.detach();
+    }
+  });
 });

@@ -507,6 +507,7 @@ export class EdgeEngine {
         credentialRef,
         credentialVersion,
         readOnlyUnverified,
+        ...(matchedGrantId ? { grantId: matchedGrantId } : {}),
       },
     });
 
@@ -916,6 +917,7 @@ export class EdgeEngine {
         cancelRequestedAt: job.cancelRequestedAt,
         createdAt: job.createdAt,
         deadlineAt: job.deadlineAt,
+        ...(job.grantId ? { grantId: job.grantId } : {}),
         ...(ctx ? {
           effectiveRisk: ctx.effectiveRisk,
           method: ctx.method,

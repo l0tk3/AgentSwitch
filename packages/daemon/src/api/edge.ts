@@ -471,7 +471,13 @@ export function mountEdge(app: Hono, deps: EdgeApiDeps): void {
         parsed.data.dispatchEpoch,
         parsed.data.networkEpoch,
       );
-      return c.json({ ok: true, jobId: out.job.id, executionState: out.job.executionState, lease: out.lease });
+      return c.json({
+        ok: true,
+        jobId: out.job.id,
+        executionState: out.job.executionState,
+        ...(out.job.grantId ? { grantId: out.job.grantId } : {}),
+        lease: out.lease,
+      });
     } catch (err) {
       return safeError(c, err, true);
     }

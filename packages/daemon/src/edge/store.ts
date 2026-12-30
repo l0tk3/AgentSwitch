@@ -649,6 +649,7 @@ export class EdgeStore {
             dispatchEpoch,
             deadlineAt: input.deadlineAt,
             createdAt: now,
+            ...(input.grantId ? { grantId: input.grantId } : {}),
             ...(input.eventPayload ?? {}),
           },
           now,
@@ -733,6 +734,7 @@ export class EdgeStore {
           executionState: job.executionState,
           dispatchEpoch: job.dispatchEpoch,
           approvalDigest: job.approvalDigest,
+          ...(job.grantId ? { grantId: job.grantId } : {}),
         }, now);
       }
       this.auditInTx(now, job.id, opts.actor, "job_approved_queued", job.providerId, job.capabilityId, job.targetOrigin, null);
