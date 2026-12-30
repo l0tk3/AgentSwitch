@@ -95,7 +95,7 @@ internal fun EdgeSettingsPage(
     SettingsPage("Edge Tools") {
         FormSection(
             "Share Edge Tools With Nodes",
-            footer = "Choose which paired Macs may request foreground-approved network checks on this phone. Each Mac starts Off by default and resets to Off if re-paired.",
+            footer = "Choose which paired Macs may run mobile Edge Tools automatically while AgentSwitch is open. Each Mac starts Off by default, resets to Off if re-paired, and stops immediately when turned Off. Credentialed requests still ask before running.",
         ) {
             if (servers.isEmpty()) {
                 NoteRow("Pair a Mac to share this phone's Edge Tools.", first = true, color = Theme.secondaryInk)

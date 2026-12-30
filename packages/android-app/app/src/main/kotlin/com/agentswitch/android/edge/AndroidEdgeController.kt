@@ -16,6 +16,7 @@ import com.agentswitch.kit.edge.EdgeException
 import com.agentswitch.kit.edge.EdgeGateState
 import com.agentswitch.kit.edge.EdgeLocalApprovalDecisionRequest
 import com.agentswitch.kit.edge.EdgeLocalPendingApproval
+import com.agentswitch.kit.edge.EdgeNetworkBinding
 import com.agentswitch.kit.edge.EdgeNodeAllowList
 import com.agentswitch.kit.edge.EdgeNodePermission
 import com.agentswitch.kit.edge.EdgePendingJob
@@ -57,6 +58,7 @@ class AndroidEdgeController(
     private val remoteLocalPollMs: Long = REMOTE_LOCAL_POLL_MS,
     private val remoteLocalDisabledBackoffMs: Long = REMOTE_LOCAL_DISABLED_BACKOFF_MS,
     private val nowMs: () -> Long = { System.currentTimeMillis() },
+    private val networkProviderOverride: (() -> EdgeNetworkBinding?)? = null,
 ) {
     private val network: AndroidEdgeNetwork? = context?.let {
         AndroidEdgeNetwork(it) {
@@ -144,7 +146,7 @@ class AndroidEdgeController(
 
     val coordinator: EdgeCoordinator = EdgeCoordinator(
         store = store,
-        networkProvider = { network?.currentBinding() },
+        networkProvider = { networkProviderOverride?.invoke() ?: network?.currentBinding() },
         availabilityProvider = {
             network?.runtimeAvailabilities()
                 ?: (EdgeRuntimeAvailability(EdgeRuntimeStatus.AVAILABLE.wire) to EdgeRuntimeAvailability(EdgeRuntimeStatus.AVAILABLE.wire))
@@ -152,6 +154,7 @@ class AndroidEdgeController(
         credentialProvider = credentials,
         forbiddenPortsProvider = { EdgeSsrfGuard.DEFAULT_CONTROL_PORTS + pairedServerPorts },
         onPairingEpochObserved = { fp, did, serverEpoch -> handleObservedPairingEpoch(fp, did, serverEpoch) },
+        autoApproveNonCredentialed = true,
         onStateChanged = { next ->
             snapshot = next
             if (next.pairingEpoch != null && disabledByMac) {
@@ -161,11 +164,16 @@ class AndroidEdgeController(
                 activeApproval = null
                 verifiedIdentities = emptyMap()
             } else {
+                // Only surface manual-approval-required jobs (credentialed or unverified QUEUED) to EdgeApprovalSheet (#7393).
+                val manualPending = next.pendingJobs.filter {
+                    it.state == com.agentswitch.kit.edge.EdgeExecutionState.QUEUED ||
+                        (it.credentialRef.isNotBlank() && it.credentialRef != "none")
+                }
                 val currentId = activeApproval?.jobId
-                if (currentId != null && next.pendingJobs.none { it.jobId == currentId }) {
-                    activeApproval = next.pendingJobs.firstOrNull()
-                } else if (currentId == null && next.canAcceptNewJob && next.pendingJobs.isNotEmpty()) {
-                    activeApproval = next.pendingJobs.first()
+                if (currentId != null && manualPending.none { it.jobId == currentId }) {
+                    activeApproval = manualPending.firstOrNull()
+                } else if (currentId == null && next.canAcceptNewJob && manualPending.isNotEmpty()) {
+                    activeApproval = manualPending.first()
                 }
             }
         },

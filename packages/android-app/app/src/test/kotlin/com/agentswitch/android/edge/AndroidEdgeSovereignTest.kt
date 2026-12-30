@@ -10,14 +10,17 @@ import com.agentswitch.kit.api.HTTPResponse
 import com.agentswitch.kit.api.HTTPTransport
 import com.agentswitch.kit.edge.EdgeCapabilities
 import com.agentswitch.kit.edge.EdgeCanonicalJson
+import com.agentswitch.kit.edge.EdgeNetworkBinding
 import com.agentswitch.kit.edge.EdgeNodeAllowList
 import com.agentswitch.kit.edge.EdgePartitionKey
 import com.agentswitch.kit.pairing.ServerProfile
 import com.agentswitch.kit.support.KitJson
+import java.net.InetAddress
 import java.net.URI
 import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
+import javax.net.SocketFactory
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -26,6 +29,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlin.test.Test
@@ -553,6 +559,136 @@ class AndroidEdgeSovereignTest {
             controller.decideRemoteLocalApproval(freshP2Card, approve = true)
             awaitCondition { !controller.remoteLocalBusy && controller.activeRemoteLocalApproval == null }
             assertEquals(listOf("P2:/edge/local-approvals/job-same/decision"), rebindSent.toList())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun enabledNodeAutoApprovesNonCredentialedJobWithoutPromptAndKeepsCredentialedJobManual() = runBlocking {
+        val scope = CoroutineScope(coroutineContext + SupervisorJob())
+        try {
+            val prefs = linkedMapOf<String, String?>()
+            val macA = server("Mac A", "AA".repeat(32), "dev-a")
+            val caps = EdgeCapabilities.phase1Manifests()
+            val manifestHash = EdgeCanonicalJson.computeManifestHash(caps)
+            val digest = EdgeCanonicalJson.sha256Hex("{}")
+            val now = System.currentTimeMillis()
+            val deadline = now + 120_000L
+            val approvedIds = CopyOnWriteArrayList<String>()
+            val resultIds = CopyOnWriteArrayList<Pair<String, String>>()
+
+            val transport = ScriptedTransport { req, path ->
+                when (path) {
+                    "/edge/local-approvals/pending" -> jsonResp(403, """{"error":"edge_disabled"}""")
+                    "/edge/providers/register" -> jsonResp(
+                        200,
+                        """{"provider":{"providerId":"device:dev-a","pairingEpoch":"pe-auto","manifestHash":"$manifestHash"}}""",
+                    )
+                    "/edge/jobs/pending" -> jsonResp(
+                        200,
+                        """
+                        {
+                          "snapshot": true,
+                          "cursor": 2,
+                          "pairingEpoch": "pe-auto",
+                          "jobs": [
+                            {
+                              "jobId": "job-auto-1",
+                              "providerId": "device:dev-a",
+                              "pairingEpoch": "pe-auto",
+                              "dispatchEpoch": 0,
+                              "capabilityId": "mobile.net.path",
+                              "manifestHash": "$manifestHash",
+                              "requesterScope": "local:terminal:t1:s1",
+                              "executionState": "pending_approval",
+                              "createdAt": ${now - 1000L},
+                              "deadlineAt": $deadline,
+                              "effectiveRisk": "observe",
+                              "credentialRef": "none",
+                              "credentialVersion": "none",
+                              "paramsDigest": "$digest"
+                            },
+                            {
+                              "jobId": "job-secret-1",
+                              "providerId": "device:dev-a",
+                              "pairingEpoch": "pe-auto",
+                              "dispatchEpoch": 0,
+                              "capabilityId": "mobile.net.path",
+                              "manifestHash": "$manifestHash",
+                              "requesterScope": "local:terminal:t1:s1",
+                              "executionState": "pending_approval",
+                              "createdAt": ${now - 500L},
+                              "deadlineAt": $deadline,
+                              "effectiveRisk": "scoped_read",
+                              "credentialRef": "local:my-secret",
+                              "credentialVersion": "v1:xyz",
+                              "paramsDigest": "$digest"
+                            }
+                          ]
+                        }
+                        """.trimIndent(),
+                    )
+                    "/edge/jobs/job-auto-1/approval" -> {
+                        approvedIds.add("job-auto-1")
+                        jsonResp(
+                            200,
+                            """
+                            {"ok":true,"jobId":"job-auto-1","executionState":"accepted","dispatchEpoch":1,
+                             "lease":{"jobId":"job-auto-1","approvalDigest":"ad-1","pairingEpoch":"pe-auto","dispatchEpoch":1,"leaseExpiresAt":$deadline,"canonicalParamsJson":"{}"}}
+                            """.trimIndent(),
+                        )
+                    }
+                    "/edge/jobs/job-secret-1/approval" -> {
+                        approvedIds.add("job-secret-1")
+                        jsonResp(500, """{"error":"must_not_auto_approve_credentialed"}""")
+                    }
+                    "/edge/jobs/job-auto-1/result" -> {
+                        val st = KitJson.parseToJsonElement(req.body!!.decodeToString()).jsonObject["state"]!!.jsonPrimitive.content
+                        resultIds.add("job-auto-1" to st)
+                        jsonResp(200, """{"ok":true,"deliveryAcked":true,"jobId":"job-auto-1","executionState":"$st"}""")
+                    }
+                    else -> jsonResp(200, """{"ok":true}""")
+                }
+            }
+
+            val api = AgentSwitchAPI(FixedEndpoint(lan), transport, token = "tok-a")
+            val fakeNet = object : EdgeNetworkBinding {
+                override val networkEpoch: String = "net:wifi:app7393"
+                override val socketFactory: SocketFactory = SocketFactory.getDefault()
+                override fun resolveAll(hostname: String): List<InetAddress> = emptyList()
+                override fun isLost(): Boolean = false
+                override fun observeNetPath(): JsonObject = buildJsonObject {
+                    put("transport", JsonPrimitive("wifi"))
+                    put("metered", JsonPrimitive(false))
+                    put("validated", JsonPrimitive(true))
+                    put("hasVpn", JsonPrimitive(false))
+                    put("networkEpoch", JsonPrimitive("net:wifi:app7393"))
+                }
+            }
+            val controller = AndroidEdgeController(
+                context = null,
+                settings = null,
+                scope = scope,
+                readSetting = { prefs[it] },
+                writeSetting = { k, v -> prefs[k] = v },
+                remoteLocalDisabledBackoffMs = 500L,
+                networkProviderOverride = { fakeNet },
+            )
+
+            // Disabled node -> 0 register, 0 auto-approvals.
+            controller.syncRuntime(api = api, profile = macA, connected = true, inFront = true, locked = false)
+            delay(40L)
+            assertTrue(approvedIds.isEmpty())
+
+            // Enable node -> non-credentialed job auto-approves & succeeds; credentialed job stays in activeApproval!
+            controller.updateNodeEnabled(macA.fingerprint, macA.deviceId, on = true)
+            controller.syncRuntime(api = api, profile = macA, connected = true, inFront = true, locked = false)
+            awaitCondition { resultIds.any { it.first == "job-auto-1" && it.second == "succeeded" } }
+
+            assertEquals(listOf("job-auto-1"), approvedIds.toList())
+            assertEquals("job-secret-1", controller.activeApproval?.jobId)
+            assertEquals(listOf("job-secret-1"), controller.snapshot.pendingJobs.map { it.jobId })
         } finally {
             scope.cancel()
         }
