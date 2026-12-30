@@ -788,7 +788,7 @@ struct ToolbarPixelButton: View {
     }
 }
 
-/// A flat 1-pt `PixelIcon` rendered into an `NSImage` for SwiftUI `Menu` labels (which cannot draw `Canvas` directly).
+/// A flat 0.5-pt `PixelIcon` rendered into an `NSImage` for SwiftUI `Menu` labels (which cannot draw `Canvas` directly).
 struct PixelMenuLabel: View {
     let icon: PixelIcon
     var size: NSSize = NSSize(width: 28, height: 24)
@@ -808,13 +808,16 @@ struct PixelMenuLabel: View {
         let dark = scheme == .dark
         let base = NSColor.rgb(dark ? 0xACA9A2 : 0x524E48)
         let muted = base.withAlphaComponent(0.42)
+        let cell: CGFloat = 0.5
         let cells = icon.cells
-        let x0 = ((size.width - CGFloat(icon.width)) / 2).rounded(.down)
-        let y0 = ((size.height - CGFloat(icon.height)) / 2).rounded(.down)
+        let drawW = CGFloat(icon.width) * cell
+        let drawH = CGFloat(icon.height) * cell
+        let x0 = ((size.width - drawW) / 2).rounded(.down)
+        let y0 = ((size.height - drawH) / 2).rounded(.down)
         let image = NSImage(size: size, flipped: true) { _ in
             for c in cells {
                 (c.primary ? base : muted).setFill()
-                NSRect(x: x0 + CGFloat(c.x), y: y0 + CGFloat(c.y), width: 1, height: 1).fill()
+                NSRect(x: x0 + CGFloat(c.x) * cell, y: y0 + CGFloat(c.y) * cell, width: cell, height: cell).fill()
             }
             return true
         }

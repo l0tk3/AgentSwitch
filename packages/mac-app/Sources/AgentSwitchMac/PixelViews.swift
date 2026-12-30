@@ -9,12 +9,13 @@ import SwiftUI
 // for the square, the system's spinner, a plain small title, a thin bar for the meter (ClassicViews.swift). The pages
 // are the same in both looks; only these parts differ.
 
-/// A flat 1-pt pixel icon from the Pixel Design System v2 bitmap table (`PixelIcon`).
-/// Draws `#` cells at full tint and `:` cells at 42% tint, with zero shadow and integer pixel edges.
+/// A flat 0.5-pt pixel icon from the Pixel Design System v3 high-precision wireframe table (`PixelIcon`, #6037).
+/// Draws `#` cells at full tint and `:` cells at 42% tint, with zero shadow and exact 1 px physical Retina edges
+/// (26×26 → 13 pt, 22×22 → 11 pt, 18×18 → 9 pt, 14×14 → 7 pt — zero display-size inflation).
 /// When `color` is nil, inherits the enclosing `.foregroundStyle(...)`.
 struct PixelIconView: View {
     let icon: PixelIcon
-    var cell: CGFloat = 1
+    var cell: CGFloat = 0.5
     var color: Color? = nil
 
     var body: some View {
@@ -82,7 +83,7 @@ struct PixelSprite: View {
                         .frame(width: side, height: side)
                 }
             } else if !look.isClassic, let icon = PixelIcon.standing(for: rows, shaded: picture) {
-                PixelIconView(icon: icon, cell: 1, color: color)
+                PixelIconView(icon: icon, cell: 0.5, color: color)
             } else {
                 let lit = PixelArt.sprite(rows)
                 Canvas { context, _ in

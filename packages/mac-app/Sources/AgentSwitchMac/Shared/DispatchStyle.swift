@@ -379,7 +379,7 @@ struct LookGlyph: View {
         if look.isClassic {
             Image(systemName: symbol).font(.system(size: size * 0.82, weight: .semibold))
         } else if let resolved = icon ?? PixelIcon.forGlyph(glyph, symbol: symbol) {
-            let cell: CGFloat = size >= 22 ? 2 : 1
+            let cell: CGFloat = size >= 22 ? 1.0 : 0.5
             PixelIconView(icon: resolved, cell: cell)
         } else {
             Text(glyph).font(.system(size: size, design: .monospaced))

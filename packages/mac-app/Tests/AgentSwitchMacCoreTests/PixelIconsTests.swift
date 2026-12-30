@@ -2,14 +2,34 @@ import XCTest
 @testable import AgentSwitchMacCore
 
 final class PixelIconsTests: XCTestCase {
-    func testEveryIconIsRectangularValidAndNonEmpty() {
+    func testEveryIconIsEvenRectangularValidAndMatchesV3TierDimensions() {
         let allowed: Set<Character> = [".", "#", ":"]
+        let tierA: Set<PixelIcon> = [
+            .terminals, .dispatch, .rooms, .browser, .clash, .passwords, .settings,
+            .list, .files, .side, .splitRight, .splitDown, .code, .new, .people,
+            .topics, .search, .more, .record,
+        ]
+        let micro14: Set<PixelIcon> = [.chevronUp, .chevronDown, .chevronRight, .chevronLeft]
+        let micro18: Set<PixelIcon> = [.hash, .at]
+
         for icon in PixelIcon.allCases {
             XCTAssertFalse(icon.rows.isEmpty, "\(icon.rawValue) has no rows")
-            let expectedWidth = icon.width
-            XCTAssertGreaterThan(expectedWidth, 0, "\(icon.rawValue) has zero width")
+            let expectedSide: Int
+            if tierA.contains(icon) {
+                expectedSide = 26
+            } else if micro14.contains(icon) {
+                expectedSide = 14
+            } else if micro18.contains(icon) {
+                expectedSide = 18
+            } else {
+                expectedSide = 22
+            }
+            XCTAssertEqual(icon.width, expectedSide, "\(icon.rawValue) width")
+            XCTAssertEqual(icon.height, expectedSide, "\(icon.rawValue) height")
+            XCTAssertEqual(icon.width % 2, 0, "\(icon.rawValue) width must be even for 0.5pt Retina centering")
+            XCTAssertEqual(icon.height % 2, 0, "\(icon.rawValue) height must be even for 0.5pt Retina centering")
             for (rowIdx, row) in icon.rows.enumerated() {
-                XCTAssertEqual(row.count, expectedWidth, "\(icon.rawValue) row \(rowIdx) width mismatch")
+                XCTAssertEqual(row.count, expectedSide, "\(icon.rawValue) row \(rowIdx) width mismatch")
                 for ch in row {
                     XCTAssertTrue(allowed.contains(ch), "\(icon.rawValue) has disallowed glyph '\(ch)'")
                 }
@@ -18,7 +38,7 @@ final class PixelIconsTests: XCTestCase {
         }
     }
 
-    func testAllSixAgentsMapToOriginal11x11Marks() {
+    func testAllSixAgentsMapToV322x22Marks() {
         let expected: [(String, PixelIcon)] = [
             ("claude-code", .agentClaude),
             ("codex", .agentCodex),
@@ -29,8 +49,8 @@ final class PixelIconsTests: XCTestCase {
         ]
         for (harness, icon) in expected {
             XCTAssertEqual(PixelIcon.agent(for: harness), icon)
-            XCTAssertEqual(icon.width, 11, "\(harness) width")
-            XCTAssertEqual(icon.height, 11, "\(harness) height")
+            XCTAssertEqual(icon.width, 22, "\(harness) width")
+            XCTAssertEqual(icon.height, 22, "\(harness) height")
             XCTAssertEqual(PixelIcon.standing(for: PixelArt.agents[harness]!), icon)
         }
     }
