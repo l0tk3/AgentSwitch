@@ -28,6 +28,7 @@ import {
   EdgeError,
   MAX_EDGE_RESULT_BYTES,
   MAX_EDGE_WAIT_SEC,
+  sha256Hex,
   TERMINAL_STATES,
   type CapabilityManifest,
   type EdgeGrantRow,
@@ -60,6 +61,8 @@ type PendingJobContext = {
   readonly targetIdentity: string | null;
   readonly canonicalActionPath: string;
   readonly impactSummary: string;
+  /** Immutable canonical JSON bytes frozen at enqueue time (prevents in-process mutation drift; #6653 ③, #6655 ③). */
+  readonly canonicalParamsJson: string;
   readonly params: Record<string, unknown>;
   readonly paramsDigest: string;
   readonly credentialRef: string;
@@ -376,15 +379,41 @@ export class EdgeEngine {
     const deadlineAt = now + Math.max(timeoutMs, 60_000);
     const currentNetworkEpoch = provider.availability.networkEpoch;
 
+    // Freeze canonical JSON bytes & isolated deep copy ONCE at enqueue time (#6653 ③, #6655 ③)
+    const canonicalParamsJson = canonicalJson(req.params);
+    const frozenParams = JSON.parse(canonicalParamsJson) as Record<string, unknown>;
+
+    // Enforce room redaction rules on preview/notice metadata BEFORE persisting job or emitting SSE (#6653 ①, #6655 ①)
+    const noticeRedactor = new EdgeRedactor({
+      store: this.deps.redactionStore ?? null,
+      rooms: redactionRooms,
+      maxBytes: MAX_EDGE_RESULT_BYTES,
+    });
+    const pathCheck = noticeRedactor.redactText(canonicalActionPath);
+    if (!pathCheck.ok || pathCheck.redactedCount > 0) {
+      throw new EdgeError(400, "edge_withheld", "request path contains redacted term");
+    }
+    if (targetOrigin) {
+      const originCheck = noticeRedactor.redactText(targetOrigin);
+      if (!originCheck.ok || originCheck.redactedCount > 0) {
+        throw new EdgeError(400, "edge_withheld", "target origin contains redacted term");
+      }
+    }
+    const rawImpactSummary = impactSummaryOf(capability, effectiveRisk, targetOrigin, canonicalActionPath, credentialRef);
+    const summaryCheck = noticeRedactor.redactText(rawImpactSummary);
+    if (!summaryCheck.ok) {
+      throw new EdgeError(400, "edge_withheld", "impact summary withheld by redaction policy");
+    }
+    const impactSummary = summaryCheck.value;
+
     const requestDigest = computeRequestDigest({
       providerId: provider.providerId,
       capabilityId: capability.id,
       targetOrigin,
-      params: req.params,
+      params: frozenParams,
       credentialRef,
     });
 
-    const impactSummary = impactSummaryOf(capability, effectiveRisk, targetOrigin, canonicalActionPath, credentialRef);
     const { snapshot, approvalDigest, paramsDigest } = buildFrozenSnapshot({
       requesterScope: req.requesterScope,
       pairingEpoch: provider.pairingEpoch,
@@ -396,11 +425,14 @@ export class EdgeEngine {
       targetOrigin,
       targetIdentity,
       canonicalActionPath,
-      params: req.params,
+      params: frozenParams,
       credentialRef,
       credentialVersion,
       expiresAt: deadlineAt,
     });
+    if (sha256Hex(canonicalParamsJson) !== paramsDigest) {
+      throw new EdgeError(500, "edge_internal_error", "canonical params digest mismatch");
+    }
 
     let initialState: "pending_approval" | "queued" = "pending_approval";
     let initialApprovalDigest: string | null = null;
@@ -446,6 +478,7 @@ export class EdgeEngine {
       requesterHandle: req.requesterHandle ?? null,
       originDeviceId: req.originDeviceId ?? null,
       originPairingEpoch,
+      redactionRooms,
       grantId: matchedGrantId,
       grantExpiresAt: matchedGrantExpiresAt,
       targetOrigin,
@@ -486,13 +519,14 @@ export class EdgeEngine {
         targetIdentity,
         canonicalActionPath,
         impactSummary,
-        params: { ...req.params },
+        canonicalParamsJson,
+        params: frozenParams,
         paramsDigest,
         credentialRef,
         credentialVersion,
         allowApprovedPrivate,
         credentialRooms,
-        redactionRooms,
+        redactionRooms: [...redactionRooms],
         timeoutMs,
       });
 
@@ -674,6 +708,37 @@ export class EdgeEngine {
     });
     if (!claimed) return;
 
+    const remainingBeforeRun = claimed.lease.leaseExpiresAt - this.now();
+    if (remainingBeforeRun <= 0) {
+      this.store.completeTerminal(job.id, {
+        state: "failed",
+        dispatchEpoch: claimed.lease.dispatchEpoch,
+        pairingEpoch: claimed.lease.pairingEpoch,
+        providerId: "local",
+        errorCode: "edge_expired",
+        actor: "local-provider",
+        now: this.now(),
+      });
+      this.pendingContexts.delete(job.id);
+      this.notifyJob(job.id);
+      return;
+    }
+
+    if (sha256Hex(ctx.canonicalParamsJson) !== ctx.paramsDigest) {
+      this.store.completeTerminal(job.id, {
+        state: "failed",
+        dispatchEpoch: claimed.lease.dispatchEpoch,
+        pairingEpoch: claimed.lease.pairingEpoch,
+        providerId: "local",
+        errorCode: "edge_conflict",
+        actor: "local-provider",
+        now: this.now(),
+      });
+      this.pendingContexts.delete(job.id);
+      this.notifyJob(job.id);
+      return;
+    }
+
     const ac = new AbortController();
     this.runningAborts.set(job.id, ac);
     this.store.markRunning(job.id, {
@@ -683,19 +748,24 @@ export class EdgeEngine {
       now: this.now(),
     });
 
+    const effectiveTimeoutMs = Math.min(ctx.timeoutMs, remainingBeforeRun);
+    const effectiveDeadlineMs = Math.min(claimed.lease.leaseExpiresAt, this.now() + effectiveTimeoutMs);
+
     let executed = false;
     try {
       const output = await this.pc.execute({
         capabilityId: ctx.capabilityId,
         targetOrigin: ctx.targetOrigin,
         targetIdentity: ctx.targetIdentity,
-        params: ctx.params,
+        params: JSON.parse(ctx.canonicalParamsJson) as Record<string, unknown>,
         credentialRef: ctx.credentialRef,
         expectedCredentialVersion: ctx.credentialVersion,
         allowApprovedPrivate: ctx.allowApprovedPrivate,
         credentialRooms: ctx.credentialRooms,
         redactionRooms: ctx.redactionRooms,
-        timeoutMs: ctx.timeoutMs,
+        timeoutMs: effectiveTimeoutMs,
+        deadlineMs: effectiveDeadlineMs,
+        now: this.now,
         signal: ac.signal,
       });
       executed = true;
@@ -719,8 +789,9 @@ export class EdgeEngine {
     } catch (err) {
       const canceled = ac.signal.aborted || this.store.getJob(job.id)?.cancelRequestedAt !== null;
       const code = err instanceof EdgeError ? err.code : "edge_internal_error";
-      // §1.3 & #6647 ②: failure AFTER side-effecting execution completed (e.g., result persistence error) MUST be `unknown`
-      const terminalState = executed && ctx.effectiveRisk === "mutating"
+      const responseReceived = err instanceof EdgeError && err.responseReceived;
+      // §1.3, #6647 ② & #6654 ②: failure AFTER side-effecting execution/HTTP response completed MUST be `unknown`
+      const terminalState = (executed || responseReceived) && ctx.effectiveRisk === "mutating"
         ? "unknown"
         : canceled ? "canceled" : "failed";
       this.store.completeTerminal(job.id, {
@@ -1100,15 +1171,21 @@ export class EdgeEngine {
       };
     }
 
-    // Atomic CAS + optional grant insert + ExecLease carrying `params` & `canonicalParamsJson` (#6641, #6646 ②, A1)
+    // Re-verify frozen canonical bytes match approved `paramsDigest` immediately before lease issuance (#6653 ③, #6655 ③)
+    if (sha256Hex(ctx.canonicalParamsJson) !== ctx.paramsDigest) {
+      throw new EdgeError(409, "edge_conflict", "frozen canonical params digest mismatch");
+    }
+    const frozenCopy = JSON.parse(ctx.canonicalParamsJson) as Record<string, unknown>;
+
+    // Atomic CAS + optional grant insert + ExecLease carrying frozen `canonicalParamsJson` & matching `params` (#6641, #6646 ②, #6653 ③, A1)
     const issued = this.store.approveAndIssueLease(jobId, {
       providerId,
       pairingEpoch: setting.pairingEpoch,
       approvalDigest,
       grantExpiresAt: Math.min(effectiveExpiresAt, grantExpiresAt),
       ...(grantInput ? { grantInput } : {}),
-      params: ctx.params,
-      canonicalParamsJson: canonicalJson(ctx.params),
+      params: frozenCopy,
+      canonicalParamsJson: ctx.canonicalParamsJson,
       actor: providerId,
       now,
     });
@@ -1117,7 +1194,7 @@ export class EdgeEngine {
     return { job: issued.job, lease: issued.lease, ...(issued.grant ? { grant: issued.grant } : {}) };
   }
 
-  /** Mobile claim for a pre-approved `queued` job: verifies non-null matching networkEpoch & available capability (#6646 ③, #6648 ②). */
+  /** Mobile claim for a pre-approved `queued` job: verifies non-null matching networkEpoch, available capability & frozen params digest (#6646 ③, #6648 ②, #6653 ③). */
   mobileClaimQueued(deviceId: string, jobId: string, dispatchEpoch: number): { readonly job: EdgeJobRow; readonly lease: ExecLease } {
     const setting = this.requireEnabledDevice(deviceId);
     const job = this.store.getJob(jobId);
@@ -1138,12 +1215,15 @@ export class EdgeEngine {
         throw new EdgeError(409, "edge_stale_epoch");
       }
     }
+    if (sha256Hex(ctx.canonicalParamsJson) !== ctx.paramsDigest) {
+      throw new EdgeError(409, "edge_conflict", "frozen canonical params digest mismatch");
+    }
 
     const claimed = this.store.claimQueued(jobId, {
       dispatchEpoch,
       pairingEpoch: setting.pairingEpoch,
-      params: ctx.params,
-      canonicalParamsJson: canonicalJson(ctx.params),
+      params: JSON.parse(ctx.canonicalParamsJson) as Record<string, unknown>,
+      canonicalParamsJson: ctx.canonicalParamsJson,
       now: this.now(),
     });
     if (!claimed) throw new EdgeError(409, "edge_expired");
@@ -1208,18 +1288,26 @@ export class EdgeEngine {
 
     if (input.state === "succeeded" && input.result !== undefined) {
       const ctx = this.pendingContexts.get(jobId);
-      const redactor = new EdgeRedactor({
-        store: this.deps.redactionStore ?? null,
-        rooms: ctx?.redactionRooms ?? [],
-        maxBytes: MAX_EDGE_RESULT_BYTES,
-      });
-      const scrubbed = redactor.redactUnknown(input.result);
-      if (!scrubbed.ok) {
-        finalState = "failed";
+      // Persist redactionRooms in SQLite so post-restart reconciling submissions NEVER lose room redaction (#6653 ①, #6655 ①)
+      const persistedRooms = ctx ? ctx.redactionRooms : existing.redactionRooms;
+      if (persistedRooms === null) {
+        // Corrupted persisted redaction scope -> fail closed, never store plaintext
+        finalState = "unknown";
         finalErrorCode = "edge_withheld";
       } else {
-        resultPath = this.writeResultFile(jobId, scrubbed.value as Record<string, unknown>);
-        resultSummary = JSON.stringify(scrubbed.value).slice(0, 240);
+        const redactor = new EdgeRedactor({
+          store: this.deps.redactionStore ?? null,
+          rooms: persistedRooms,
+          maxBytes: MAX_EDGE_RESULT_BYTES,
+        });
+        const scrubbed = redactor.redactUnknown(input.result);
+        if (!scrubbed.ok) {
+          finalState = "unknown";
+          finalErrorCode = "edge_withheld";
+        } else {
+          resultPath = this.writeResultFile(jobId, scrubbed.value as Record<string, unknown>);
+          resultSummary = JSON.stringify(scrubbed.value).slice(0, 240);
+        }
       }
     }
 

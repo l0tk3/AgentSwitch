@@ -211,13 +211,34 @@ export class EdgeRedactor {
       }
 
       if (literals.length > 0) {
-        const lower = input.toLowerCase();
+        // Build exact Unicode code-point offset map so case-folding expansions (e.g. 'İ' -> 'i\u0307', 'ß')
+        // NEVER shift slice offsets of subsequent matches (#6653 ②, #6655 ②).
+        let folded = "";
+        const mapStart: number[] = [];
+        const mapEnd: number[] = [];
+        for (let i = 0; i < input.length; ) {
+          const cp = input.codePointAt(i);
+          if (cp === undefined) return { ok: false, withheld: true, errorCode: "edge_withheld" };
+          const unitLen = cp > 0xffff ? 2 : 1;
+          const lo = input.slice(i, i + unitLen).toLowerCase();
+          for (let k = 0; k < lo.length; k++) {
+            mapStart.push(i);
+            mapEnd.push(i + unitLen);
+          }
+          folded += lo;
+          i += unitLen;
+        }
         for (const rule of literals) {
           const needle = rule.needleLower;
-          let pos = lower.indexOf(needle);
+          let pos = folded.indexOf(needle);
           while (pos >= 0) {
-            spans.push({ start: pos, end: pos + needle.length, replacement: rule.replacement });
-            pos = lower.indexOf(needle, pos + 1);
+            const origStart = mapStart[pos];
+            const origEnd = mapEnd[pos + needle.length - 1];
+            if (origStart === undefined || origEnd === undefined || origEnd < origStart || origEnd > input.length) {
+              return { ok: false, withheld: true, errorCode: "edge_withheld" };
+            }
+            spans.push({ start: origStart, end: origEnd, replacement: rule.replacement });
+            pos = folded.indexOf(needle, pos + 1);
           }
         }
       }
@@ -345,8 +366,15 @@ export class EdgeRedactor {
             if (v === undefined) continue;
             const rk = this.redactKey(k);
             if (!rk.ok) throw new Error("withheld");
+            // Never silently overwrite colliding dynamic keys after redaction (#6649 ①, #6653 ②, #6655 ②)
+            if (Object.hasOwn(out, rk.value)) throw new Error("withheld");
             count += rk.redactedCount;
-            out[rk.value] = walk(v, depth + 1);
+            Object.defineProperty(out, rk.value, {
+              value: walk(v, depth + 1),
+              enumerable: true,
+              writable: true,
+              configurable: true,
+            });
           }
           return out;
         }

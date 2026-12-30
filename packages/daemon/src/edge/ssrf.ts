@@ -441,15 +441,32 @@ export type PinnedDiagResult = {
 /** Perform §2.3 SSRF-verified DNS + TCP + TLS fingerprint diagnostic with staged timings. */
 export async function pinnedNetDiag(
   origin: string,
-  opts: SsrfPolicyOptions & { readonly timeoutMs?: number; readonly rejectUnauthorized?: boolean } = {},
+  opts: SsrfPolicyOptions & {
+    readonly timeoutMs?: number;
+    readonly deadlineMs?: number;
+    readonly now?: () => number;
+    readonly signal?: AbortSignal;
+    readonly rejectUnauthorized?: boolean;
+  } = {},
 ): Promise<PinnedDiagResult> {
-  const timeoutMs = Math.min(Math.max(opts.timeoutMs ?? 10_000, 500), 30_000);
-  const t0 = Date.now();
+  const clock = opts.now ?? Date.now;
+  const reqTimeout = Math.min(Math.max(opts.timeoutMs ?? 10_000, 1), 30_000);
+  const deadlineMs = opts.deadlineMs !== undefined ? Math.min(opts.deadlineMs, clock() + reqTimeout) : clock() + reqTimeout;
+  if (opts.signal?.aborted || clock() >= deadlineMs) {
+    throw new EdgeError(opts.signal?.aborted ? 409 : 504, "edge_expired", "diag_deadline_exceeded");
+  }
+  const t0 = clock();
   const plan = await resolveAndVerifyTarget(origin, "/", { ...opts, allowHttp: true });
-  const dnsMs = Math.max(0, Date.now() - t0);
+  const dnsMs = Math.max(0, clock() - t0);
+
+  const remaining = deadlineMs - clock();
+  if (opts.signal?.aborted || remaining <= 0) {
+    throw new EdgeError(opts.signal?.aborted ? 409 : 504, "edge_expired", "diag_deadline_exceeded");
+  }
 
   const conn = await connectVerifiedSocket(plan, {
-    timeoutMs,
+    timeoutMs: remaining,
+    ...(opts.signal ? { signal: opts.signal } : {}),
     ...(opts.rejectUnauthorized !== undefined ? { rejectUnauthorized: opts.rejectUnauthorized } : {}),
   });
   conn.socket.destroy();
@@ -473,6 +490,9 @@ export type PinnedHttpRequest = {
   readonly headers?: Readonly<Record<string, string>>;
   readonly body?: string;
   readonly timeoutMs?: number;
+  /** Absolute lease cutoff epoch ms; never extended by any timeout floor (#6654 ①). */
+  readonly deadlineMs?: number;
+  readonly now?: () => number;
   readonly maxResponseBytes?: number;
   /** Expected `tls_sha256:<hex>` identity; verified BEFORE deferred credential unseal and BEFORE any app bytes. */
   readonly expectedTlsIdentity?: string | null;
@@ -498,25 +518,34 @@ export async function pinnedHttpRequest(
   req: PinnedHttpRequest,
   opts: SsrfPolicyOptions = {},
 ): Promise<PinnedHttpResponse> {
-  const timeoutMs = Math.min(Math.max(req.timeoutMs ?? 15_000, 500), 30_000);
+  const clock = req.now ?? Date.now;
+  const reqTimeout = Math.min(Math.max(req.timeoutMs ?? 15_000, 1), 30_000);
   const maxBytes = Math.min(Math.max(req.maxResponseBytes ?? 512 * 1024, 1024), 4 * 1024 * 1024);
-  const deadlineMs = Date.now() + timeoutMs;
-  if (req.signal?.aborted) throw new EdgeError(409, "edge_expired", "request aborted");
+  const deadlineMs = req.deadlineMs !== undefined ? Math.min(req.deadlineMs, clock() + reqTimeout) : clock() + reqTimeout;
+  if (req.signal?.aborted || clock() >= deadlineMs) {
+    throw new EdgeError(req.signal?.aborted ? 409 : 504, "edge_expired", "request aborted or expired");
+  }
   const plan = await resolveAndVerifyTarget(req.origin, req.path, opts);
 
   if (req.expectedTlsIdentity && plan.target.scheme !== "https") {
     throw new EdgeError(403, "edge_ssrf_blocked", "TLS identity pinning requires https");
   }
 
+  const preConnectRemaining = deadlineMs - clock();
+  if (req.signal?.aborted || preConnectRemaining <= 0) {
+    throw new EdgeError(req.signal?.aborted ? 409 : 504, "edge_expired", "request aborted or expired before connect");
+  }
+
   const conn = await connectVerifiedSocket(plan, {
-    timeoutMs: Math.max(100, deadlineMs - Date.now()),
+    timeoutMs: preConnectRemaining,
     ...(req.expectedTlsIdentity !== undefined ? { expectedTlsIdentity: req.expectedTlsIdentity } : {}),
     ...(req.rejectUnauthorized !== undefined ? { rejectUnauthorized: req.rejectUnauthorized } : {}),
     ...(req.signal ? { signal: req.signal } : {}),
   });
 
-  // Check abort & absolute deadline AFTER async TCP/TLS connect and BEFORE unsealing credentials (#6647)
-  if (req.signal?.aborted || Date.now() >= deadlineMs) {
+  // Check abort & absolute lease deadline AFTER async TCP/TLS connect and BEFORE unsealing credentials (#6647, #6654 ①)
+  const postConnectRemaining = deadlineMs - clock();
+  if (req.signal?.aborted || postConnectRemaining <= 0) {
     conn.socket.destroy();
     throw new EdgeError(req.signal?.aborted ? 409 : 504, "edge_expired", "request aborted or expired before credential unseal");
   }
@@ -575,7 +604,7 @@ export async function pinnedHttpRequest(
       method: req.method,
       headers: outHeaders,
       agent,
-      timeout: timeoutMs,
+      timeout: Math.max(1, deadlineMs - clock()),
       ...(req.signal ? { signal: req.signal } : {}),
     };
 

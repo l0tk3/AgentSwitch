@@ -43,14 +43,17 @@ export type EdgeProgressStep = (typeof ALLOWED_PROGRESS_STEPS)[number];
 export const ALLOWED_PROGRESS_STEP_SET: ReadonlySet<string> = new Set(ALLOWED_PROGRESS_STEPS);
 
 export class EdgeError extends Error {
+  readonly responseReceived: boolean;
   constructor(
     readonly status: number,
     readonly code: EdgeErrorCode,
     /** Local-only human detail; remote HTTP routes MUST serialize only `code` as `error`. */
     readonly localDetail?: string,
+    opts?: { readonly responseReceived?: boolean },
   ) {
     super(localDetail ?? code);
     this.name = "EdgeError";
+    this.responseReceived = opts?.responseReceived === true;
   }
 }
 
@@ -251,6 +254,8 @@ export type EdgeJobRow = {
   readonly requesterHandle: string | null;
   readonly originDeviceId: string | null;
   readonly originPairingEpoch: string | null;
+  /** Persisted strictly for post-restart redaction ONLY (never used for credential lookup; #6653 ①). `null` indicates corrupted storage -> fail closed. */
+  readonly redactionRooms: readonly string[] | null;
   readonly grantId: string | null;
   readonly grantExpiresAt: number | null;
   readonly targetOrigin: string | null;

@@ -68,6 +68,7 @@ CREATE TABLE IF NOT EXISTS edge_jobs (
   requester_handle TEXT,
   origin_device_id TEXT,
   origin_pairing_epoch TEXT,
+  redaction_rooms_json TEXT NOT NULL DEFAULT '[]',
   grant_id TEXT,
   grant_expires_at INTEGER,
   target_origin TEXT,
@@ -175,6 +176,21 @@ function toGrant(r: RawRow): EdgeGrantRow {
 }
 
 function toJob(r: RawRow): EdgeJobRow {
+  let redactionRooms: readonly string[] | null = [];
+  if (typeof r.redaction_rooms_json === "string") {
+    try {
+      const parsed = JSON.parse(r.redaction_rooms_json);
+      if (Array.isArray(parsed) && parsed.every((x) => typeof x === "string")) {
+        redactionRooms = parsed as string[];
+      } else {
+        redactionRooms = null;
+      }
+    } catch {
+      redactionRooms = null;
+    }
+  } else if (r.redaction_rooms_json !== undefined && r.redaction_rooms_json !== null) {
+    redactionRooms = null;
+  }
   return {
     id: String(r.id),
     requesterScope: String(r.requester_scope),
@@ -193,6 +209,7 @@ function toJob(r: RawRow): EdgeJobRow {
     requesterHandle: r.requester_handle == null ? null : String(r.requester_handle),
     originDeviceId: r.origin_device_id == null ? null : String(r.origin_device_id),
     originPairingEpoch: r.origin_pairing_epoch == null ? null : String(r.origin_pairing_epoch),
+    redactionRooms,
     grantId: r.grant_id == null ? null : String(r.grant_id),
     grantExpiresAt: r.grant_expires_at == null ? null : Number(r.grant_expires_at),
     targetOrigin: r.target_origin == null ? null : String(r.target_origin),
@@ -265,6 +282,7 @@ export class EdgeStore {
     const jobCols = new Set((this.db.prepare("PRAGMA table_info(edge_jobs)").all() as RawRow[]).map((r) => String(r.name)));
     if (!jobCols.has("origin_device_id")) this.db.exec("ALTER TABLE edge_jobs ADD COLUMN origin_device_id TEXT");
     if (!jobCols.has("origin_pairing_epoch")) this.db.exec("ALTER TABLE edge_jobs ADD COLUMN origin_pairing_epoch TEXT");
+    if (!jobCols.has("redaction_rooms_json")) this.db.exec("ALTER TABLE edge_jobs ADD COLUMN redaction_rooms_json TEXT NOT NULL DEFAULT '[]'");
     if (!jobCols.has("grant_id")) this.db.exec("ALTER TABLE edge_jobs ADD COLUMN grant_id TEXT");
     if (!jobCols.has("grant_expires_at")) this.db.exec("ALTER TABLE edge_jobs ADD COLUMN grant_expires_at INTEGER");
   }
@@ -543,6 +561,7 @@ export class EdgeStore {
     readonly requesterHandle?: string | null;
     readonly originDeviceId?: string | null;
     readonly originPairingEpoch?: string | null;
+    readonly redactionRooms?: readonly string[];
     readonly grantId?: string | null;
     readonly grantExpiresAt?: number | null;
     readonly targetOrigin?: string | null;
@@ -572,11 +591,11 @@ export class EdgeStore {
           provider_id, pairing_epoch, dispatch_epoch, exec_lease_issued,
           capability_id, manifest_hash, requester_terminal_id, requester_session_epoch,
           requester_room_id, requester_handle, origin_device_id, origin_pairing_epoch,
-          grant_id, grant_expires_at, target_origin,
+          redaction_rooms_json, grant_id, grant_expires_at, target_origin,
           execution_state, delivery_state, cancel_requested_at,
           last_completed_step, result_path, result_expires_at, result_summary, error_code,
           created_at, updated_at, deadline_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, NULL, NULL, NULL, NULL, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, NULL, NULL, NULL, NULL, ?, ?, ?)
       `).run(
         id,
         input.requesterScope,
@@ -594,6 +613,7 @@ export class EdgeStore {
         input.requesterHandle ?? null,
         input.originDeviceId ?? null,
         input.originPairingEpoch ?? null,
+        JSON.stringify([...new Set(input.redactionRooms ?? [])]),
         input.grantId ?? null,
         input.grantExpiresAt ?? null,
         input.targetOrigin ?? null,

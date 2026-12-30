@@ -596,4 +596,74 @@ describe("Edge Phase 1 Security & Protocol Regressions (#6635–#6639, A1–A5)"
     })).rejects.toMatchObject({ code: "edge_expired" });
     expect(unsealSpy).not.toHaveBeenCalled();
   });
+
+  it("#6653 ①–③ + #6655: colliding redacted keys withheld, Unicode case-folding offsets preserved, post-restart reconciling keeps redactionRooms, preview/notice obey room words, nested caller mutation cannot drift ExecLease", async () => {
+    const marker = "SyntheticMarker";
+    const redactionStore = { words: (room?: string) => (room === "r" ? [{ id: "w", value: marker, restore: false, addedAt: 1 }] : []) };
+    const red = new EdgeRedactor({ store: redactionStore, rooms: ["r"] });
+
+    // 1) Dynamic key redaction preserves status, withholds colliding redacted keys, and handles __proto__ safely
+    const okKey = red.redactUnknown({ status: 200, [marker]: 1 });
+    expect(okKey.ok).toBe(true);
+    if (okKey.ok) {
+      expect(okKey.value).toMatchObject({ status: 200 });
+      expect(JSON.stringify(okKey.value)).not.toContain(marker);
+    }
+    const collide = red.redactUnknown({ status: 200, [marker]: 1, [marker.toLowerCase()]: 2 });
+    expect(collide).toEqual({ ok: false, withheld: true, errorCode: "edge_withheld" });
+
+    // 2) Unicode case-folding expansion ('İ' -> 'i\u0307') preserves exact offsets of following literals
+    const folded = red.redactText(`İ ${marker} tail`);
+    expect(folded.ok).toBe(true);
+    if (folded.ok) expect(folded.value).toBe("İ [REDACTED:word] tail");
+
+    // 3) Post-restart reconciling mobileResult still applies persisted room redaction scope
+    for (const restart of [false, true]) {
+      const home = mkdtempSync(join(tmpdir(), "as-edge-red-restart-"));
+      cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+      let e = new EdgeEngine({ home, redactionStore, now: () => 1000 });
+      e.start();
+      e.setDeviceEnabled("d", true);
+      e.registerMobileProvider({ deviceId: "d", deviceName: "mock", platform: "ios", capabilities: [cap], networkEpoch: "office", canAcceptNewJob: true });
+      const s = e.attachDeviceStream({ deviceId: "d", afterSeq: 0, send: () => {}, close: () => {} });
+      e.heartbeatMobileProvider({ deviceId: "d", pairingEpoch: s.pairingEpoch, connectionEpoch: s.connectionEpoch, networkEpoch: "office", canAcceptNewJob: true });
+
+      const { job } = await e.invoke({ ...mob, redactionRooms: ["r"] });
+      const { lease } = e.mobileApproval("d", job.id, fullDecision(e, job.id));
+      if (restart) {
+        e.stop();
+        e = new EdgeEngine({ home, redactionStore, now: () => 1500 });
+        e.start();
+        expect(e.store.getJob(job.id)?.executionState).toBe("reconciling");
+      }
+      const receipt = e.mobileResult("d", job.id, { dispatchEpoch: lease!.dispatchEpoch, state: "succeeded", result: { status: 200, body: marker } });
+      expect(receipt.deliveryAcked).toBe(true);
+      const res = e.readJobResultForScope(job.id, mob.requesterScope);
+      expect(res.chunk ?? "").toContain("REDACTED");
+      expect(res.chunk ?? "").not.toContain(marker);
+      expect(res.job.resultSummary ?? "").not.toContain(marker);
+      e.stop();
+    }
+
+    // 4) Approval preview & durable SSE notice obey room word rules (sensitive path rejected fail-closed)
+    const home2 = mkdtempSync(join(tmpdir(), "as-edge-notice-red-"));
+    cleanup.push(() => rmSync(home2, { recursive: true, force: true }));
+    const e2 = new EdgeEngine({ home: home2, redactionStore, now: () => 1000 });
+    cleanup.push(() => e2.stop());
+    e2.start();
+    e2.setDeviceEnabled("d", true);
+    const reg2 = e2.registerMobileProvider({ deviceId: "d", deviceName: "mock", platform: "ios", capabilities: [cap], networkEpoch: "office", canAcceptNewJob: true });
+    await expect(e2.invoke({ ...mob, params: { ...mob.params, path: `/resource/${marker}` }, redactionRooms: ["r"] })).rejects.toMatchObject({ code: "edge_withheld" });
+    expect(JSON.stringify(e2.store.listEventsAfter("d", reg2.pairingEpoch, 0))).not.toContain(marker);
+    expect(JSON.stringify(e2.getPendingForDevice("d"))).not.toContain(marker);
+
+    // 5) Mutating nested caller object after invoke cannot drift ExecLease canonicalParamsJson from paramsDigest
+    const headers = { Accept: "text/plain" };
+    const { job: jMut } = await e2.invoke({ ...mob, idempotencyKey: "nested-mut", params: { ...mob.params, headers } });
+    const approval = fullDecision(e2, jMut.id);
+    headers.Accept = "application/json";
+    const approved = e2.mobileApproval("d", jMut.id, approval);
+    expect(sha256Hex(approved.lease!.canonicalParamsJson!)).toBe(approval.snapshot.paramsDigest);
+    expect(approved.lease!.params).toMatchObject({ headers: { Accept: "text/plain" } });
+  });
 });

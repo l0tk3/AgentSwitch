@@ -260,13 +260,23 @@ export class PcProvider {
     readonly credentialRooms?: readonly string[];
     readonly redactionRooms?: readonly string[];
     readonly timeoutMs: number;
+    readonly deadlineMs?: number;
+    readonly now?: () => number;
     readonly signal?: AbortSignal;
   }): Promise<Record<string, unknown>> {
     switch (input.capabilityId) {
       case "pc.system.info":
         return this.runSystemInfo(input.redactionRooms ?? []);
       case "pc.net.diag":
-        return this.runNetDiag(input.targetOrigin, input.params, input.allowApprovedPrivate, input.timeoutMs);
+        return this.runNetDiag(
+          input.targetOrigin,
+          input.params,
+          input.allowApprovedPrivate,
+          input.timeoutMs,
+          input.deadlineMs,
+          input.now,
+          input.signal,
+        );
       case "pc.net.http":
         return this.runNetHttp(input);
       default:
@@ -322,6 +332,9 @@ export class PcProvider {
     params: Record<string, unknown>,
     allowApprovedPrivate: boolean,
     timeoutMs: number,
+    deadlineMs?: number,
+    now?: () => number,
+    signal?: AbortSignal,
   ): Promise<Record<string, unknown>> {
     if (!targetOrigin) throw new EdgeError(400, "edge_bad_request", "pc.net.diag requires target origin");
     const reqTimeout = typeof params.timeoutSec === "number" ? Math.min(params.timeoutSec * 1000, timeoutMs) : timeoutMs;
@@ -330,6 +343,9 @@ export class PcProvider {
       allowApprovedPrivate,
       allowHttp: true,
       timeoutMs: reqTimeout,
+      ...(deadlineMs !== undefined ? { deadlineMs } : {}),
+      ...(now ? { now } : {}),
+      ...(signal ? { signal } : {}),
       rejectUnauthorized: !this.deps.testAllowSelfSignedTls,
     });
     return { ...result };
@@ -345,6 +361,8 @@ export class PcProvider {
     readonly credentialRooms?: readonly string[];
     readonly redactionRooms?: readonly string[];
     readonly timeoutMs: number;
+    readonly deadlineMs?: number;
+    readonly now?: () => number;
     readonly signal?: AbortSignal;
   }): Promise<Record<string, unknown>> {
     if (!input.targetOrigin) throw new EdgeError(400, "edge_bad_request", "pc.net.http requires target origin");
@@ -405,6 +423,8 @@ export class PcProvider {
           headers: reqHeaders,
           ...(body !== undefined ? { body } : {}),
           timeoutMs: input.timeoutMs,
+          ...(input.deadlineMs !== undefined ? { deadlineMs: input.deadlineMs } : {}),
+          ...(input.now ? { now: input.now } : {}),
           maxResponseBytes: MAX_EDGE_RESULT_BYTES,
           expectedTlsIdentity,
           rejectUnauthorized: !this.deps.testAllowSelfSignedTls,
@@ -418,9 +438,10 @@ export class PcProvider {
         },
       );
 
+      // Response HAS been received from remote server; any redaction withhold below marks `responseReceived: true` (#6654 ②)
       const redactor = buildRedactor();
       const redactedHeaders = redactor.redactHeaders(resp.headers);
-      if (!redactedHeaders.ok) throw new EdgeError(502, redactedHeaders.errorCode);
+      if (!redactedHeaders.ok) throw new EdgeError(502, redactedHeaders.errorCode, undefined, { responseReceived: true });
 
       if (resp.redirectBlocked) {
         delete redactedHeaders.value["location"];
@@ -444,13 +465,13 @@ export class PcProvider {
 
       // Reject any non-identity Content-Encoding even on empty body (A2)
       if (ce && ce.trim().toLowerCase() !== "identity") {
-        throw new EdgeError(502, "edge_withheld");
+        throw new EdgeError(502, "edge_withheld", undefined, { responseReceived: true });
       }
 
       const redactedBody = resp.body.byteLength === 0
         ? { ok: true as const, value: "", redactedCount: 0 }
         : redactor.redactBuffer(resp.body, ct, ce);
-      if (!redactedBody.ok) throw new EdgeError(502, redactedBody.errorCode);
+      if (!redactedBody.ok) throw new EdgeError(502, redactedBody.errorCode, undefined, { responseReceived: true });
 
       return {
         status: resp.status,
