@@ -47,13 +47,19 @@ data class EdgePendingResult(
     val reconcileNeeded: Boolean = false,
 )
 
-/** Locally persisted scoped grant created by foreground user approval so queued jobs are NEVER blindly trusted (#6742). */
+/** Locally persisted scoped grant aligned 1:1 with Daemon `policy.ts` so queued jobs are NEVER blindly trusted (#6742/#6771). */
 @Serializable
 data class EdgeLocalGrant(
     val grantId: String,
     val requesterScope: String,
+    val providerId: String = "",
+    val pairingEpoch: String = "",
     val capabilityId: String,
     val manifestHash: String,
+    val effectiveRisk: String = "scoped_read",
+    val method: String? = null,
+    val canonicalActionPath: String = "/",
+    val paramsDigest: String = "",
     val targetOrigin: String? = null,
     val targetIdentity: String? = null,
     val networkEpoch: String? = null,

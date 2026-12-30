@@ -165,12 +165,41 @@ class EdgeHardeningRegressionTests {
     fun claimArrivesAfterNetworkSwitchAbortsBeforeDns() = runTest {
         val f = Fixture()
         f.start(this)
+        val pin = "tls_sha256:" + "a".repeat(64)
+        val httpsJob = f.job.copy(
+            dispatchEpoch = 1,
+            executionState = "queued",
+            targetOrigin = "https://site.example",
+            targetIdentity = pin,
+            canonicalActionPath = "mobile.net.diag",
+        )
+        f.store.update(f.key) {
+            it.copy(
+                localGrants = mapOf(
+                    "g-net" to EdgeLocalGrant(
+                        grantId = "g-net",
+                        requesterScope = httpsJob.requesterScope,
+                        providerId = httpsJob.providerId,
+                        pairingEpoch = f.key.pairingEpoch,
+                        capabilityId = httpsJob.capabilityId,
+                        manifestHash = f.hash,
+                        effectiveRisk = httpsJob.effectiveRisk,
+                        canonicalActionPath = httpsJob.canonicalActionPath,
+                        paramsDigest = f.digest,
+                        targetOrigin = httpsJob.targetOrigin,
+                        targetIdentity = pin,
+                        networkEpoch = "netA",
+                        expiresAt = 200_000L,
+                    ),
+                ),
+            )
+        }
         f.during = { if (it.endsWith("/claim")) f.epoch = "netB" }
         runCatching {
             f.co.handleStreamEvent(
                 f.api,
                 f.key,
-                EdgeStreamEvent.JobQueued(5, f.job.copy(dispatchEpoch = 1, executionState = "queued")),
+                EdgeStreamEvent.JobQueued(5, httpsJob),
                 this,
             )
         }
@@ -431,14 +460,43 @@ class EdgeHardeningRegressionTests {
         f.co.syncAndReconcile(macBApi, "fpB", "b", this)
         assertTrue(macBTransport.requests.first().jsonBody!!["activeJobs"]!!.jsonArray.isEmpty())
 
-        // 4. 45s heartbeat staleness & queued job arriving while locked resumes on unlock (#6701/#6704).
+        // 4. 45s heartbeat staleness & queued job arriving while locked resumes on unlock (#6701/#6704/#6771).
         val f2 = Fixture()
         f2.start(this)
         assertEquals("ready", f2.co.currentSnapshot().backhaulReady)
         f2.clock += 45_001L
         assertEquals("unknown", f2.co.currentSnapshot().backhaulReady)
+        val pin2 = "tls_sha256:" + "a".repeat(64)
+        val queued2 = f2.job.copy(
+            dispatchEpoch = 1,
+            executionState = "queued",
+            targetOrigin = "https://site.example",
+            targetIdentity = pin2,
+            canonicalActionPath = "mobile.net.diag",
+        )
+        f2.store.update(f2.key) {
+            it.copy(
+                localGrants = mapOf(
+                    "g-unlock" to EdgeLocalGrant(
+                        grantId = "g-unlock",
+                        requesterScope = queued2.requesterScope,
+                        providerId = queued2.providerId,
+                        pairingEpoch = f2.key.pairingEpoch,
+                        capabilityId = queued2.capabilityId,
+                        manifestHash = f2.hash,
+                        effectiveRisk = queued2.effectiveRisk,
+                        canonicalActionPath = queued2.canonicalActionPath,
+                        paramsDigest = f2.digest,
+                        targetOrigin = queued2.targetOrigin,
+                        targetIdentity = pin2,
+                        networkEpoch = "netA",
+                        expiresAt = 200_000L,
+                    ),
+                ),
+            )
+        }
         f2.co.updateGate(f2.gate.copy(isAppUnlocked = false))
-        f2.co.handleStreamEvent(f2.api, f2.key, EdgeStreamEvent.JobQueued(5, f2.job.copy(dispatchEpoch = 1, executionState = "queued")), this)
+        f2.co.handleStreamEvent(f2.api, f2.key, EdgeStreamEvent.JobQueued(5, queued2), this)
         assertEquals(0, f2.apiTransport.paths.count { it.endsWith("/claim") })
         f2.co.updateGate(f2.gate)
         advanceUntilIdle()
@@ -496,6 +554,25 @@ class EdgeHardeningRegressionTests {
             )
             assertFalse(res.headers.keys.any { it.contains("secrethdrval99") })
             assertEquals("ok", res.headers["x-safe"])
+
+            // #6740/#6779: 304 Not Modified without Location header is NOT treated as redirect_blocked; 302 with Location IS blocked.
+            server.enqueue(MockResponse.Builder().code(304).addHeader("ETag", "\"v1\"").build())
+            val res304 = EdgeFieldTransport.executeNetHttp(
+                origin, "GET", "/etag", emptyMap(), null, binding, policy, expectedPin,
+                "none", "none", null, null, 4096, 65536, 5000, System.currentTimeMillis() + 10_000L, customTls = customTls,
+            )
+            assertEquals(304, res304.status)
+            assertFalse(res304.redirectBlocked)
+            assertEquals("", res304.body)
+
+            server.enqueue(MockResponse.Builder().code(302).addHeader("Location", "https://127.0.0.1:${server.port}/next").build())
+            val redirErr = assertFailsWith<EdgeException> {
+                EdgeFieldTransport.executeNetHttp(
+                    origin, "GET", "/redir", emptyMap(), null, binding, policy, expectedPin,
+                    "none", "none", null, null, 4096, 65536, 5000, System.currentTimeMillis() + 10_000L, customTls = customTls,
+                )
+            }
+            assertEquals(com.agentswitch.kit.edge.EdgeErrorCode.EDGE_REDIRECT_BLOCKED, redirErr.code)
         } finally {
             server.close()
         }
@@ -554,18 +631,32 @@ class EdgeHardeningRegressionTests {
 
     @Test
     fun round2AuditFixesRevocationEnvelopeStaleSyncGrantClaimNetworkEpochAndCorruptIsolation() = runTest {
+        val pin = "tls_sha256:" + "a".repeat(64)
         // 1. #6733: Revoked before first heartbeat stops queued work (even with valid local grant + lease.networkEpoch) & blocks approval.
         val f1 = Fixture()
         f1.co.updateGate(f1.gate)
+        val httpsJob1 = f1.job.copy(
+            executionState = "queued",
+            dispatchEpoch = 1,
+            targetOrigin = "https://site.example",
+            targetIdentity = pin,
+            canonicalActionPath = "mobile.net.diag",
+        )
         f1.store.update(f1.key) {
             it.copy(
                 localGrants = mapOf(
                     "g1" to EdgeLocalGrant(
                         grantId = "g1",
-                        requesterScope = f1.job.requesterScope,
-                        capabilityId = f1.job.capabilityId,
+                        requesterScope = httpsJob1.requesterScope,
+                        providerId = httpsJob1.providerId,
+                        pairingEpoch = f1.key.pairingEpoch,
+                        capabilityId = httpsJob1.capabilityId,
                         manifestHash = f1.hash,
-                        targetOrigin = f1.job.targetOrigin,
+                        effectiveRisk = httpsJob1.effectiveRisk,
+                        canonicalActionPath = httpsJob1.canonicalActionPath,
+                        paramsDigest = f1.digest,
+                        targetOrigin = httpsJob1.targetOrigin,
+                        targetIdentity = pin,
                         networkEpoch = "netA",
                         expiresAt = 200_000L,
                     ),
@@ -575,7 +666,7 @@ class EdgeHardeningRegressionTests {
         val claimWithNet = FakeTransport({ req, _ ->
             val body = when {
                 req.path.endsWith("/register") -> """{"provider":{"providerId":"device:d","pairingEpoch":"p","manifestHash":"${f1.hash}"}}"""
-                req.path.endsWith("/pending") -> """{"snapshot":true,"cursor":3,"pairingEpoch":"p","jobs":[${KitJson.encodeToString(EdgePendingJob.serializer(), f1.job.copy(executionState = "queued", dispatchEpoch = 1))}]}"""
+                req.path.endsWith("/pending") -> """{"snapshot":true,"cursor":3,"pairingEpoch":"p","jobs":[${KitJson.encodeToString(EdgePendingJob.serializer(), httpsJob1)}]}"""
                 req.path.endsWith("/claim") -> """{"jobId":"j","executionState":"accepted","dispatchEpoch":1,"lease":{"jobId":"j","approvalDigest":"ad","pairingEpoch":"p","dispatchEpoch":1,"networkEpoch":"netA","leaseExpiresAt":190000,"canonicalParamsJson":"{}"}}"""
                 else -> """{"ok":true,"jobId":"j"}"""
             }
@@ -598,16 +689,20 @@ class EdgeHardeningRegressionTests {
         assertEquals(listOf("j"), f2.co.currentSnapshot().pendingJobs.map { it.jobId })
         assertEquals(4L, f2.store.load(f2.key).cursor)
 
-        // 3. #6736/#6737/#6742: Queued job without local grant fails closed (0 DNS); with local grant + matching lease.networkEpoch succeeds; missing/mismatched lease.networkEpoch fails closed!
+        // 3. #6736/#6737/#6742/#6771/#6773: Strict local grant matching BEFORE `/claim`, no http:// grant, no scope escalation, no grant without server grantId/grantExpiresAt.
         val f3 = Fixture()
         f3.start(this)
-        // Forged queued job with NO local grant -> refused (0 DNS).
+        // Forged queued job with NO local grant -> refused BEFORE calling `/claim` (0 /claim, 0 DNS).
         f3.co.handleStreamEvent(f3.api, f3.key, EdgeStreamEvent.JobQueued(5, f3.job.copy(jobId = "j-forged", executionState = "queued", dispatchEpoch = 1)), this)
         advanceUntilIdle()
+        assertEquals(0, f3.apiTransport.paths.count { it.endsWith("/claim") })
         assertTrue(f3.dns.isEmpty())
 
-        // Grant via approveJob(grantTtlSec = 600) persists EdgeLocalGrant, then valid queued job with matching lease.networkEpoch executes!
+        // Grant on HTTPS GET /status persists EdgeLocalGrant ONLY with server grantId/grantExpiresAt; exact match runs, while DELETE /db or mutated risk/pin/path does NOT even call /claim!
         var claimedEpoch: String? = null
+        val statusCanon = """{"method":"GET","path":"/status"}"""
+        val statusDigest = EdgeCanonicalJson.sha256Hex(statusCanon)
+        val deleteDigest = EdgeCanonicalJson.sha256Hex("""{"method":"DELETE","path":"/db"}""")
         val grantTransport = FakeTransport({ req, _ ->
             if (req.path.endsWith("/claim")) {
                 claimedEpoch = req.jsonBody?.get("networkEpoch")?.jsonPrimitive?.contentOrNull
@@ -615,8 +710,8 @@ class EdgeHardeningRegressionTests {
             val body = when {
                 req.path.endsWith("/register") -> """{"provider":{"providerId":"device:d","pairingEpoch":"p","manifestHash":"${f3.hash}"}}"""
                 req.path.endsWith("/pending") -> """{"snapshot":true,"cursor":3,"pairingEpoch":"p","jobs":[]}"""
-                req.path.endsWith("/approval") -> """{"ok":true,"jobId":"j1","executionState":"accepted","dispatchEpoch":1,"grantId":"gr-1","grantExpiresAt":200000,"lease":{"jobId":"j1","approvalDigest":"ad","pairingEpoch":"p","dispatchEpoch":1,"networkEpoch":"netA","leaseExpiresAt":190000,"canonicalParamsJson":"{}"}}"""
-                req.path.endsWith("/claim") -> """{"ok":true,"jobId":"j2","executionState":"accepted","dispatchEpoch":1,"lease":{"jobId":"j2","approvalDigest":"ad","pairingEpoch":"p","dispatchEpoch":1,"networkEpoch":"netA","leaseExpiresAt":190000,"canonicalParamsJson":"{}"}}"""
+                req.path.endsWith("/approval") -> """{"ok":true,"jobId":"j1","executionState":"accepted","dispatchEpoch":1,"grantId":"gr-1","grantExpiresAt":200000,"lease":{"jobId":"j1","approvalDigest":"ad","pairingEpoch":"p","dispatchEpoch":1,"networkEpoch":"netA","leaseExpiresAt":190000,"canonicalParamsJson":${JsonPrimitive(statusCanon)}}}"""
+                req.path.endsWith("/claim") -> """{"ok":true,"jobId":"j2","executionState":"accepted","dispatchEpoch":1,"lease":{"jobId":"j2","approvalDigest":"ad","pairingEpoch":"p","dispatchEpoch":1,"networkEpoch":"netA","leaseExpiresAt":190000,"canonicalParamsJson":${JsonPrimitive(statusCanon)}}}"""
                 req.path.endsWith("/result") -> """{"ok":true,"jobId":"${req.path.split("/")[3]}","executionState":"failed","deliveryAcked":true}"""
                 else -> """{"ok":true}"""
             }
@@ -645,29 +740,54 @@ class EdgeHardeningRegressionTests {
         )
         grantCo.updateGate(f3.gate)
         val (gKey, _) = grantCo.syncAndReconcile(grantApi, "fp", "d", this)
-        grantCo.handleStreamEvent(grantApi, gKey, EdgeStreamEvent.JobPendingApproval(4, f3.job.copy(jobId = "j1")), this)
-        grantCo.approveJob("j1", this, grantTtlSec = 600)
+        val httpsStatusJob = f3.job.copy(
+            jobId = "j1",
+            capabilityId = EdgeCapabilities.MOBILE_NET_HTTP,
+            method = "GET",
+            canonicalActionPath = "GET /status",
+            targetOrigin = "https://site.example",
+            targetIdentity = pin,
+            paramsDigest = statusDigest,
+            effectiveRisk = "scoped_read",
+        )
+        grantCo.handleStreamEvent(grantApi, gKey, EdgeStreamEvent.JobPendingApproval(4, httpsStatusJob), this)
+        grantCo.approveJob("j1", this, grantTtlSec = 60, confirmedTargetIdentity = pin)
         advanceUntilIdle()
         assertEquals(1, grantStore.load(gKey).localGrants.size)
-        grantCo.handleStreamEvent(grantApi, gKey, EdgeStreamEvent.JobQueued(5, f3.job.copy(jobId = "j2", executionState = "queued", dispatchEpoch = 1)), this)
+        // Escalated DELETE /db on same origin MUST NOT even call /claim!
+        val escalatedJob = httpsStatusJob.copy(
+            jobId = "j-del",
+            executionState = "queued",
+            dispatchEpoch = 1,
+            method = "DELETE",
+            canonicalActionPath = "DELETE /db",
+            paramsDigest = deleteDigest,
+            effectiveRisk = "mutating",
+        )
+        grantCo.handleStreamEvent(grantApi, gKey, EdgeStreamEvent.JobQueued(5, escalatedJob), this)
+        advanceUntilIdle()
+        assertEquals(0, grantTransport.paths.count { it.endsWith("/claim") })
+        // Exact same scope executes via /claim!
+        grantCo.handleStreamEvent(grantApi, gKey, EdgeStreamEvent.JobQueued(6, httpsStatusJob.copy(jobId = "j2", executionState = "queued", dispatchEpoch = 1)), this)
         advanceUntilIdle()
         assertEquals("netA", claimedEpoch)
         assertEquals(listOf("netA", "netA"), grantDns)
 
-        // 4. #6742: 404/409 outbox kept until `/pending` reconciliation then cleaned up; approve failure rolls back savedApprovals.
+        // 4. #6742/#6771: 404/409 outbox skipped by flushPendingResults & cleaned by (jobId, dispatchEpoch) reconciliation; approve failure rolls back savedApprovals.
         var failResult404 = true
         var failApprove = true
+        var pendingJobsJson = "[]"
         val outboxTransport = FakeTransport({ req, _ ->
             var code = 200
             val body = when {
                 req.path.endsWith("/register") -> """{"provider":{"providerId":"device:d","pairingEpoch":"p","manifestHash":"${f3.hash}"}}"""
-                req.path.endsWith("/pending") -> """{"snapshot":true,"cursor":4,"pairingEpoch":"p","jobs":[]}"""
+                req.path.endsWith("/pending") -> """{"snapshot":true,"cursor":4,"pairingEpoch":"p","jobs":$pendingJobsJson}"""
                 req.path.endsWith("/approval") -> {
                     if (failApprove) { code = 409; """{"error":"edge_conflict"}""" }
                     else """{"ok":true,"jobId":"j-ok","executionState":"accepted","dispatchEpoch":1,"lease":{"jobId":"j-ok","approvalDigest":"ad","pairingEpoch":"p","dispatchEpoch":1,"networkEpoch":"netA","leaseExpiresAt":190000,"canonicalParamsJson":"{}"}}"""
                 }
                 req.path.endsWith("/result") -> {
-                    if (failResult404) { code = 404; """{"error":"edge_not_found"}""" }
+                    if (failResult404) { code = 409; """{"error":"edge_conflict"}""" }
                     else """{"ok":true,"jobId":"j-ok","executionState":"failed","deliveryAcked":true}"""
                 }
                 else -> """{"ok":true}"""
@@ -700,8 +820,13 @@ class EdgeHardeningRegressionTests {
         outboxCo.handleStreamEvent(outboxApi, oKey, EdgeStreamEvent.JobPendingApproval(6, f3.job.copy(jobId = "j-ok")), this)
         outboxCo.approveJob("j-ok", this)
         advanceUntilIdle()
-        // Kept in outbox with reconcileNeeded=true on 404, then cleared once authoritative /pending confirms absence!
+        // Kept in outbox with reconcileNeeded=true on 409; flushPendingResults skips reconcileNeeded instead of looping!
         assertTrue(outboxStore.load(oKey).pendingResults["j-ok"]?.reconcileNeeded == true)
+        val resultCountBefore = outboxTransport.paths.count { it.endsWith("/result") }
+        outboxCo.flushPendingResults(outboxApi, oKey)
+        assertEquals(resultCountBefore, outboxTransport.paths.count { it.endsWith("/result") })
+        // Even if server still lists j-ok with a NEWER dispatchEpoch=2, old dispatchEpoch=1 outbox item IS pruned!
+        pendingJobsJson = "[${KitJson.encodeToString(EdgePendingJob.serializer(), f3.job.copy(jobId = "j-ok", dispatchEpoch = 2))}]"
         outboxStore.update(oKey) { it.copy(cursor = 4L) }
         outboxCo.syncAndReconcile(outboxApi, "fp", "d", this)
         assertTrue(outboxStore.load(oKey).pendingResults.isEmpty())

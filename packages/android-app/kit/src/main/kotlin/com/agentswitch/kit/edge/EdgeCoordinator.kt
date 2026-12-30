@@ -280,9 +280,14 @@ class EdgeCoordinator(
             ),
         )
         val pendingSnap = api.edgePendingJobs()
-        val pairingEpoch = pendingSnap.pairingEpoch.ifBlank {
-            registerReply.pairingEpoch ?: throw EdgeException(EdgeErrorCode.EDGE_STALE_EPOCH, "missing pairingEpoch")
+        val regEpoch = registerReply.pairingEpoch?.takeIf { it.isNotBlank() }
+        val snapEpoch = pendingSnap.pairingEpoch.takeIf { it.isNotBlank() }
+        if (regEpoch != null && snapEpoch != null && regEpoch != snapEpoch) {
+            throw EdgeException(EdgeErrorCode.EDGE_STALE_EPOCH, "pending snapshot pairingEpoch does not match register pairingEpoch")
         }
+        val pairingEpoch = snapEpoch ?: regEpoch
+            ?: throw EdgeException(EdgeErrorCode.EDGE_STALE_EPOCH, "missing pairingEpoch")
+        val expectedProviderId = registerReply.providerId ?: "device:$deviceId"
         val key = EdgePartitionKey(nodeFingerprint = nodeFingerprint, deviceId = deviceId, pairingEpoch = pairingEpoch)
 
         val newlyNoticed = ArrayList<String>()
@@ -330,6 +335,9 @@ class EdgeCoordinator(
                     val nextCanceled = LinkedHashSet(prev.canceledJobIds)
                     val snapshotFresh = pendingSnap.cursor >= prev.cursor
                     for (job in pendingSnap.jobs) {
+                        // Reject snapshot rows belonging to another pairingEpoch or provider (#6788).
+                        if (job.pairingEpoch.isNotBlank() && job.pairingEpoch != key.pairingEpoch) continue
+                        if (job.providerId.isNotBlank() && job.providerId != expectedProviderId && job.providerId != "device:${key.deviceId}") continue
                         // Check orphan local leases FIRST even when cancelRequestedAt != null (#6733):
                         // cancellation does NOT prove a pre-crash mutating write was never sent!
                         if (job.state == EdgeExecutionState.RECONCILING || job.state == EdgeExecutionState.ACCEPTED || job.state == EdgeExecutionState.RUNNING) {
@@ -360,10 +368,10 @@ class EdgeCoordinator(
                         // Older /pending snapshot MUST NOT discard newer SSE events already persisted at prev.cursor (#6733).
                         prev.copy(canceledJobIds = nextCanceled)
                     } else {
-                        // Reconcile 404/409 outbox items absent from authoritative `/pending` snapshot so they never loop (#6742).
-                        val serverJobIds = pendingSnap.jobs.mapTo(HashSet()) { it.jobId }
+                        // Reconcile 404/409 outbox items absent (or superseded by newer dispatchEpoch) in authoritative `/pending` (#6742/#6771).
+                        val serverActive = pendingSnap.jobs.mapTo(HashSet()) { it.jobId to it.dispatchEpoch }
                         val reconciledResults = prev.pendingResults.filterValues { item ->
-                            !item.reconcileNeeded || item.jobId in serverJobIds
+                            !item.reconcileNeeded || (item.jobId to item.request.dispatchEpoch) in serverActive
                         }
                         val droppedIds = prev.pendingResults.keys - reconciledResults.keys
                         val now = nowMs()
@@ -458,10 +466,10 @@ class EdgeCoordinator(
         event: EdgeStreamEvent,
         scope: CoroutineScope,
     ): Boolean {
-        // Ignore events from any replaced/stale stream (#6700).
+        // Require a live matching session (NEVER accept events after stopStream / invalidateSession / Revoked; #6700/#6788).
         sessionScope = scope
         val streamStillActive = mutex.withLock {
-            activeApi === null || (activeApi === api && (activePartition == null || activePartition == key))
+            !sessionRevoked && activeApi === api && activePartition == key
         }
         if (!streamStillActive) return false
 
@@ -508,7 +516,7 @@ class EdgeCoordinator(
                     var buffered: List<EdgeStreamEvent> = emptyList()
                     val committed = mutex.withLock {
                         if (syncGeneration.get() != mySyncGen || sessionGeneration.get() != mySessionGen ||
-                            (activeApi !== null && (activeApi !== api || (activePartition != null && activePartition != key)))
+                            sessionRevoked || activeApi !== api || activePartition != key
                         ) {
                             reconciling = false
                             gapBuffer.clear()
@@ -519,11 +527,14 @@ class EdgeCoordinator(
                             gapBuffer.clear()
                             return@withLock false
                         }
+                        val expectedProviderId = activeProviderId ?: "device:${key.deviceId}"
                         store.update(key) { prev ->
                             val nextPending = LinkedHashMap<String, EdgePendingJob>()
                             val nextCanceled = LinkedHashSet(prev.canceledJobIds)
                             val snapshotFresh = snap.cursor >= prev.cursor
                             for (j in snap.jobs) {
+                                if (j.pairingEpoch.isNotBlank() && j.pairingEpoch != key.pairingEpoch) continue
+                                if (j.providerId.isNotBlank() && j.providerId != expectedProviderId && j.providerId != "device:${key.deviceId}") continue
                                 if (j.state == EdgeExecutionState.RECONCILING || j.state == EdgeExecutionState.ACCEPTED || j.state == EdgeExecutionState.RUNNING) {
                                     if (j.cancelRequestedAt != null) {
                                         nextCanceled.add(j.jobId)
@@ -550,9 +561,9 @@ class EdgeCoordinator(
                             if (!snapshotFresh) {
                                 prev.copy(canceledJobIds = nextCanceled)
                             } else {
-                                val serverJobIds = snap.jobs.mapTo(HashSet()) { it.jobId }
+                                val serverActive = snap.jobs.mapTo(HashSet()) { it.jobId to it.dispatchEpoch }
                                 val reconciledResults = prev.pendingResults.filterValues { item ->
-                                    !item.reconcileNeeded || item.jobId in serverJobIds
+                                    !item.reconcileNeeded || (item.jobId to item.request.dispatchEpoch) in serverActive
                                 }
                                 val droppedIds = prev.pendingResults.keys - reconciledResults.keys
                                 val now = nowMs()
@@ -639,9 +650,9 @@ class EdgeCoordinator(
                     mutex.withLock { gapBuffer.add(event) }
                     return true
                 }
-                // Guard `seq <= cursor` and corrupted partition inside the SAME critical section (#6700/#6738).
+                // Guard `seq <= cursor`, active session, and corrupted partition inside the SAME critical section (#6700/#6738/#6788).
                 val accepted = mutex.withLock {
-                    if (activeApi !== null && (activeApi !== api || (activePartition != null && activePartition != key))) return false
+                    if (sessionRevoked || activeApi !== api || activePartition != key) return false
                     if (store.load(key).corrupted) return@withLock false
                     var applied = false
                     store.update(key) { prev ->
@@ -672,7 +683,7 @@ class EdgeCoordinator(
                 }
                 var mergedJob: EdgePendingJob? = null
                 val shouldClaim = mutex.withLock {
-                    if (activeApi !== null && (activeApi !== api || (activePartition != null && activePartition != key))) return false
+                    if (sessionRevoked || activeApi !== api || activePartition != key) return false
                     val prev = store.load(key)
                     if (prev.corrupted || (event.seq > 0L && event.seq <= prev.cursor)) {
                         false
@@ -713,7 +724,7 @@ class EdgeCoordinator(
                 }
                 var running: Job? = null
                 val applied = mutex.withLock {
-                    if (activeApi !== null && (activeApi !== api || (activePartition != null && activePartition != key))) return false
+                    if (sessionRevoked || activeApi !== api || activePartition != key) return false
                     if (store.load(key).corrupted) return@withLock false
                     var ok = false
                     store.update(key) { prev ->
@@ -743,7 +754,7 @@ class EdgeCoordinator(
                 }
                 var running: Job? = null
                 val applied = mutex.withLock {
-                    if (activeApi !== null && (activeApi !== api || (activePartition != null && activePartition != key))) return false
+                    if (sessionRevoked || activeApi !== api || activePartition != key) return false
                     if (store.load(key).corrupted) return@withLock false
                     var ok = false
                     store.update(key) { prev ->
@@ -769,7 +780,7 @@ class EdgeCoordinator(
             is EdgeStreamEvent.JobUpdated -> {
                 if (event.seq > 0L) {
                     mutex.withLock {
-                        if (activeApi !== null && (activeApi !== api || (activePartition != null && activePartition != key))) return false
+                        if (sessionRevoked || activeApi !== api || activePartition != key) return false
                         if (store.load(key).corrupted) return@withLock
                         store.update(key) { prev ->
                             if (prev.corrupted || event.seq <= prev.cursor) prev else prev.copy(cursor = event.seq)
@@ -1006,16 +1017,30 @@ class EdgeCoordinator(
             throw EdgeException(EdgeErrorCode.EDGE_STALE_EPOCH, "approval reply dispatchEpoch mismatch")
         }
 
-        // Persist scoped local grant when user explicitly granted TTL so future `queued` jobs are verified locally (#6742).
+        launchVerifiedLease(pinned, job, saved, lease, expectedDispatchEpoch, isAutoClaim = false, hasLocalAuthorization = true, scope = scope)
+
+        // Persist scoped local grant ONLY AFTER lease verification succeeds AND ONLY when server confirmed BOTH grantId & grantExpiresAt (#6771/#6773).
         val requestedGrantTtl = grantTtlSec?.takeIf { it > 0 }
-        if (requestedGrantTtl != null) {
-            val grantId = reply.grantId?.takeIf { it.isNotBlank() } ?: "local-grant:$jobId"
-            val grantExpiresAt = reply.grantExpiresAt ?: (now + requestedGrantTtl * 1000L)
+        val serverGrantId = reply.grantId?.takeIf { it.isNotBlank() }
+        val serverGrantExpiresAt = reply.grantExpiresAt?.takeIf { it > now }
+        val grantAllowedForTarget = snapshot.targetOrigin?.startsWith("http://") != true &&
+            (snapshot.targetOrigin == null || (!snapshot.networkEpoch.isNullOrBlank() && snapshot.targetIdentity?.startsWith("tls_sha256:") == true)) &&
+            (snapshot.credentialRef == "none" || snapshot.targetIdentity?.startsWith("tls_sha256:") == true)
+        if (grantAllowedForTarget && requestedGrantTtl != null && serverGrantId != null && serverGrantExpiresAt != null) {
+            val maxTtlSec = if (job.risk == EdgeRiskLevel.MUTATING) EdgeConstants.MAX_MUTATING_GRANT_TTL_SEC else 24 * 3600
+            val boundedTtlSec = requestedGrantTtl.coerceIn(1, maxTtlSec)
+            val grantExpiresAt = minOf(serverGrantExpiresAt, now + boundedTtlSec * 1000L)
             val localGrant = EdgeLocalGrant(
-                grantId = grantId,
+                grantId = serverGrantId,
                 requesterScope = snapshot.requesterScope,
+                providerId = snapshot.providerId,
+                pairingEpoch = snapshot.pairingEpoch,
                 capabilityId = snapshot.capabilityId,
                 manifestHash = snapshot.manifestHash,
+                effectiveRisk = job.effectiveRisk,
+                method = job.method?.uppercase(),
+                canonicalActionPath = job.canonicalActionPath,
+                paramsDigest = snapshot.paramsDigest,
                 targetOrigin = snapshot.targetOrigin,
                 targetIdentity = snapshot.targetIdentity,
                 networkEpoch = snapshot.networkEpoch,
@@ -1027,16 +1052,14 @@ class EdgeCoordinator(
             mutex.withLock {
                 store.update(key) { prev ->
                     val pruned = prev.localGrants.filterValues { now < it.expiresAt }
-                    prev.copy(localGrants = pruned + (grantId to localGrant))
+                    prev.copy(localGrants = pruned + (serverGrantId to localGrant))
                 }
             }
         }
-
-        launchVerifiedLease(pinned, job, saved, lease, expectedDispatchEpoch, isAutoClaim = false, hasLocalAuthorization = true, scope = scope)
         return reply
     }
 
-    /** Claim a pre-approved `queued` job with pinned network/partition and verify single-source `ExecLease` + local grant before executing. */
+    /** Claim a pre-approved `queued` job ONLY after matching a valid local grant/approval BEFORE calling `/claim` (#6771). */
     private suspend fun claimAndExecuteQueued(
         api: AgentSwitchAPI,
         key: EdgePartitionKey,
@@ -1045,13 +1068,28 @@ class EdgeCoordinator(
     ) {
         if (!gate.canAcceptNewJob || sessionRevoked) return
         if (job.cancelRequestedAt != null) return
-        if (store.load(key).corrupted) return
+        val preState = store.load(key)
+        if (preState.corrupted) return
+        if (job.jobId in preState.completedJobIds || job.jobId in preState.activeLeases || job.jobId in preState.canceledJobIds) return
         val requireNetwork = job.targetOrigin != null
         val pinnedBinding = networkProvider()
         val pinnedNetworkEpoch = pinnedBinding?.networkEpoch
         if (requireNetwork && (pinnedBinding == null || pinnedBinding.isLost() || pinnedNetworkEpoch.isNullOrBlank())) {
             return
         }
+
+        // Verify local authorization BEFORE calling `/claim` so unauthorized/mismatched queued jobs NEVER consume a lease (#6771).
+        val preNow = nowMs()
+        val preSavedApproval = preState.savedApprovals[job.jobId]
+        val preMatchingGrant = if (preSavedApproval == null) {
+            findMatchingLocalGrant(preState.localGrants.values, key, job, pinnedNetworkEpoch, requireNetwork, preNow)
+        } else {
+            null
+        }
+        if (preSavedApproval == null && preMatchingGrant == null) {
+            return
+        }
+
         val pinned = PinnedExecutionContext(
             api = api,
             partition = key,
@@ -1070,29 +1108,29 @@ class EdgeCoordinator(
             return
         }
 
+        // Re-verify local authorization AFTER `/claim` suspension against current partition state & time.
         val state = store.load(key)
         val now = nowMs()
         val savedApproval = state.savedApprovals[job.jobId]
         val matchingGrant = if (savedApproval == null) {
-            findMatchingLocalGrant(state.localGrants.values, job, pinnedNetworkEpoch, requireNetwork, now)
+            findMatchingLocalGrant(state.localGrants.values, key, job, pinnedNetworkEpoch, requireNetwork, now)
         } else {
             null
         }
-        // Build execution snapshot ONLY from local savedApproval or locally persisted EdgeLocalGrant (never blind server trust; #6742).
         val saved = savedApproval ?: matchingGrant?.let { g ->
             EdgeSavedApproval(
                 jobId = job.jobId,
                 paramsDigest = job.paramsDigest,
                 snapshot = EdgeApprovalSnapshot(
                     requesterScope = g.requesterScope,
-                    providerId = job.providerId.ifBlank { activeProviderId ?: "device:${key.deviceId}" },
+                    providerId = g.providerId.ifBlank { job.providerId.ifBlank { activeProviderId ?: "device:${key.deviceId}" } },
                     pairingEpoch = key.pairingEpoch,
                     capabilityId = g.capabilityId,
                     manifestHash = g.manifestHash,
                     targetOrigin = g.targetOrigin,
                     targetIdentity = g.targetIdentity,
                     networkEpoch = g.networkEpoch,
-                    paramsDigest = job.paramsDigest,
+                    paramsDigest = g.paramsDigest.ifBlank { job.paramsDigest },
                     credentialRef = g.credentialRef,
                     credentialVersion = g.credentialVersion,
                     allowApprovedPrivate = if (g.allowApprovedPrivate) true else null,
@@ -1119,7 +1157,7 @@ class EdgeCoordinator(
             ),
             approvedAt = now,
         )
-        // `/claim` keeps the queued job's exact dispatchEpoch (#6673/#6737/#6742).
+        // `/claim` keeps the queued job's exact dispatchEpoch (#6673/#6737/#6742/#6771).
         runCatching {
             launchVerifiedLease(
                 pinned = pinned,
@@ -1134,8 +1172,10 @@ class EdgeCoordinator(
         }
     }
 
+    /** Exact 1:1 mirror of Daemon `policy.ts:grantMatchesSnapshot` (§2.2, #6635, #6771). */
     private fun findMatchingLocalGrant(
         grants: Collection<EdgeLocalGrant>,
+        key: EdgePartitionKey,
         job: EdgePendingJob,
         pinnedNetworkEpoch: String?,
         requireNetwork: Boolean,
@@ -1143,15 +1183,51 @@ class EdgeCoordinator(
     ): EdgeLocalGrant? {
         val jobCredRef = job.credentialRef.ifBlank { "none" }
         val jobCredVer = job.credentialVersion.ifBlank { "none" }
+        val jobMethod = job.method?.uppercase()
         return grants.firstOrNull { g ->
-            now < g.expiresAt &&
-                g.requesterScope == job.requesterScope &&
-                g.capabilityId == job.capabilityId &&
-                g.manifestHash == job.manifestHash &&
-                g.targetOrigin == job.targetOrigin &&
-                g.credentialRef == jobCredRef &&
-                g.credentialVersion == jobCredVer &&
-                (!requireNetwork || (!pinnedNetworkEpoch.isNullOrBlank() && g.networkEpoch == pinnedNetworkEpoch))
+            if (now >= g.expiresAt) return@firstOrNull false
+            if (g.requesterScope != job.requesterScope) return@firstOrNull false
+            if (g.providerId.isNotBlank() && job.providerId.isNotBlank() && g.providerId != job.providerId) return@firstOrNull false
+            if (g.pairingEpoch.isNotBlank() && g.pairingEpoch != key.pairingEpoch) return@firstOrNull false
+            if (g.capabilityId != job.capabilityId) return@firstOrNull false
+            if (g.manifestHash != job.manifestHash) return@firstOrNull false
+            if (EdgeRiskLevel.fromWire(g.effectiveRisk).rank < job.risk.rank) return@firstOrNull false
+
+            // Pure observation without target or credentials (e.g. `mobile.net.path`).
+            if (job.risk == EdgeRiskLevel.OBSERVE && job.targetOrigin == null && jobCredRef == "none") {
+                return@firstOrNull g.credentialRef == "none" && g.targetOrigin == null
+            }
+
+            // Plaintext http:// targets NEVER qualify for persistent grant reuse.
+            if (job.targetOrigin?.startsWith("http://") == true) return@firstOrNull false
+            if (jobCredRef != "none" && (g.targetIdentity.isNullOrBlank() || !g.targetIdentity.startsWith("tls_sha256:"))) {
+                return@firstOrNull false
+            }
+
+            if (requireNetwork) {
+                if (g.networkEpoch.isNullOrBlank() || pinnedNetworkEpoch.isNullOrBlank() || g.networkEpoch != pinnedNetworkEpoch) {
+                    return@firstOrNull false
+                }
+                if (g.targetIdentity.isNullOrBlank() || !g.targetIdentity.startsWith("tls_sha256:")) {
+                    return@firstOrNull false
+                }
+                if (job.targetIdentity.isNullOrBlank() || !EdgeCanonicalJson.digestEquals(g.targetIdentity, job.targetIdentity)) {
+                    return@firstOrNull false
+                }
+            } else if (g.targetOrigin != null) {
+                return@firstOrNull false
+            }
+
+            if (g.targetOrigin != job.targetOrigin) return@firstOrNull false
+            if (g.credentialRef != jobCredRef) return@firstOrNull false
+            if (g.credentialVersion != jobCredVer) return@firstOrNull false
+            if (jobMethod != null || g.method != null) {
+                if (jobMethod != g.method?.uppercase()) return@firstOrNull false
+            }
+            // Exact canonical action path & exact paramsDigest match — NEVER `startsWith` or wildcard (#6771).
+            if (g.canonicalActionPath.isBlank() || g.canonicalActionPath != job.canonicalActionPath) return@firstOrNull false
+            if (g.paramsDigest.isBlank() || g.paramsDigest != job.paramsDigest) return@firstOrNull false
+            true
         }
     }
 
@@ -1567,9 +1643,9 @@ class EdgeCoordinator(
         publish()
     }
 
-    /** Re-submit any unacked results in the current partition until `deliveryAcked == true && reply.jobId == item.jobId`. */
+    /** Re-submit any unacked retryable results in the current partition until `deliveryAcked == true && reply.jobId == item.jobId`. */
     suspend fun flushPendingResults(api: AgentSwitchAPI, key: EdgePartitionKey) {
-        val outbox = store.load(key).pendingResults.values.toList()
+        val outbox = store.load(key).pendingResults.values.filter { !it.reconcileNeeded }
         if (outbox.isEmpty()) return
         mutex.withLock { lastFlushAtByPartition[key.storageId] = nowMs() }
         for (item in outbox) {
@@ -1603,18 +1679,20 @@ class EdgeCoordinator(
         }
     }
 
-    /** Reconcile outbox items previously rejected with 404/409 against `/pending` so confirmed-terminal entries are pruned (#6742). */
+    /** Reconcile outbox items previously rejected with 404/409 against `/pending` (matching `jobId` + `dispatchEpoch`; #6742/#6771). */
     private suspend fun reconcilePendingOutbox(api: AgentSwitchAPI, key: EdgePartitionKey) {
         mutex.withLock { lastFlushAtByPartition[key.storageId] = nowMs() }
         val snap = runCatching { api.edgePendingJobs() }.getOrNull() ?: return
         if (snap.pairingEpoch != key.pairingEpoch) return
-        val serverJobIds = snap.jobs.mapTo(HashSet()) { it.jobId }
+        val serverActive = snap.jobs.mapTo(HashSet()) { it.jobId to it.dispatchEpoch }
         mutex.withLock {
             store.update(key) { prev ->
                 if (prev.corrupted || snap.cursor < prev.cursor) {
                     prev
                 } else {
-                    val kept = prev.pendingResults.filterValues { item -> !item.reconcileNeeded || item.jobId in serverJobIds }
+                    val kept = prev.pendingResults.filterValues { item ->
+                        !item.reconcileNeeded || (item.jobId to item.request.dispatchEpoch) in serverActive
+                    }
                     val dropped = prev.pendingResults.keys - kept.keys
                     prev.copy(
                         pendingResults = kept,

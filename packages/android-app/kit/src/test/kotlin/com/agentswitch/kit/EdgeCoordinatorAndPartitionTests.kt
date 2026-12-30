@@ -225,28 +225,33 @@ class EdgeCoordinatorAndPartitionTests {
         var pendingCalls = 0
         val transport = FakeTransport({ req, _ ->
             val body = when (req.path) {
+                "/edge/providers/register" -> """{"provider":{"providerId":"device:dev-1","pairingEpoch":"pe-1","manifestHash":"mh"}}"""
                 "/edge/jobs/pending" -> {
                     pendingCalls++
-                    """
-                        {
-                          "snapshot": true,
-                          "cursor": 25,
-                          "pairingEpoch": "pe-1",
-                          "jobs": [
+                    if (pendingCalls == 1) {
+                        """{"snapshot":true,"cursor":10,"pairingEpoch":"pe-1","jobs":[]}"""
+                    } else {
+                        """
                             {
-                              "jobId": "job-gap-1",
-                              "providerId": "device:dev-1",
+                              "snapshot": true,
+                              "cursor": 25,
                               "pairingEpoch": "pe-1",
-                              "capabilityId": "mobile.net.path",
-                              "manifestHash": "mh",
-                              "requesterScope": "local:terminal:t1:se1",
-                              "executionState": "pending_approval",
-                              "paramsDigest": "d1",
-                              "deadlineAt": 999999
+                              "jobs": [
+                                {
+                                  "jobId": "job-gap-1",
+                                  "providerId": "device:dev-1",
+                                  "pairingEpoch": "pe-1",
+                                  "capabilityId": "mobile.net.path",
+                                  "manifestHash": "mh",
+                                  "requesterScope": "local:terminal:t1:se1",
+                                  "executionState": "pending_approval",
+                                  "paramsDigest": "d1",
+                                  "deadlineAt": 999999
+                                }
+                              ]
                             }
-                          ]
-                        }
-                    """.trimIndent()
+                        """.trimIndent()
+                    }
                 }
                 "/edge/jobs/job-gap-1/notice-ack" -> """{"ok":true,"jobId":"job-gap-1","deliveryState":"delivered"}"""
                 else -> "{}"
@@ -254,7 +259,6 @@ class EdgeCoordinatorAndPartitionTests {
             body.toByteArray() to httpResponse(req.url)
         })
         val api = AgentSwitchAPI(endpoints = FixedEndpoint(lan), transport = transport, token = "tok")
-        val key = EdgePartitionKey("fp-mac-1", "dev-1", "pe-1")
         val coordinator = EdgeCoordinator(
             store = store,
             networkProvider = { fakeBinding() },
@@ -262,8 +266,10 @@ class EdgeCoordinatorAndPartitionTests {
                 EdgeRuntimeAvailability(EdgeRuntimeStatus.AVAILABLE.wire) to EdgeRuntimeAvailability(EdgeRuntimeStatus.AVAILABLE.wire)
             },
         )
+        val (key, _) = coordinator.syncAndReconcile(api, "fp-mac-1", "dev-1", this)
+        assertEquals(10L, store.load(key).cursor)
         coordinator.handleStreamEvent(api, key, EdgeStreamEvent.Gap(EdgeGapNotice(cursor = 25L, pairingEpoch = "pe-1")), this)
-        assertEquals(1, pendingCalls)
+        assertEquals(2, pendingCalls)
         assertEquals(25L, store.load(key).cursor)
         assertTrue("job-gap-1" in store.load(key).pendingJobs)
 
@@ -343,6 +349,8 @@ class EdgeCoordinatorAndPartitionTests {
                           "capabilityId": "mobile.net.path",
                           "manifestHash": "$manifestHash",
                           "requesterScope": "local:terminal:t1:se1",
+                          "effectiveRisk": "observe",
+                          "canonicalActionPath": "mobile.net.path",
                           "executionState": "queued",
                           "deliveryState": "pending",
                           "paramsDigest": "$paramsDigest",
@@ -414,15 +422,20 @@ class EdgeCoordinatorAndPartitionTests {
         val api = AgentSwitchAPI(endpoints = FixedEndpoint(lan), transport = transport, token = "tok")
         val store = MemoryEdgePartitionStore()
         val expectedKey = EdgePartitionKey("fp-1", "dev-1", "pe-1")
-        // Seed a locally persisted scoped grant so `job-queued-1` passes local grant verification (#6742).
+        // Seed a locally persisted scoped grant so `job-queued-1` passes local grant verification (#6742/#6771).
         store.update(expectedKey) { prev ->
             prev.copy(
                 localGrants = mapOf(
                     "grant-path-1" to EdgeLocalGrant(
                         grantId = "grant-path-1",
                         requesterScope = "local:terminal:t1:se1",
+                        providerId = "device:dev-1",
+                        pairingEpoch = "pe-1",
                         capabilityId = "mobile.net.path",
                         manifestHash = manifestHash,
+                        effectiveRisk = "observe",
+                        canonicalActionPath = "mobile.net.path",
+                        paramsDigest = paramsDigest,
                         expiresAt = now + 600_000L,
                     ),
                 ),

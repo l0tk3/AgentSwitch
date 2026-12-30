@@ -135,15 +135,22 @@ internal fun EdgeSettingsPage(onOpenApproval: (EdgePendingJob) -> Unit) {
         }
 
         val candidates = if (edge.enabled) edge.candidateFieldNetworks() else emptyList()
-        if (candidates.size > 1) {
-            val selectedHandle = edge.selectedFieldNetworkHandle
-            FormSection("Field Network", footer = "Prefer a specific local network when multiple interfaces are active.") {
+        val selectedHandle = edge.selectedFieldNetworkHandle
+        if (edge.enabled && (candidates.size > 1 || selectedHandle != null)) {
+            val selectedOffline = selectedHandle != null && candidates.none { it.first == selectedHandle }
+            FormSection("Field Network", footer = "Pinned interface stays unavailable if disconnected until reconnected or switched back to Auto.") {
                 NavRow(
                     label = "Auto (Wi-Fi / LAN)",
                     first = true,
                     value = if (selectedHandle == null) "Active" else "",
                     valueColor = Theme.done,
                 ) { edge.selectFieldNetwork(null) }
+                if (selectedOffline) {
+                    FormRow {
+                        Text("Selected Interface", Modifier.weight(1f), color = Theme.ink, style = plain(16), maxLines = 1)
+                        Text("Offline", color = Theme.failed, style = mono(13))
+                    }
+                }
                 candidates.forEach { (handle, label) ->
                     NavRow(
                         label = label,

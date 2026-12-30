@@ -502,7 +502,7 @@ object EdgeFieldTransport {
             call.execute().use { response ->
                 responseSeen = true
                 onStep(EdgeProgressStep.RESPONSE_RECEIVED)
-                if (response.code in 300..399) {
+                if (response.code in 300..399 && !response.header("Location").isNullOrBlank()) {
                     throw EdgeException(EdgeErrorCode.EDGE_REDIRECT_BLOCKED, "automatic redirects are disabled", responseReceived = true, requestSent = requestSent)
                 }
 
@@ -512,7 +512,7 @@ object EdgeFieldTransport {
 
                 onStep(EdgeProgressStep.REDACTING)
                 val redactor = EdgeRedactor(secrets = injectedSecrets, maxBytes = maxResponseBytes)
-                val bodyOut = if (upperMethod == "HEAD" && rawBytes.isEmpty()) {
+                val bodyOut = if ((upperMethod == "HEAD" || response.code == 204 || response.code == 304) && rawBytes.isEmpty()) {
                     EdgeRedactor.Outcome.Ok("", 0)
                 } else {
                     redactor.redactHttpBody(

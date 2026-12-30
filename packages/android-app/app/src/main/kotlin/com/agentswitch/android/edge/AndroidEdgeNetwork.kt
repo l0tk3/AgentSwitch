@@ -120,27 +120,48 @@ class AndroidEdgeNetwork(
         }
     }
 
-    /** Compute `(mobile.net.path availability, local-network capabilities availability)` for registration. */
+    /** Compute `(mobile.net.path availability, local-network capabilities availability)` for registration (#6783). */
     fun runtimeAvailabilities(): Pair<EdgeRuntimeAvailability, EdgeRuntimeAvailability> {
-        val hasNet = currentBinding() != null
-        val pathAvail = if (hasNet) {
-            EdgeRuntimeAvailability(EdgeRuntimeStatus.AVAILABLE.wire)
-        } else {
-            EdgeRuntimeAvailability(EdgeRuntimeStatus.UNAVAILABLE.wire, reason = "no_active_network")
+        val cm = connectivity
+        val binding: EdgeNetworkBinding?
+        val chosenNet: Network?
+        val pinnedHandle: Long?
+        synchronized(lock) {
+            if (currentBinding == null || currentBinding?.isLost() == true) {
+                updateSelectionLocked()
+            }
+            binding = currentBinding
+            chosenNet = currentNetwork
+            pinnedHandle = preferredNetworkHandle
         }
+        val selectedMissing = pinnedHandle != null && binding == null
+        val pathAvail = when {
+            binding != null -> EdgeRuntimeAvailability(EdgeRuntimeStatus.AVAILABLE.wire)
+            selectedMissing -> EdgeRuntimeAvailability(EdgeRuntimeStatus.UNAVAILABLE.wire, reason = "selected_network_unavailable")
+            else -> EdgeRuntimeAvailability(EdgeRuntimeStatus.UNAVAILABLE.wire, reason = "no_active_network")
+        }
+        val caps = if (cm != null && chosenNet != null) runCatching { cm.getNetworkCapabilities(chosenNet) }.getOrNull() else null
+        val isVpnOnly = caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+        val isLanCapable = caps == null || (!isVpnOnly &&
+            (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) || caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)))
         val targetSdk = appContext.applicationInfo?.targetSdkVersion ?: 36
         val granted = if (Build.VERSION.SDK_INT >= 37 && targetSdk >= 37) {
             ContextCompat.checkSelfPermission(appContext, PERMISSION_ACCESS_LOCAL_NETWORK) == PackageManager.PERMISSION_GRANTED
         } else {
             true
         }
-        val localAvail = EdgeCapabilities.evaluateLocalNetworkAvailability(
-            sdkInt = Build.VERSION.SDK_INT,
-            targetSdk = targetSdk,
-            permissionGranted = granted,
-            permanentlyDenied = userDeniedLocalNetwork,
-            hasActiveNetwork = hasNet,
-        )
+        val localAvail = when {
+            selectedMissing -> EdgeRuntimeAvailability(EdgeRuntimeStatus.UNAVAILABLE.wire, reason = "selected_network_unavailable")
+            binding != null && isVpnOnly -> EdgeRuntimeAvailability(EdgeRuntimeStatus.UNAVAILABLE.wire, reason = "vpn_only_network")
+            binding != null && !isLanCapable -> EdgeRuntimeAvailability(EdgeRuntimeStatus.UNAVAILABLE.wire, reason = "no_lan_network")
+            else -> EdgeCapabilities.evaluateLocalNetworkAvailability(
+                sdkInt = Build.VERSION.SDK_INT,
+                targetSdk = targetSdk,
+                permissionGranted = granted,
+                permanentlyDenied = userDeniedLocalNetwork,
+                hasActiveNetwork = binding != null,
+            )
+        }
         return pathAvail to localAvail
     }
 
@@ -214,7 +235,8 @@ class AndroidEdgeNetwork(
                 (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) || caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET))
         }
         preferredNetworkHandle?.let { handle ->
-            lanCandidates.firstOrNull { it.networkHandle == handle }?.let { return it }
+            // Explicit pinned selection stays unavailable when disconnected; NEVER silently fall back to Wi-Fi/cellular/VPN (#6783).
+            return lanCandidates.firstOrNull { it.networkHandle == handle }
         }
         if (lanCandidates.isNotEmpty()) return lanCandidates.first()
         return runCatching { cm.activeNetwork }.getOrNull()
