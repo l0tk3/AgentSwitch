@@ -79,7 +79,7 @@ struct EdgeToolsSettingsView: View {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(3))
                 guard !Task.isCancelled else { break }
-                await store.pollPending(client: model.client)
+                await store.pollWatched(client: model.client)
             }
         }
     }
@@ -185,13 +185,19 @@ struct EdgeToolsSettingsView: View {
 
     // MARK: - Active Grants
 
+    private var activeGrants: [EdgeGrant] {
+        let now = demoNow ?? Date()
+        return store.grants.filter { $0.isActive(now: now) }
+    }
+
     private var grantsSection: some View {
-        Section {
-            if store.grants.isEmpty {
+        let visibleGrants = activeGrants
+        return Section {
+            if visibleGrants.isEmpty {
                 Text("No active grants.")
                     .foregroundStyle(look.isClassic ? .secondary : Look.ink2)
             } else {
-                ForEach(store.grants) { grant in
+                ForEach(visibleGrants) { grant in
                     EdgeGrantRowView(
                         grant: grant,
                         busy: store.busyGrants.contains(grant.id),
@@ -202,7 +208,7 @@ struct EdgeToolsSettingsView: View {
                 }
             }
         } header: {
-            SectionLabel(store.grants.isEmpty ? "Active Grants" : "Active Grants (\(store.grants.count))")
+            SectionLabel(visibleGrants.isEmpty ? "Active Grants" : "Active Grants (\(visibleGrants.count))")
         }
     }
 

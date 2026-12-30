@@ -7,16 +7,20 @@ import XCTest
 @MainActor
 final class EdgeToolsStoreTests: XCTestCase {
     private final class MockTransport: HTTPTransport, @unchecked Sendable {
-        var handler: (URLRequest) throws -> (Data, Int)
-        private(set) var calls: [(method: String, path: String, body: Data?)] = []
+        private let lock = NSLock()
+        private let handler: (URLRequest) throws -> (Data, Int)
+        private var _calls: [(method: String, path: String, body: Data?)] = []
+        var calls: [(method: String, path: String, body: Data?)] { lock.withLock { _calls } }
 
         init(handler: @escaping (URLRequest) throws -> (Data, Int)) {
             self.handler = handler
         }
 
         func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
-            calls.append((request.httpMethod ?? "GET", request.url?.path ?? "", request.httpBody))
-            let (data, status) = try handler(request)
+            let (data, status) = try lock.withLock {
+                _calls.append((request.httpMethod ?? "GET", request.url?.path ?? "", request.httpBody))
+                return try handler(request)
+            }
             let headers = status == 404 && String(decoding: data, as: UTF8.self) == "404 Not Found"
                 ? ["Content-Type": "text/plain"]
                 : ["Content-Type": "application/json"]
@@ -139,8 +143,9 @@ final class EdgeToolsStoreTests: XCTestCase {
         await store.revokeGrant(store.grants[0], client: client)
         XCTAssertTrue(store.grants.isEmpty)
 
-        // Decide pending job with explicit allowApprovedPrivate=true sends correct payload and clears queue.
+        // Decide pending job with explicit allowApprovedPrivate=true (matching live draft) sends correct payload and clears queue.
         let item = try XCTUnwrap(store.pending.first)
+        store.setAllowApprovedPrivate(true, for: item.jobId)
         await store.submitDecision(for: item, approve: true, grantTtlSec: nil, allowApprovedPrivate: true, client: client)
         XCTAssertTrue(store.pending.isEmpty)
         XCTAssertNil(store.errorMessage)
@@ -356,6 +361,205 @@ final class EdgeToolsStoreTests: XCTestCase {
         nav.deskNode = "peer-remote-node"
         nav.channelsNode = "peer-remote-node"
         XCTAssertFalse(model.client.isRemote)
+    }
+
+    func testInterleavedRefreshWritesStaleOptOutAndUpgradeRecovery() async throws {
+        actor InterleavedTransport: HTTPTransport {
+            var pending: String
+            var phone = false
+            var revoked = false
+            var old = false
+            var providerNetworkEpoch = "net-A"
+            var held: String?
+            var continuation: CheckedContinuation<Void, Never>?
+            var nextPendingAfterPost: String?
+            var posts = 0
+            var readPaths = Set<String>()
+
+            init(_ pending: String = "") { self.pending = pending }
+            func setPending(_ value: String) { pending = value }
+            func setNextPendingAfterPost(_ value: String?) { nextPendingAfterPost = value }
+            func setOld(_ value: Bool) { old = value }
+            func setProviderEpoch(_ value: String) { providerNetworkEpoch = value }
+            func hold(_ path: String) { held = path; readPaths.removeAll() }
+            func waitHeld() async throws {
+                for _ in 0..<500 {
+                    if continuation != nil { return }
+                    try await Task.sleep(for: .milliseconds(2))
+                }
+                throw URLError(.timedOut)
+            }
+            func waitForReadSet() async throws {
+                for _ in 0..<500 {
+                    if readPaths.count >= 4 { return }
+                    try await Task.sleep(for: .milliseconds(2))
+                }
+                throw URLError(.timedOut)
+            }
+            func release() { continuation?.resume(); continuation = nil }
+            func postCount() -> Int { posts }
+
+            func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+                let path = request.url!.path
+                let verb = request.httpMethod ?? "GET"
+                let body: String
+                var status = 200
+                switch (verb, path) {
+                case ("GET", "/edge/providers"):
+                    body = """
+                    {"enabled":true,"providers":[{"providerId":"device:d","kind":"mobile","platform":"android","name":"Android","transport":"reverse_sse","pairingEpoch":"p","availability":{"backhaulReady":"ready","canAcceptNewJob":true,"activeJobs":[],"targetReachable":{},"networkEpoch":"\(providerNetworkEpoch)"},"capabilities":[],"manifestHash":"m"}]}
+                    """
+                case ("GET", "/edge/admin/pending"):
+                    body = old ? "404 Not Found" : "{\"pending\":[\(pending)]}"
+                    if old { status = 404 }
+                case ("GET", "/edge/devices"):
+                    body = """
+                    {"devices":[{"deviceId":"d","name":"Android","platform":"android","role":"phone","edgeEnabled":\(phone),"pairingEpoch":"p","updatedAt":100}]}
+                    """
+                case ("PATCH", "/edge/devices/d"):
+                    phone = true
+                    body = #"{"setting":{"deviceId":"d","edgeEnabled":true,"pairingEpoch":"p","updatedAt":101}}"#
+                case ("GET", "/edge/grants"):
+                    body = revoked
+                        ? #"{"grants":[]}"#
+                        : #"{"grants":[{"id":"g","requesterScope":"test","providerId":"local","pairingEpoch":"ep","capabilityId":"pc.system.info","manifestHash":"hash","effectiveRisk":"observe","credentialRef":"none","credentialVersion":"0","createdAt":10,"expiresAt":2000000000000}]}"#
+                case ("DELETE", "/edge/grants/g"):
+                    revoked = true
+                    body = #"{"ok":true}"#
+                case ("POST", _):
+                    posts += 1
+                    pending = nextPendingAfterPost ?? ""
+                    nextPendingAfterPost = nil
+                    body = #"{"job":{"id":"A","executionState":"succeeded"}}"#
+                default:
+                    throw URLError(.badURL)
+                }
+                if verb == "GET" { readPaths.insert(path) }
+                if path == held {
+                    held = nil
+                    await withCheckedContinuation { continuation = $0 }
+                }
+                return (Data(body.utf8), HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!)
+            }
+        }
+
+        // ① Old refreshAll returning empty pending must NOT dismiss newer pollPending(B).
+        do {
+            let t = InterleavedTransport()
+            let c = DaemonClient(port: 4711, transport: t)
+            let s = EdgeToolsStore()
+            await t.hold("/edge/admin/pending")
+            let old = Task { await s.refreshAll(client: c) }
+            try await t.waitHeld()
+            await t.setPending(samplePendingJSON(jobId: "B"))
+            await s.pollPending(client: c)
+            XCTAssertEqual(s.pending.first?.jobId, "B")
+            await t.release()
+            await old.value
+            XCTAssertEqual(s.pending.first?.jobId, "B")
+        }
+
+        // ② Poll started during decision must NOT resurrect decided job A.
+        do {
+            let t = InterleavedTransport(samplePendingJSON(jobId: "A"))
+            let c = DaemonClient(port: 4711, transport: t)
+            let s = EdgeToolsStore()
+            await s.pollPending(client: c)
+            let a = try XCTUnwrap(s.pending.first)
+            await t.hold("/edge/admin/jobs/A/decision")
+            let decision = Task { await s.submitDecision(for: a, approve: true, client: c) }
+            try await t.waitHeld()
+            let stalePollTransport = InterleavedTransport(samplePendingJSON(jobId: "A"))
+            await stalePollTransport.hold("/edge/admin/pending")
+            let poll = Task { await s.pollPending(client: DaemonClient(port: 4711, transport: stalePollTransport)) }
+            try await stalePollTransport.waitHeld()
+            await t.release()
+            await decision.value
+            XCTAssertTrue(s.pending.isEmpty)
+            await stalePollTransport.release()
+            await poll.value
+            XCTAssertTrue(s.pending.isEmpty)
+        }
+
+        // ③ Stale refreshAll cannot undo device toggle or grant revocation.
+        do {
+            let t = InterleavedTransport()
+            let c = DaemonClient(port: 4711, transport: t)
+            let s = EdgeToolsStore()
+            await s.refreshAll(client: c)
+            let d = try XCTUnwrap(s.devices.first)
+            let g = try XCTUnwrap(s.grants.first)
+            await t.hold("/edge/admin/pending")
+            let refresh = Task { await s.refreshAll(client: c) }
+            try await t.waitHeld()
+            try await t.waitForReadSet()
+            await s.setDeviceEnabled(d, enabled: true, client: c)
+            await s.revokeGrant(g, client: c)
+            XCTAssertTrue(s.grants.isEmpty)
+            XCTAssertEqual(s.devices.first?.edgeEnabled, true)
+            await t.release()
+            await refresh.value
+            XCTAssertEqual(s.devices.first?.edgeEnabled, true)
+            XCTAssertTrue(s.grants.isEmpty)
+        }
+
+        // ④ Stale callback from another window cannot approve with allowApprovedPrivate=true after opt-out.
+        do {
+            let t = InterleavedTransport(samplePendingJSON(jobId: "A"))
+            let c = DaemonClient(port: 4711, transport: t)
+            let s = EdgeToolsStore()
+            await s.pollPending(client: c)
+            let a = try XCTUnwrap(s.pending.first)
+            s.setAllowApprovedPrivate(true, for: "A")
+            s.setAllowApprovedPrivate(false, for: "A")
+            await s.submitDecision(for: a, approve: true, allowApprovedPrivate: true, client: c)
+            let postCount = await t.postCount()
+            XCTAssertEqual(postCount, 0)
+        }
+
+        // ⑤ Older 404 daemon recovers automatically after backoff and pollWatched refreshes providers.
+        do {
+            let t = InterleavedTransport(samplePendingJSON(jobId: "A"))
+            let c = DaemonClient(port: 4711, transport: t)
+            let s = EdgeToolsStore()
+            await t.setOld(true)
+            await s.pollPending(client: c)
+            XCTAssertTrue(s.unsupported)
+            await t.setOld(false)
+            s.clock = { Date(timeIntervalSince1970: 1_800_000_000) }
+            await s.pollPending(client: c)
+            XCTAssertFalse(s.unsupported)
+            XCTAssertEqual(s.pending.first?.jobId, "A")
+            await t.setProviderEpoch("net-B")
+            await s.pollWatched(client: c)
+            XCTAssertEqual(s.providers.first?.availability.networkEpoch, "net-B")
+        }
+
+        // ⑥ Later on A keeps A deferred when B arrives, and deciding B allows popup to close while A stays in Settings (#6716, #6718).
+        do {
+            let t = InterleavedTransport(samplePendingJSON(jobId: "A"))
+            let c = DaemonClient(port: 4711, transport: t)
+            let s = EdgeToolsStore()
+            await s.pollPending(client: c)
+            s.dismissPopup(for: ["A"])
+            XCTAssertTrue(s.popupPending.isEmpty)
+            XCTAssertTrue(s.shouldCloseApprovalPanel)
+
+            // B arrives alongside deferred A -> popup shows ONLY B.
+            await t.setPending("\(samplePendingJSON(jobId: "A")),\(samplePendingJSON(jobId: "B"))")
+            await s.pollPending(client: c)
+            XCTAssertEqual(s.pending.map(\.jobId), ["A", "B"])
+            XCTAssertEqual(s.popupPending.map(\.jobId), ["B"])
+            XCTAssertFalse(s.shouldCloseApprovalPanel)
+
+            // Decide B (server still keeps deferred A) -> popup closes while A stays in Settings.
+            let b = try XCTUnwrap(s.popupPending.first)
+            await t.setNextPendingAfterPost(samplePendingJSON(jobId: "A"))
+            await s.submitDecision(for: b, approve: false, client: c)
+            XCTAssertEqual(s.pending.map(\.jobId), ["A"])
+            XCTAssertTrue(s.popupPending.isEmpty)
+            XCTAssertTrue(s.shouldCloseApprovalPanel)
+        }
     }
 
     func testEdgeApprovalCardAndSettingsRenderCleanlyInClassicAndPixel() async throws {

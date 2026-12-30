@@ -358,15 +358,27 @@ struct SettingsView: View {
                 ForEach(SettingsGroup.allCases) { group in
                     Section(group.title) {
                         ForEach(group.tabs) { tab in
-                            // Agents: how many installs have an update (docs/agents-v0.md §4). The tag goes on last: with the
-                            // badge outside it the list does not take the row for one it may select (macOS 27; the whole
-                            // first group could not be clicked, 2026-10-06).
-                            Label(tab.title, systemImage: tab.symbol).badge(sidebarBadge(for: tab)).tag(tab)
+                            // Agents / Edge Tools: show compact count without SwiftUI `.badge`'s wide trailing
+                            // reservation that clips "Edge Tools" in the sidebar (`#6709`). Keep `.tag` last so
+                            // macOS 27 list selection hits every row.
+                            let count = sidebarBadge(for: tab)
+                            HStack(spacing: 4) {
+                                Label(tab.title, systemImage: tab.symbol)
+                                    .lineLimit(1)
+                                if count > 0 {
+                                    Spacer(minLength: 2)
+                                    Text(verbatim: "\(count)")
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                        .fixedSize()
+                                }
+                            }
+                            .tag(tab)
                         }
                     }
                 }
             }
-            .navigationSplitViewColumnWidth(min: 218, ideal: 226, max: 260)
+            .navigationSplitViewColumnWidth(min: 228, ideal: 238, max: 264)
             .toolbar(removing: .sidebarToggle)
         } detail: {
             VStack(spacing: 0) {

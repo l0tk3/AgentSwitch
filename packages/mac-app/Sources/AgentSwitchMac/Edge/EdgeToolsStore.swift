@@ -14,6 +14,9 @@ final class EdgeToolsStore {
         var selectedGrantTtl: Int? = nil
     }
 
+    /// Backoff before re-probing a previously 404 daemon during background polling (`#6714`).
+    static let unsupportedRecheckInterval: TimeInterval = 30
+
     private(set) var enabled = true
     private(set) var providers: [EdgeProvider] = []
     private(set) var devices: [EdgeDeviceSetting] = []
@@ -39,8 +42,13 @@ final class EdgeToolsStore {
     @ObservationIgnored var onPendingArrived: (() -> Void)?
 
     @ObservationIgnored private var knownPendingIds: Set<String> = []
-    @ObservationIgnored private var refreshGen = 0
+    /// Per-resource monotonic generation counters prevent stale reads from overwriting newer reads or writes (`#6714`).
+    @ObservationIgnored private var providersGen = 0
+    @ObservationIgnored private var devicesGen = 0
+    @ObservationIgnored private var grantsGen = 0
     @ObservationIgnored private var pendingGen = 0
+    @ObservationIgnored private var loadingGen = 0
+    @ObservationIgnored private var unsupportedAt: Date?
     @ObservationIgnored var clock: () -> Date = Date.init
     /// Demo preview mode: prevents live polling from overwriting synthetic data.
     @ObservationIgnored private(set) var isDemo = false
@@ -54,9 +62,10 @@ final class EdgeToolsStore {
         pending.filter { !dismissedPopupJobs.contains($0.jobId) }
     }
 
-    /// True only when no pending approvals remain; a late response for an earlier job never closes a newer job's panel.
+    /// True only when no non-deferred popup approvals remain; a deferred (`Later`) job stays in Settings
+    /// without blocking the popup from closing once newly arrived jobs are decided (`#6716`, `#6718`).
     var shouldCloseApprovalPanel: Bool {
-        pending.isEmpty
+        popupPending.isEmpty
     }
 
     func draft(for jobId: String) -> ApprovalDraft {
@@ -85,66 +94,110 @@ final class EdgeToolsStore {
         devices.filter { $0.isMissingRole }
     }
 
-    /// Full refresh of providers, devices, grants, and pending approvals.
-    func refreshAll(client: DaemonClient) async {
+    /// Clears `unsupported` immediately after a daemon restart/upgrade so polling resumes without waiting for backoff.
+    func resetUnsupported() {
+        unsupported = false
+        unsupportedAt = nil
+    }
+
+    /// Full refresh of providers, devices, grants, and pending approvals using per-resource generation guards.
+    func refreshAll(client: DaemonClient, silent: Bool = false, notifyPending: Bool = false) async {
         guard !isDemo else { return }
-        refreshGen += 1
-        let gen = refreshGen
-        loading = true
-        defer {
-            if gen == refreshGen { loading = false }
+        providersGen += 1; let prGen = providersGen
+        devicesGen += 1; let dGen = devicesGen
+        grantsGen += 1; let gGen = grantsGen
+        pendingGen += 1; let pGen = pendingGen
+
+        var myLoadGen: Int?
+        if !silent {
+            loadingGen += 1
+            myLoadGen = loadingGen
+            loading = true
         }
+        defer {
+            if let myLoadGen, myLoadGen == loadingGen { loading = false }
+        }
+
         do {
             async let providersCall = client.edgeProviders()
             async let devicesCall = client.edgeDevices()
             async let grantsCall = client.edgeGrants(includeRevoked: false)
             async let pendingCall = client.edgeAdminPending()
             let (provResp, devList, grantList, pendingList) = try await (providersCall, devicesCall, grantsCall, pendingCall)
-            guard gen == refreshGen else { return }
             unsupported = false
+            unsupportedAt = nil
             hasLoaded = true
-            enabled = provResp.enabled
-            providers = provResp.providers
-            devices = devList
-            grants = grantList
-            applyPending(pendingList, notify: false)
-            errorMessage = nil
-            syncVersion &+= 1
+            if prGen == providersGen {
+                enabled = provResp.enabled
+                providers = provResp.providers
+            }
+            if dGen == devicesGen {
+                devices = devList
+                syncVersion &+= 1
+            }
+            if gGen == grantsGen {
+                grants = grantList
+            }
+            if pGen == pendingGen {
+                applyPending(pendingList, notify: notifyPending)
+            }
+            if !silent { errorMessage = nil }
         } catch DaemonError.notSupported {
-            guard gen == refreshGen else { return }
-            unsupported = true
-            hasLoaded = true
-            providers = []
-            devices = []
-            grants = []
-            applyPending([], notify: false)
-            errorMessage = nil
-            syncVersion &+= 1
+            if prGen == providersGen, dGen == devicesGen, gGen == grantsGen, pGen == pendingGen {
+                unsupported = true
+                unsupportedAt = clock()
+                hasLoaded = true
+                providers = []
+                devices = []
+                grants = []
+                applyPending([], notify: false)
+                if !silent { errorMessage = nil }
+                syncVersion &+= 1
+            }
         } catch is CancellationError {
             return
         } catch {
-            guard gen == refreshGen else { return }
-            errorMessage = EdgeApprovalPolicy.explainError(error)
-            syncVersion &+= 1
+            if !silent, prGen == providersGen {
+                errorMessage = EdgeApprovalPolicy.explainError(error)
+                syncVersion &+= 1
+            }
         }
     }
 
-    /// Lightweight poll of `GET /edge/admin/pending` called from `AppModel.pollOnce()` and active Settings views.
+    /// Periodic 3-second refresh while `Settings › Edge Tools` is visible: updates providers (networkEpoch /
+    /// targetReachable), devices, grants, and pending approvals without spinner flicker (`#6713`).
+    func pollWatched(client: DaemonClient) async {
+        guard !isDemo else { return }
+        if unsupported, !shouldRecheckUnsupported() { return }
+        await refreshAll(client: client, silent: true, notifyPending: true)
+    }
+
+    /// Lightweight poll of `GET /edge/admin/pending` called from `AppModel.pollOnce()`.
+    /// Re-probes after backoff if an older daemon previously returned 404 (`#6714`).
     func pollPending(client: DaemonClient, notify: Bool = true) async {
-        guard !isDemo, !unsupported else { return }
+        guard !isDemo else { return }
+        if unsupported, !shouldRecheckUnsupported() { return }
         pendingGen += 1
         let gen = pendingGen
         do {
             let list = try await client.edgeAdminPending()
             guard gen == pendingGen else { return }
+            unsupported = false
+            unsupportedAt = nil
             applyPending(list, notify: notify)
         } catch DaemonError.notSupported {
             guard gen == pendingGen else { return }
             unsupported = true
+            unsupportedAt = clock()
             applyPending([], notify: false)
         } catch {
             // Silent on transient poll errors so background polling never spams banners.
         }
+    }
+
+    private func shouldRecheckUnsupported() -> Bool {
+        guard let at = unsupportedAt else { return true }
+        return abs(clock().timeIntervalSince(at)) >= Self.unsupportedRecheckInterval
     }
 
     func setDeviceEnabled(_ device: EdgeDeviceSetting, enabled next: Bool, client: DaemonClient) async {
@@ -157,8 +210,11 @@ final class EdgeToolsStore {
         defer { busyDevices.remove(device.deviceId) }
         errorMessage = nil
         statusMessage = nil
+        // Invalidate any in-flight device list reads so stale snapshots cannot undo this toggle (`#6714`).
+        devicesGen += 1
         do {
             let updated = try await client.setEdgeDeviceEnabled(id: device.deviceId, enabled: next)
+            devicesGen += 1
             if let idx = devices.firstIndex(where: { $0.deviceId == device.deviceId }) {
                 let old = devices[idx]
                 devices[idx] = EdgeDeviceSetting(
@@ -175,8 +231,10 @@ final class EdgeToolsStore {
                 ? "Enabled Edge Tools for \(device.name)."
                 : "Disabled Edge Tools for \(device.name)."
             syncVersion &+= 1
-            // Refresh provider list so mobile provider status reflects toggle immediately.
-            if let provResp = try? await client.edgeProviders() {
+            // Refresh provider list with generation guard so mobile provider status reflects toggle immediately.
+            providersGen += 1
+            let prGen = providersGen
+            if let provResp = try? await client.edgeProviders(), prGen == providersGen {
                 enabled = provResp.enabled
                 providers = provResp.providers
             }
@@ -193,17 +251,23 @@ final class EdgeToolsStore {
         defer { busyGrants.remove(grant.id) }
         errorMessage = nil
         statusMessage = nil
+        // Invalidate any in-flight grant reads so stale snapshots cannot resurrect this grant (`#6714`).
+        grantsGen += 1
         do {
             try await client.revokeEdgeGrant(id: grant.id)
+            grantsGen += 1
             grants.removeAll { $0.id == grant.id }
             statusMessage = "Revoked grant for \(grant.capabilityId)."
         } catch DaemonError.http(status: 404, _) {
             // Idempotent cleanup if grant already expired or was revoked concurrently.
+            grantsGen += 1
             grants.removeAll { $0.id == grant.id }
         } catch {
             errorMessage = EdgeApprovalPolicy.explainError(error)
         }
-        if let latest = try? await client.edgeGrants(includeRevoked: false) {
+        grantsGen += 1
+        let gGen = grantsGen
+        if let latest = try? await client.edgeGrants(includeRevoked: false), gGen == grantsGen {
             grants = latest
         }
     }
@@ -217,22 +281,33 @@ final class EdgeToolsStore {
     ) async {
         guard !isDemo else { return }
         guard !busyJobs.contains(item.jobId) else { return }
-        // Verify the item is still the exact pending job (same jobId, paramsDigest, deadlineAt) before sending (#6675).
+        // Verify the item still matches the live pending snapshot across ALL frozen fields before sending (#6675, #6716).
         guard let current = pending.first(where: { $0.jobId == item.jobId }) else {
             errorMessage = "This approval request is no longer pending."
             return
         }
-        guard current.paramsDigest == item.paramsDigest, current.deadlineAt == item.deadlineAt else {
+        guard current == item else {
             errorMessage = "This approval request changed before submission; please review again."
             return
         }
-        if approve, clock().timeIntervalSince1970 * 1000 >= current.deadlineAt {
-            pending.removeAll { $0.jobId == item.jobId }
-            drafts.removeValue(forKey: item.jobId)
-            dismissedPopupJobs.remove(item.jobId)
-            knownPendingIds.remove(item.jobId)
-            errorMessage = EdgeApprovalPolicy.explainError(DaemonError.http(status: 409, message: "edge_expired"))
-            return
+        // Verify caller's approval options still match the live single-source draft so a stale window callback
+        // cannot re-enable `allowApprovedPrivate` or a TTL after the user unchecked it (#6714).
+        if approve {
+            let liveDraft = draft(for: current.jobId)
+            guard allowApprovedPrivate == liveDraft.allowApprovedPrivate,
+                  grantTtlSec == liveDraft.selectedGrantTtl else {
+                errorMessage = "Approval options changed before submission; please review again."
+                return
+            }
+            if clock().timeIntervalSince1970 * 1000 >= current.deadlineAt {
+                pendingGen += 1
+                pending.removeAll { $0.jobId == item.jobId }
+                drafts.removeValue(forKey: item.jobId)
+                dismissedPopupJobs.remove(item.jobId)
+                knownPendingIds.remove(item.jobId)
+                errorMessage = EdgeApprovalPolicy.explainError(DaemonError.http(status: 409, message: "edge_expired"))
+                return
+            }
         }
 
         busyJobs.insert(item.jobId)
@@ -246,10 +321,11 @@ final class EdgeToolsStore {
             grantTtlSec: grantTtlSec,
             allowApprovedPrivate: allowApprovedPrivate
         )
-        let pollGenAtStart = pendingGen
 
         do {
             let response = try await client.decideEdgeAdminJob(id: current.jobId, decision: payload)
+            // Invalidate any in-flight pending polls that started before this decision landed so they cannot resurrect it (#6714).
+            pendingGen += 1
             pending.removeAll { $0.jobId == current.jobId }
             drafts.removeValue(forKey: current.jobId)
             dismissedPopupJobs.remove(current.jobId)
@@ -260,24 +336,23 @@ final class EdgeToolsStore {
             } else {
                 statusMessage = "Denied \(current.capabilityId)."
             }
-            // Only trigger a follow-up pending refresh if no newer poll superseded while this decision was in flight.
-            if pendingGen == pollGenAtStart {
-                await pollPending(client: client, notify: false)
-            }
-            if let latestGrants = try? await client.edgeGrants(includeRevoked: false) {
+            // Fetch fresh post-decision queue so any newly arrived sibling job B is preserved while A stays gone.
+            await pollPending(client: client, notify: false)
+            grantsGen += 1
+            let gGen = grantsGen
+            if let latestGrants = try? await client.edgeGrants(includeRevoked: false), gGen == grantsGen {
                 grants = latestGrants
             }
         } catch DaemonError.http(status: 409, let msg) {
-            // Stale / expired / already decided: remove only this job from pending queue and resync cleanly.
+            pendingGen += 1
             pending.removeAll { $0.jobId == current.jobId }
             drafts.removeValue(forKey: current.jobId)
             dismissedPopupJobs.remove(current.jobId)
             knownPendingIds.remove(current.jobId)
             errorMessage = EdgeApprovalPolicy.explainError(DaemonError.http(status: 409, message: msg))
-            if pendingGen == pollGenAtStart {
-                await pollPending(client: client, notify: false)
-            }
+            await pollPending(client: client, notify: false)
         } catch DaemonError.http(status: 404, _) {
+            pendingGen += 1
             pending.removeAll { $0.jobId == current.jobId }
             drafts.removeValue(forKey: current.jobId)
             dismissedPopupJobs.remove(current.jobId)
@@ -321,6 +396,7 @@ final class EdgeToolsStore {
     ) {
         isDemo = true
         unsupported = false
+        unsupportedAt = nil
         hasLoaded = true
         loading = false
         self.enabled = enabled
@@ -331,6 +407,7 @@ final class EdgeToolsStore {
         self.demoNow = now
         self.knownPendingIds = Set(pending.map(\.jobId))
         self.dismissedPopupJobs = []
+        self.drafts = [:]
         self.errorMessage = nil
         self.statusMessage = nil
         self.syncVersion &+= 1

@@ -697,7 +697,14 @@ enum DesignPreview {
             name: "Alex's iPhone",
             transport: .reverseSse,
             pairingEpoch: "pe-7f31a9c0",
-            availability: EdgeProviderHealth(backhaulReady: .ready, canAcceptNewJob: true, networkEpoch: "wifi-home-01"),
+            availability: EdgeProviderHealth(
+                backhaulReady: .ready,
+                canAcceptNewJob: true,
+                targetReachable: [
+                    "https://status.example.com": EdgeTargetReachability(status: .reachable, networkEpoch: "wifi-home-01", checkedAt: nowMs - 45_000)
+                ],
+                networkEpoch: "wifi-home-01"
+            ),
             capabilities: [
                 EdgeCapabilityManifest(id: "mobile.net.path", version: "1.0.0", title: "Network Path", summary: "Current radio and interface summary", riskFloor: .observe),
                 EdgeCapabilityManifest(id: "mobile.net.diag", version: "1.0.0", title: "Mobile Diag", summary: "On-device DNS/TCP/TLS check", riskFloor: .scopedRead, runtimeAvailability: EdgeCapabilityAvailability(status: .needsUserAction, reason: "Local Network permission needed")),
@@ -743,14 +750,14 @@ enum DesignPreview {
                 jobId: "job-edge-demo-01",
                 providerId: "local",
                 capabilityId: "pc.net.http",
-                effectiveRisk: .scopedRead,
+                effectiveRisk: .mutating,
                 targetOrigin: "https://api.example.com",
                 targetIdentity: "tls_sha256:4e07408562bedb8b60ce05c1decfe3ad16b72230967de01f640b7e4729b49fce",
                 method: "GET",
-                canonicalActionPath: "/v1/deployments/status",
+                canonicalActionPath: "GET /v1/deployments/status",
                 impactSummary: "GET https://api.example.com/v1/deployments/status via local PC",
                 credentialRef: "none",
-                credentialVersion: "0",
+                credentialVersion: "none",
                 requesterScope: "local:terminal:term-01:sess-a1",
                 requesterHandle: "@claude-code",
                 pairingEpoch: "local-epoch-01",

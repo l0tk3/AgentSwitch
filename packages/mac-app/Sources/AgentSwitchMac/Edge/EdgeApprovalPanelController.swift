@@ -70,7 +70,7 @@ final class EdgeApprovalPanelController {
             },
             closePanel: { [weak self] in
                 guard let self else { return }
-                let ids = self.model.edgeTools.pending.map(\.jobId)
+                let ids = self.model.edgeTools.popupPending.map(\.jobId)
                 self.model.edgeTools.dismissPopup(for: ids)
                 self.close()
             }
@@ -79,7 +79,7 @@ final class EdgeApprovalPanelController {
         closeObserver = NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: panel, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
-                let ids = self.model.edgeTools.pending.map(\.jobId)
+                let ids = self.model.edgeTools.popupPending.map(\.jobId)
                 self.model.edgeTools.dismissPopup(for: ids)
                 self.onVisibilityChange(false)
             }
@@ -117,20 +117,25 @@ struct EdgeApprovalPanelView: View {
             }
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
-                    if store.pending.isEmpty {
+                    if store.popupPending.isEmpty {
                         Text("No pending local approval requests.")
                             .font(look.isClassic ? .callout : .system(size: 12, design: .monospaced))
                             .foregroundStyle(look.isClassic ? .secondary : Look.ink2)
                             .frame(maxWidth: .infinity, alignment: .center)
                             .padding(.vertical, 32)
                     } else {
-                        ForEach(store.pending) { item in
+                        ForEach(store.popupPending) { item in
                             EdgeApprovalCardView(
                                 pending: item,
                                 draft: store.draft(for: item.jobId),
                                 busy: store.busyJobs.contains(item.jobId),
                                 fixedNow: demoNow,
-                                onDismissLater: closePanel,
+                                onDismissLater: {
+                                    store.dismissPopup(for: [item.jobId])
+                                    if store.shouldCloseApprovalPanel {
+                                        closePanel()
+                                    }
+                                },
                                 onAllowPrivateChanged: { store.setAllowApprovedPrivate($0, for: item.jobId) },
                                 onGrantTtlChanged: { store.setSelectedGrantTtl($0, for: item.jobId) }
                             ) { approve, ttl, allowPrivate in
@@ -158,7 +163,7 @@ struct EdgeApprovalPanelView: View {
         }
         .background(Look.ground)
         .frame(minWidth: 500, minHeight: 380)
-        .onChange(of: store.pending.isEmpty) { _, empty in
+        .onChange(of: store.popupPending.isEmpty) { _, empty in
             if empty, !store.isDemo { closePanel() }
         }
     }
@@ -171,7 +176,7 @@ struct EdgeApprovalPanelView: View {
                 .font(look.isClassic ? .headline : .system(size: 13, weight: .semibold, design: .monospaced))
                 .foregroundStyle(look.isClassic ? .primary : Look.ink)
             Spacer(minLength: 8)
-            Text("\(store.pending.count) pending")
+            Text("\(store.popupPending.count) pending")
                 .font(look.isClassic ? .caption.monospacedDigit() : .system(size: 11, design: .monospaced))
                 .foregroundStyle(look.isClassic ? .secondary : Look.ink2)
         }

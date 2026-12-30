@@ -398,6 +398,7 @@ final class AppModel {
         if let pid = s.pid, pid != daemonState.pid {
             agentsApplied = config.get().agentBinaries
             holdApplied = (launchedConfig.get() ?? config.get()).holdTerminals
+            edgeTools.resetUnsupported()
         }
         if !s.isRunning {
             daemonReady = false

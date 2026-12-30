@@ -4,16 +4,20 @@ import XCTest
 
 final class EdgeToolsTests: XCTestCase {
     private final class StubTransport: HTTPTransport, @unchecked Sendable {
-        var handler: (URLRequest) throws -> (Data, Int)
-        private(set) var requests: [URLRequest] = []
+        private let lock = NSLock()
+        private let handler: (URLRequest) throws -> (Data, Int)
+        private var _requests: [URLRequest] = []
+        var requests: [URLRequest] { lock.withLock { _requests } }
 
         init(handler: @escaping (URLRequest) throws -> (Data, Int)) {
             self.handler = handler
         }
 
         func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
-            requests.append(request)
-            let (data, status) = try handler(request)
+            let (data, status) = try lock.withLock {
+                _requests.append(request)
+                return try handler(request)
+            }
             let resp = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
             return (data, resp)
         }
@@ -314,13 +318,30 @@ final class EdgeToolsTests: XCTestCase {
         )
         XCTAssertEqual(nullEpoch.effectiveReachability(for: origin, now: now), .unverified)
 
-        // 4) Same network epoch but stale evidence (24h old) -> downgraded to unverified.
-        let expired = EdgeProviderHealth(
+        // 4) Exact 5-minute (300_000ms) boundary aligned with daemon 0aad893c (#6695 / #6709):
+        //    300_000ms remains reachable; 300_001ms is downgraded to unverified.
+        let atBoundary = EdgeProviderHealth(
             backhaulReady: .ready,
             canAcceptNewJob: true,
-            targetReachable: [origin: EdgeTargetReachability(status: .reachable, networkEpoch: "net-B", checkedAt: nowMs - 86_400_000)],
+            targetReachable: [origin: EdgeTargetReachability(status: .reachable, networkEpoch: "net-B", checkedAt: nowMs - 300_000)],
             networkEpoch: "net-B"
         )
-        XCTAssertEqual(expired.effectiveReachability(for: origin, now: now), .unverified)
+        XCTAssertEqual(atBoundary.effectiveReachability(for: origin, now: now), .reachable)
+
+        let pastBoundary = EdgeProviderHealth(
+            backhaulReady: .ready,
+            canAcceptNewJob: true,
+            targetReachable: [origin: EdgeTargetReachability(status: .reachable, networkEpoch: "net-B", checkedAt: nowMs - 300_001)],
+            networkEpoch: "net-B"
+        )
+        XCTAssertEqual(pastBoundary.effectiveReachability(for: origin, now: now), .unverified)
+
+        // 5) Active grant filtering excludes expired and revoked grants (#6718).
+        let active = EdgeGrant(id: "g-ok", requesterScope: "s", providerId: "local", pairingEpoch: "e", capabilityId: "pc.system.info", manifestHash: "m", effectiveRisk: .observe, createdAt: nowMs - 10_000, expiresAt: nowMs + 60_000, revokedAt: nil)
+        let expired = EdgeGrant(id: "g-exp", requesterScope: "s", providerId: "local", pairingEpoch: "e", capabilityId: "pc.system.info", manifestHash: "m", effectiveRisk: .observe, createdAt: nowMs - 10_000, expiresAt: nowMs - 1, revokedAt: nil)
+        let revoked = EdgeGrant(id: "g-rev", requesterScope: "s", providerId: "local", pairingEpoch: "e", capabilityId: "pc.system.info", manifestHash: "m", effectiveRisk: .observe, createdAt: nowMs - 10_000, expiresAt: nowMs + 60_000, revokedAt: nowMs - 500)
+        XCTAssertTrue(active.isActive(now: now))
+        XCTAssertFalse(expired.isActive(now: now))
+        XCTAssertFalse(revoked.isActive(now: now))
     }
 }

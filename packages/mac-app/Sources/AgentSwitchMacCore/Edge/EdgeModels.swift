@@ -205,8 +205,9 @@ public struct EdgeActiveJobSummary: Identifiable, Codable, Sendable, Equatable {
 }
 
 public struct EdgeProviderHealth: Decodable, Sendable, Equatable {
-    /// Maximum age (1 hour) before cached target reachability evidence is downgraded to `unverified` (#6678).
-    public static let defaultReachabilityMaxAgeMs: Double = 3_600_000
+    /// Maximum age (5 minutes, aligned with daemon `0aad893c` / `#6695` / `#6709`) before cached target
+    /// reachability evidence is downgraded to `unverified`.
+    public static let defaultReachabilityMaxAgeMs: Double = 300_000
 
     public let backhaulReady: EdgeBackhaulStatus
     public let canAcceptNewJob: Bool

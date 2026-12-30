@@ -21,7 +21,6 @@ struct EdgeApprovalCardView: View {
     let onDecide: @MainActor (_ approve: Bool, _ grantTtlSec: Int?, _ allowApprovedPrivate: Bool) -> Void
 
     @Environment(\.interfaceLook) private var look
-    @State private var allowApprovedPrivate: Bool
 
     init(
         pending: EdgePendingApproval,
@@ -41,9 +40,9 @@ struct EdgeApprovalCardView: View {
         self.onAllowPrivateChanged = onAllowPrivateChanged
         self.onGrantTtlChanged = onGrantTtlChanged
         self.onDecide = onDecide
-        _allowApprovedPrivate = State(initialValue: draft.allowApprovedPrivate)
     }
 
+    private var allowApprovedPrivate: Bool { draft.allowApprovedPrivate }
     private var selectedGrantTtl: Int? { draft.selectedGrantTtl }
 
     private var grantPresets: [Int] {
@@ -100,19 +99,6 @@ struct EdgeApprovalCardView: View {
             RoundedRectangle(cornerRadius: look.isClassic ? Look.cardRadius : 0, style: .continuous)
                 .strokeBorder(Look.line, lineWidth: 1)
         )
-        .onChange(of: allowApprovedPrivate) { _, next in
-            if next != draft.allowApprovedPrivate {
-                onAllowPrivateChanged(next)
-            }
-        }
-        .onChange(of: draft.allowApprovedPrivate) { _, stored in
-            if allowApprovedPrivate != stored {
-                allowApprovedPrivate = stored
-            }
-        }
-        .onChange(of: pending.jobId) { _, _ in
-            allowApprovedPrivate = draft.allowApprovedPrivate
-        }
     }
 
     private var headerRow: some View {
@@ -163,7 +149,7 @@ struct EdgeApprovalCardView: View {
             metaRow("Target Identity", value: pending.targetIdentity ?? "Unpinned")
             metaRow("Method", value: pending.method ?? "—")
             metaRow("Action Path", value: pending.canonicalActionPath)
-            metaRow("Credential", value: "\(pending.credentialRef) · v\(pending.credentialVersion)")
+            metaRow("Credential", value: "\(pending.credentialRef) · \(pending.credentialVersion)")
             metaRow("Requester", value: requesterDisplay)
             metaRow("Params Digest", value: pending.paramsDigest)
             metaRow("Deadline", value: Self.formatTimestamp(ms: pending.deadlineAt))
@@ -197,13 +183,26 @@ struct EdgeApprovalCardView: View {
     private var privateTargetOptIn: some View {
         VStack(alignment: .leading, spacing: 4) {
             if look.isClassic {
-                Toggle("Allow Private / LAN Target (allowApprovedPrivate)", isOn: $allowApprovedPrivate)
-                    .toggleStyle(.checkbox)
-                    .font(.callout)
-                    .disabled(busy)
+                Button {
+                    onAllowPrivateChanged(!allowApprovedPrivate)
+                } label: {
+                    HStack(spacing: 7) {
+                        Image(systemName: allowApprovedPrivate ? "checkmark.square.fill" : "square")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(allowApprovedPrivate ? Color.accentColor : Color.secondary)
+                        Text("Allow Private / LAN Target (allowApprovedPrivate)")
+                            .font(.callout)
+                            .foregroundStyle(.primary)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(busy)
+                .accessibilityLabel("Allow Private / LAN Target")
+                .accessibilityValue(allowApprovedPrivate ? "On" : "Off")
             } else {
                 Button {
-                    allowApprovedPrivate.toggle()
+                    onAllowPrivateChanged(!allowApprovedPrivate)
                 } label: {
                     HStack(spacing: 8) {
                         Text(allowApprovedPrivate ? "[x]" : "[ ]")
