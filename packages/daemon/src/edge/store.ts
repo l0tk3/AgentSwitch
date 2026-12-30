@@ -282,7 +282,8 @@ export class EdgeStore {
     const jobCols = new Set((this.db.prepare("PRAGMA table_info(edge_jobs)").all() as RawRow[]).map((r) => String(r.name)));
     if (!jobCols.has("origin_device_id")) this.db.exec("ALTER TABLE edge_jobs ADD COLUMN origin_device_id TEXT");
     if (!jobCols.has("origin_pairing_epoch")) this.db.exec("ALTER TABLE edge_jobs ADD COLUMN origin_pairing_epoch TEXT");
-    if (!jobCols.has("redaction_rooms_json")) this.db.exec("ALTER TABLE edge_jobs ADD COLUMN redaction_rooms_json TEXT NOT NULL DEFAULT '[]'");
+    // Legacy rows created before `redaction_rooms_json` existed get `'null'` (unknown scope -> fail closed; #6660 ④)
+    if (!jobCols.has("redaction_rooms_json")) this.db.exec("ALTER TABLE edge_jobs ADD COLUMN redaction_rooms_json TEXT NOT NULL DEFAULT 'null'");
     if (!jobCols.has("grant_id")) this.db.exec("ALTER TABLE edge_jobs ADD COLUMN grant_id TEXT");
     if (!jobCols.has("grant_expires_at")) this.db.exec("ALTER TABLE edge_jobs ADD COLUMN grant_expires_at INTEGER");
   }

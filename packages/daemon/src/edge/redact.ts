@@ -29,6 +29,34 @@ const BASE64_TOKEN = /[A-Za-z0-9+/_-]{8,}={0,2}/g;
 const MIN_FRAGMENT_LEN = 4;
 const STRICT_UTF8 = new TextDecoder("utf-8", { fatal: true });
 
+/** Unified code-point case folding used for BOTH needles and input text so contextual lowercase (e.g. Greek final
+ *  sigma `ΚΟΣΜΟΣ` → `κοσμοσ`) and multi-unit expansions (`İ` → `i\u0307`) stay 100% consistent with exact original offsets (#6653 ②, #6660 ②). */
+function foldCodePointUnit(ch: string): string {
+  return ch.toLowerCase().replace(/ς/g, "σ");
+}
+
+function foldForMatch(s: string): { readonly folded: string; readonly mapStart: readonly number[]; readonly mapEnd: readonly number[] } {
+  let folded = "";
+  const mapStart: number[] = [];
+  const mapEnd: number[] = [];
+  for (let i = 0; i < s.length; ) {
+    const cp = s.codePointAt(i)!;
+    const unitLen = cp > 0xffff ? 2 : 1;
+    const lo = foldCodePointUnit(s.slice(i, i + unitLen));
+    for (let k = 0; k < lo.length; k++) {
+      mapStart.push(i);
+      mapEnd.push(i + unitLen);
+    }
+    folded += lo;
+    i += unitLen;
+  }
+  return { folded, mapStart, mapEnd };
+}
+
+function foldNeedle(s: string): string {
+  return foldForMatch(s).folded;
+}
+
 function buildSecretRules(secrets: readonly InjectedSecret[]): {
   readonly wholeLiterals: readonly LiteralRule[];
   readonly fragmentLiterals: readonly LiteralRule[];
@@ -40,14 +68,14 @@ function buildSecretRules(secrets: readonly InjectedSecret[]): {
 
   const addWhole = (needle: string, replacement: string): void => {
     if (!needle) return;
-    const lower = needle.toLowerCase();
+    const lower = foldNeedle(needle);
     if (!wholeSeen.has(lower)) wholeSeen.set(lower, replacement);
   };
 
   for (const s of secrets) {
     if (!s.value) continue;
     const tag = `[REDACTED:${s.label}]`;
-    rawLowerSecrets.push({ lower: s.value.toLowerCase(), replacement: tag });
+    rawLowerSecrets.push({ lower: foldNeedle(s.value), replacement: tag });
     addWhole(s.value, tag);
 
     const pct = encodeURIComponent(s.value);
@@ -78,7 +106,7 @@ function buildSecretRules(secrets: readonly InjectedSecret[]): {
     }
 
     if (s.value.length >= 6) {
-      const lowerVal = s.value.toLowerCase();
+      const lowerVal = foldNeedle(s.value);
       for (let i = 0; i <= lowerVal.length - MIN_FRAGMENT_LEN; i++) {
         const frag = lowerVal.slice(i, i + MIN_FRAGMENT_LEN);
         if (!wholeSeen.has(frag) && !fragSeen.has(frag)) fragSeen.set(frag, tag);
@@ -150,7 +178,7 @@ export class EdgeRedactor {
             regexes.push({ regex: new RegExp(w.value, "gu"), replacement });
           } catch { /* skip malformed */ }
         } else {
-          const lower = w.value.toLowerCase();
+          const lower = foldNeedle(w.value);
           if (!wholeMap.has(lower)) wholeMap.set(lower, replacement);
           if (!allMap.has(lower)) allMap.set(lower, replacement);
         }
@@ -191,7 +219,7 @@ export class EdgeRedactor {
         while ((m = BASE64_TOKEN.exec(input)) !== null) {
           const decoded = tryDecodeBase64(m[0]);
           if (!decoded) continue;
-          const decodedLower = decoded.toLowerCase();
+          const decodedLower = foldNeedle(decoded);
           for (const sec of this.rawLowerSecrets) {
             if (decodedLower.includes(sec.lower)) {
               spans.push({ start: m.index, end: m.index + m[0].length, replacement: sec.replacement });
@@ -211,25 +239,10 @@ export class EdgeRedactor {
       }
 
       if (literals.length > 0) {
-        // Build exact Unicode code-point offset map so case-folding expansions (e.g. 'İ' -> 'i\u0307', 'ß')
-        // NEVER shift slice offsets of subsequent matches (#6653 ②, #6655 ②).
-        let folded = "";
-        const mapStart: number[] = [];
-        const mapEnd: number[] = [];
-        for (let i = 0; i < input.length; ) {
-          const cp = input.codePointAt(i);
-          if (cp === undefined) return { ok: false, withheld: true, errorCode: "edge_withheld" };
-          const unitLen = cp > 0xffff ? 2 : 1;
-          const lo = input.slice(i, i + unitLen).toLowerCase();
-          for (let k = 0; k < lo.length; k++) {
-            mapStart.push(i);
-            mapEnd.push(i + unitLen);
-          }
-          folded += lo;
-          i += unitLen;
-        }
+        const { folded, mapStart, mapEnd } = foldForMatch(input);
         for (const rule of literals) {
           const needle = rule.needleLower;
+          if (!needle) continue;
           let pos = folded.indexOf(needle);
           while (pos >= 0) {
             const origStart = mapStart[pos];

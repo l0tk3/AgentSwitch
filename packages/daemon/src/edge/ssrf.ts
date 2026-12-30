@@ -608,7 +608,9 @@ export async function pinnedHttpRequest(
       ...(req.signal ? { signal: req.signal } : {}),
     };
 
+    let gotResponse = false;
     const clientReq = (isHttps ? https.request : http.request)(reqOpts, (res) => {
+      gotResponse = true;
       const status = res.statusCode ?? 0;
       if (status >= 300 && status < 400 && res.headers.location) {
         res.destroy();
@@ -633,7 +635,7 @@ export async function pinnedHttpRequest(
           res.destroy();
           conn.socket.destroy();
           agent.destroy();
-          done(() => reject(new EdgeError(413, "edge_withheld", "response exceeded maxResponseBytes")));
+          done(() => reject(new EdgeError(413, "edge_withheld", "response exceeded maxResponseBytes", { responseReceived: true })));
           return;
         }
         chunks.push(chunk);
@@ -650,20 +652,28 @@ export async function pinnedHttpRequest(
           redirectBlocked: false,
         }));
       });
-      res.on("error", (err) => {
+      res.on("error", () => {
         conn.socket.destroy();
         agent.destroy();
-        done(() => reject(err));
+        done(() => reject(new EdgeError(502, "edge_internal_error", "response stream interrupted", { responseReceived: true })));
+      });
+      res.on("aborted", () => {
+        conn.socket.destroy();
+        agent.destroy();
+        done(() => reject(new EdgeError(502, "edge_internal_error", "response stream aborted", { responseReceived: true })));
       });
     });
 
     clientReq.on("timeout", () => {
-      clientReq.destroy(new EdgeError(504, "edge_expired", "request timeout"));
+      clientReq.destroy(new EdgeError(504, "edge_expired", "request timeout", { responseReceived: gotResponse }));
     });
     clientReq.on("error", (err) => {
       conn.socket.destroy();
       agent.destroy();
-      done(() => reject(err));
+      const wrapped = err instanceof EdgeError
+        ? (gotResponse && !err.responseReceived ? new EdgeError(err.status, err.code, err.localDetail, { responseReceived: true }) : err)
+        : new EdgeError(502, "edge_internal_error", err instanceof Error ? err.message : String(err), { responseReceived: gotResponse });
+      done(() => reject(wrapped));
     });
 
     if (bodyBuf && bodyBuf.byteLength > 0) clientReq.write(bodyBuf);

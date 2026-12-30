@@ -1,9 +1,13 @@
 /** Comprehensive security & protocol regression suite covering #6635–#6639 (24 audit tests + A1–A5). */
 
 import { createHash, randomBytes } from "node:crypto";
+import { EventEmitter } from "node:events";
 import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import http from "node:http";
+import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { brotliCompressSync, deflateRawSync } from "node:zlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { EdgeEngine } from "../src/edge/jobs.js";
@@ -665,5 +669,98 @@ describe("Edge Phase 1 Security & Protocol Regressions (#6635–#6639, A1–A5)"
     const approved = e2.mobileApproval("d", jMut.id, approval);
     expect(sha256Hex(approved.lease!.canonicalParamsJson!)).toBe(approval.snapshot.paramsDigest);
     expect(approved.lease!.params).toMatchObject({ headers: { Accept: "text/plain" } });
+  });
+
+  it("#6660 ①–④: contextual Greek lowercase matches; legacy/malformed redaction_rooms fail closed; credentialRef room word rejected; HTTP 200 oversize/interrupted POST records unknown", async () => {
+    // 1) Contextual lowercase (Greek final sigma ΚΟΣΜΟΣ) matches identically on both sides
+    const greek = "ΚΟΣΜΟΣ";
+    const gr = new EdgeRedactor({ store: { words: () => [{ id: "w", value: greek, restore: false, addedAt: 1 }] } }).redactText(greek);
+    expect(gr.ok).toBe(true);
+    if (gr.ok) expect(gr.value).not.toContain(greek);
+
+    // 2) Legacy DB without redaction_rooms_json & malformed JSON both fail closed on post-restart mobileResult
+    const marker = "SyntheticMarker";
+    const redactionStore = { words: (room?: string) => (room === "r" ? [{ id: "w", value: marker, restore: false, addedAt: 1 }] : []) };
+    for (const mode of ["valid", "malformed", "legacy"] as const) {
+      const home = mkdtempSync(join(tmpdir(), `as-edge-mig-${mode}-`));
+      cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+      const e = new EdgeEngine({ home, redactionStore, now: () => 1000 });
+      e.start();
+      e.setDeviceEnabled("d", true);
+      e.registerMobileProvider({ deviceId: "d", deviceName: "mock", platform: "ios", capabilities: [cap], networkEpoch: "office", canAcceptNewJob: true });
+      const s = e.attachDeviceStream({ deviceId: "d", afterSeq: 0, send: () => {}, close: () => {} });
+      e.heartbeatMobileProvider({ deviceId: "d", pairingEpoch: s.pairingEpoch, connectionEpoch: s.connectionEpoch, networkEpoch: "office", canAcceptNewJob: true });
+      const { job } = await e.invoke({ ...mob, redactionRooms: ["r"] });
+      const { lease } = e.mobileApproval("d", job.id, fullDecision(e, job.id));
+      e.stop();
+
+      const db = new DatabaseSync(join(home, "agentswitch.db"));
+      try {
+        if (mode === "malformed") db.prepare("UPDATE edge_jobs SET redaction_rooms_json = ? WHERE id = ?").run("{", job.id);
+        if (mode === "legacy") db.exec("ALTER TABLE edge_jobs DROP COLUMN redaction_rooms_json");
+      } finally {
+        db.close();
+      }
+
+      const next = new EdgeEngine({ home, redactionStore, now: () => 1600 });
+      try {
+        next.start();
+        expect(next.store.getJob(job.id)?.executionState).toBe("reconciling");
+        const res = next.mobileResult("d", job.id, { dispatchEpoch: lease!.dispatchEpoch, state: "succeeded", result: { status: 200, body: marker } });
+        expect(res.deliveryAcked).toBe(true);
+        const { chunk, job: done } = next.readJobResultForScope(job.id, mob.requesterScope);
+        if (mode === "valid") expect(chunk).toContain("REDACTED");
+        expect((chunk ?? "") + (done.resultSummary ?? "")).not.toContain(marker);
+      } finally {
+        next.stop();
+      }
+    }
+
+    // 3) Room word inside credentialRef rejected before notice/pending storage
+    const home3 = mkdtempSync(join(tmpdir(), "as-edge-cred-red-"));
+    cleanup.push(() => rmSync(home3, { recursive: true, force: true }));
+    const e3 = new EdgeEngine({ home: home3, redactionStore, now: () => 1000 });
+    cleanup.push(() => e3.stop());
+    e3.start();
+    e3.setDeviceEnabled("d", true);
+    const reg3 = e3.registerMobileProvider({
+      deviceId: "d", deviceName: "mock", platform: "ios",
+      capabilities: [{ ...cap, authModes: ["local_device_secret"] }],
+      networkEpoch: "office", canAcceptNewJob: true,
+    });
+    await expect(e3.invoke({ ...mob, redactionRooms: ["r"], params: { ...mob.params, credentialRef: `local:${marker}` } })).rejects.toMatchObject({ code: "edge_withheld" });
+    expect(JSON.stringify(e3.store.listEventsAfter("d", reg3.pairingEpoch, 0))).not.toContain(marker);
+    expect(JSON.stringify(e3.getPendingForDevice("d"))).not.toContain(marker);
+
+    // 4) Real PcProvider + ssrf with mocked net/http: POST 200 then ok/invalid/oversize/interrupted
+    for (const mode of ["ok", "invalid", "oversize", "interrupted"] as const) {
+      vi.restoreAllMocks();
+      const home4 = mkdtempSync(join(tmpdir(), `as-edge-http-tx-${mode}-`));
+      cleanup.push(() => rmSync(home4, { recursive: true, force: true }));
+      const e4 = new EdgeEngine({ home: home4, ssrf: { testAllowLoopbackHosts: new Set(["127.0.0.1:19091"]) } });
+      cleanup.push(() => e4.stop());
+      e4.start();
+      vi.spyOn(net, "connect").mockImplementation((() => {
+        const sock = Object.assign(new EventEmitter(), { remoteAddress: "127.0.0.1", remotePort: 19091, destroy: vi.fn(), setTimeout: vi.fn() });
+        queueMicrotask(() => sock.emit("connect"));
+        return sock;
+      }) as unknown as typeof net.connect);
+      const reqSpy = vi.spyOn(http, "request").mockImplementation(((_opts: unknown, cb: (r: EventEmitter) => void) => {
+        const resp = Object.assign(new EventEmitter(), { headers: { "content-type": "text/plain" }, statusCode: 200, destroy: vi.fn() });
+        return Object.assign(new EventEmitter(), {
+          end: () => {
+            cb(resp);
+            if (mode === "interrupted") { resp.emit("error", new Error("fixture interrupted")); return; }
+            resp.emit("data", mode === "oversize" ? Buffer.alloc(524289, 65) : mode === "invalid" ? Buffer.from([255]) : Buffer.from("ok"));
+            resp.emit("end");
+          },
+        });
+      }) as unknown as typeof http.request);
+
+      const { job } = await e4.invoke({ ...base, providerId: "local", capabilityId: "pc.net.http", target: "http://127.0.0.1:19091", params: { method: "POST", path: "/fixture" } });
+      const { job: done } = await e4.adminDecide(job.id, { decision: "approve", allowApprovedPrivate: true });
+      expect(reqSpy).toHaveBeenCalledOnce();
+      expect(done.executionState, mode).toBe(mode === "ok" ? "succeeded" : "unknown");
+    }
   });
 });

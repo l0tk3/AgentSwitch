@@ -383,20 +383,24 @@ export class EdgeEngine {
     const canonicalParamsJson = canonicalJson(req.params);
     const frozenParams = JSON.parse(canonicalParamsJson) as Record<string, unknown>;
 
-    // Enforce room redaction rules on preview/notice metadata BEFORE persisting job or emitting SSE (#6653 ①, #6655 ①)
+    // Enforce room redaction rules on ALL preview/notice metadata BEFORE persisting job or emitting SSE (#6653 ①, #6655 ①, #6660 ③)
     const noticeRedactor = new EdgeRedactor({
       store: this.deps.redactionStore ?? null,
       rooms: redactionRooms,
       maxBytes: MAX_EDGE_RESULT_BYTES,
     });
-    const pathCheck = noticeRedactor.redactText(canonicalActionPath);
-    if (!pathCheck.ok || pathCheck.redactedCount > 0) {
-      throw new EdgeError(400, "edge_withheld", "request path contains redacted term");
-    }
-    if (targetOrigin) {
-      const originCheck = noticeRedactor.redactText(targetOrigin);
-      if (!originCheck.ok || originCheck.redactedCount > 0) {
-        throw new EdgeError(400, "edge_withheld", "target origin contains redacted term");
+    for (const [label, fieldVal] of [
+      ["path", canonicalActionPath],
+      ["targetOrigin", targetOrigin],
+      ["credentialRef", credentialRef],
+      ["credentialVersion", credentialVersion],
+      ["targetIdentity", targetIdentity],
+      ["requesterHandle", req.requesterHandle ?? null],
+    ] as const) {
+      if (!fieldVal) continue;
+      const chk = noticeRedactor.redactText(fieldVal);
+      if (!chk.ok || chk.redactedCount > 0) {
+        throw new EdgeError(400, "edge_withheld", `request ${label} contains redacted term`);
       }
     }
     const rawImpactSummary = impactSummaryOf(capability, effectiveRisk, targetOrigin, canonicalActionPath, credentialRef);
