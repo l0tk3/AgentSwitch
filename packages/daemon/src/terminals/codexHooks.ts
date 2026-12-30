@@ -35,6 +35,32 @@ export type CodexHookTrustOptions = {
   readonly log?: (line: string) => void;
 };
 
+const SANDBOX_TO_DEFAULT_PERMISSION: Readonly<Record<string, string>> = {
+  "read-only": ":read-only",
+  "workspace-write": ":workspace",
+  "danger-full-access": ":danger-full-access",
+};
+
+/** Computes the minimal `config/batchWrite` edits needed in `$CODEX_HOME/config.toml` so external apps
+ *  (e.g. ChatGPT / Codex Desktop App) can resume sessions created by AgentSwitch (`default_permissions="agentswitch"`)
+ *  without failing with `Could not load saved permission profile 'agentswitch'` (#7057).
+ *  Preserves any existing `[permissions.agentswitch]` or `default_permissions`, and mirrors `sandbox_mode` when
+ *  `default_permissions` is unset so the user's own Codex defaults never change. */
+export function codexPermissionFallbackEdits(config: Json): { readonly keyPath: string; readonly value: unknown; readonly mergeStrategy: "replace" }[] {
+  const perms = config.permissions && typeof config.permissions === "object" && !Array.isArray(config.permissions) ? (config.permissions as Json) : null;
+  if (perms && perms.agentswitch !== undefined && perms.agentswitch !== null) return [];
+  const edits: { readonly keyPath: string; readonly value: unknown; readonly mergeStrategy: "replace" }[] = [];
+  const existingDefault = typeof config.default_permissions === "string" && config.default_permissions.trim() ? config.default_permissions.trim() : null;
+  if (!existingDefault) {
+    const rawSandbox = typeof config.sandbox_mode === "string" ? config.sandbox_mode.trim() : "";
+    const mapped = rawSandbox ? SANDBOX_TO_DEFAULT_PERMISSION[rawSandbox] : ":read-only";
+    if (!mapped) return [];
+    edits.push({ keyPath: "default_permissions", value: mapped, mergeStrategy: "replace" });
+  }
+  edits.push({ keyPath: "permissions.agentswitch", value: { extends: ":read-only" }, mergeStrategy: "replace" });
+  return edits;
+}
+
 /** Whether the service's own Codex hooks are trusted, making them so once. */
 export class CodexHookTrust {
   private state: "unknown" | "trusted" | "failed" = "unknown";
@@ -76,18 +102,37 @@ export class CodexHookTrust {
       const hooks = ((listed.data as Json[] | undefined)?.[0]?.hooks as Json[] | undefined ?? []).filter((h) => h.source === "sessionFlags");
       if (hooks.length !== CODEX_HOOK_EVENTS.length) throw new Error(`Codex lists ${hooks.length} of the ${CODEX_HOOK_EVENTS.length} hooks (too old for hooks?)`);
       const untrusted = hooks.filter((h) => h.trustStatus !== "trusted");
-      if (!untrusted.length) return true;
-      await client.request("config/batchWrite", {
-        edits: untrusted.map((h) => ({ keyPath: `hooks.state.${JSON.stringify(String(h.key))}.trusted_hash`, value: String(h.currentHash), mergeStrategy: "replace" })),
-      }, timeout);
-      const again = await client.request("hooks/list", { cwds: [tmpdir()] }, timeout);
-      const still = ((again.data as Json[] | undefined)?.[0]?.hooks as Json[] | undefined ?? []).filter((h) => h.source === "sessionFlags" && h.trustStatus !== "trusted");
-      if (still.length) throw new Error(`${still.length} hooks still not trusted after writing their hashes`);
-      log(`codex hooks: trusted ${untrusted.length} in the user's Codex config`);
+      if (untrusted.length) {
+        await client.request("config/batchWrite", {
+          edits: untrusted.map((h) => ({ keyPath: `hooks.state.${JSON.stringify(String(h.key))}.trusted_hash`, value: String(h.currentHash), mergeStrategy: "replace" })),
+        }, timeout);
+        const again = await client.request("hooks/list", { cwds: [tmpdir()] }, timeout);
+        const still = ((again.data as Json[] | undefined)?.[0]?.hooks as Json[] | undefined ?? []).filter((h) => h.source === "sessionFlags" && h.trustStatus !== "trusted");
+        if (still.length) throw new Error(`${still.length} hooks still not trusted after writing their hashes`);
+        log(`codex hooks: trusted ${untrusted.length} in the user's Codex config`);
+      }
+      await this.ensurePermissionFallback(client, timeout, log);
       return true;
     } finally {
       client.fail(new Error("done"));
       child.kill("SIGKILL");
+    }
+  }
+
+  /** Ensures `[permissions.agentswitch]` exists in `$CODEX_HOME/config.toml` as a least-privilege fallback so
+   *  sessions started by AgentSwitch can be resumed later in ChatGPT / Codex Desktop App (#7057). Best-effort:
+   *  never fails hook trust on older Codex versions lacking `config/read` or `[permissions]`. */
+  private async ensurePermissionFallback(client: AppServerClient, timeout: number, log: (line: string) => void): Promise<void> {
+    try {
+      const read = await client.request("config/read", {}, timeout);
+      const cfg = read.config && typeof read.config === "object" && !Array.isArray(read.config) ? (read.config as Json) : null;
+      if (!cfg) return;
+      const edits = codexPermissionFallbackEdits(cfg);
+      if (!edits.length) return;
+      await client.request("config/batchWrite", { edits }, timeout);
+      log("codex permissions: added fallback permissions.agentswitch for external app resume");
+    } catch (err) {
+      log(`codex permissions: skipped fallback (${err instanceof Error ? err.message : String(err)})`);
     }
   }
 }
