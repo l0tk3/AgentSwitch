@@ -704,7 +704,7 @@ describe("a terminal over ACP, through the service", () => {
     });
   }, 15_000);
 
-  it.each(["leaveB", "onlyB", "cancelFirstStart", "lostAckEsc"] as const)("rejects whole ACP batch when a seat leaves before AcpTurnStart and recovers cancelled/lost-ack starts (%s) (#7084)", async (mode) => {
+  it.each(["leaveB", "onlyB", "cancelFirstStart", "lostAckEsc", "delete", "clear", "mute", "ackRejoin"] as const)("rejects whole ACP batch when a seat/message becomes invalid before AcpTurnStart and recovers cancelled/lost-ack starts (%s) (#7084, #7086)", async (mode) => {
     const home = mkdtempSync(join(tmpdir(), `agentswitch-acp-7084-${mode}-`));
     const cwd = mkdtempSync(join(tmpdir(), `agentswitch-acp-7084-cwd-${mode}-`));
     let base = "", via = "", localKit = "";
@@ -735,7 +735,7 @@ describe("a terminal over ACP, through the service", () => {
       if (!open && req.url === "/terminals/room") { waits++; req.resume(); res.writeHead(503); res.end("{}"); return; }
       let event = "";
       const fwd = httpRequest(base + req.url!, { method: "POST", headers: { ...req.headers, host: new URL(base).host } }, (rr) => {
-        if (mode === "lostAckEsc" && event === "AcpTurnStart" && !held) {
+        if ((mode === "lostAckEsc" || mode === "ackRejoin") && event === "AcpTurnStart" && !held) {
           rr.resume();
           rr.on("end", async () => { held = true; await gate; res.writeHead(503); res.end("{}"); });
           return;
@@ -751,7 +751,7 @@ describe("a terminal over ACP, through the service", () => {
         const ev = JSON.parse(raw || "{}") as { event?: string; payload?: { text?: string } };
         event = ev.event ?? "";
         if (event === "AcpTurnEnd") texts.push(ev.payload?.text ?? "");
-        if (!held && event === "AcpTurnStart" && mode !== "lostAckEsc") {
+        if (!held && event === "AcpTurnStart" && mode !== "lostAckEsc" && mode !== "ackRejoin") {
           held = true;
           await gate;
           if (mode === "cancelFirstStart") { res.writeHead(503); res.end("{}"); fwd.destroy(); return; }
@@ -780,6 +780,13 @@ describe("a terminal over ACP, through the service", () => {
     await until(() => held);
     try {
       if (mode === "leaveB" || mode === "onlyB") expect((await call("DELETE", `/rooms/${roomB.room.id}/seats/${handleB}`)).status).toBe(200);
+      if (mode === "ackRejoin") {
+        expect((await call("DELETE", `/rooms/${roomB.room.id}/seats/${handleB}`)).status).toBe(200);
+        expect((await call("POST", `/rooms/${roomB.room.id}/seats`, { terminal: id })).status).toBeLessThan(300);
+      }
+      if (mode === "mute") expect((await call("PATCH", `/rooms/${roomB.room.id}/seats/${handleB}`, { muted: true })).status).toBe(200);
+      if (mode === "delete") expect((await call("POST", `/rooms/${roomB.room.id}/messages/delete`, { seqs: [1] })).status).toBe(200);
+      if (mode === "clear") expect((await call("POST", `/rooms/${roomB.room.id}/clear`, {})).status).toBe(200);
       if (mode === "cancelFirstStart" || mode === "lostAckEsc") { host.write(id, "\x1b"); await new Promise((r) => setTimeout(r, 150)); }
     } finally { release(); }
     await new Promise((r) => setTimeout(r, 600));
@@ -788,12 +795,16 @@ describe("a terminal over ACP, through the service", () => {
     const snapA = (await call("GET", `/rooms/${roomA.room.id}`)).json;
     const snapB = (await call("GET", `/rooms/${roomB.room.id}`)).json;
     const relayedA = (snapA.messages as { relayed?: boolean; text: string }[]).filter((m) => m.relayed).map((m) => m.text).join(" ");
+    const relayedB = (snapB.messages as { relayed?: boolean; text: string }[]).filter((m) => m.relayed).map((m) => m.text).join(" ");
     expect(relayedA).not.toContain("only-B");
     if (mode === "leaveB") expect(relayedA).toContain("only-A");
-    if (mode === "leaveB" || mode === "onlyB") expect(texts.some((t) => t.includes("only-B"))).toBe(false);
-    if (mode === "cancelFirstStart" || mode === "lostAckEsc") {
+    if (mode !== "cancelFirstStart" && mode !== "lostAckEsc") {
+      expect(texts.some((t) => t.includes("only-B"))).toBe(false);
+      expect(relayedB).not.toContain("only-B");
+    }
+    if (mode === "cancelFirstStart" || mode === "lostAckEsc" || mode === "ackRejoin") {
       expect(host.get(id)?.status).toBe("idle");
-      expect(Object.keys(snapB.receipts as Record<string, unknown>)).toHaveLength(0);
+      if (mode !== "ackRejoin") expect(Object.keys(snapB.receipts as Record<string, unknown>)).toHaveLength(0);
     }
   }, 15_000);
 });

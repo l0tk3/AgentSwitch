@@ -2400,7 +2400,7 @@ export class TerminalHost {
           const handoff = typeof p.handoff === "string" && p.handoff ? p.handoff : undefined;
           if (handoff) {
             const res = this.opts.confirmHandoff?.(s.id, handoff) ?? { handoff, accepted: false };
-            if (res.accepted) this.setMainStatus(s, "working");
+            this.setMainStatus(s, res.accepted ? "working" : "idle");
             return res;
           }
           this.setMainStatus(s, "working");

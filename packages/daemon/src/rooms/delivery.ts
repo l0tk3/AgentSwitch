@@ -102,8 +102,8 @@ export class RoomDelivery {
   /** ACP room handoffs staged to `acpDriver` but not yet confirmed by `AcpTurnStart` (#7069, #7070). */
   private nextHandoff = 0;
   private readonly pendingHandoffs = new Map<string, { readonly terminal: string; readonly waiting: readonly { room: Room; seat: Seat; message: Message }[]; readonly text: string }>();
-  /** Currently active ACP room handoff ID per terminal (set on `AcpTurnStart`, matched/cleared on `AcpTurnEnd`). */
-  private readonly activeHandoff = new Map<string, string>();
+  /** Currently active ACP room handoff per terminal (set on `AcpTurnStart`, re-verified on idempotent retry, matched/cleared on `AcpTurnEnd`). */
+  private readonly activeHandoff = new Map<string, { readonly id: string; readonly waiting: readonly { room: Room; seat: Seat; message: Message }[] }>();
   /** The room whose message started each terminal's turn; null: the user's word in its terminal; `remote:<bindingKey>`:
    *  a cross-node federated room turn (#6229). A room shows a member at work only for the work it gave it (user #636:
    *  不同成员在好几个群里…把对应的群标记成工作中). */
@@ -243,31 +243,43 @@ export class RoomDelivery {
 
   /** Confirms an ACP room handoff when its `AcpTurnStart` arrives, switching turn attribution and marking receipts
    *  `"delivered"` only once the new turn actually begins so any older turn's late `AcpTurnEnd` cannot leak or clear
-   *  this delivery (#7069, #7070). Idempotent on retry (`#7078`), and verifies EVERY seat in the staged batch is still
-   *  active with its original `(room, member, handle, terminal)` and pending receipt — if any entry became invalid,
-   *  rejects the whole batch and triggers `look()` so still-valid rooms re-compose cleanly (`#7084`). */
+   *  this delivery (#7069, #7070). Idempotent on retry (`#7078`), and verifies EVERY seat & message in the batch is
+   *  still active, unmuted, unpaused, undeleted, and uncleared (including on idempotent retry after lost ACK; #7084, #7086). */
   beginHandoff(terminal: string, handoff: string): { readonly handoff: string; readonly accepted: boolean } {
-    if (this.activeHandoff.get(terminal) === handoff) return { handoff, accepted: true };
-    const staged = this.pendingHandoffs.get(handoff);
-    if (!staged || staged.terminal !== terminal) return { handoff, accepted: false };
-    this.pendingHandoffs.delete(handoff);
-    const allValid = staged.waiting.length > 0 && staged.waiting.every((w) => {
+    const validEntry = (w: { room: Room; seat: Seat; message: Message }, requirePendingReceipt: boolean): boolean => {
       try {
         const room = this.o.store.get(w.room.id);
         if (room.paused) return false;
+        if (w.message.seq <= (room.cleared?.seq ?? 0)) return false;
         const seat = room.seats.find((s) => s.member === w.seat.member && s.handle === w.seat.handle && s.left === undefined && s.terminal === terminal);
         if (!seat || seat.muted) return false;
-        const receipt = room.receipts[w.message.seq]?.[w.seat.handle];
-        return receipt === "sent" || receipt === "queued";
+        if (this.o.store.messages(w.room.id, { after: w.message.seq - 1, limit: 1 })[0]?.seq !== w.message.seq) return false;
+        if (requirePendingReceipt) {
+          const receipt = room.receipts[w.message.seq]?.[w.seat.handle];
+          if (receipt !== "sent" && receipt !== "queued") return false;
+        }
+        return true;
       } catch {
         return false;
       }
-    });
+    };
+    const active = this.activeHandoff.get(terminal);
+    if (active?.id === handoff) {
+      if (active.waiting.length > 0 && active.waiting.every((w) => validEntry(w, false))) return { handoff, accepted: true };
+      this.activeHandoff.delete(terminal);
+      this.lastGiven.delete(terminal);
+      queueMicrotask(() => this.look());
+      return { handoff, accepted: false };
+    }
+    const staged = this.pendingHandoffs.get(handoff);
+    if (!staged || staged.terminal !== terminal) return { handoff, accepted: false };
+    this.pendingHandoffs.delete(handoff);
+    const allValid = staged.waiting.length > 0 && staged.waiting.every((w) => validEntry(w, true));
     if (!allValid) {
       queueMicrotask(() => this.look());
       return { handoff, accepted: false };
     }
-    this.activeHandoff.set(terminal, handoff);
+    this.activeHandoff.set(terminal, { id: handoff, waiting: staged.waiting });
     for (const w of staged.waiting) this.o.store.setReceipt(w.room.id, w.message.seq, w.seat.handle, "delivered");
     this.counted(terminal, staged.waiting, staged.text);
     return { handoff, accepted: true };
@@ -290,7 +302,7 @@ export class RoomDelivery {
   /** Finishes a matching active ACP handoff when a turn ends without relaying text (cancelled/error/empty; #7069). */
   finishHandoff(terminal: string, handoff?: string): void {
     if (!handoff) return;
-    if (this.activeHandoff.get(terminal) === handoff) {
+    if (this.activeHandoff.get(terminal)?.id === handoff) {
       this.activeHandoff.delete(terminal);
       this.lastGiven.delete(terminal);
     }
@@ -508,7 +520,7 @@ export class RoomDelivery {
    *  woken in, marked as relayed from its terminal; what is too long for a message goes into the shared folder and
    *  the message is its beginning and the file. Only an answer: a colleague's message that asked none is not. */
   turnSaid(terminal: string, said: unknown, handoff?: string): Message | null {
-    const active = this.activeHandoff.get(terminal);
+    const active = this.activeHandoff.get(terminal)?.id;
     if (active !== undefined || handoff !== undefined) {
       if (!handoff || active !== handoff) return null;
       this.activeHandoff.delete(terminal);
