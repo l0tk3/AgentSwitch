@@ -33,7 +33,7 @@ final class AgyCoreSupportTests: XCTestCase {
         XCTAssertNil(choices.options[1].key)
     }
 
-    func testRoomRecallExcludesAgySeats() throws {
+    func testRoomRecallSupportsAgyAndExcludesGrokSeats() throws {
         func seat(_ h: String, agent: String) -> String {
             #"{"handle":"\#(h)","kind":"session","terminal":"t-\#(h)","joinedAt":1,"addedBy":"you","canAdd":false,"byAgent":false,"muted":false,"state":"idle","card":{"agent":"\#(agent)","name":"\#(h)","cwd":"/tmp","node":"Mac"}}"#
         }
@@ -42,21 +42,31 @@ final class AgyCoreSupportTests: XCTestCase {
             return #"{"seq":\#(seq),"from":"\#(from)","to":[\#(toJSON)],"text":"hi","at":1}"#
         }
 
-        // Room with only agy seat: never offers .rewind.
+        // Room with only agy seat: offers .rewind and includes @ag (#6813).
         let agyOnlyJSON = #"{"room":{"id":"r1","name":"n","topic":"","paused":false,"lastSeq":2,"readSeq":2},"seats":[\#(seat("ag", agent: "agy"))],"messages":[\#(msg(1, from: "you", to: ["ag"])),\#(msg(2, from: "ag", to: ["you"]))]}"#
         let agyOnly = try JSONDecoder().decode(Room.self, from: Data(agyOnlyJSON.utf8))
-        XCTAssertEqual(RoomSelection(agyOnly.messages[0]).ways(in: agyOnly), [.delete, .tell])
-        XCTAssertEqual(RoomSelection(agyOnly.messages[1]).ways(in: agyOnly), [.delete])
-        XCTAssertEqual(RoomSelection(agyOnly.messages[0]).goingBack(in: agyOnly), [])
+        XCTAssertTrue(RoomSelection.canRewind(agyOnly.sessions[0]))
+        XCTAssertEqual(RoomSelection(agyOnly.messages[0]).ways(in: agyOnly), [.delete, .tell, .rewind])
+        XCTAssertEqual(RoomSelection(agyOnly.messages[1]).ways(in: agyOnly), [.delete, .rewind])
+        XCTAssertEqual(RoomSelection(agyOnly.messages[0]).goingBack(in: agyOnly), ["ag"])
+        XCTAssertTrue(RoomSelection(agyOnly.messages[0]).says(.rewind, in: agyOnly).contains("会退回的成员：@ag"))
 
-        // Mixed room (agy + claude-code): message touching only agy omits .rewind; touching both rewinds only claude-code.
-        let mixedJSON = #"{"room":{"id":"r2","name":"n","topic":"","paused":false,"lastSeq":2,"readSeq":2},"seats":[\#(seat("ag", agent: "agy")),\#(seat("cc", agent: "claude-code"))],"messages":[\#(msg(1, from: "you", to: ["ag"])),\#(msg(2, from: "ag", to: ["cc"]))]}"#
+        // Room with only grok seat: never offers .rewind.
+        let grokOnlyJSON = #"{"room":{"id":"r2","name":"n","topic":"","paused":false,"lastSeq":2,"readSeq":2},"seats":[\#(seat("gk", agent: "grok"))],"messages":[\#(msg(1, from: "you", to: ["gk"])),\#(msg(2, from: "gk", to: ["you"]))]}"#
+        let grokOnly = try JSONDecoder().decode(Room.self, from: Data(grokOnlyJSON.utf8))
+        XCTAssertFalse(RoomSelection.canRewind(grokOnly.sessions[0]))
+        XCTAssertEqual(RoomSelection(grokOnly.messages[0]).ways(in: grokOnly), [.delete, .tell])
+        XCTAssertEqual(RoomSelection(grokOnly.messages[1]).ways(in: grokOnly), [.delete])
+        XCTAssertEqual(RoomSelection(grokOnly.messages[0]).goingBack(in: grokOnly), [])
+
+        // Mixed room (grok + agy): message touching only grok omits .rewind; touching both rewinds only agy.
+        let mixedJSON = #"{"room":{"id":"r3","name":"n","topic":"","paused":false,"lastSeq":2,"readSeq":2},"seats":[\#(seat("gk", agent: "grok")),\#(seat("ag", agent: "agy"))],"messages":[\#(msg(1, from: "you", to: ["gk"])),\#(msg(2, from: "gk", to: ["ag"]))]}"#
         let mixed = try JSONDecoder().decode(Room.self, from: Data(mixedJSON.utf8))
         XCTAssertEqual(RoomSelection(mixed.messages[0]).ways(in: mixed), [.delete, .tell])
         let both = RoomSelection(mixed.messages[1])
         XCTAssertEqual(both.ways(in: mixed), [.delete, .tell, .rewind])
-        XCTAssertEqual(both.goingBack(in: mixed), ["cc"])
-        XCTAssertTrue(both.says(.rewind, in: mixed).contains("会退回的成员：@cc"))
-        XCTAssertFalse(both.says(.rewind, in: mixed).contains("@ag"))
+        XCTAssertEqual(both.goingBack(in: mixed), ["ag"])
+        XCTAssertTrue(both.says(.rewind, in: mixed).contains("会退回的成员：@ag"))
+        XCTAssertFalse(both.says(.rewind, in: mixed).contains("@gk"))
     }
 }

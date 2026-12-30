@@ -84,8 +84,8 @@ public struct RoomSelection: Equatable, Sendable {
     /// More than are recalled at once: they can only be deleted.
     public var tooManyToRecall: Bool { count > Self.limit }
 
-    /// Whether a room seat's agent supports rewinding in place (`agy` does not yet, #5081).
-    public static func canRewind(_ seat: RoomSeat) -> Bool { seat.card?.agent != "agy" }
+    /// Whether a room seat's agent supports rewinding in place (`grok` does not yet; `agy` enabled in `#6813`).
+    public static func canRewind(_ seat: RoomSeat) -> Bool { seat.card?.agent != "grok" }
 
     /// The ways there are: nobody but the user had them, there is none to tell or take back. A member that read one not
     /// addressed to it goes back too, as the service has it (review #4613). What is not known counts as had.
@@ -113,7 +113,7 @@ public struct RoomSelection: Equatable, Sendable {
         return room.sessions.map(\.handle).filter(out.contains)
     }
 
-    /// Who goes back: whoever said one of them, was given one, or read one itself (excluding non-rewindable `agy` seats).
+    /// Who goes back: whoever said one of them, was given one, or read one itself (excluding non-rewindable `grok` seats).
     public func goingBack(in room: Room) -> [String] {
         var out = Set(reached(in: room))
         for m in messages.values { out.insert(m.from); out.formUnion(room.reads[String(m.seq)] ?? []) }

@@ -6,7 +6,7 @@ import SwiftUI
 /// room's message it was given — one picked, and its conversation goes on from before it. The rooms it sits in see
 /// nothing change (the service keeps the seat, name and avatar, and hands again what the stretch taken back held).
 struct TerminalRewind: Equatable {
-    static let agents: Set<String> = ["claude-code", "codex", "pi", "opencode"]
+    static let agents: Set<String> = ["claude-code", "codex", "pi", "opencode", "agy"]
 
     let terminal: TerminalInfo
     var points: RewindPoints?

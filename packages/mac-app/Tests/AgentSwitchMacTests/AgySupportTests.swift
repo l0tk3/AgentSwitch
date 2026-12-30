@@ -86,4 +86,30 @@ final class AgySupportTests: XCTestCase {
         }
         XCTAssertEqual(rm.continueChoices(t).map(\.id), ["p2"])
     }
+
+    func testTerminalRewindIncludesAgyAndExcludesGrok() async throws {
+        XCTAssertTrue(TerminalRewind.agents.contains("agy"))
+        XCTAssertFalse(TerminalRewind.agents.contains("grok"))
+        for expected in ["claude-code", "codex", "pi", "opencode", "agy"] {
+            XCTAssertTrue(TerminalRewind.agents.contains(expected), "expected \(expected) in TerminalRewind.agents")
+        }
+
+        let client = DaemonClient(port: 1, transport: StubService { req in
+            if req.httpMethod == "GET", req.url?.path == "/terminals/t-agy/rewind" {
+                return (200, #"{"agent":"agy","files":false,"points":[{"id":"u1","text":"First prompt","kind":"you","at":1000}]}"#)
+            }
+            return (200, "{}")
+        })
+        let t = TerminalInfo(id: "t-agy", harness: "agy", cwd: "/tmp/demo", name: "demo", status: "idle", agentSessionId: "s-agy")
+        let model = TerminalsModel(client: { client }, defaults: nil)
+        model.startRewind(t)
+        for _ in 0..<200 {
+            if model.rewinding?.points != nil { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let rewind = try XCTUnwrap(model.rewinding)
+        XCTAssertEqual(rewind.points?.files, false)
+        XCTAssertEqual(rewind.picked, "u1")
+        XCTAssertNil(rewind.problem)
+    }
 }
