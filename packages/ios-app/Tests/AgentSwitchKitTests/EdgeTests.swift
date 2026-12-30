@@ -1576,6 +1576,31 @@ final class EdgeTests: XCTestCase {
             XCTAssertTrue(afterDisk.savedGrants.isEmpty)
             XCTAssertTrue(afterDisk.inflightLeaseRequests.isEmpty)
         }
+
+        // 7) 401 `.unauthorized` on `/progress` (#6993) and 403 `edge_disabled` on `/notice-ack` (#6984/#6990)
+        //    disable runtime immediately and stop unsent execution.
+        do {
+            let store = MemoryEdgePartitionStore()
+            let j1 = makeNetworkJob(jobId: "j-unauth", paramsDigest: digest, method: "GET", path: "GET /status")
+            let exec = StubExecutor { _ in EdgeExecutionOutput(result: ["ok": .bool(true)]) }
+            let api = MockEdgeBackhaulAPI(
+                pairingEpoch: "pe-1", manifestHash: "mh1", pendingCursor: 1, pendingJobs: [j1],
+                leaseToReturn: EdgeExecLease(jobId: "j-unauth", approvalDigest: "a", pairingEpoch: "pe-1", networkEpoch: "net-A", dispatchEpoch: 2, leaseExpiresAt: 60_000, canonicalParamsJson: canon)
+            )
+            api.progressError = APIError.unauthorized
+            let rt = EdgeRuntime(
+                nodeFingerprint: "fp-order", deviceId: "dev-1", api: api, store: store, executor: exec,
+                gate: EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true),
+                localNetwork: .granted, networkEpoch: "net-A", nowMs: { 5_000 }
+            )
+            _ = try await rt.registerAndReconcile()
+            _ = try await rt.approve(jobId: "j-unauth", targetIdentity: "tls_sha256:aaaa", allowApprovedPrivate: true)
+            await rt.waitForAllRunningJobs()
+            let snap = await rt.currentSnapshot
+            XCTAssertTrue(snap.disabledByMac)
+            XCTAssertFalse(snap.canAcceptNewJob)
+            XCTAssertEqual(exec.callCount, 0)
+        }
     }
 
     func testHardeningHeartbeatExpirySeqIsolationDiskFailureAndRestartUnknown() async throws {
@@ -1830,6 +1855,7 @@ private final class MockEdgeBackhaulAPI: EdgeBackhaulAPI, @unchecked Sendable {
     var failClaimWithStatus: Int?
     var onBeforeClaimThrow: (@Sendable () -> Void)?
     var overrideClaimGrantId: String?? = nil
+    var progressError: Error?
     var approvalResponder: (@Sendable (String, EdgeApprovalBody) async throws -> EdgeApprovalReply)?
 
     init(pairingEpoch: String, manifestHash: String, pendingCursor: Int, pendingJobs: [EdgePendingJob], leaseToReturn: EdgeExecLease) {
@@ -1918,7 +1944,11 @@ private final class MockEdgeBackhaulAPI: EdgeBackhaulAPI, @unchecked Sendable {
     }
 
     func edgeReportProgress(jobId: String, dispatchEpoch: Int, step: EdgeProgressStep) async throws -> EdgeProgressReply {
-        lock.withLock { progressSteps.append(step) }
+        let err = lock.withLock { () -> Error? in
+            progressSteps.append(step)
+            return progressError
+        }
+        if let err { throw err }
         return EdgeProgressReply(ok: true, jobId: jobId, executionState: .running, lastCompletedStep: step.rawValue)
     }
 

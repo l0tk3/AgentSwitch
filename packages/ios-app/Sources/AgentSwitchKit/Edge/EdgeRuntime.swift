@@ -114,6 +114,19 @@ public actor EdgeRuntime {
         inMemoryCanceledJobIdsByPartition[key, default: []].insert(jobId)
     }
 
+    private func retireObsoletePartition() {
+        partitionKey = nil
+        connectionEpoch = nil
+        backhaulReady = .offline
+        lastHeartbeatAckedAtMs = nil
+        gapPendingReconcile = true
+        for t in runningTasks.values { t.cancel() }
+        runningTasks.removeAll()
+        runningNetworkJobIds.removeAll()
+        sentJobIds.removeAll()
+        emitSnapshot()
+    }
+
     private func applyDisabledByMac() {
         reconcileGen += 1
         disabledByMac = true
@@ -127,8 +140,9 @@ public actor EdgeRuntime {
 
     private static func isExplicitDisabledError(_ error: Error) -> Bool {
         guard let apiErr = error as? APIError else { return false }
+        if case .unauthorized = apiErr { return true }
         if apiErr.edgeErrorCode == .edgeDisabled { return true }
-        if case .http(let status, _) = apiErr, status == 403 { return true }
+        if case .http(let status, _) = apiErr, (status == 401 || status == 403) { return true }
         return false
     }
 
@@ -372,16 +386,7 @@ public actor EdgeRuntime {
         // If a prior save failed (e.g. rejected intent write fault, #6943 ①), flush dirty in-memory state first once disk recovers.
         let provisionalKey = EdgePartitionKey(nodeFingerprint: nodeFingerprint, deviceId: deviceId, pairingEpoch: provider.pairingEpoch)
         if let oldKey = partitionKey, oldKey != provisionalKey {
-            partitionKey = nil
-            connectionEpoch = nil
-            backhaulReady = .offline
-            lastHeartbeatAckedAtMs = nil
-            gapPendingReconcile = true
-            for t in runningTasks.values { t.cancel() }
-            runningTasks.removeAll()
-            runningNetworkJobIds.removeAll()
-            sentJobIds.removeAll()
-            emitSnapshot()
+            retireObsoletePartition()
         }
         if partitionKey == provisionalKey && dirtyStateNeedsPersist {
             try store.save(state, for: provisionalKey)
@@ -419,8 +424,12 @@ public actor EdgeRuntime {
         guard !invalidated, reconcileGen == gen else {
             throw EdgeFailure(.edgeStaleEpoch, localDetail: "runtime invalidated or superseded during reconcile")
         }
-        // Register pairingEpoch and pending snapshot pairingEpoch MUST match (#6793 ②)
+        // Register pairingEpoch and pending snapshot pairingEpoch MUST match (#6793 ②, #6997).
+        // If this still-current reconcile observed a newer pairingEpoch from `/pending`, immediately retire obsolete P1.
         guard pending.pairingEpoch == provider.pairingEpoch else {
+            if let active = partitionKey, active.pairingEpoch != pending.pairingEpoch {
+                retireObsoletePartition()
+            }
             throw EdgeFailure(.edgeStaleEpoch, localDetail: "register and pending pairingEpoch mismatch")
         }
 
@@ -614,7 +623,15 @@ public actor EdgeRuntime {
 
         // Notice-ack ONLY AFTER disk commit succeeded and ONLY for jobs matching snapshot pairingEpoch (receipt only, never grants execution)
         for job in matchingJobs where job.executionState == .pendingApproval && job.deliveryState == .pending && job.cancelRequestedAt == nil && !isCanceled(job.jobId) {
-            _ = try? await api.edgeNoticeAck(jobId: job.jobId)
+            guard !invalidated, partitionKey == key, !disabledByMac else { break }
+            do {
+                _ = try await api.edgeNoticeAck(jobId: job.jobId)
+            } catch {
+                if Self.isExplicitDisabledError(error) {
+                    handleExplicitDisabled(expectedKey: key)
+                    break
+                }
+            }
         }
 
         // Flush buffered terminal results (including newly created post-restart `.unknown` / `.interrupted` reports)
@@ -797,8 +814,15 @@ public actor EdgeRuntime {
                     return
                 }
                 if job.executionState == .pendingApproval && job.cancelRequestedAt == nil && !isCanceled(job.jobId) {
-                    _ = try? await api.edgeNoticeAck(jobId: job.jobId)
-                } else if job.executionState == .queued, gate.canAcceptNewJob, !reconciling,
+                    let ackKey = partitionKey
+                    do {
+                        _ = try await api.edgeNoticeAck(jobId: job.jobId)
+                    } catch {
+                        if Self.isExplicitDisabledError(error) {
+                            handleExplicitDisabled(expectedKey: ackKey)
+                        }
+                    }
+                } else if job.executionState == .queued, canAcceptNow, !reconciling,
                           runningTasks[job.jobId] == nil,
                           !state.completedJobIds.contains(job.jobId),
                           !state.claimRejectedJobIds.contains(EdgePartitionState.claimRejectedKey(jobId: job.jobId, dispatchEpoch: job.dispatchEpoch, grantId: job.grantId)),
@@ -1845,9 +1869,14 @@ public actor EdgeRuntime {
             } catch let err as APIError where err.edgeErrorCode == .edgeStaleEpoch
                 || err.edgeErrorCode == .edgeNotFound
                 || err.edgeErrorCode == .edgeConflict {
-                // Reconcile against authoritative `/pending` before clearing outbox on 404/409 (#6789 P0-3)
-                if let pending = try? await api.edgePendingJobs(),
-                   pending.pairingEpoch == expectedKey.pairingEpoch {
+                // Reconcile against authoritative `/pending` before clearing outbox on 404/409 (#6789 P0-3, #6984, #6997)
+                do {
+                    let pending = try await api.edgePendingJobs()
+                    guard !invalidated, partitionKey == expectedKey else { return }
+                    if pending.pairingEpoch != expectedKey.pairingEpoch {
+                        retireObsoletePartition()
+                        return
+                    }
                     let serverJob = pending.jobs.first { $0.jobId == rec.jobId }
                     let safeToClear = serverJob == nil
                         || serverJob?.executionState.isTerminal == true
@@ -1858,6 +1887,11 @@ public actor EdgeRuntime {
                         nextState.approvedSnapshots.removeValue(forKey: rec.jobId)
                         nextState.completedJobIds.insert(rec.jobId)
                         _ = try? commit(nextState)
+                    }
+                } catch {
+                    if Self.isExplicitDisabledError(error) {
+                        handleExplicitDisabled(expectedKey: expectedKey)
+                        return
                     }
                 }
             } catch {
