@@ -277,7 +277,7 @@ final class AppModel {
         sheet = nil
         tab = .settings
         openEdgeToolsRequest += 1
-        Task { await edge.openFromNotification(jobId: jobId, nodeFingerprint: expectedFp) }
+        edge.openFromNotification(jobId: jobId, nodeFingerprint: expectedFp)
     }
 
     /// Removes the current Mac (its token, its details and everything fetched from it) and moves to the next one, or

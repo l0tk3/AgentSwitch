@@ -333,12 +333,13 @@ final class EdgeCoordinator {
     }
 
     /// Handle an APNs `edge_job` notification tap AFTER `AppModel.openPushed` verified `nodeFingerprint`.
-    /// Never grants execution; queues across Mac switches or AppLock and consumes only after matching-gen refresh succeeds (#6735 P1, #6849, #6958).
-    func openFromNotification(jobId: String, nodeFingerprint: String) async {
+    /// Synchronously assigns `notificationSeq` and enqueues on MainActor before spawning async refresh so a same-turn
+    /// later notification tap (`dropOpenRequests` -> `clearPendingNotification`) cleanly supersedes it (#6735 P1, #6849, #6958, #6976 ①).
+    func openFromNotification(jobId: String, nodeFingerprint: String) {
         notificationSeq += 1
         let seq = notificationSeq
         pendingNotificationJob = (jobId: jobId, nodeFingerprint: nodeFingerprint, seq: seq)
-        await flushPendingNotificationIfReady()
+        Task { await flushPendingNotificationIfReady() }
     }
 
     private func flushPendingNotificationIfReady() async {

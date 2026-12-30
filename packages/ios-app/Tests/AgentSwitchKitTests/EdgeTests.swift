@@ -1009,8 +1009,12 @@ final class EdgeTests: XCTestCase {
         XCTAssertEqual(snapAfterStale.cursor, 9)
         XCTAssertEqual(snapAfterStale.pendingApprovals.map(\.jobId), ["j-newer"])
 
-        // `device_disabled` SSE event immediately flips `disabledByMac` and `backhaulReady = .offline`
-        await rtQueued.handleSSEMessage(SSEMessage(id: nil, event: "device_disabled", data: "{}"))
+        // `device_disabled` SSE event requires valid deviceId, pairingEpoch, and `seq > cursor` (#6971 ③)
+        await rtQueued.handleSSEMessage(SSEMessage(id: "9", event: "device_disabled", data: #"{"seq":9,"deviceId":"dev-1","pairingEpoch":"pe-1","eventType":"device_disabled","jobId":null,"payload":{},"createdAt":5000}"#))
+        await rtQueued.handleSSEMessage(SSEMessage(id: "10", event: "device_disabled", data: #"{"seq":10,"deviceId":"dev-1","pairingEpoch":"pe-old","eventType":"device_disabled","jobId":null,"payload":{},"createdAt":5000}"#))
+        let snapStillEnabled = await rtQueued.currentSnapshot
+        XCTAssertFalse(snapStillEnabled.disabledByMac)
+        await rtQueued.handleSSEMessage(SSEMessage(id: "10", event: "device_disabled", data: #"{"seq":10,"deviceId":"dev-1","pairingEpoch":"pe-1","eventType":"device_disabled","jobId":null,"payload":{"reason":"edge_disabled"},"createdAt":5000}"#))
         let snapDisabled = await rtQueued.currentSnapshot
         XCTAssertTrue(snapDisabled.disabledByMac)
         XCTAssertEqual(snapDisabled.backhaulReady, .offline)

@@ -468,8 +468,18 @@ public final class DefaultEdgeCapabilityExecutor: EdgeCapabilityExecuting {
         let vault = credentialVault
         let pathFn = pathProvider
 
-        // Deferred pre-write verification & credential unseal (#6725 ②):
-        // Runs ONLY AFTER NWConnection `.ready`, peer IP/port match, and TLS + `tls_sha256:` verification succeed!
+        // Non-sensitive pre-check of credential version metadata BEFORE `onBeforeSend` (zero plaintext Keychain unseal, #6976 ②)
+        if ctx.credentialRef != "none" {
+            guard let ver = try vault.version(ref: ctx.credentialRef) else {
+                throw EdgeFailure(.edgeDenied, localDetail: "local device credential unavailable")
+            }
+            guard ver == ctx.credentialVersion else {
+                throw EdgeFailure(.edgeStaleEpoch, localDetail: "local credential version rotated before write")
+            }
+        }
+
+        // Deferred pre-write verification & credential unseal (#6725 ②, #6976 ②):
+        // Runs ONLY AFTER NWConnection `.ready`, peer IP/port match, TLS + `tls_sha256:` verification, AND `onBeforeSend` succeed!
         let beforeWrite: @Sendable () async throws -> String? = {
             if let expectedNet = ctx.networkEpoch {
                 guard let cur = pathFn().networkEpoch, cur == expectedNet else {

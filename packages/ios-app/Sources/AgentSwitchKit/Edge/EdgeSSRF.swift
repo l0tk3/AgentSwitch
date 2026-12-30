@@ -677,10 +677,20 @@ public final class EdgeFieldClient: Sendable {
             throw EdgeFailure(.edgeDenied, localDetail: "TLS certificate pin mismatch")
         }
 
-        // Deferred pre-write recheck & credential unseal (#6725 ②)
+        // Initial deadline check before reporting `.requestSent`
         guard ContinuousClock.now < deadline else {
             throw EdgeFailure(.edgeExpired, localDetail: "request deadline exceeded before write")
         }
+
+        // Synchronous pre-send progress & durable persistence hook BEFORE credential unseal & first socket byte (#6789 P0-2, #6849 ①, #6976 ②)
+        try await onBeforeSend?()
+        // Re-check deadline AFTER `onBeforeSend` returns so an expired pre-write hook NEVER unseals credentials or writes bytes!
+        guard ContinuousClock.now < deadline else {
+            throw EdgeFailure(.edgeExpired, localDetail: "deadline expired before socket send", requestSent: false)
+        }
+
+        // Deferred pre-write recheck & credential unseal AFTER the last network await so mid-flight credential rotation/deletion
+        // or network change is caught with zero awaits remaining before socket write (#6725 ②, #6976 ②)
         let authHeader = try await beforeWrite?()
         if let authHeader, !authHeader.isEmpty, !isTLS {
             throw EdgeFailure(.edgeDenied, localDetail: "credentials require https")
@@ -696,12 +706,6 @@ public final class EdgeFieldClient: Sendable {
             body: body
         )
 
-        // Synchronous durable persistence hook BEFORE first byte hits the socket (#6789 P0-2, #6849 ①)
-        try await onBeforeSend?()
-        // Re-check deadline AFTER `onBeforeSend` returns so an expired pre-write hook NEVER emits `.requestSent` or writes bytes!
-        guard ContinuousClock.now < deadline else {
-            throw EdgeFailure(.edgeExpired, localDetail: "deadline expired before socket send", requestSent: false)
-        }
         onStep?(.requestSent)
         try await Self.sendAll(conn: conn, data: reqBytes, deadline: deadline)
 
