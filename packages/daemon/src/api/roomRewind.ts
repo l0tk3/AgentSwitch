@@ -120,17 +120,48 @@ export class SeatRewind {
     return { path, session, info };
   }
 
+  /** Whether seat `handle` in `roomId` still points to the same terminal and source session (guards against concurrent
+   *  `fresh` rebind or session replacement while an async fork was in flight). */
+  private seatStillMatches(roomId: string, handle: string, expectedTerminal: string | undefined, expectedSessionId: string): boolean {
+    try {
+      const cur = this.d.rooms.get(roomId).seats.find((s) => s.handle === handle);
+      if (!cur || cur.kind !== "session" || cur.left !== undefined) return false;
+      if (cur.terminal !== expectedTerminal) return false;
+      if (cur.session && cur.session.id !== expectedSessionId) return false;
+      const curInfo = cur.terminal ? this.d.host()?.get(cur.terminal) ?? null : null;
+      const curSession = (curInfo ? this.d.sessionOf(curInfo) : null) ?? cur.session ?? null;
+      return curSession?.id === expectedSessionId;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Whether `terminalId` still runs `expectedSessionId` (never stop or drop a terminal that moved to another session). */
+  private terminalStillMatches(terminalId: string, expectedSessionId: string): boolean {
+    const curInfo = this.d.host()?.get(terminalId);
+    if (!curInfo) return false;
+    return this.d.sessionOf(curInfo)?.id === expectedSessionId;
+  }
+
   /** Takes one seat back. `skip`: messages not given to it again. Claude Code and Codex: the record cut as a new
    *  session, gone on with in a new terminal; pi: a branch of its own session (its /tree), gone on with in a new
    *  terminal; OpenCode: its own server reverts the session in place (user #296). */
   async rewind(roomId: string, handle: string, how: How, why: "recall" | "safeguard", skip: readonly number[] = []): Promise<Rewound & { readonly cut?: Cut; readonly missed?: readonly number[] }> {
     const key = `${roomId}:${handle}`;
     if (BUSY.has(key)) return { handle, ok: false, error: "正在退回" };
+    const heldLocks = [key];
     BUSY.add(key);
+    const acquireLock = (lock: string): boolean => {
+      if (BUSY.has(lock)) return false;
+      BUSY.add(lock);
+      heldLocks.push(lock);
+      return true;
+    };
     try {
       const room = this.d.rooms.get(roomId);
       const seat = room.seats.find((s) => s.handle === handle);
       if (!seat || seat.kind !== "session" || seat.left !== undefined) return { handle, ok: false, error: "不在房间里" };
+      if (seat.remote) return { handle, ok: false, error: "远端节点成员暂不支持退回" };
       const agent = this.d.host()?.get(seat.terminal ?? "")?.harness ?? seat.was?.agent ?? "";
       if (how.kind === "refused" && agent !== "claude-code") return { handle, ok: false, error: "只有 Claude Code 有 safeguard 退回" };
       const points = how.kind === "recall" ? how.points : [];
@@ -174,7 +205,7 @@ export class SeatRewind {
       // terminal that was closed): those seats go on in the new terminal too.
       const elsewhere = this.d.rooms.list().flatMap((r) => r.id === roomId ? [] : r.seats
         .filter((s) => s.kind === "session" && s.left === undefined && ((seat.terminal && s.terminal === seat.terminal) || s.session?.id === session.id))
-        .map((s) => ({ room: r.id, handle: s.handle, session: s.session ?? session })));
+        .map((s) => ({ room: r.id, roomName: r.name, handle: s.handle, terminal: s.terminal, session: s.session ?? session })));
       const goOn = async (id: string) => {
         const next = { ...seat, session: { ...session, id } };
         const done = await resumeSeat(this.d.rooms, org, roomId, next, (t) => { const now = this.d.host()?.get(t); return now ? this.d.wasOf(now) : null; });
@@ -202,6 +233,9 @@ export class SeatRewind {
 
       if (agent === "agy") {
         if (!this.d.forkAgy) return { handle, ok: false, error: "当前服务不支持退回 Antigravity 会话" };
+        if ((seat.terminal && !acquireLock(`terminal:${seat.terminal}`)) || !acquireLock(`session:agy:${session.id}`)) {
+          return { handle, ok: false, error: "正在退回" };
+        }
         const lines = readRecord(path);
         const cut = pick((p) =>
           p.kind === "handed" ? agyCutBeforeHanded(lines, room.name, p.seq) ?? agyCutBeforeRead(lines, room.name, p.seq, room.id)
@@ -216,10 +250,33 @@ export class SeatRewind {
           prevTurnStepIndex: cut.prevTurnStep,
           sourceTranscriptPath: path,
         });
+        // Re-verify seat and terminal ownership after awaiting the fork: never stop or overwrite a replaced member.
+        if (!this.seatStillMatches(roomId, handle, seat.terminal, session.id)) {
+          return { handle, ok: false, error: "成员会话已变更，已取消退回" };
+        }
+        if (seat.terminal && info && info.status !== "exited" && !this.terminalStillMatches(seat.terminal, session.id)) {
+          return { handle, ok: false, error: "终端会话已变更，已取消退回" };
+        }
         this.d.noteProfile(made.id, session.profile ?? null, "agy");
         const was = seat.rewound?.record;
         await stop();
-        const done = finish(cut, await goOn(made.id), path, cut.line);
+        if (!this.seatStillMatches(roomId, handle, seat.terminal, session.id)) {
+          return { handle, ok: false, error: "成员会话已变更，已取消退回" };
+        }
+        const nextSeat = { ...seat, session: { ...session, id: made.id } };
+        const resumed = await resumeSeat(this.d.rooms, org, roomId, nextSeat, (t) => { const now = this.d.host()?.get(t); return now ? this.d.wasOf(now) : null; });
+        this.d.rooms.note(roomId, handle, nextSeat.session);
+        for (const o of elsewhere) {
+          if (!this.seatStillMatches(o.room, o.handle, o.terminal, session.id)) continue;
+          try {
+            this.d.rooms.rebind(o.room, o.handle, resumed.terminal, resumed.seat.was!);
+            this.d.rooms.note(o.room, o.handle, { ...o.session, id: made.id });
+            const siblingHanded = agyCutAtPoint(lines, cut.beforeStep, o.roomName)?.handed ?? [];
+            if (siblingHanded.length) this.d.rooms.redeliver(o.room, o.handle, siblingHanded, []);
+            this.d.changed?.(o.room);
+          } catch { /* it left, or sits there another way now */ }
+        }
+        const done = finish(cut, resumed.terminal, path, cut.line);
         if (was) this.dropKept(was);
         if (this.d.keep) this.dropping = this.dropRecord("agy", session.id, made.id);
         else this.d.reidentified?.("agy", session.id, made.id);
@@ -250,7 +307,7 @@ export class SeatRewind {
       return done;
     } catch (err) {
       return { handle, ok: false, error: err instanceof Error ? err.message : String(err) };
-    } finally { BUSY.delete(key); }
+    } finally { for (const lock of heldLocks) BUSY.delete(lock); }
   }
 
   /** Whether messages of the room are being recalled, or a member of it is being taken back, now. */
@@ -385,8 +442,16 @@ export class SeatRewind {
       return { agent, points: opencodePoints(got), files: false };
     }
     if (agent !== "claude-code" && agent !== "codex" && agent !== "pi" && agent !== "agy") throw new RoomError(409, `${agent || "这个 agent"} 还不能退回。`);
-    const lines = readRecord(this.terminalRecord(info).path);
-    return { agent, points: agent === "codex" ? codexPoints(lines) : agent === "pi" ? piPoints(lines) : agent === "agy" ? agyPoints(lines) : claudePoints(lines), files: agent === "claude-code" };
+    const rec = this.terminalRecord(info);
+    const lines = readRecord(rec.path);
+    const points = agent === "codex"
+      ? codexPoints(lines)
+      : agent === "pi"
+        ? piPoints(lines)
+        : agent === "agy"
+          ? agyPoints(lines).map((p) => ({ ...p, id: `${rec.session.id}:${p.id}` }))
+          : claudePoints(lines);
+    return { agent, points, files: agent === "claude-code" };
   }
 
   /** Terminal `terminal` taken back to before point `point` (user #395, #397): its conversation goes on from there —
@@ -398,11 +463,22 @@ export class SeatRewind {
   async rewindTerminal(terminal: string, point: string, files = false): Promise<{ readonly terminal: string; readonly restored: readonly string[] }> {
     const key = `terminal:${terminal}`;
     if (BUSY.has(key)) throw new RoomError(409, "正在退回");
+    const heldLocks = [key];
     BUSY.add(key);
+    const acquireLock = (lock: string): boolean => {
+      if (BUSY.has(lock)) return false;
+      BUSY.add(lock);
+      heldLocks.push(lock);
+      return true;
+    };
     try {
       const info = this.d.host()?.get(terminal);
       if (!info) throw new RoomError(404, "没有这个终端");
       const agent = info.harness;
+      if (agent === "agy") {
+        const curSess = this.d.sessionOf(info);
+        if (curSess && !acquireLock(`session:agy:${curSess.id}`)) throw new RoomError(409, "正在退回");
+      }
       const at = (await this.pointsOf(terminal)).points.find((p) => p.id === point);
       if (!at) throw new RoomError(404, "这个回退点已经不在了，重新打开 Rewind 看看。");
       const sits = this.d.rooms.roomsOf(terminal);
@@ -452,7 +528,11 @@ export class SeatRewind {
 
       if (agent === "agy") {
         if (!this.d.forkAgy) throw new RoomError(503, "当前服务不支持退回 Antigravity 会话");
-        const step = Number(point);
+        const sessLock = `session:agy:${session.id}`;
+        if (!heldLocks.includes(sessLock) && !acquireLock(sessLock)) throw new RoomError(409, "正在退回");
+        const sep = point.lastIndexOf(":");
+        if (sep <= 0 || point.slice(0, sep) !== session.id) throw new RoomError(404, "这个回退点已经不在了。");
+        const step = Number(point.slice(sep + 1));
         const lines = readRecord(path);
         const cut = Number.isInteger(step) && step > 0 ? agyCutAtPoint(lines, step, "") : null;
         if (!cut || cut.prevTurnStep === null) throw new RoomError(404, "这个回退点已经不在了。");
@@ -466,14 +546,30 @@ export class SeatRewind {
             sourceTranscriptPath: path,
           });
         } catch (err) {
-          throw new RoomError(409, err instanceof Error ? err.message : String(err));
+          throw err instanceof RoomError ? err : new RoomError(409, err instanceof Error ? err.message : String(err));
+        }
+        // Re-verify terminal still owns the forked session before stopping or rebinding anything.
+        if (!this.terminalStillMatches(terminal, session.id)) {
+          throw new RoomError(409, "终端会话已变更，已取消退回");
         }
         this.d.noteProfile(made.id, session.profile ?? null, "agy");
-        const next = await goOn(made.id);
-        settle((room) => agyCutAtPoint(lines, step, room)?.handed ?? []);
+        if (info.status !== "exited") await org.stop(terminal);
+        const started = await org.resume({ agent, cwd: session.cwd, session: made.id, ...(session.profile ? { profile: session.profile } : {}), ...(session.model ? { model: session.model } : {}), ...(session.effort ? { effort: session.effort } : {}), ...(session.mode ? { mode: session.mode } : {}) });
+        const now = this.d.host()?.get(started.id);
+        for (const { room, seat } of sits) {
+          if (!this.seatStillMatches(room.id, seat.handle, terminal, session.id)) continue;
+          try {
+            this.d.rooms.rebind(room.id, seat.handle, started.id, now ? this.d.wasOf(now) : seat.was!);
+            this.d.rooms.note(room.id, seat.handle, { ...(seat.session ?? session), id: made.id });
+            const left = at.kind === "room" && at.room === room.name ? at.seqs ?? [] : [];
+            const handed = agyCutAtPoint(lines, step, room.name)?.handed ?? [];
+            this.d.rooms.redeliver(room.id, seat.handle, handed.filter((n) => !left.includes(n)), left);
+            this.d.changed?.(room.id);
+          } catch { /* it left meanwhile */ }
+        }
         if (this.d.keep) this.dropping = this.dropRecord("agy", session.id, made.id);
         else this.d.reidentified?.("agy", session.id, made.id);
-        return { terminal: next, restored: [] };
+        return { terminal: started.id, restored: [] };
       }
 
       const line = Number(point);
@@ -488,7 +584,7 @@ export class SeatRewind {
       if (this.d.keep) this.dropping = this.dropRecord(agent, session.id, made.id);
       else this.d.reidentified?.(agent, session.id, made.id);
       return { terminal: next, restored };
-    } finally { BUSY.delete(key); }
+    } finally { for (const lock of heldLocks) BUSY.delete(lock); }
   }
 
   /** What putting a seat's files back to before its last rewind would do. */

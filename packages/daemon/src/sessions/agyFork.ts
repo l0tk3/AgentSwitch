@@ -12,7 +12,7 @@
  *    SessionMonitor and subsequent Rewind queries see the exact rewound history immediately. */
 
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { readLines } from "../util/lines.js";
@@ -57,16 +57,25 @@ function formatForkError(raw: string): string {
   return raw ? `agy 会话退回失败：${raw}` : "agy 会话退回失败";
 }
 
-function readForkBounds(dbPath: string): { readonly count: number; readonly maxIdx: number | null } | null {
+type StepSignature = { readonly idx: number; readonly stepType: number };
+
+function readStepPrefix(dbPath: string, beforeStepIndex?: number): StepSignature[] | null {
   if (!existsSync(dbPath)) return null;
   let db: DatabaseSync | null = null;
   try {
     db = new DatabaseSync(dbPath, { readOnly: true });
     db.exec(`PRAGMA busy_timeout=${BUSY_MS}`);
-    const row = db.prepare("SELECT COUNT(*) AS cnt, MAX(idx) AS maxIdx FROM steps").get() as { cnt?: unknown; maxIdx?: unknown } | undefined;
-    const count = Number(row?.cnt ?? 0);
-    const maxIdx = row?.maxIdx === null || row?.maxIdx === undefined ? null : Number(row.maxIdx);
-    return { count: Number.isFinite(count) ? count : 0, maxIdx: maxIdx !== null && Number.isFinite(maxIdx) ? maxIdx : null };
+    const rows = (beforeStepIndex === undefined
+      ? db.prepare("SELECT idx, step_type FROM steps ORDER BY idx ASC").all()
+      : db.prepare("SELECT idx, step_type FROM steps WHERE idx < ? ORDER BY idx ASC").all(beforeStepIndex)
+    ) as { idx?: unknown; step_type?: unknown }[];
+    const out: StepSignature[] = [];
+    for (const r of rows) {
+      const idx = Number(r.idx), stepType = Number(r.step_type);
+      if (!Number.isInteger(idx) || !Number.isInteger(stepType)) return null;
+      out.push({ idx, stepType });
+    }
+    return out;
   } catch {
     return null;
   } finally {
@@ -125,8 +134,15 @@ export async function forkAgySession(opts: AgyForkOptions): Promise<AgyForkResul
 
   const geminiDir = resolve(opts.geminiDir?.trim() || agyGeminiDir());
   const home = join(geminiDir, "antigravity-cli");
-  const srcDb = join(home, "conversations", `${opts.sessionId}.db`);
+  const convDir = join(home, "conversations");
+  const srcDb = join(convDir, `${opts.sessionId}.db`);
   if (!existsSync(srcDb)) throw new Error("找不到该 Antigravity 会话的数据库文件");
+
+  const expectedPrefix = readStepPrefix(srcDb, opts.beforeStepIndex);
+  if (!expectedPrefix || expectedPrefix.length === 0 || !expectedPrefix.some((s) => s.idx === opts.prevTurnStepIndex)) {
+    throw new Error("源 Antigravity 会话数据库缺少回退点前序步骤，已取消退回");
+  }
+  const existingDbs = new Set<string>(existsSync(convDir) ? readdirSync(convDir) : []);
 
   const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const child = spawn(opts.agyBinary, ["acp", `--gemini_dir=${geminiDir}`], {
@@ -194,7 +210,7 @@ export async function forkAgySession(opts: AgyForkOptions): Promise<AgyForkResul
 
   child.stdin?.on("error", () => undefined);
   child.on("error", (err) => failAll(new Error(`无法启动 agy acp：${err.message}`)));
-  child.on("exit", (code, signal) => {
+  child.on("close", (code, signal) => {
     const tail = stderrRest.trim() ? [...stderrLines, stderrRest.trim()].slice(-3).join(" | ") : stderrLines.slice(-3).join(" | ");
     failAll(new Error(formatForkError(tail || `agy acp 提前退出 (code=${code ?? "null"}, signal=${signal ?? "null"})`)));
   });
@@ -265,13 +281,21 @@ export async function forkAgySession(opts: AgyForkOptions): Promise<AgyForkResul
   if (!UUID_RE.test(newId) || newId === opts.sessionId) {
     throw new Error("agy 返回了无效的新会话 ID");
   }
+  if (existingDbs.has(`${newId}.db`)) {
+    // Never touch or delete a pre-existing conversation DB if ACP unexpectedly returned an existing ID.
+    throw new Error("agy 返回了已存在的会话 ID，已取消退回");
+  }
 
-  const newDbPath = join(home, "conversations", `${newId}.db`);
-  const bounds = readForkBounds(newDbPath);
-  if (!bounds || bounds.count <= 0 || bounds.maxIdx === null || bounds.maxIdx >= opts.beforeStepIndex) {
-    // Fail closed: never switch the user's seat to an untruncated or corrupted fork.
+  const newDbPath = join(convDir, `${newId}.db`);
+  const actualSteps = readStepPrefix(newDbPath);
+  const exactPrefix =
+    actualSteps !== null &&
+    actualSteps.length === expectedPrefix.length &&
+    actualSteps.every((s, i) => s.idx === expectedPrefix[i]!.idx && s.stepType === expectedPrefix[i]!.stepType);
+  if (!exactPrefix) {
+    // Fail closed: never switch the user's seat to an untruncated, truncated-short, or corrupted fork.
     try { agyDelete(home, newId); } catch { /* best-effort cleanup */ }
-    throw new Error("agy 未按指定回退点截断会话，已取消退回");
+    throw new Error("agy 未按指定回退点完整截断会话，已取消退回");
   }
 
   // Seed truncated transcript files so SessionMonitor and subsequent Rewind lookups immediately reflect the cut.

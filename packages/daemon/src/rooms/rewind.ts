@@ -802,21 +802,26 @@ function agyCutAtEntries(entries: readonly AgyEntry[], userSteps: readonly numbe
   };
 }
 
-/** Antigravity's terminal rewind points: every `USER_INPUT` turn boundary except the first (cutting before the first
- *  turn would empty the conversation, and ACP `session/fork` requires a preceding `USER_INPUT` anchor). */
+/** Antigravity's terminal rewind points: every `USER_INPUT` turn boundary that has an earlier `USER_INPUT` anchor
+ *  (cutting before the very first `USER_INPUT` would empty the conversation, even if that first turn is metadata that
+ *  `pointOf` hides). */
 export function agyPoints(lines: readonly string[]): RewindPoint[] {
+  const { entries, userSteps } = agyParseEntries(lines);
+  if (userSteps.length < 2) return [];
+  const firstStep = userSteps[0]!;
+  const byStep = new Map<number, Json>();
+  for (const { step, e } of entries) {
+    if (e.type === "USER_INPUT" && !byStep.has(step)) byStep.set(step, e);
+  }
   const out: RewindPoint[] = [];
-  const seen = new Set<number>();
-  for (const line of lines) {
-    const e = parse(line);
-    if (!e || e.type !== "USER_INPUT") continue;
-    const step = agyStepIndex(e);
-    if (step === null || seen.has(step)) continue;
-    seen.add(step);
+  for (const step of userSteps) {
+    if (step === firstStep) continue;
+    const e = byStep.get(step);
+    if (!e) continue;
     const p = pointOf(String(step), agyPromptText(str(e.content)), agyCreatedAt(e));
     if (p) out.push(p);
   }
-  return out.slice(1);
+  return out;
 }
 
 /** Antigravity's cut at a specific `USER_INPUT` step index; null when that step is not a `USER_INPUT` boundary. */
@@ -839,10 +844,12 @@ export function agyCutBeforeHanded(lines: readonly string[], room: string, seq: 
   return null;
 }
 
-/** Before an `agy` session sent message `seq` of room `room` via `room_post` (direct or `call_mcp_tool`). */
+/** Before an `agy` session sent message `seq` of room `room` via `room_post` (direct or `call_mcp_tool`). Matches
+ *  every receipt shape `rooms/kit.ts` emits (`sent in`, `posted in`, `written into`, optional `topic #N of`,
+ *  `(and the room)`, and paused-room notes). */
 export function agyCutBeforeSent(lines: readonly string[], room: string, seq: number): AgyCut | null {
   const { entries, userSteps } = agyParseEntries(lines);
-  const sentRe = new RegExp(`(?:^|\\n)#${seq} sent in "${escape(room)}"(?:\\.|\\n|$)`);
+  const sentRe = new RegExp(`^#${seq} (?:sent in|posted in|written into) (?:topic #\\d+ of )?"${escape(room)}"(?: \\(and the room\\))?(?: \\([^\\n]*\\))?\\.(?:\\n|$)`);
   let hasPostCall = false;
   for (const { step, e } of entries) {
     if (e.type === "USER_INPUT") { hasPostCall = false; continue; }
@@ -874,11 +881,14 @@ export function agyCutBeforeRead(lines: readonly string[], room: string, seq: nu
     if (!head) {
       const bySeq = readInputs.filter((input) => Number(input.seq) === seq);
       const candidates = bySeq.length ? bySeq : readInputs;
-      const matchesRoom = candidates.some((input) => {
+      const hasEmpty = candidates.some((input) => !str(input.room).trim());
+      const hasNamed = candidates.some((input) => Boolean(str(input.room).trim()));
+      if (hasEmpty && hasNamed) continue;
+      const allMatchThisRoom = candidates.length > 0 && candidates.every((input) => {
         const named = str(input.room).trim().toLowerCase();
         return !named || named === roomLower || (idLower !== undefined && named === idLower);
       });
-      if (!matchesRoom) continue;
+      if (!allMatchThisRoom) continue;
     }
     const seqs = [...new Set([...body.matchAll(/(?:^|\n)#(\d+) \d/g)].map((m) => Number(m[1])))];
     if (!seqs.includes(seq)) continue;

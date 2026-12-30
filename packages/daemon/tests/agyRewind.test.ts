@@ -110,6 +110,19 @@ describe("agy transcript rewind points and cuts", () => {
     ];
     expect(agyCutBeforeSent(eager, "login", 8)).toMatchObject({ line: 2, beforeStep: 2, prevTurnStep: 0, first: [8] });
 
+    // Topic, topic + room, paused-room, quiet-mode, and written-into receipt variants (rooms/kit.ts)
+    for (const receipt of [
+      "#3 sent in topic #2 of \"login\".",
+      "#3 sent in topic #2 of \"login\" (and the room).",
+      "#3 sent in \"login\" (the user has paused this room: nothing is given until they resume it).",
+      "#3 posted in \"login\" (quiet mode: user sees it in the room without @you).",
+      "#3 written into topic #2 of \"login\".",
+    ]) {
+      const t = lines.slice();
+      t[4] = JSON.stringify({ ...JSON.parse(t[4]!), content: receipt });
+      expect(agyCutBeforeSent(t, "login", 3)?.beforeStep).toBe(2);
+    }
+
     // False positive guard: run_command printing `#3 sent in "login"` is NOT a room_post.
     const fakeShell = [
       lines[0]!, lines[1]!, lines[2]!,
@@ -119,13 +132,28 @@ describe("agy transcript rewind points and cuts", () => {
     expect(agyCutBeforeSent(fakeShell, "login", 3)).toBeNull();
   });
 
-  it("agyCutBeforeRead distinguishes rooms accurately even across parallel room_read calls", () => {
+  it("agyPoints still offers turn 2 when turn 0 is hidden metadata (#6836)", () => {
+    const t = lines.slice();
+    t[0] = JSON.stringify({ ...JSON.parse(t[0]!), content: "<program_metadata/>" });
+    expect(agyCutAtPoint(t, 2, "login")?.prevTurnStep).toBe(0);
+    expect(agyPoints(t).map((p) => p.id)).toContain("2");
+  });
+
+  it("agyCutBeforeRead distinguishes rooms accurately and refuses ambiguous parallel same-seq headerless reads", () => {
     // seq 5 was read from room "other", NOT "login" (even though a sibling call in the same reply read "room-login-id" seq 6)
     expect(agyCutBeforeRead(lines, "login", 5, "room-login-id")).toBeNull();
     expect(agyCutBeforeRead(lines, "other", 5)).toMatchObject({ line: 8, beforeStep: 8, prevTurnStep: 2, read: true, first: [5] });
     // seq 6 was read by roomId "room-login-id"
     expect(agyCutBeforeRead(lines, "login", 6)).toBeNull();
     expect(agyCutBeforeRead(lines, "login", 6, "room-login-id")).toMatchObject({ line: 8, beforeStep: 8, prevTurnStep: 2, read: true, first: [6], handed: [7] });
+
+    // Ambiguous parallel reads for the same seq across two different rooms without a room header -> neither claims it.
+    const amb = lines.slice(0, 11);
+    const calls = JSON.parse(amb[9]!) as { tool_calls: { args: { Arguments: string } }[] };
+    calls.tool_calls[1]!.args.Arguments = JSON.stringify({ room: "login", seq: 5 });
+    amb[9] = JSON.stringify(calls);
+    expect(agyCutBeforeRead(amb, "login", 5)).toBeNull();
+    expect(agyCutBeforeRead(amb, "other", 5)).toBeNull();
   });
 });
 
@@ -177,6 +205,10 @@ process.stdin.on("data", (chunk) => {
         continue;
       }
       const newId = ${JSON.stringify(NEW_ID)};
+      if (behavior === "existing_id") {
+        process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessionId: newId } }) + "\\n");
+        continue;
+      }
       const dbPath = join(home, "conversations", newId + ".db");
       mkdirSync(join(home, "conversations"), { recursive: true });
       const db = new DatabaseSync(dbPath);
@@ -248,8 +280,61 @@ describe("forkAgySession (ACP session/fork helper)", () => {
       cwd: geminiDir,
       beforeStepIndex: 2,
       prevTurnStepIndex: 0,
-    })).rejects.toThrow(/未按指定回退点截断/);
+    })).rejects.toThrow(/未按指定回退点完整截断/);
     expect(existsSync(join(home, "conversations", `${NEW_ID}.db`))).toBe(false);
+  });
+
+  it("refuses a fork missing the requested previous turn or truncated too short, and preserves pre-existing DBs (#6831)", async () => {
+    // Missing prevTurnStep 2 (fake ACP returns only 0..1 when beforeStepIndex=8)
+    const env1 = setupEnv("ok");
+    await expect(forkAgySession({
+      agyBinary: env1.bin,
+      geminiDir: env1.geminiDir,
+      sessionId: OLD_ID,
+      cwd: env1.geminiDir,
+      beforeStepIndex: 8,
+      prevTurnStepIndex: 2,
+    })).rejects.toThrow(/未按指定回退点完整截断/);
+    expect(existsSync(join(env1.home, "conversations", `${NEW_ID}.db`))).toBe(false);
+
+    // Incomplete preceding turn (0..3 instead of 0..7)
+    const env2 = setupEnv("ok");
+    writeFileSync(env2.bin, readFileSync(env2.bin, "utf8").replace('"untruncated" ? 13 : 1', '"untruncated" ? 13 : 3'));
+    await expect(forkAgySession({
+      agyBinary: env2.bin,
+      geminiDir: env2.geminiDir,
+      sessionId: OLD_ID,
+      cwd: env2.geminiDir,
+      beforeStepIndex: 8,
+      prevTurnStepIndex: 2,
+    })).rejects.toThrow(/未按指定回退点完整截断/);
+
+    // Complete 0..7 prefix succeeds
+    const env3 = setupEnv("ok");
+    writeFileSync(env3.bin, readFileSync(env3.bin, "utf8").replace('"untruncated" ? 13 : 1', '"untruncated" ? 13 : 7'));
+    const ok = await forkAgySession({
+      agyBinary: env3.bin,
+      geminiDir: env3.geminiDir,
+      sessionId: OLD_ID,
+      cwd: env3.geminiDir,
+      beforeStepIndex: 8,
+      prevTurnStepIndex: 2,
+    });
+    expect(ok.id).toBe(NEW_ID);
+
+    // If ACP unexpectedly returns an already-existing conversation ID, reject WITHOUT deleting that DB
+    const env4 = setupEnv("existing_id");
+    const preExisting = join(env4.home, "conversations", `${NEW_ID}.db`);
+    createStepsDb(preExisting, 13);
+    await expect(forkAgySession({
+      agyBinary: env4.bin,
+      geminiDir: env4.geminiDir,
+      sessionId: OLD_ID,
+      cwd: env4.geminiDir,
+      beforeStepIndex: 2,
+      prevTurnStepIndex: 0,
+    })).rejects.toThrow(/已存在的会话 ID/);
+    expect(existsSync(preExisting)).toBe(true);
   });
 
   it("translates subagent fork error into a clear Chinese message", async () => {
@@ -385,17 +470,17 @@ describe("SeatRewind end-to-end for agy", () => {
       reidentified: (agent, from, to) => reidentified.push({ agent, from, to }),
     });
 
-    return { store, room, otherRoom, dev, otherHandle, rewind, events, noted, reidentified, forkCalls };
+    return { store, room, otherRoom, dev, otherHandle, rewind, events, noted, reidentified, forkCalls, infos, transcriptPath, was };
   }
 
-  it("pointsOf and rewindTerminal fork BEFORE stopping old terminal, rebind all rooms, redeliver Stop-hook msgs, and drop old record", async () => {
+  it("pointsOf and rewindTerminal bind points to sessionId, fork BEFORE stopping old terminal, rebind all rooms, redeliver Stop-hook msgs, and drop old record", async () => {
     const { store, room, otherRoom, dev, otherHandle, rewind, events, noted, reidentified } = setupSeat();
     const pts = await rewind.pointsOf("t-agy-1");
     expect(pts.agent).toBe("agy");
     expect(pts.files).toBe(false);
-    expect(pts.points.map((p) => p.id)).toEqual(["2", "8", "12"]);
+    expect(pts.points.map((p) => p.id)).toEqual([`${OLD_ID}:2`, `${OLD_ID}:8`, `${OLD_ID}:12`]);
 
-    const done = await rewind.rewindTerminal("t-agy-1", "2", false);
+    const done = await rewind.rewindTerminal("t-agy-1", pts.points[0]!.id, false);
     await rewind.dropping;
 
     expect(done).toEqual({ terminal: "t-agy-2", restored: [] });
@@ -417,11 +502,84 @@ describe("SeatRewind end-to-end for agy", () => {
     expect(store.get(room.id).receipts[7]?.[dev]).toBe("sent");
   });
 
+  it("refuses stale point ID after terminal switches to another session with identical step indices (#6836)", async () => {
+    const s = setupSeat();
+    const picked = (await s.rewind.pointsOf("t-agy-1")).points[0]!.id;
+    s.infos.set("t-agy-1", { ...s.infos.get("t-agy-1")!, agentSessionId: "33333333-3333-4333-8333-333333333333" } as unknown as TerminalInfo);
+    await expect(s.rewind.rewindTerminal("t-agy-1", picked)).rejects.toThrow(RoomError);
+    await s.rewind.dropping;
+    expect(s.forkCalls).toHaveLength(0);
+    expect(s.events).not.toContain("DELETE /terminals/t-agy-1");
+  });
+
+  it("preserves replacement member and avoids stopping changed terminal when state changes mid-fork (#6831)", async () => {
+    for (const mode of ["terminal", "recall"] as const) {
+      const s = setupSeat(async () => {
+        s.store.rebind(s.room.id, s.dev, "replacement", s.was, { fresh: true });
+        s.store.note(s.room.id, s.dev, { id: "replacement-session", cwd: "/else" });
+        return { id: NEW_ID };
+      });
+      if (mode === "terminal") {
+        const picked = (await s.rewind.pointsOf("t-agy-1")).points[0]!.id;
+        await s.rewind.rewindTerminal("t-agy-1", picked).catch(() => null);
+      } else {
+        await s.rewind.recall(s.room.id, 4).catch(() => null);
+      }
+      await s.rewind.dropping;
+      expect(s.store.get(s.room.id).seats.find((x) => x.handle === s.dev)).toMatchObject({ terminal: "replacement", session: { id: "replacement-session" } });
+    }
+
+    const s2 = setupSeat(async () => {
+      s2.infos.set("t-agy-1", { ...s2.infos.get("t-agy-1")!, agentSessionId: "another" } as unknown as TerminalInfo);
+      return { id: NEW_ID };
+    });
+    const picked2 = (await s2.rewind.pointsOf("t-agy-1")).points[0]!.id;
+    await expect(s2.rewind.rewindTerminal("t-agy-1", picked2)).rejects.toThrow(RoomError);
+    await s2.rewind.dropping;
+    expect(s2.events).not.toContain("DELETE /terminals/t-agy-1");
+  });
+
+  it("mutually excludes concurrent rewindTerminal and room recall on the same agy session (#6836)", async () => {
+    let count = 0;
+    let release!: () => void;
+    const waiting = new Promise<void>((resolve) => { release = resolve; });
+    let entered!: () => void;
+    const forked = new Promise<void>((resolve) => { entered = resolve; });
+    const s = setupSeat(async () => {
+      count++;
+      entered();
+      await waiting;
+      return { id: NEW_ID };
+    });
+    const picked = (await s.rewind.pointsOf("t-agy-1")).points[0]!.id;
+    const a = s.rewind.rewindTerminal("t-agy-1", picked).catch(() => null);
+    await forked;
+    const b = s.rewind.recall(s.room.id, 4).catch(() => null);
+    await new Promise((r) => setTimeout(r, 15));
+    release();
+    await Promise.all([a, b]);
+    await s.rewind.dropping;
+    expect(count).toBe(1);
+  });
+
+  it("cross-room recall requeues lost deliveries in sibling room without leaking primary skip (#6832)", async () => {
+    const s = setupSeat();
+    const seq = s.store.post(s.otherRoom.id, { from: "you", text: "check design", to: [s.otherHandle] }).seq;
+    s.store.setReceipt(s.otherRoom.id, seq, s.otherHandle, null);
+    const lines = sampleTranscript();
+    lines[12] = JSON.stringify({ ...JSON.parse(lines[12]!), content: `<USER_REQUEST>\n${roomEnv("design", seq, "check design")}\n</USER_REQUEST>` });
+    writeFileSync(s.transcriptPath, `${lines.join("\n")}\n`);
+    await s.rewind.recall(s.room.id, 4);
+    await s.rewind.dropping;
+    expect(s.store.get(s.otherRoom.id).receipts[seq]?.[s.otherHandle]).toBe("sent");
+  });
+
   it("does NOT stop the running terminal when forkAgy fails (e.g. subagent conversation)", async () => {
     const { rewind, events } = setupSeat(async () => {
       throw new Error("Antigravity 不支持退回调用过子代理（subagent）的会话");
     });
-    await expect(rewind.rewindTerminal("t-agy-1", "2", false)).rejects.toThrow(RoomError);
+    const picked = (await rewind.pointsOf("t-agy-1")).points[0]!.id;
+    await expect(rewind.rewindTerminal("t-agy-1", picked, false)).rejects.toThrow(RoomError);
     expect(events).not.toContain("DELETE /terminals/t-agy-1");
   });
 
@@ -444,5 +602,19 @@ describe("SeatRewind end-to-end for agy", () => {
     await rewind.dropping;
     expect(res.rewound).toEqual([{ handle: dev, ok: true, terminal: "t-agy-2", again: [7] }]);
     expect(forkCalls[0]).toMatchObject({ sessionId: OLD_ID, beforeStepIndex: 8, prevTurnStepIndex: 2 });
+  });
+
+  it("refuses remote seats explicitly before touching local records (#6834)", async () => {
+    const { store, room, rewind, forkCalls } = setupSeat();
+    const remoteSeat = store.seatRemote(room.id, {
+      nodeId: "node-1",
+      nodeName: "Studio",
+      peerFingerprint: "fp-1",
+      terminal: "t-remote-1",
+      was: { agent: "agy", name: "remote-agy", cwd: "/remote", model: null, profile: null },
+    }).handle;
+    const r = await rewind.rewind(room.id, remoteSeat, { kind: "recall", points: [{ kind: "handed", seq: 2 }] }, "recall");
+    expect(r).toEqual({ handle: remoteSeat, ok: false, error: "远端节点成员暂不支持退回" });
+    expect(forkCalls).toHaveLength(0);
   });
 });
