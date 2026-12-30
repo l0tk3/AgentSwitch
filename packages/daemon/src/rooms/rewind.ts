@@ -849,7 +849,7 @@ export function agyCutBeforeHanded(lines: readonly string[], room: string, seq: 
  *  `(and the room)`, and paused-room notes). */
 export function agyCutBeforeSent(lines: readonly string[], room: string, seq: number): AgyCut | null {
   const { entries, userSteps } = agyParseEntries(lines);
-  const sentRe = new RegExp(`^#${seq} (?:sent in|posted in|written into) (?:topic #\\d+ of )?"${escape(room)}"(?: \\(and the room\\))?(?: \\([^\\n]*\\))?\\.(?:\\n|$)`);
+  const sentRe = new RegExp(`^#${seq} (?:sent in|posted in|written into) (?:topic #\\d+ of )?"${escape(room)}"(?: \\(and the room\\))?(?: \\([^\\n]*\\))?\\.(?:\\s|$)`);
   let hasPostCall = false;
   for (const { step, e } of entries) {
     if (e.type === "USER_INPUT") { hasPostCall = false; continue; }
@@ -890,7 +890,9 @@ export function agyCutBeforeRead(lines: readonly string[], room: string, seq: nu
       });
       if (!allMatchThisRoom) continue;
     }
-    const seqs = [...new Set([...body.matchAll(/(?:^|\n)#(\d+) \d/g)].map((m) => Number(m[1])))];
+    const seqs = head
+      ? [...new Set([...body.matchAll(/(?:^|\n)#(\d+) \d/g)].map((m) => Number(m[1])))]
+      : (() => { const m = /^#(\d+) \d/.exec(body); return m ? [Number(m[1])] : []; })();
     if (!seqs.includes(seq)) continue;
     const beforeStep = agyEnclosingTurn(userSteps, step);
     if (beforeStep === null) return null;

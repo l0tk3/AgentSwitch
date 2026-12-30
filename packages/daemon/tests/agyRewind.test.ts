@@ -110,13 +110,14 @@ describe("agy transcript rewind points and cuts", () => {
     ];
     expect(agyCutBeforeSent(eager, "login", 8)).toMatchObject({ line: 2, beforeStep: 2, prevTurnStep: 0, first: [8] });
 
-    // Topic, topic + room, paused-room, quiet-mode, and written-into receipt variants (rooms/kit.ts)
+    // Topic, topic + room, paused-room, quiet-mode, and full written-into receipt variants (rooms/kit.ts)
     for (const receipt of [
       "#3 sent in topic #2 of \"login\".",
       "#3 sent in topic #2 of \"login\" (and the room).",
       "#3 sent in \"login\" (the user has paused this room: nothing is given until they resume it).",
       "#3 posted in \"login\" (quiet mode: user sees it in the room without @you).",
-      "#3 written into topic #2 of \"login\".",
+      "#3 written into \"login\". It is addressed to nobody, so nobody is woken; @name a member to send it to them.",
+      "#3 written into topic #2 of \"login\". It is addressed to nobody, so nobody is woken; @name a member to send it to them.",
     ]) {
       const t = lines.slice();
       t[4] = JSON.stringify({ ...JSON.parse(t[4]!), content: receipt });
@@ -154,6 +155,15 @@ describe("agy transcript rewind points and cuts", () => {
     amb[9] = JSON.stringify(calls);
     expect(agyCutBeforeRead(amb, "login", 5)).toBeNull();
     expect(agyCutBeforeRead(amb, "other", 5)).toBeNull();
+
+    // Single-seq read quoting another `#5 <time>` line inside its body must NOT count as reading #5 (#6870)
+    const quotedRead = lines.slice();
+    const p = JSON.parse(quotedRead[9]!) as { tool_calls: unknown[] };
+    p.tool_calls = p.tool_calls.slice(1);
+    quotedRead[9] = JSON.stringify(p);
+    quotedRead.splice(10, 2, JSON.stringify({ ...JSON.parse(quotedRead[11]!), content: "#6 12-30 10:08 @you → @ui\nEarlier request:\n#5 12-30 10:01 @you\nquoted text" }));
+    expect(agyCutBeforeRead(quotedRead, "login", 6, "room-login-id")?.beforeStep).toBe(8);
+    expect(agyCutBeforeRead(quotedRead, "login", 5, "room-login-id")).toBeNull();
   });
 });
 
@@ -537,6 +547,29 @@ describe("SeatRewind end-to-end for agy", () => {
     await expect(s2.rewind.rewindTerminal("t-agy-1", picked2)).rejects.toThrow(RoomError);
     await s2.rewind.dropping;
     expect(s2.events).not.toContain("DELETE /terminals/t-agy-1");
+    expect(s2.events).not.toContain(`DELETE /sessions/agy/${OLD_ID}`);
+    expect(s2.events).toContain(`DELETE /sessions/agy/${NEW_ID}`);
+  });
+
+  it("preserves replacement member and cleans up orphan terminal+fork if seat is replaced during org.resume (#6862)", async () => {
+    const s = setupSeat();
+    // Intercept resume to replace the seat mid-resume
+    const origCallLocal = (s.rewind as unknown as { d: { callLocal: (m: string, p: string, b?: unknown) => Promise<{ status: number; body: unknown }> } }).d.callLocal;
+    (s.rewind as unknown as { d: { callLocal: (m: string, p: string, b?: unknown) => Promise<{ status: number; body: unknown }> } }).d.callLocal = async (m, p, b) => {
+      const res = await origCallLocal(m, p, b);
+      if (m === "POST" && p === "/terminals/resume") {
+        s.store.rebind(s.room.id, s.dev, "replacement", s.was, { fresh: true });
+        s.store.note(s.room.id, s.dev, { id: "replacement-session", cwd: "/else" });
+      }
+      return res;
+    };
+    const r = await s.rewind.recall(s.room.id, 4);
+    await s.rewind.dropping;
+    expect(r.rewound).toEqual([{ handle: s.dev, ok: false, error: "成员会话已变更，已取消退回" }]);
+    expect(s.store.get(s.room.id).seats.find((x) => x.handle === s.dev)).toMatchObject({ terminal: "replacement", session: { id: "replacement-session" } });
+    expect(s.events).toContain("DELETE /terminals/t-agy-2");
+    expect(s.events).toContain(`DELETE /sessions/agy/${NEW_ID}`);
+    expect(s.events).not.toContain(`DELETE /sessions/agy/${OLD_ID}`);
   });
 
   it("mutually excludes concurrent rewindTerminal and room recall on the same agy session (#6836)", async () => {
@@ -616,5 +649,80 @@ describe("SeatRewind end-to-end for agy", () => {
     const r = await rewind.rewind(room.id, remoteSeat, { kind: "recall", points: [{ kind: "handed", seq: 2 }] }, "recall");
     expect(r).toEqual({ handle: remoteSeat, ok: false, error: "远端节点成员暂不支持退回" });
     expect(forkCalls).toHaveLength(0);
+  });
+
+  it("preserves rejoined member (different member id) and keeps old record on failed sibling rebind or new mid-fork room (#6870)", async () => {
+    for (const how of ["terminal", "recall"] as const) {
+      const run = async (s: ReturnType<typeof setupSeat>) => {
+        if (how === "terminal") await s.rewind.rewindTerminal("t-agy-1", (await s.rewind.pointsOf("t-agy-1")).points[0]!.id).catch(() => null);
+        else await s.rewind.recall(s.room.id, 4).catch(() => null);
+        await s.rewind.dropping;
+      };
+
+      // 1) Failed sibling rebind -> keep OLD_ID
+      const sFail = setupSeat();
+      const origRebind = sFail.store.rebind.bind(sFail.store);
+      sFail.store.rebind = (...args) => {
+        if (args[0] === sFail.otherRoom.id) throw new Error("synthetic save failure");
+        return origRebind(...args);
+      };
+      await run(sFail);
+      expect(sFail.store.get(sFail.otherRoom.id).seats.find((x) => x.handle === sFail.otherHandle)?.session?.id).toBe(OLD_ID);
+      expect(sFail.events).not.toContain(`DELETE /sessions/agy/${OLD_ID}`);
+
+      // 2) Unseat + re-seat same terminal/session (new member id) -> do not overwrite rejoined member
+      let beforeMember: string | undefined;
+      let afterMember: string | undefined;
+      const sRejoin = setupSeat(async () => {
+        beforeMember = sRejoin.store.get(sRejoin.room.id).seats.find((x) => x.handle === sRejoin.dev)!.member;
+        sRejoin.store.unseat(sRejoin.room.id, sRejoin.dev);
+        afterMember = sRejoin.store.seat(sRejoin.room.id, { terminal: "t-agy-1", was: sRejoin.was }).member;
+        sRejoin.store.note(sRejoin.room.id, sRejoin.dev, { id: OLD_ID, cwd: "/work" });
+        return { id: NEW_ID };
+      });
+      await run(sRejoin);
+      expect(afterMember).toBeTruthy();
+      expect(afterMember).not.toBe(beforeMember);
+      expect(sRejoin.store.get(sRejoin.room.id).seats.find((x) => x.handle === sRejoin.dev)).toMatchObject({ member: afterMember, terminal: "t-agy-1", session: { id: OLD_ID } });
+      expect(sRejoin.events).not.toContain(`DELETE /sessions/agy/${OLD_ID}`);
+
+      // 3) Third room binds OLD_ID mid-fork -> do not delete OLD_ID
+      let thirdId = "";
+      const sThird = setupSeat(async () => {
+        thirdId = sThird.store.create({ name: "third" }).id;
+        const seat = sThird.store.seat(thirdId, { terminal: "t-agy-1", was: sThird.was });
+        sThird.store.note(thirdId, seat.handle, { id: OLD_ID, cwd: "/work" });
+        return { id: NEW_ID };
+      });
+      await run(sThird);
+      expect(sThird.store.get(thirdId).seats.find((x) => x.kind === "session")?.session?.id).toBe(OLD_ID);
+      expect(sThird.events).not.toContain(`DELETE /sessions/agy/${OLD_ID}`);
+    }
+  });
+
+  it("re-checks active room references before every 409 retry in dropRecord (#6872)", async () => {
+    for (const boundDuring409 of [false, true]) {
+      const s = setupSeat();
+      const d = (s.rewind as unknown as { d: { callLocal: (m: string, p: string, b?: unknown) => Promise<{ status: number; body: unknown }>; retryMs?: number } }).d;
+      d.retryMs = 2;
+      const origCall = d.callLocal;
+      let first = true;
+      d.callLocal = async (m, p, b) => {
+        if (m === "DELETE" && p === `/sessions/agy/${OLD_ID}` && first) {
+          first = false;
+          s.events.push(`${m} ${p}`);
+          if (boundDuring409) {
+            const extra = s.store.create({ name: "third" }).id;
+            const seat = s.store.seat(extra, { terminal: "t-agy-1", was: s.was });
+            s.store.note(extra, seat.handle, { id: OLD_ID, cwd: "/work" });
+          }
+          return { status: 409, body: { error: "still busy" } };
+        }
+        return origCall(m, p, b);
+      };
+      await s.rewind.rewindTerminal("t-agy-1", (await s.rewind.pointsOf("t-agy-1")).points[0]!.id);
+      await s.rewind.dropping;
+      expect(s.events.filter((x) => x === `DELETE /sessions/agy/${OLD_ID}`)).toHaveLength(boundDuring409 ? 1 : 2);
+    }
   });
 });

@@ -120,13 +120,20 @@ export class SeatRewind {
     return { path, session, info };
   }
 
-  /** Whether seat `handle` in `roomId` still points to the same terminal and source session (guards against concurrent
-   *  `fresh` rebind or session replacement while an async fork was in flight). */
-  private seatStillMatches(roomId: string, handle: string, expectedTerminal: string | undefined, expectedSessionId: string): boolean {
+  /** Whether seat `handle` in `roomId` still points to the same member instance, terminal, and source session
+   *  (guards against concurrent `fresh` rebind or `unseat`+`seat` replacement while async fork/resume was in flight). */
+  private seatStillMatches(
+    roomId: string,
+    handle: string,
+    expectedTerminal: string | undefined,
+    expectedSessionId: string,
+    expectedMember: string | undefined,
+  ): boolean {
     try {
       const cur = this.d.rooms.get(roomId).seats.find((s) => s.handle === handle);
       if (!cur || cur.kind !== "session" || cur.left !== undefined) return false;
       if (cur.terminal !== expectedTerminal) return false;
+      if (expectedMember !== undefined && cur.member !== expectedMember) return false;
       if (cur.session && cur.session.id !== expectedSessionId) return false;
       const curInfo = cur.terminal ? this.d.host()?.get(cur.terminal) ?? null : null;
       const curSession = (curInfo ? this.d.sessionOf(curInfo) : null) ?? cur.session ?? null;
@@ -136,11 +143,32 @@ export class SeatRewind {
     }
   }
 
+  /** Whether any active room seat or live terminal still references `sessionId` or `oldTerminal`. */
+  private sourceStillReferenced(sessionId: string, oldTerminal: string | undefined): boolean {
+    for (const r of this.d.rooms.list()) {
+      for (const s of this.d.rooms.get(r.id).seats) {
+        if (s.kind !== "session" || s.left !== undefined) continue;
+        if (s.session?.id === sessionId) return true;
+        if (oldTerminal && s.terminal === oldTerminal) return true;
+      }
+    }
+    for (const t of this.d.host()?.list?.() ?? []) {
+      if (t.status !== "exited" && t.id !== oldTerminal && this.d.sessionOf(t)?.id === sessionId) return true;
+    }
+    return false;
+  }
+
   /** Whether `terminalId` still runs `expectedSessionId` (never stop or drop a terminal that moved to another session). */
   private terminalStillMatches(terminalId: string, expectedSessionId: string): boolean {
     const curInfo = this.d.host()?.get(terminalId);
     if (!curInfo) return false;
     return this.d.sessionOf(curInfo)?.id === expectedSessionId;
+  }
+
+  /** Best-effort cleanup of an unused forked session when a rewind aborts after `forkAgy` already created `id`. */
+  private async cleanupOrphanFork(agent: string, id: string): Promise<void> {
+    if (!this.d.callLocal) return;
+    try { await this.d.callLocal("DELETE", `/sessions/${agent}/${encodeURIComponent(id)}`); } catch { /* best effort */ }
   }
 
   /** Takes one seat back. `skip`: messages not given to it again. Claude Code and Codex: the record cut as a new
@@ -205,7 +233,7 @@ export class SeatRewind {
       // terminal that was closed): those seats go on in the new terminal too.
       const elsewhere = this.d.rooms.list().flatMap((r) => r.id === roomId ? [] : r.seats
         .filter((s) => s.kind === "session" && s.left === undefined && ((seat.terminal && s.terminal === seat.terminal) || s.session?.id === session.id))
-        .map((s) => ({ room: r.id, roomName: r.name, handle: s.handle, terminal: s.terminal, session: s.session ?? session })));
+        .map((s) => ({ room: r.id, roomName: r.name, handle: s.handle, member: s.member, terminal: s.terminal, session: s.session ?? session })));
       const goOn = async (id: string) => {
         const next = { ...seat, session: { ...session, id } };
         const done = await resumeSeat(this.d.rooms, org, roomId, next, (t) => { const now = this.d.host()?.get(t); return now ? this.d.wasOf(now) : null; });
@@ -251,35 +279,52 @@ export class SeatRewind {
           sourceTranscriptPath: path,
         });
         // Re-verify seat and terminal ownership after awaiting the fork: never stop or overwrite a replaced member.
-        if (!this.seatStillMatches(roomId, handle, seat.terminal, session.id)) {
+        if (!this.seatStillMatches(roomId, handle, seat.terminal, session.id, seat.member)) {
+          await this.cleanupOrphanFork("agy", made.id);
           return { handle, ok: false, error: "成员会话已变更，已取消退回" };
         }
         if (seat.terminal && info && info.status !== "exited" && !this.terminalStillMatches(seat.terminal, session.id)) {
+          await this.cleanupOrphanFork("agy", made.id);
           return { handle, ok: false, error: "终端会话已变更，已取消退回" };
         }
         this.d.noteProfile(made.id, session.profile ?? null, "agy");
         const was = seat.rewound?.record;
         await stop();
-        if (!this.seatStillMatches(roomId, handle, seat.terminal, session.id)) {
+        if (!this.seatStillMatches(roomId, handle, seat.terminal, session.id, seat.member)) {
+          await this.cleanupOrphanFork("agy", made.id);
           return { handle, ok: false, error: "成员会话已变更，已取消退回" };
         }
-        const nextSeat = { ...seat, session: { ...session, id: made.id } };
-        const resumed = await resumeSeat(this.d.rooms, org, roomId, nextSeat, (t) => { const now = this.d.host()?.get(t); return now ? this.d.wasOf(now) : null; });
-        this.d.rooms.note(roomId, handle, nextSeat.session);
+        const started = await org.resume({ agent: "agy", cwd: session.cwd, session: made.id, ...(session.profile ? { profile: session.profile } : {}), ...(session.model ? { model: session.model } : {}), ...(session.effort ? { effort: session.effort } : {}), ...(session.mode ? { mode: session.mode } : {}) });
+        // Re-verify primary seat after async resume so a concurrent `fresh` or `unseat`+`seat` replacement cannot be overwritten.
+        if (!this.seatStillMatches(roomId, handle, seat.terminal, session.id, seat.member)) {
+          try { await org.stop(started.id); } catch { /* best effort */ }
+          await this.cleanupOrphanFork("agy", made.id);
+          return { handle, ok: false, error: "成员会话已变更，已取消退回" };
+        }
+        const now = this.d.host()?.get(started.id);
+        const resumedWas = (now ? this.d.wasOf(now) : null) ?? seat.was!;
+        this.d.rooms.rebind(roomId, handle, started.id, resumedWas);
+        this.d.rooms.note(roomId, handle, { ...session, id: made.id });
+        let allRebound = true;
         for (const o of elsewhere) {
-          if (!this.seatStillMatches(o.room, o.handle, o.terminal, session.id)) continue;
+          if (!this.seatStillMatches(o.room, o.handle, o.terminal, session.id, o.member)) continue;
           try {
-            this.d.rooms.rebind(o.room, o.handle, resumed.terminal, resumed.seat.was!);
+            this.d.rooms.rebind(o.room, o.handle, started.id, resumedWas);
             this.d.rooms.note(o.room, o.handle, { ...o.session, id: made.id });
             const siblingHanded = agyCutAtPoint(lines, cut.beforeStep, o.roomName)?.handed ?? [];
             if (siblingHanded.length) this.d.rooms.redeliver(o.room, o.handle, siblingHanded, []);
             this.d.changed?.(o.room);
-          } catch { /* it left, or sits there another way now */ }
+          } catch {
+            if (this.seatStillMatches(o.room, o.handle, o.terminal, session.id, o.member)) allRebound = false;
+          }
         }
-        const done = finish(cut, resumed.terminal, path, cut.line);
+        const done = finish(cut, started.id, path, cut.line);
         if (was) this.dropKept(was);
-        if (this.d.keep) this.dropping = this.dropRecord("agy", session.id, made.id);
-        else this.d.reidentified?.("agy", session.id, made.id);
+        const canDropSource = allRebound && !this.sourceStillReferenced(session.id, seat.terminal);
+        if (canDropSource) {
+          if (this.d.keep) this.dropping = this.dropRecord("agy", session.id, made.id, seat.terminal);
+          else this.d.reidentified?.("agy", session.id, made.id);
+        }
         return done;
       }
 
@@ -550,14 +595,16 @@ export class SeatRewind {
         }
         // Re-verify terminal still owns the forked session before stopping or rebinding anything.
         if (!this.terminalStillMatches(terminal, session.id)) {
+          await this.cleanupOrphanFork("agy", made.id);
           throw new RoomError(409, "终端会话已变更，已取消退回");
         }
         this.d.noteProfile(made.id, session.profile ?? null, "agy");
         if (info.status !== "exited") await org.stop(terminal);
         const started = await org.resume({ agent, cwd: session.cwd, session: made.id, ...(session.profile ? { profile: session.profile } : {}), ...(session.model ? { model: session.model } : {}), ...(session.effort ? { effort: session.effort } : {}), ...(session.mode ? { mode: session.mode } : {}) });
         const now = this.d.host()?.get(started.id);
+        let allRebound = true;
         for (const { room, seat } of sits) {
-          if (!this.seatStillMatches(room.id, seat.handle, terminal, session.id)) continue;
+          if (!this.seatStillMatches(room.id, seat.handle, terminal, session.id, seat.member)) continue;
           try {
             this.d.rooms.rebind(room.id, seat.handle, started.id, now ? this.d.wasOf(now) : seat.was!);
             this.d.rooms.note(room.id, seat.handle, { ...(seat.session ?? session), id: made.id });
@@ -565,10 +612,15 @@ export class SeatRewind {
             const handed = agyCutAtPoint(lines, step, room.name)?.handed ?? [];
             this.d.rooms.redeliver(room.id, seat.handle, handed.filter((n) => !left.includes(n)), left);
             this.d.changed?.(room.id);
-          } catch { /* it left meanwhile */ }
+          } catch {
+            if (this.seatStillMatches(room.id, seat.handle, terminal, session.id, seat.member)) allRebound = false;
+          }
         }
-        if (this.d.keep) this.dropping = this.dropRecord("agy", session.id, made.id);
-        else this.d.reidentified?.("agy", session.id, made.id);
+        const canDropSource = allRebound && !this.sourceStillReferenced(session.id, terminal);
+        if (canDropSource) {
+          if (this.d.keep) this.dropping = this.dropRecord("agy", session.id, made.id, terminal);
+          else this.d.reidentified?.("agy", session.id, made.id);
+        }
         return { terminal: started.id, restored: [] };
       }
 
@@ -628,10 +680,12 @@ export class SeatRewind {
 
   /** Deletes a record taken back from as the user deleting it would (api/sessions.ts: not while a terminal or another
    *  program holds it, and audited), asking again while the terminal it ran in is still closing. */
-  private async dropRecord(agent: string, id: string, to: string): Promise<boolean> {
+  private async dropRecord(agent: string, id: string, to: string, oldTerminal?: string): Promise<boolean> {
+    if (agent === "agy" && this.sourceStillReferenced(id, oldTerminal)) return false;
     this.d.reidentified?.(agent, id, to);
     for (let i = 0; i < 20; i++) {
-      const r = await this.d.callLocal!("DELETE", `/sessions/${agent}/${encodeURIComponent(id)}`);
+      if (agent === "agy" && this.sourceStillReferenced(id, oldTerminal)) return false;
+      const r = await this.d.callLocal!("DELETE", `/sessions/${agent}/${encodeURIComponent(id)}`, agent === "agy" ? { auto: true } : undefined);
       if (r.status === 200 || r.status === 404) return true;
       if (r.status !== 409) return false;
       await sleep(this.d.retryMs ?? 3000);
