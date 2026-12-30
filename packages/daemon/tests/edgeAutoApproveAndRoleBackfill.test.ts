@@ -740,5 +740,49 @@ describe("Edge Auto-Approve (#7393) & Legacy Device Role Backfill (#7397)", () =
     const staleCall = await tools2.call("T1", "edge_job", { jobId: replayed.jobId, action: "status" });
     expect(staleCall.isError).toBe(true);
     expect(JSON.parse(staleCall.text)).toMatchObject({ error: "edge_stale_epoch" });
+
+    // 5. #7466: concurrent same-key invoke expanding redactionRooms while an earlier invoke is suspended at reach()
+    //    forces the earlier invoke's inline response to use the latest persisted union
+    const a2 = await makeNode("A2");
+    const b2 = await makeNode("B2");
+    const shown2 = await b2.local("POST", "/pairing");
+    expect((await a2.local("POST", "/nodes", { link: shown2.body.link })).status).toBe(200);
+    const peer2 = a2.d.nodes.book.list()[0]!;
+    expect((await b2.local("PATCH", `/edge/devices/${peer2.deviceId}`, { edgeEnabled: true })).status).toBe(200);
+    let rooms2: typeof seat1[] = [];
+    const eHome2 = mkdtempSync(join(tmpdir(), "as-mesh-ov-"));
+    cleanups.push(() => rmSync(eHome2, { recursive: true, force: true }));
+    const engOv = new EdgeEngine({
+      home: eHome2,
+      redactionStore: { words: (r?: string) => (r === "r1" ? [{ id: "w1", value: canary, restore: false, addedAt: 1 }] : []) },
+      peerMesh: () => a2.d.nodes,
+    });
+    engOv.start();
+    cleanups.push(() => engOv.stop());
+    const toolsOv = new EdgeTools({ engine: engOv, scopeOf: () => ({ sessionEpoch: "S2", rooms: rooms2 }) });
+    const origReach = a2.d.nodes.dialer.reach.bind(a2.d.nodes.dialer);
+    let releaseReach!: () => void;
+    const reachGate = new Promise<void>((r) => { releaseReach = r; });
+    let reachHit!: () => void;
+    const reachEntered = new Promise<void>((r) => { reachHit = r; });
+    vi.spyOn(a2.d.nodes.dialer, "reach").mockImplementationOnce(async (...args) => {
+      const addr = await origReach(...args);
+      reachHit();
+      await reachGate;
+      return addr;
+    });
+    const firstPending = toolsOv.call("T1", "edge_invoke", {
+      providerId: `node:${peer2.id}`, capabilityId: "pc.system.info", params: {}, idempotencyKey: "ov-key", waitSec: 2,
+    });
+    await reachEntered;
+    rooms2 = [seat1];
+    const secondOut = JSON.parse((await toolsOv.call("T1", "edge_invoke", {
+      providerId: `node:${peer2.id}`, capabilityId: "pc.system.info", params: {}, idempotencyKey: "ov-key", waitSec: 2,
+    })).text) as { jobId: string; result?: unknown };
+    expect(JSON.stringify(secondOut)).not.toContain(canary);
+    releaseReach();
+    const firstOut = JSON.parse((await firstPending).text) as { jobId: string; result?: unknown };
+    expect(firstOut.jobId).toBe(secondOut.jobId);
+    expect(JSON.stringify(firstOut)).not.toContain(canary);
   });
 });

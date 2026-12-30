@@ -1661,7 +1661,7 @@ export class EdgeEngine {
     peer: Peer,
     method: string,
     path: string,
-    opts: { readonly json?: unknown; readonly timeoutMs?: number } = {},
+    opts: { readonly json?: unknown; readonly timeoutMs?: number; readonly beforeSend?: () => void } = {},
   ): Promise<{ readonly status: number; readonly body: Record<string, unknown> }> {
     const expectedPairingKey = peerPairingKeyOf(peer);
     this.assertPeerStillPaired(mesh, peer.id, expectedPairingKey);
@@ -1674,6 +1674,7 @@ export class EdgeEngine {
     });
     // Re-verify !stopped & pairing identity AFTER async reach() and BEFORE sending any request (#7445 ①).
     this.assertPeerStillPaired(mesh, peer.id, expectedPairingKey);
+    opts.beforeSend?.();
     if (!host) {
       throw new EdgeError(503, "edge_capability_unavailable", `peer node ${peer.id} is unreachable`);
     }
@@ -1836,33 +1837,38 @@ export class EdgeEngine {
     const { mesh, peer } = this.requirePeer(req.providerId.slice("node:".length));
     const peerPairingKey = peerPairingKeyOf(peer);
     const idempotencyKeyHash = sha256Hex(req.idempotencyKey);
+    const bindingKey = { peerId: peer.id, peerPairingKey, requesterScope: req.requesterScope, idempotencyKeyHash };
     const rawRedactionRooms = [...(req.redactionRooms ?? [])];
     // Persist & monotonically union local redaction rooms BEFORE sending the first POST so retries/restarts/lost replies NEVER shrink redaction (#7446 ①).
-    const effectiveRedactionRooms = this.store.upsertPeerBinding({
-      peerId: peer.id,
-      peerPairingKey,
-      requesterScope: req.requesterScope,
-      idempotencyKeyHash,
-      redactionRooms: rawRedactionRooms,
-    });
-    // Always enforce global + persisted union local-room redaction rules on outgoing peer requests (#7432 ①, #7446 ①).
-    const redactor = new EdgeRedactor({ store: this.deps.redactionStore ?? null, rooms: effectiveRedactionRooms, maxBytes: MAX_EDGE_RESULT_BYTES });
-    for (const [label, val] of [
-      ["target", req.target],
-      ["path", typeof req.params.path === "string" ? req.params.path : null],
-      ["credentialRef", typeof req.params.credentialRef === "string" ? req.params.credentialRef : null],
-      ["requesterHandle", req.requesterHandle ?? null],
-    ] as const) {
-      if (!val) continue;
-      const chk = redactor.redactText(val);
-      if (!chk.ok || chk.redactedCount > 0) {
-        throw new EdgeError(400, "edge_withheld", `request ${label} contains redacted term`);
+    const initialRedactionRooms = this.store.upsertPeerBinding({ ...bindingKey, redactionRooms: rawRedactionRooms });
+    const latestRedactionRooms = (): readonly string[] => {
+      const row = this.store.getPeerBindingByKey(bindingKey);
+      if (!row || row.redactionRooms === null) {
+        throw new EdgeError(500, "edge_withheld", "peer redaction binding unavailable or corrupted");
       }
-    }
-    const paramsChk = redactor.redactUnknown(req.params);
-    if (!paramsChk.ok || paramsChk.redactedCount > 0) {
-      throw new EdgeError(400, "edge_withheld", "request params contain redacted term");
-    }
+      return [...new Set([...row.redactionRooms, ...rawRedactionRooms])];
+    };
+    const assertOutboundRedacted = (rooms: readonly string[]): void => {
+      const outRedactor = new EdgeRedactor({ store: this.deps.redactionStore ?? null, rooms, maxBytes: MAX_EDGE_RESULT_BYTES });
+      for (const [label, val] of [
+        ["target", req.target],
+        ["path", typeof req.params.path === "string" ? req.params.path : null],
+        ["credentialRef", typeof req.params.credentialRef === "string" ? req.params.credentialRef : null],
+        ["requesterHandle", req.requesterHandle ?? null],
+      ] as const) {
+        if (!val) continue;
+        const chk = outRedactor.redactText(val);
+        if (!chk.ok || chk.redactedCount > 0) {
+          throw new EdgeError(400, "edge_withheld", `request ${label} contains redacted term`);
+        }
+      }
+      const paramsChk = outRedactor.redactUnknown(req.params);
+      if (!paramsChk.ok || paramsChk.redactedCount > 0) {
+        throw new EdgeError(400, "edge_withheld", "request params contain redacted term");
+      }
+    };
+    // Always enforce global + persisted union local-room redaction rules on outgoing peer requests (#7432 ①, #7446 ①).
+    assertOutboundRedacted(initialRedactionRooms);
 
     // Bind peer-side scope & idempotency strictly to the full immutable local `requesterScope` (opaque SHA-256)
     // and send deterministic opaque `idempotencyKeyHash` so raw key strings never leak room words to the peer (#7432 ③, #7446 ②).
@@ -1882,6 +1888,8 @@ export class EdgeEngine {
         waitSec,
       },
       timeoutMs: dialTimeoutMs,
+      // Re-check latest persisted union AFTER reach() and BEFORE sending POST (#7466 ①).
+      beforeSend: () => assertOutboundRedacted(latestRedactionRooms()),
     });
     if (res.status !== 200) this.throwPeerHttpError(res.status, res.body);
     const remoteJobId = typeof res.body.jobId === "string" ? res.body.jobId : "";
@@ -1889,20 +1897,20 @@ export class EdgeEngine {
       throw new EdgeError(502, "edge_internal_error", "peer returned invalid jobId");
     }
     const fullJobId = `node:${peer.id}:${remoteJobId}`;
-    this.store.bindPeerJobId({
-      peerId: peer.id,
-      peerPairingKey,
-      requesterScope: req.requesterScope,
-      idempotencyKeyHash,
-      fullJobId,
-    });
+    this.store.bindPeerJobId({ ...bindingKey, fullJobId });
 
     let result = res.body.result !== undefined && typeof res.body.result === "object" && res.body.result !== null
       ? (res.body.result as Record<string, unknown>)
       : undefined;
     let errorCode = typeof res.body.errorCode === "string" ? res.body.errorCode : null;
     if (result !== undefined) {
-      const scrubbed = redactor.redactUnknown(result);
+      // Re-read the latest persisted union AFTER response arrival so concurrent room expansions are never missed (#7466 ①②).
+      const finalRedactor = new EdgeRedactor({
+        store: this.deps.redactionStore ?? null,
+        rooms: latestRedactionRooms(),
+        maxBytes: MAX_EDGE_RESULT_BYTES,
+      });
+      const scrubbed = finalRedactor.redactUnknown(result);
       if (!scrubbed.ok) {
         result = undefined;
         errorCode = "edge_withheld";
@@ -1929,7 +1937,7 @@ export class EdgeEngine {
     remoteJobId: string,
     requesterTerminalId: string,
     peerSessionEpoch: string,
-    redactionRooms: readonly string[],
+    resolveRedactionRooms: () => readonly string[] | null,
   ): Promise<{ readonly executionState: unknown; readonly errorCode: string | null; readonly redactedJson: string | null; readonly withheld: boolean }> {
     const chunks: Buffer[] = [];
     let collectedBytes = 0;
@@ -1980,7 +1988,12 @@ export class EdgeEngine {
     } catch {
       return { executionState, errorCode: "edge_withheld", redactedJson: null, withheld: true };
     }
-    const redactor = new EdgeRedactor({ store: this.deps.redactionStore ?? null, rooms: redactionRooms, maxBytes: MAX_EDGE_RESULT_BYTES });
+    // Re-read the latest persisted union AFTER all response chunks arrived so concurrent room expansions are never missed (#7466 ②).
+    const latestRooms = resolveRedactionRooms();
+    if (latestRooms === null) {
+      return { executionState, errorCode: "edge_withheld", redactedJson: null, withheld: true };
+    }
+    const redactor = new EdgeRedactor({ store: this.deps.redactionStore ?? null, rooms: latestRooms, maxBytes: MAX_EDGE_RESULT_BYTES });
     const scrubbed = redactor.redactUnknown(parsed);
     if (!scrubbed.ok) {
       return { executionState, errorCode: "edge_withheld", redactedJson: null, withheld: true };
@@ -2025,7 +2038,19 @@ export class EdgeEngine {
       throw new EdgeError(409, "edge_stale_epoch", `peer node ${peerId} was re-paired since this job was created`);
     }
     const peerSessionEpoch = sha256Hex(binding.requesterScope);
-    const effectiveRedactionRooms = [...new Set([...binding.redactionRooms, ...(req.redactionRooms ?? [])])];
+    const resolveLatestActionRooms = (): readonly string[] | null => {
+      if (this.stopped) return null;
+      const latest = this.store.getPeerBindingByJobId(req.jobId);
+      if (
+        !latest ||
+        latest.requesterScope !== req.requesterScope ||
+        latest.peerPairingKey !== binding.peerPairingKey ||
+        latest.redactionRooms === null
+      ) {
+        return null;
+      }
+      return [...new Set([...latest.redactionRooms, ...(req.redactionRooms ?? [])])];
+    };
 
     if (req.action === "cancel") {
       const res = await this.dialPeerJson(mesh, peer, "POST", `/edge/mesh/jobs/${encodeURIComponent(remoteJobId)}/cancel`, {
@@ -2041,14 +2066,14 @@ export class EdgeEngine {
     }
 
     if (req.action === "result") {
-      // Full-body structured redaction BEFORE UTF-8 safe pagination prevents cross-chunk redaction bypass (#7432 ②).
+      // Full-body structured redaction BEFORE UTF-8 safe pagination prevents cross-chunk redaction bypass (#7432 ②, #7466 ②).
       const fetched = await this.fetchAndRedactPeerResult(
         mesh,
         peer,
         remoteJobId,
         req.requesterTerminalId,
         peerSessionEpoch,
-        effectiveRedactionRooms,
+        resolveLatestActionRooms,
       );
       if (fetched.withheld || fetched.redactedJson === null) {
         return {
@@ -2097,14 +2122,14 @@ export class EdgeEngine {
     const hasResult = Boolean(res.body.hasResult);
     let resultSummary: string | null = null;
     if (hasResult) {
-      // Derive status summary strictly from full structured redacted JSON so mid-word truncation can never leak secrets (#7432 ①②).
+      // Derive status summary strictly from full structured redacted JSON using the latest persisted union (#7432 ①②, #7466 ②).
       const fetched = await this.fetchAndRedactPeerResult(
         mesh,
         peer,
         remoteJobId,
         req.requesterTerminalId,
         peerSessionEpoch,
-        effectiveRedactionRooms,
+        resolveLatestActionRooms,
       );
       resultSummary = !fetched.withheld && fetched.redactedJson !== null ? fetched.redactedJson.slice(0, 240) : null;
     }

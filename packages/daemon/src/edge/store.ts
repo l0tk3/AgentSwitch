@@ -1337,6 +1337,29 @@ export class EdgeStore {
     });
   }
 
+  getPeerBindingByKey(input: {
+    readonly peerId: string;
+    readonly peerPairingKey: string;
+    readonly requesterScope: string;
+    readonly idempotencyKeyHash: string;
+  }): EdgePeerBindingRow | undefined {
+    const r = this.db.prepare(`
+      SELECT * FROM edge_peer_bindings
+      WHERE peer_id = ? AND peer_pairing_key = ? AND requester_scope = ? AND idempotency_key_hash = ?
+      LIMIT 1
+    `).get(input.peerId, input.peerPairingKey, input.requesterScope, input.idempotencyKeyHash) as RawRow | undefined;
+    if (!r) return undefined;
+    return {
+      peerId: String(r.peer_id),
+      peerPairingKey: String(r.peer_pairing_key),
+      requesterScope: String(r.requester_scope),
+      idempotencyKeyHash: String(r.idempotency_key_hash),
+      fullJobId: r.full_job_id == null ? null : String(r.full_job_id),
+      redactionRooms: parseRedactionRoomsJson(r.redaction_rooms_json),
+      updatedAt: Number(r.updated_at),
+    };
+  }
+
   getPeerBindingByJobId(fullJobId: string): EdgePeerBindingRow | undefined {
     const r = this.db.prepare("SELECT * FROM edge_peer_bindings WHERE full_job_id = ? LIMIT 1").get(fullJobId) as RawRow | undefined;
     if (!r) return undefined;
