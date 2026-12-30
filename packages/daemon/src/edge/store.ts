@@ -290,6 +290,20 @@ export class EdgeStore {
     }
     if (!devCols.has("explicit")) {
       this.db.exec("ALTER TABLE edge_device_settings ADD COLUMN explicit INTEGER NOT NULL DEFAULT 0");
+      // Preserve legacy rows that were explicitly toggled or disabled (`event_seq > 0` / trimmed / `device_disabled`)
+      // so upgrading never silently re-enables a previously paused phone (#7198 ①).
+      this.db.exec(`
+        UPDATE edge_device_settings
+        SET explicit = 1
+        WHERE edge_enabled = 1
+           OR event_seq > 0
+           OR trimmed_through_seq > 0
+           OR EXISTS (
+             SELECT 1 FROM edge_events e
+             WHERE e.device_id = edge_device_settings.device_id
+               AND e.event_type = 'device_disabled'
+           )
+      `);
     }
     const jobCols = new Set((this.db.prepare("PRAGMA table_info(edge_jobs)").all() as RawRow[]).map((r) => String(r.name)));
     if (!jobCols.has("origin_device_id")) this.db.exec("ALTER TABLE edge_jobs ADD COLUMN origin_device_id TEXT");
@@ -356,7 +370,8 @@ export class EdgeStore {
 
   getSettings(): EdgeSettings {
     const r = this.db.prepare("SELECT value FROM edge_settings WHERE key = 'remotePhoneApprovals'").get() as RawRow | undefined;
-    const remotePhoneApprovals = r === undefined ? true : String(r.value) !== "0" && String(r.value) !== "false";
+    // Strict separate opt-in (#7198 ②): missing or unexpected values fail closed (`false`).
+    const remotePhoneApprovals = r !== undefined && String(r.value) === "1";
     return { remotePhoneApprovals };
   }
 
@@ -472,13 +487,13 @@ export class EdgeStore {
     });
   }
 
-  /** True iff an origin peer's pairing epoch is still active (used inside approval/claim CAS; #6636 ②). */
+  /** True iff an origin peer's pairing epoch is still active and edge-enabled (used inside approval/claim CAS; #6636 ②, #7200). */
   private isOriginStillValidInTx(job: EdgeJobRow): boolean {
     if (job.originDeviceId) {
       const s = this.getDeviceSetting(job.originDeviceId);
-      if (!s || (job.originPairingEpoch && s.pairingEpoch !== job.originPairingEpoch)) return false;
+      if (!s || !s.edgeEnabled || (job.originPairingEpoch && s.pairingEpoch !== job.originPairingEpoch)) return false;
     } else if (job.originPairingEpoch) {
-      const row = this.db.prepare("SELECT device_id FROM edge_device_settings WHERE pairing_epoch = ?").get(job.originPairingEpoch) as RawRow | undefined;
+      const row = this.db.prepare("SELECT device_id FROM edge_device_settings WHERE pairing_epoch = ? AND edge_enabled = 1").get(job.originPairingEpoch) as RawRow | undefined;
       if (!row) return false;
     }
     return true;

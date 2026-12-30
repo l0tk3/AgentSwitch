@@ -72,6 +72,8 @@ export type NodesOptions = {
   readonly log?: (message: string) => void;
   /** How the tailnet reaches its peers (remote/tailscale.ts `tailnetPaths`); none: not said. */
   readonly tailnetPaths?: () => Promise<ReadonlyMap<string, TailnetPath>>;
+  /** Called whenever a peer's inbound pairing link is broken (node removed or replaced via re-pair; #7199 ④). */
+  readonly onInboundRemoved?: (deviceId: string, opts: { readonly revoked: boolean }) => void;
 };
 
 /** What this node is called in another's device list. */
@@ -214,6 +216,7 @@ export class Nodes {
     if (!prevInbound || !nextInbound || prevInbound === nextInbound) return;
     this.o.store.revokeDevice(prevInbound);
     this.o.remote?.presence.disconnect(prevInbound);
+    this.o.onInboundRemoved?.(prevInbound, { revoked: true });
   }
 
   /** Stop using a node: it is asked to revoke this node's device there (which it does when it can be reached), and
@@ -235,6 +238,9 @@ export class Nodes {
     if (opts.both && peer.inbound) {
       inboundRevoked = !!this.o.store.revokeDevice(peer.inbound);
       this.o.remote?.presence.disconnect(peer.inbound);
+    }
+    if (peer.inbound) {
+      this.o.onInboundRemoved?.(peer.inbound, { revoked: opts.both });
     }
     this.log(`nodes: removed "${peer.name}" (${peer.id}); told there: ${told}${inboundRevoked ? "; its device here revoked" : ""}`);
     return { node: peerView(peer), told, inboundRevoked };

@@ -858,14 +858,14 @@ describe("Edge API Role Matrix, Cross-Node Isolation, Vault Rotation, Mobile Flo
     expect(engine.store.getJob(meshJob.jobId)?.errorCode).toBe("edge_disabled");
     expect((await app.fetch(new Request("http://local/edge/mesh/providers"), nodeEnv)).status).toBe(403);
 
-    // /edge/settings is local-only
+    // /edge/settings is local-only and defaults remotePhoneApprovals to false (#7198 ②)
     expect((await app.fetch(new Request("http://local/edge/settings"), phoneEnv)).status).toBe(403);
     expect((await app.fetch(new Request("http://local/edge/settings"), nodeEnv)).status).toBe(403);
     const settingsGet = await app.fetch(new Request("http://local/edge/settings"));
     expect(settingsGet.status).toBe(200);
-    expect(await settingsGet.json()).toEqual({ settings: { remotePhoneApprovals: true } });
+    expect(await settingsGet.json()).toEqual({ settings: { remotePhoneApprovals: false } });
 
-    // Create a local pending pc.net.diag job and verify remote phone local-approval flow
+    // Create a local pending pc.net.diag job: phone is blocked until PC explicitly opts into remotePhoneApprovals
     const localInv = await engine.invoke({
       requesterScope: "local:terminal:t-local:s-local",
       requesterTerminalId: "t-local",
@@ -878,6 +878,12 @@ describe("Edge API Role Matrix, Cross-Node Isolation, Vault Rotation, Mobile Flo
       waitSec: 0,
     });
     expect(localInv.job.executionState).toBe("pending_approval");
+    expect((await app.fetch(new Request("http://local/edge/local-approvals/pending"), phoneEnv)).status).toBe(403);
+
+    // Explicitly opt in on PC
+    expect((await app.fetch(new Request("http://local/edge/settings", {
+      method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ remotePhoneApprovals: true }),
+    }))).status).toBe(200);
 
     // Peer node & legacy device are rejected on /edge/local-approvals/*
     expect((await app.fetch(new Request("http://local/edge/local-approvals/pending"), nodeEnv)).status).toBe(403);
@@ -969,6 +975,7 @@ describe("Edge API Role Matrix, Cross-Node Isolation, Vault Rotation, Mobile Flo
     });
     const phone2 = devices2.createDevice({ name: "iPhone 17 Pro", platform: "ios", tokenHash: "h-p-sov2", role: "phone" });
     const phone2Env = markRemote({}, { deviceId: phone2.id, platform: "ios", role: "phone" });
+    engine2.updateSettings({ remotePhoneApprovals: true });
     const localInv2 = await engine2.invoke({
       requesterScope: "local:terminal:t-local:s-local",
       requesterTerminalId: "t-local",
@@ -1031,8 +1038,30 @@ describe("Edge API Role Matrix, Cross-Node Isolation, Vault Rotation, Mobile Flo
     expect(mobDecide.status).toBe(403);
     expect(await mobDecide.json()).toEqual({ error: "edge_forbidden" });
 
-    // Revoking phone keeps it strictly disabled even after ensureDeviceSetting({ role: "phone" })
+    // TOCTOU: revoking phone while POST /edge/local-approvals/:id/decision is reading its body returns 401 and keeps job pending (#7200)
+    const localInv3 = await engine.invoke({
+      requesterScope: "local:terminal:t-local:s-local",
+      requesterTerminalId: "t-local",
+      requesterSessionEpoch: "s-local",
+      providerId: "local",
+      capabilityId: "pc.net.diag",
+      target: "https://192.168.31.2",
+      params: { timeoutSec: 5 },
+      idempotencyKey: "local-remote-toctou-3",
+      waitSec: 0,
+    });
+    const toctouPromise = app.fetch(new Request(`http://local/edge/local-approvals/${localInv3.job.id}/decision`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ decision: "deny" }),
+    }), phoneEnv);
+    devices.revokeDevice(phone.id);
     engine.onDeviceRevoked(phone.id);
+    const toctouRes = await toctouPromise;
+    expect(toctouRes.status).toBe(401);
+    expect(engine.store.getJob(localInv3.job.id)?.executionState).toBe("pending_approval");
+
+    // Revoking phone keeps it strictly disabled even after ensureDeviceSetting({ role: "phone" })
     expect(engine.store.ensureDeviceSetting(phone.id, { role: "phone" }).edgeEnabled).toBe(false);
   });
 });

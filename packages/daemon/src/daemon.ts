@@ -884,6 +884,7 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
   // docs/mesh-v0.md: this node among the others. What it has is what its screens would show of it.
   const nodes = new Nodes({
     book: new NodeBook(join(cfg.home, NODES_DIR)), dialer: new Dialer(), store: devices, remote,
+    onInboundRemoved: (id, { revoked }) => { if (revoked) pushTargets.forget(id); edge.onDeviceRevoked(id); },
     // Direct or through a relay, as the tailnet says (not in the tests, which make their own listeners).
     ...(overrides.remote === undefined ? { tailnetPaths: tailnetPaths() } : {}),
     info: () => ({

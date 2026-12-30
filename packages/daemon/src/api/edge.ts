@@ -100,14 +100,14 @@ const ApprovalSchema = z.object({
   decision: z.enum(["approve", "deny"]),
   grantTtlSec: z.number().int().min(1).max(86_400).optional(),
   snapshot: z.object({
-    requesterScope: z.string().max(256).optional(),
+    requesterScope: z.string().max(512).optional(),
     pairingEpoch: z.string().max(128).optional(),
     networkEpoch: z.string().max(128).nullable().optional(),
     providerId: z.string().max(128).optional(),
     capabilityId: z.string().max(128).optional(),
     manifestHash: z.string().max(128).optional(),
-    targetOrigin: z.string().max(256).nullable().optional(),
-    targetIdentity: z.string().max(256).nullable().optional(),
+    targetOrigin: z.string().max(1024).nullable().optional(),
+    targetIdentity: z.string().max(512).nullable().optional(),
     paramsDigest: z.string().max(128).optional(),
     credentialRef: z.string().max(128).optional(),
     credentialVersion: z.string().max(128).optional(),
@@ -155,17 +155,17 @@ const SettingsPatchSchema = z.object({
 const RemoteLocalDecisionSchema = z.object({
   decision: z.enum(["approve", "deny"]),
   grantTtlSec: z.number().int().min(1).max(86_400).optional(),
-  targetIdentity: z.string().max(256).nullable().optional(),
+  targetIdentity: z.string().max(512).nullable().optional(),
   allowApprovedPrivate: z.boolean().optional(),
   snapshot: z.object({
     capabilityId: z.string().min(1).max(128),
     manifestHash: z.string().min(1).max(128),
     paramsDigest: z.string().min(1).max(128),
     effectiveRisk: RiskEnum,
-    requesterScope: z.string().min(1).max(256),
-    targetOrigin: z.string().max(256).nullable(),
+    requesterScope: z.string().min(1).max(512),
+    targetOrigin: z.string().max(1024).nullable(),
     method: z.string().max(32).nullable(),
-    canonicalActionPath: z.string().min(1).max(256),
+    canonicalActionPath: z.string().min(1).max(4096),
     credentialRef: z.string().min(1).max(128),
     credentialVersion: z.string().min(1).max(128),
     pairingEpoch: z.string().min(1).max(128),
@@ -302,14 +302,19 @@ export function mountEdge(app: Hono, deps: EdgeApiDeps): void {
     const blocked = requireLocalOnly(c);
     if (blocked) return blocked;
     const id = c.req.param("id");
-    const dev = deps.devices.getDevice(id);
-    if (!dev || dev.revokedAt !== null) return c.json({ error: "edge_not_found" }, 404);
-    if (dev.role !== "phone" && dev.role !== "node") {
+    const devBefore = deps.devices.getDevice(id);
+    if (!devBefore || devBefore.revokedAt !== null) return c.json({ error: "edge_not_found" }, 404);
+    if (devBefore.role !== "phone" && devBefore.role !== "node") {
       return c.json({ error: "edge_forbidden", detail: "only paired phones or peer nodes with explicit role can be toggled for edge access" }, 403);
     }
     const raw = await c.req.json().catch(() => null);
     const parsed = DevicePatchSchema.safeParse(raw);
     if (!parsed.success) return c.json({ error: "edge_bad_request" }, 400);
+    const dev = deps.devices.getDevice(id);
+    if (!dev || dev.revokedAt !== null) return c.json({ error: "edge_not_found" }, 404);
+    if (dev.role !== "phone" && dev.role !== "node") {
+      return c.json({ error: "edge_forbidden", detail: "only paired phones or peer nodes with explicit role can be toggled for edge access" }, 403);
+    }
     const setting = engine.setDeviceEnabled(id, parsed.data.edgeEnabled);
     return c.json({ setting });
   });
@@ -362,12 +367,14 @@ export function mountEdge(app: Hono, deps: EdgeApiDeps): void {
     const caller = requirePhoneCaller(c, deps);
     if (caller instanceof Response) return caller;
     const raw = await c.req.json().catch(() => null);
+    const callerAfter = requirePhoneCaller(c, deps);
+    if (callerAfter instanceof Response) return callerAfter;
     const parsed = RegisterSchema.safeParse(raw);
     if (!parsed.success) return c.json({ error: "edge_bad_request" }, 400);
-    const dev = deps.devices.getDevice(caller.deviceId)!;
+    const dev = deps.devices.getDevice(callerAfter.deviceId)!;
     try {
       const provider = engine.registerMobileProvider({
-        deviceId: caller.deviceId,
+        deviceId: callerAfter.deviceId,
         deviceName: dev.name,
         platform: parsed.data.platform,
         capabilities: parsed.data.capabilities as CapabilityManifest[],
@@ -385,11 +392,13 @@ export function mountEdge(app: Hono, deps: EdgeApiDeps): void {
     const caller = requirePhoneCaller(c, deps);
     if (caller instanceof Response) return caller;
     const raw = await c.req.json().catch(() => null);
+    const callerAfter = requirePhoneCaller(c, deps);
+    if (callerAfter instanceof Response) return callerAfter;
     const parsed = HeartbeatSchema.safeParse(raw);
     if (!parsed.success) return c.json({ error: "edge_bad_request" }, 400);
     try {
       const provider = engine.heartbeatMobileProvider({
-        deviceId: caller.deviceId,
+        deviceId: callerAfter.deviceId,
         pairingEpoch: parsed.data.pairingEpoch,
         connectionEpoch: parsed.data.connectionEpoch,
         canAcceptNewJob: parsed.data.canAcceptNewJob,
@@ -415,8 +424,8 @@ export function mountEdge(app: Hono, deps: EdgeApiDeps): void {
   app.get("/edge/stream", (c) => {
     const caller = requirePhoneCaller(c, deps);
     if (caller instanceof Response) return caller;
-    const setting = engine.store.getDeviceSetting(caller.deviceId);
-    if (!setting || !setting.edgeEnabled) {
+    const setting = engine.store.ensureDeviceSetting(caller.deviceId, { role: "phone" });
+    if (!setting.edgeEnabled) {
       return c.json({ error: "edge_disabled" }, 403);
     }
     const afterParam = c.req.query("after");
@@ -484,10 +493,12 @@ export function mountEdge(app: Hono, deps: EdgeApiDeps): void {
     const caller = requirePhoneCaller(c, deps);
     if (caller instanceof Response) return caller;
     const raw = await c.req.json().catch(() => null);
+    const callerAfter = requirePhoneCaller(c, deps);
+    if (callerAfter instanceof Response) return callerAfter;
     const parsed = ApprovalSchema.safeParse(raw);
     if (!parsed.success) return c.json({ error: "edge_bad_request" }, 400);
     try {
-      const out = engine.mobileApproval(caller.deviceId, c.req.param("id"), {
+      const out = engine.mobileApproval(callerAfter.deviceId, c.req.param("id"), {
         decision: parsed.data.decision,
         ...(parsed.data.grantTtlSec !== undefined ? { grantTtlSec: parsed.data.grantTtlSec } : {}),
         ...(parsed.data.snapshot ? { snapshot: parsed.data.snapshot } : {}),
@@ -509,11 +520,13 @@ export function mountEdge(app: Hono, deps: EdgeApiDeps): void {
     const caller = requirePhoneCaller(c, deps);
     if (caller instanceof Response) return caller;
     const raw = await c.req.json().catch(() => null);
+    const callerAfter = requirePhoneCaller(c, deps);
+    if (callerAfter instanceof Response) return callerAfter;
     const parsed = ClaimSchema.safeParse(raw);
     if (!parsed.success) return c.json({ error: "edge_bad_request" }, 400);
     try {
       const out = engine.mobileClaimQueued(
-        caller.deviceId,
+        callerAfter.deviceId,
         c.req.param("id"),
         parsed.data.dispatchEpoch,
         parsed.data.networkEpoch,
@@ -534,10 +547,12 @@ export function mountEdge(app: Hono, deps: EdgeApiDeps): void {
     const caller = requirePhoneCaller(c, deps);
     if (caller instanceof Response) return caller;
     const raw = await c.req.json().catch(() => null);
+    const callerAfter = requirePhoneCaller(c, deps);
+    if (callerAfter instanceof Response) return callerAfter;
     const parsed = ProgressSchema.safeParse(raw);
     if (!parsed.success) return c.json({ error: "edge_bad_request" }, 400);
     try {
-      const job = engine.mobileProgress(caller.deviceId, c.req.param("id"), parsed.data);
+      const job = engine.mobileProgress(callerAfter.deviceId, c.req.param("id"), parsed.data);
       return c.json({ ok: true, jobId: job.id, executionState: job.executionState, lastCompletedStep: job.lastCompletedStep });
     } catch (err) {
       return safeError(c, err, true);
@@ -548,10 +563,12 @@ export function mountEdge(app: Hono, deps: EdgeApiDeps): void {
     const caller = requirePhoneCaller(c, deps);
     if (caller instanceof Response) return caller;
     const raw = await c.req.json().catch(() => null);
+    const callerAfter = requirePhoneCaller(c, deps);
+    if (callerAfter instanceof Response) return callerAfter;
     const parsed = ResultSchema.safeParse(raw);
     if (!parsed.success) return c.json({ error: "edge_bad_request" }, 400);
     try {
-      const out = engine.mobileResult(caller.deviceId, c.req.param("id"), {
+      const out = engine.mobileResult(callerAfter.deviceId, c.req.param("id"), {
         dispatchEpoch: parsed.data.dispatchEpoch,
         state: parsed.data.state,
         ...(parsed.data.result !== undefined ? { result: parsed.data.result } : {}),
@@ -589,10 +606,13 @@ export function mountEdge(app: Hono, deps: EdgeApiDeps): void {
     const caller = requirePhoneCaller(c, deps);
     if (caller instanceof Response) return caller;
     const raw = await c.req.json().catch(() => null);
+    // Re-verify caller revocation/role after async body read (#7200)
+    const callerAfter = requirePhoneCaller(c, deps);
+    if (callerAfter instanceof Response) return callerAfter;
     const parsed = RemoteLocalDecisionSchema.safeParse(raw);
     if (!parsed.success) return c.json({ error: "edge_bad_request" }, 400);
     try {
-      const out = await engine.remoteLocalDecide(caller.deviceId, c.req.param("id"), {
+      const out = await engine.remoteLocalDecide(callerAfter.deviceId, c.req.param("id"), {
         decision: parsed.data.decision,
         ...(parsed.data.grantTtlSec !== undefined ? { grantTtlSec: parsed.data.grantTtlSec } : {}),
         ...(parsed.data.targetIdentity !== undefined ? { targetIdentity: parsed.data.targetIdentity } : {}),
@@ -623,9 +643,15 @@ export function mountEdge(app: Hono, deps: EdgeApiDeps): void {
   });
 
   app.post("/edge/mesh/jobs", async (c) => {
+    const authBefore = requireNodeCaller(c, deps);
+    if (authBefore instanceof Response) return authBefore;
+    const raw = await c.req.json().catch(() => null);
+    // Re-verify caller identity, fingerprint, pairingEpoch, and enablement after async body read (#7198 ③)
     const auth = requireNodeCaller(c, deps);
     if (auth instanceof Response) return auth;
-    const raw = await c.req.json().catch(() => null);
+    if (auth.pairingEpoch !== authBefore.pairingEpoch || auth.fingerprint !== authBefore.fingerprint) {
+      return c.json({ error: "edge_stale_epoch" }, 409);
+    }
     const parsed = MeshInvokeSchema.safeParse(raw);
     if (!parsed.success) return c.json({ error: "edge_bad_request" }, 400);
     try {
@@ -646,6 +672,12 @@ export function mountEdge(app: Hono, deps: EdgeApiDeps): void {
         idempotencyKey: parsed.data.idempotencyKey,
         ...(parsed.data.waitSec !== undefined ? { waitSec: parsed.data.waitSec } : {}),
       });
+      // Re-verify after awaiting waitSec so revoked/disabled peers never receive execution output (#7199 ③)
+      const authFinal = requireNodeCaller(c, deps);
+      if (authFinal instanceof Response) return authFinal;
+      if (authFinal.pairingEpoch !== auth.pairingEpoch || authFinal.fingerprint !== auth.fingerprint) {
+        return c.json({ error: "edge_stale_epoch" }, 409);
+      }
       return c.json({
         jobId: out.job.id,
         executionState: out.job.executionState,
@@ -697,10 +729,15 @@ export function mountEdge(app: Hono, deps: EdgeApiDeps): void {
   });
 
   app.post("/edge/mesh/jobs/:id/cancel", async (c) => {
-    const auth = requireNodeCaller(c, deps);
-    if (auth instanceof Response) return auth;
+    const authBefore = requireNodeCaller(c, deps);
+    if (authBefore instanceof Response) return authBefore;
     try {
       const raw = await c.req.json().catch(() => ({})) as Record<string, unknown>;
+      const auth = requireNodeCaller(c, deps);
+      if (auth instanceof Response) return auth;
+      if (auth.pairingEpoch !== authBefore.pairingEpoch || auth.fingerprint !== authBefore.fingerprint) {
+        return c.json({ error: "edge_stale_epoch" }, 409);
+      }
       const tid = (typeof raw?.requesterTerminalId === "string" ? raw.requesterTerminalId : (c.req.query("requesterTerminalId") ?? c.req.header("x-edge-terminal") ?? "")).trim();
       const se = (typeof raw?.requesterSessionEpoch === "string" ? raw.requesterSessionEpoch : (c.req.query("requesterSessionEpoch") ?? c.req.header("x-edge-session") ?? "")).trim();
       if (!tid || !se) return c.json({ error: "edge_bad_request" }, 400);
