@@ -614,6 +614,9 @@ struct RoomSessionsSheet: View {
     @State private var picked: Set<PickedSession> = []
     /// Mutually paired remote peers returned by `GET /rooms/peers`; empty on older daemons or unpaired setups.
     @State private var peers: [RoomPeer] = []
+    @State private var loadingPeers = false
+    @State private var peersError: String? = nil
+    @State private var peersGen = 0
     /// `nil` = local Mac; non-nil = selected online remote peer ID.
     @State private var selectedNodeId: String? = nil
     /// The search over the sessions to pick: by name, agent, model, profile and folder (RoomSessionSearch).
@@ -683,7 +686,7 @@ struct RoomSessionsSheet: View {
                         TextField("Topic", text: $topic, prompt: Text("一句话，进来的成员先读到"), axis: .vertical).lineLimit(1...3)
                     }
                 }
-                if !peers.isEmpty {
+                if !peers.isEmpty || loadingPeers || peersError != nil {
                     nodePickerSection
                 }
                 runningSessionsSection
@@ -711,10 +714,11 @@ struct RoomSessionsSheet: View {
             }
         }
         .presentationDetents(creating ? [.large] : [.medium, .large])
-        .onAppear { call = call ?? app.macCall }
-        .task {
-            await app.refreshTerminals()
-            await loadPeers()
+        .task(id: app.macCall?.ticket) {
+            call = call ?? app.macCall
+            async let refresh: Void = app.refreshTerminals()
+            async let fetchPeers: Void = loadPeers()
+            _ = await (refresh, fetchPeers)
         }
         // Its sessions, folders and room are of the Mac it was opened on.
         .onChange(of: app.rooms.turn.ticket) { dismiss() }
@@ -740,47 +744,103 @@ struct RoomSessionsSheet: View {
             return
         }
         #endif
-        guard let call else { return }
-        if case .success(let list)? = await call.ask({ try await $0.roomPeers() }), call.isNow {
+        let activeCall = call ?? app.macCall
+        if call == nil, let activeCall { call = activeCall }
+        guard let activeCall else { return }
+        peersGen += 1
+        let gen = peersGen
+        loadingPeers = true
+        peersError = nil
+        defer { if peersGen == gen { loadingPeers = false } }
+        guard let result = await activeCall.ask({ try await $0.roomPeers() }),
+              activeCall.isNow, peersGen == gen else { return }
+        switch RoomPeersOutcome.from(result) {
+        case .loaded(let list):
             peers = list
+            peersError = nil
             if let selectedNodeId, !(peers.first(where: { $0.id == selectedNodeId })?.online ?? false) {
                 self.selectedNodeId = nil
                 picked.removeAll()
             }
+        case .failed(let message):
+            peersError = message
+        case .cancelled:
+            break
         }
     }
 
-    /// Clean borderless node switcher shown only when mutually paired peers exist (`#6064`).
+    /// Clean borderless node switcher shown when mutually paired peers exist, are loading, or failed to load (`#6064`, `#6564`).
     private var nodePickerSection: some View {
         Section {
-            nodeChoiceRow(
-                title: app.profile?.name ?? "This Mac",
-                subtitle: "本机",
-                selected: selectedNodeId == nil,
-                online: true
-            ) {
-                guard selectedNodeId != nil else { return }
-                selectedNodeId = nil
-                picked.removeAll()
-                fresh.removeAll()
-                query = ""
-            }
-            ForEach(peers) { peer in
+            if !peers.isEmpty {
                 nodeChoiceRow(
-                    title: peer.name,
-                    subtitle: peer.online ? nil : "Offline",
-                    selected: selectedNodeId == peer.id,
-                    online: peer.online
+                    title: app.profile?.name ?? "This Mac",
+                    subtitle: "本机",
+                    selected: selectedNodeId == nil,
+                    online: true
                 ) {
-                    guard peer.online, selectedNodeId != peer.id else { return }
-                    selectedNodeId = peer.id
+                    guard selectedNodeId != nil else { return }
+                    selectedNodeId = nil
                     picked.removeAll()
                     fresh.removeAll()
                     query = ""
                 }
+                ForEach(peers) { peer in
+                    nodeChoiceRow(
+                        title: peer.name,
+                        subtitle: peer.online ? nil : "Offline",
+                        selected: selectedNodeId == peer.id,
+                        online: peer.online
+                    ) {
+                        guard peer.online, selectedNodeId != peer.id else { return }
+                        selectedNodeId = peer.id
+                        picked.removeAll()
+                        fresh.removeAll()
+                        query = ""
+                    }
+                }
+            } else if loadingPeers {
+                HStack(spacing: 8) {
+                    if look.isClassic {
+                        ProgressView().controlSize(.small)
+                        Text("正在加载互配节点…").font(.footnote).foregroundStyle(Theme.inkDim)
+                    } else {
+                        BrailleSpinner(color: Theme.inkDim)
+                        Text("正在加载互配节点…").mono(12).foregroundStyle(Theme.inkDim)
+                    }
+                }
+            }
+            if let peersError {
+                HStack(spacing: 8) {
+                    Text(peersError)
+                        .font(.footnote)
+                        .foregroundStyle(Theme.failed.opacity(0.9))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Button {
+                        Task { await loadPeers() }
+                    } label: {
+                        if look.isClassic {
+                            Text("Retry").font(.footnote.weight(.medium))
+                        } else {
+                            Text("Retry").mono(12, weight: .medium)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(look.isClassic ? Theme.signal : Theme.ink)
+                    .disabled(loadingPeers)
+                }
             }
         } header: {
-            SectionLabel("Node")
+            HStack(spacing: 6) {
+                SectionLabel("Node")
+                if loadingPeers && !peers.isEmpty {
+                    if look.isClassic {
+                        ProgressView().controlSize(.mini)
+                    } else {
+                        BrailleSpinner(color: Theme.inkDim)
+                    }
+                }
+            }
         }
     }
 
@@ -896,7 +956,7 @@ struct RoomSessionsSheet: View {
                         Button { fresh.removeAll { $0.id == one.id } } label: { LookGlyph(glyph: "×", symbol: "minus.circle.fill", size: 16) }
                             .buttonStyle(.plain).foregroundStyle(Theme.failed).accessibilityLabel("Remove")
                     }
-                    TrustLine(trust: $one.trust, asked: one.asked, call: call)
+                    TrustLine(trust: $one.trust, asked: one.asked, call: call ?? app.macCall)
                     HStack(spacing: 14) {
                         Menu {
                             ForEach(agents, id: \.id) { a in Button(a.name) { one.agent = a.id; one.profile = nil } }
@@ -1001,7 +1061,9 @@ struct RoomSessionsSheet: View {
     /// Everything as it is at the tap: what is on the page, and the Mac it is of.
     private func go() {
         guard ready else { return }
-        guard let call else { error = "未连接 Mac。"; return }
+        let activeCall = call ?? app.macCall
+        if call == nil, let activeCall { call = activeCall }
+        guard let activeCall else { error = "未连接 Mac。"; return }
         let profiles = app.terminals.profiles
         let asked = starting.map { (id: $0.id, request: $0.request(profiles: profiles)) }
         let localSeats = terminals.map(\.id).filter { picked.contains(PickedSession(nodeId: nil, terminal: $0)) }
@@ -1017,8 +1079,8 @@ struct RoomSessionsSheet: View {
         Task {
             defer { working = false }
             switch purpose {
-            case .create: await create(name, topic: topic, localSeats: localSeats, remoteSeats: remoteSeats, asked, on: call)
-            case .add(let room, _, _): await add(localSeats: localSeats, remoteSeats: remoteSeats, asked, to: room, on: call)
+            case .create: await create(name, topic: topic, localSeats: localSeats, remoteSeats: remoteSeats, asked, on: activeCall)
+            case .add(let room, _, _): await add(localSeats: localSeats, remoteSeats: remoteSeats, asked, to: room, on: activeCall)
             }
         }
     }

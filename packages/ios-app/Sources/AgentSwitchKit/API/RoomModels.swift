@@ -2079,6 +2079,27 @@ struct RoomPeerList: Decodable {
     }
 }
 
+/// Outcome mapping for `GET /rooms/peers` in Add/Create Room sheets (`#6564`).
+/// Older daemons (403/404) are normalized to `.loaded([])` by `AgentSwitchAPI.roomPeers()`;
+/// cancellations stay quiet; transient network/timeout/5xx failures surface an error for Retry.
+public enum RoomPeersOutcome: Sendable, Equatable {
+    case loaded([RoomPeer])
+    case failed(String)
+    case cancelled
+
+    public static func from(_ result: Result<[RoomPeer], any Error>) -> RoomPeersOutcome {
+        switch result {
+        case .success(let list):
+            return .loaded(list)
+        case .failure(let error):
+            if error is CancellationError { return .cancelled }
+            if (error as? URLError)?.code == .cancelled { return .cancelled }
+            let message = error.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
+            return .failed(message.isEmpty ? "无法加载互配节点" : message)
+        }
+    }
+}
+
 public extension RoomSessionSearch {
     /// Search words for a remote peer terminal (`#6064`).
     static func words(_ t: RoomPeerTerminal) -> String {

@@ -1847,12 +1847,52 @@ final class RoomTests: XCTestCase {
         }
         XCTAssertEqual(oldTransport.requests.count, beforeCount + 1)
 
-        // 7) Nullable peer.kind, online peer with 0 terminals, and remote seat with card: null (#6152)
-        let nullKindJSON = #"{"peers":[{"id":"p-null","name":"empty-node","kind":null,"online":true,"terminals":[]}]}"#
+        // 7) Nullable peer.kind, online peer with 0 terminals, and remote seat with card: null (#6152, #6564)
+        let nullKindJSON = """
+        {"peers":[
+          {"id":"p-null","name":"empty-node","kind":null,"online":true,"terminals":[]},
+          {"id":"p-run","name":"linux-box","kind":null,"online":true,"terminals":[
+            {"id":"t-1","name":"api","harness":"codex","workdir":"/srv/api","status":"waiting","model":null}
+          ]}
+        ]}
+        """
         let nullKindList = try JSONDecoder().decode(RoomPeerList.self, from: Data(nullKindJSON.utf8))
-        XCTAssertEqual(nullKindList.peers.count, 1)
+        XCTAssertEqual(nullKindList.peers.count, 2)
+        XCTAssertEqual(nullKindList.peers[0].kind, "mac")
         XCTAssertTrue(nullKindList.peers[0].online)
         XCTAssertTrue(nullKindList.peers[0].terminals.isEmpty)
+        XCTAssertEqual(nullKindList.peers[1].terminals.count, 1)
+        XCTAssertEqual(nullKindList.peers[1].terminals[0].status, .waiting)
+        XCTAssertNil(nullKindList.peers[1].terminals[0].model)
+
+        // 8) 403 returns [] silently while transient 503/timeout surface errors for Retry; cancellations stay quiet (#6564)
+        let forbiddenApi = AgentSwitchAPI(endpoints: FixedEndpoint(APIEndpoint(host: "192.168.1.5", port: 4400, kind: .lan)),
+                                          transport: FakeTransport { req, _ in (json(["error": "forbidden"]), httpResponse(req.url, status: 403)) },
+                                          token: "tok")
+        let forbiddenPeers = try await forbiddenApi.roomPeers()
+        XCTAssertTrue(forbiddenPeers.isEmpty)
+
+        let flakyApi = AgentSwitchAPI(endpoints: FixedEndpoint(APIEndpoint(host: "192.168.1.5", port: 4400, kind: .lan)),
+                                      transport: FakeTransport { req, _ in (json(["error": "upstream timeout"]), httpResponse(req.url, status: 503)) },
+                                      token: "tok")
+        do {
+            _ = try await flakyApi.roomPeers()
+            XCTFail("503 on GET /rooms/peers must surface an error rather than silently returning []")
+        } catch {
+            if case .failed(let message) = RoomPeersOutcome.from(.failure(error)) {
+                XCTAssertEqual(message, "upstream timeout")
+            } else {
+                XCTFail("Expected .failed outcome for 503")
+            }
+        }
+        if case .failed(let timeoutMsg) = RoomPeersOutcome.from(.failure(APIError.transport("The request timed out."))) {
+            XCTAssertTrue(timeoutMsg.contains("timed out"))
+        } else {
+            XCTFail("Expected .failed outcome for transport timeout")
+        }
+        XCTAssertEqual(RoomPeersOutcome.from(.failure(CancellationError())), .cancelled)
+        XCTAssertEqual(RoomPeersOutcome.from(.failure(URLError(.cancelled))), .cancelled)
+        XCTAssertEqual(RoomPeersOutcome.from(.success(nullKindList.peers)), .loaded(nullKindList.peers))
 
         let cardlessJSON = #"{"handle":"headless","kind":"session","terminal":"rt-9","from":"empty-node","joinedAt":1,"addedBy":"you","canAdd":false,"byAgent":false,"left":null,"state":"offline","card":null}"#
         let cardless = try JSONDecoder().decode(RoomSeat.self, from: Data(cardlessJSON.utf8))
