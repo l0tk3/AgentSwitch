@@ -574,12 +574,14 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
       const localRooms = rooms.roomsOf(terminalId).map((x) => ({
         host: "local",
         roomId: x.room.id,
+        member: x.seat.member,
         handle: x.seat.handle,
         leaseEpoch: `seat:${x.seat.joinedAt}`,
       }));
       const remoteRooms = (federationPeer?.listBindings(terminalId) ?? []).map((b) => ({
         host: b.hostNodeId,
         roomId: b.roomId,
+        member: b.member,
         handle: b.handle,
         leaseEpoch: String(b.leaseEpoch),
       }));

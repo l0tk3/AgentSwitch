@@ -20,6 +20,7 @@ import { parseStructuredTarget, type SsrfPolicyOptions } from "./ssrf.js";
 import { deviceIdFromProvider, EdgeStore, type GrantInsertInput } from "./store.js";
 import {
   ALLOWED_PROGRESS_STEP_SET,
+  canonicalJson,
   computeRequestDigest,
   DEFAULT_EDGE_WAIT_SEC,
   DEFAULT_RESULT_TTL_MS,
@@ -319,15 +320,37 @@ export class EdgeEngine {
       targetOrigin = parsed.origin;
     }
 
+    // Enforce required HTTP method on `.net.http` BEFORE risk classification (#6646 ①)
+    if (capability.id.endsWith(".net.http")) {
+      const rawMethod = typeof req.params.method === "string" ? req.params.method.trim().toUpperCase() : "";
+      if (!["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"].includes(rawMethod)) {
+        throw new EdgeError(400, "edge_bad_request", `${capability.id} requires a valid HTTP method`);
+      }
+    }
+
     const { effectiveRisk, method, readOnlyUnverified } = evaluateEffectiveRisk(capability, req.params);
     const canonicalActionPath = canonicalActionPathOf(capability, req.params);
     const credentialRef = typeof req.params.credentialRef === "string" && req.params.credentialRef.trim()
       ? req.params.credentialRef.trim()
       : "none";
+
+    // Validate credentialRef against capability's declared `authModes` (#6646 ③)
+    const neededAuthMode = credentialRef === "none"
+      ? "none"
+      : credentialRef.startsWith("vault:")
+        ? "vault"
+        : credentialRef.startsWith("local:")
+          ? "local_device_secret"
+          : null;
+    if (!neededAuthMode || !capability.authModes.includes(neededAuthMode)) {
+      throw new EdgeError(400, "edge_bad_request", `credentialRef authMode is not supported by ${capability.id}`);
+    }
+
     const targetIdentity = typeof req.params.expectedTlsIdentity === "string" && req.params.expectedTlsIdentity.trim()
       ? req.params.expectedTlsIdentity.trim()
       : null;
-    const allowApprovedPrivate = req.params.allowApprovedPrivate === true;
+    // Private/LAN access is NEVER granted by request params: starts false until local owner explicitly consents (#6646 ①)
+    const allowApprovedPrivate = false;
 
     const credentialRooms = req.rooms ?? [];
     const redactionRooms = req.redactionRooms ?? credentialRooms;
@@ -531,6 +554,7 @@ export class EdgeEngine {
         paramsDigest: ctx.paramsDigest,
         createdAt: job.createdAt,
         deadlineAt: job.deadlineAt,
+        allowApprovedPrivate: ctx.allowApprovedPrivate,
         ...(ctx.readOnlyUnverified ? { readOnlyUnverified: true } : {}),
       });
     }
@@ -563,6 +587,8 @@ export class EdgeEngine {
 
     const now = this.now();
     const effectiveTargetIdentity = input.targetIdentity ?? ctx.targetIdentity;
+    // Private/LAN permission comes strictly from explicit local owner approval (`allowApprovedPrivate === true`; #6646 ①)
+    const effectiveAllowPrivate = input.allowApprovedPrivate === true;
     const { snapshot, approvalDigest } = buildFrozenSnapshot({
       requesterScope: ctx.requesterScope,
       pairingEpoch: ctx.pairingEpoch,
@@ -577,12 +603,13 @@ export class EdgeEngine {
       params: ctx.params,
       credentialRef: ctx.credentialRef,
       credentialVersion: ctx.credentialVersion,
+      allowApprovedPrivate: effectiveAllowPrivate,
       expiresAt: job.deadlineAt,
     });
 
-    // Build optional grantInput and pass into atomic SQLite CAS transaction (#6635 ①): 0 grants on CAS failure!
+    // Do NOT create dead unusable network grants on PC when `networkEpoch` is null (#6648 ③)
     let grantInput: GrantInsertInput | undefined;
-    if (input.grantTtlSec && input.grantTtlSec > 0) {
+    if (input.grantTtlSec && input.grantTtlSec > 0 && !(ctx.providerId === "local" && ctx.targetOrigin !== null)) {
       const ttlMs = validateGrantPolicy({
         effectiveRisk: ctx.effectiveRisk,
         targetOrigin: ctx.targetOrigin,
@@ -612,7 +639,7 @@ export class EdgeEngine {
     const updatedCtx: PendingJobContext = {
       ...ctx,
       targetIdentity: effectiveTargetIdentity,
-      allowApprovedPrivate: input.allowApprovedPrivate ?? ctx.allowApprovedPrivate,
+      allowApprovedPrivate: effectiveAllowPrivate,
     };
     this.pendingContexts.set(jobId, updatedCtx);
 
@@ -656,6 +683,7 @@ export class EdgeEngine {
       now: this.now(),
     });
 
+    let executed = false;
     try {
       const output = await this.pc.execute({
         capabilityId: ctx.capabilityId,
@@ -670,6 +698,7 @@ export class EdgeEngine {
         timeoutMs: ctx.timeoutMs,
         signal: ac.signal,
       });
+      executed = true;
 
       const relPath = this.writeResultFile(job.id, output);
       const summary = JSON.stringify(output).slice(0, 240);
@@ -690,8 +719,12 @@ export class EdgeEngine {
     } catch (err) {
       const canceled = ac.signal.aborted || this.store.getJob(job.id)?.cancelRequestedAt !== null;
       const code = err instanceof EdgeError ? err.code : "edge_internal_error";
+      // §1.3 & #6647 ②: failure AFTER side-effecting execution completed (e.g., result persistence error) MUST be `unknown`
+      const terminalState = executed && ctx.effectiveRisk === "mutating"
+        ? "unknown"
+        : canceled ? "canceled" : "failed";
       this.store.completeTerminal(job.id, {
-        state: canceled ? "canceled" : "failed",
+        state: terminalState,
         dispatchEpoch: claimed.lease.dispatchEpoch,
         pairingEpoch: claimed.lease.pairingEpoch,
         providerId: "local",
@@ -935,13 +968,29 @@ export class EdgeEngine {
     const ctx = this.pendingContexts.get(jobId);
     if (!ctx) throw new EdgeError(409, "edge_expired");
 
-    // Require approval snapshot (mandatory for network operations; #6636 ①)
+    // Require complete approval snapshot (#6636 ①, #6646 ③, #6648 ②)
     if (!input.snapshot) {
       throw new EdgeError(400, "edge_bad_request", "approval snapshot is required");
     }
     const s = input.snapshot;
+    if (
+      !s.requesterScope ||
+      !s.providerId ||
+      !s.pairingEpoch ||
+      !s.capabilityId ||
+      !s.manifestHash ||
+      !s.paramsDigest ||
+      !s.credentialRef ||
+      !s.credentialVersion
+    ) {
+      throw new EdgeError(
+        400,
+        "edge_bad_request",
+        "approval snapshot missing required fields (requesterScope, providerId, pairingEpoch, capabilityId, manifestHash, paramsDigest, credentialRef, credentialVersion)",
+      );
+    }
 
-    // Cross-check against CURRENT registered provider manifestHash & networkEpoch (#6636 ①)
+    // Cross-check against CURRENT registered provider manifestHash, runtimeAvailability, & networkEpoch (#6636 ①, #6646 ③)
     const currentProvider = this.registry.get(providerId);
     if (!currentProvider || currentProvider.pairingEpoch !== setting.pairingEpoch) {
       throw new EdgeError(409, "edge_stale_epoch");
@@ -949,38 +998,58 @@ export class EdgeEngine {
     if (currentProvider.manifestHash !== ctx.manifestHash) {
       throw new EdgeError(409, "edge_stale_epoch", "provider manifest changed since job creation");
     }
+    const currentCap = currentProvider.capabilities.find((c) => c.id === ctx.capabilityId);
+    if (!currentCap || currentCap.runtimeAvailability.status === "unavailable") {
+      throw new EdgeError(409, "edge_capability_unavailable", "capability is unavailable on provider");
+    }
     const currentNet = currentProvider.availability.networkEpoch;
 
     if (ctx.targetOrigin !== null) {
+      if (!s.targetOrigin || !s.targetOrigin.trim()) {
+        throw new EdgeError(400, "edge_bad_request", "targetOrigin is required in approval snapshot for network capabilities");
+      }
       if (!s.networkEpoch || !s.networkEpoch.trim()) {
         throw new EdgeError(400, "edge_bad_request", "networkEpoch is required in approval snapshot for network capabilities");
+      }
+      if (!currentNet || !currentNet.trim()) {
+        throw new EdgeError(409, "edge_stale_epoch", "provider networkEpoch is currently unknown/null");
       }
       if (ctx.targetOrigin.startsWith("https://") && (!s.targetIdentity || !s.targetIdentity.startsWith("tls_sha256:"))) {
         throw new EdgeError(400, "edge_bad_request", "tls_sha256 targetIdentity is required in approval snapshot for https targets");
       }
-      if (currentNet && s.networkEpoch !== currentNet) {
+      if (s.networkEpoch !== currentNet) {
         throw new EdgeError(409, "edge_stale_epoch", "approval snapshot networkEpoch does not match current device network");
       }
-      if (ctx.networkEpoch && currentNet && ctx.networkEpoch !== currentNet) {
+      if (ctx.networkEpoch && ctx.networkEpoch !== currentNet) {
         throw new EdgeError(409, "edge_stale_epoch", "device network changed since job creation");
       }
     }
 
-    // Verify client did not tamper with any immutable server-side snapshot field
-    if (s.requesterScope && s.requesterScope !== ctx.requesterScope) throw new EdgeError(409, "edge_conflict");
-    if (s.providerId && s.providerId !== providerId) throw new EdgeError(409, "edge_conflict");
-    if (s.pairingEpoch && s.pairingEpoch !== setting.pairingEpoch) throw new EdgeError(409, "edge_stale_epoch");
-    if (s.capabilityId && s.capabilityId !== ctx.capabilityId) throw new EdgeError(409, "edge_conflict");
-    if (s.manifestHash && s.manifestHash !== ctx.manifestHash) throw new EdgeError(409, "edge_conflict");
-    if (s.paramsDigest && s.paramsDigest !== ctx.paramsDigest) throw new EdgeError(409, "edge_conflict");
-    if (s.targetOrigin !== undefined && s.targetOrigin !== ctx.targetOrigin) throw new EdgeError(409, "edge_conflict");
+    // Verify client did not tamper with ANY immutable server-side snapshot field (#6646 ③, #6648 ②)
+    if (s.requesterScope !== ctx.requesterScope) throw new EdgeError(409, "edge_conflict");
+    if (s.providerId !== providerId) throw new EdgeError(409, "edge_conflict");
+    if (s.pairingEpoch !== setting.pairingEpoch) throw new EdgeError(409, "edge_stale_epoch");
+    if (s.capabilityId !== ctx.capabilityId) throw new EdgeError(409, "edge_conflict");
+    if (s.manifestHash !== ctx.manifestHash) throw new EdgeError(409, "edge_conflict");
+    if (s.paramsDigest !== ctx.paramsDigest) throw new EdgeError(409, "edge_conflict");
+    if (ctx.targetOrigin !== null && s.targetOrigin !== ctx.targetOrigin) throw new EdgeError(409, "edge_conflict");
+    if (ctx.targetOrigin === null && s.targetOrigin !== undefined && s.targetOrigin !== null) throw new EdgeError(409, "edge_conflict");
     if (ctx.targetIdentity && s.targetIdentity && s.targetIdentity !== ctx.targetIdentity) throw new EdgeError(409, "edge_conflict");
+    // Lock frozen credentialRef & known credentialVersion (cannot swap `none` to a credential or change known version; #6646 ③)
+    if (s.credentialRef !== ctx.credentialRef) throw new EdgeError(409, "edge_conflict");
+    if (ctx.credentialVersion === "pending_device") {
+      if (s.credentialVersion === "pending_device") {
+        throw new EdgeError(400, "edge_bad_request", "concrete credentialVersion is required for local_device_secret");
+      }
+    } else if (s.credentialVersion !== ctx.credentialVersion) {
+      throw new EdgeError(409, "edge_conflict");
+    }
 
     const now = this.now();
     const networkEpoch = s.networkEpoch ?? currentNet ?? null;
     const targetIdentity = s.targetIdentity ?? ctx.targetIdentity;
-    const credentialRef = s.credentialRef ?? ctx.credentialRef;
-    const credentialVersion = s.credentialVersion ?? ctx.credentialVersion;
+    const credentialRef = ctx.credentialRef;
+    const credentialVersion = ctx.credentialVersion === "pending_device" ? s.credentialVersion : ctx.credentialVersion;
     const effectiveExpiresAt = Math.min(job.deadlineAt, s.expiresAt ?? job.deadlineAt);
     if (effectiveExpiresAt <= now) throw new EdgeError(409, "edge_expired");
 
@@ -1031,7 +1100,7 @@ export class EdgeEngine {
       };
     }
 
-    // Atomic CAS + optional grant insert + ExecLease carrying `params` (A1, #6635 ①)
+    // Atomic CAS + optional grant insert + ExecLease carrying `params` & `canonicalParamsJson` (#6641, #6646 ②, A1)
     const issued = this.store.approveAndIssueLease(jobId, {
       providerId,
       pairingEpoch: setting.pairingEpoch,
@@ -1039,6 +1108,7 @@ export class EdgeEngine {
       grantExpiresAt: Math.min(effectiveExpiresAt, grantExpiresAt),
       ...(grantInput ? { grantInput } : {}),
       params: ctx.params,
+      canonicalParamsJson: canonicalJson(ctx.params),
       actor: providerId,
       now,
     });
@@ -1047,7 +1117,7 @@ export class EdgeEngine {
     return { job: issued.job, lease: issued.lease, ...(issued.grant ? { grant: issued.grant } : {}) };
   }
 
-  /** Mobile claim for a pre-approved `queued` job: returns one-time `ExecLease` carrying `params` (A1). */
+  /** Mobile claim for a pre-approved `queued` job: verifies non-null matching networkEpoch & available capability (#6646 ③, #6648 ②). */
   mobileClaimQueued(deviceId: string, jobId: string, dispatchEpoch: number): { readonly job: EdgeJobRow; readonly lease: ExecLease } {
     const setting = this.requireEnabledDevice(deviceId);
     const job = this.store.getJob(jobId);
@@ -1058,14 +1128,22 @@ export class EdgeEngine {
     if (!currentProvider || currentProvider.manifestHash !== ctx.manifestHash) {
       throw new EdgeError(409, "edge_stale_epoch");
     }
-    if (ctx.networkEpoch && currentProvider.availability.networkEpoch && ctx.networkEpoch !== currentProvider.availability.networkEpoch) {
-      throw new EdgeError(409, "edge_stale_epoch");
+    const currentCap = currentProvider.capabilities.find((c) => c.id === ctx.capabilityId);
+    if (!currentCap || currentCap.runtimeAvailability.status !== "available") {
+      throw new EdgeError(409, "edge_capability_unavailable");
+    }
+    if (ctx.targetOrigin !== null) {
+      const currentNet = currentProvider.availability.networkEpoch;
+      if (!currentNet || !ctx.networkEpoch || currentNet !== ctx.networkEpoch) {
+        throw new EdgeError(409, "edge_stale_epoch");
+      }
     }
 
     const claimed = this.store.claimQueued(jobId, {
       dispatchEpoch,
       pairingEpoch: setting.pairingEpoch,
       params: ctx.params,
+      canonicalParamsJson: canonicalJson(ctx.params),
       now: this.now(),
     });
     if (!claimed) throw new EdgeError(409, "edge_expired");
@@ -1186,6 +1264,10 @@ export class EdgeEngine {
     if (!job) throw new EdgeError(404, "edge_not_found", "job not found");
     if (requesterScope !== null && job.requesterScope !== requesterScope) {
       throw new EdgeError(403, "edge_forbidden", "job belongs to another requester scope");
+    }
+    // Immediately hide expired resultPath & resultSummary before periodic sweep (#6646 ④)
+    if (job.resultExpiresAt !== null && job.resultExpiresAt <= this.now()) {
+      return { ...job, resultPath: null, resultSummary: null };
     }
     return job;
   }

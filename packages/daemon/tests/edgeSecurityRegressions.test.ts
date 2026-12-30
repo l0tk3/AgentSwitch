@@ -1,6 +1,6 @@
 /** Comprehensive security & protocol regression suite covering #6635–#6639 (24 audit tests + A1–A5). */
 
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,9 +10,9 @@ import { EdgeEngine } from "../src/edge/jobs.js";
 import { PC_CAPABILITIES, PcProvider, resolveVaultCredentialMeta, siteStrictlyMatchesTarget } from "../src/edge/pcProvider.js";
 import { canonicalActionPathOf } from "../src/edge/policy.js";
 import { EdgeRedactor } from "../src/edge/redact.js";
-import { classifyIp, parseStructuredTarget, resolveAndVerifyTarget } from "../src/edge/ssrf.js";
+import { classifyIp, parseStructuredTarget, pinnedHttpRequest, resolveAndVerifyTarget } from "../src/edge/ssrf.js";
 import { buildLocalRequesterScope } from "../src/edge/tools.js";
-import type { CapabilityManifest } from "../src/edge/types.js";
+import { canonicalJson, sha256Hex, type CapabilityManifest } from "../src/edge/types.js";
 import { PasswordBook } from "../src/vault/passwords.js";
 
 const cap: CapabilityManifest = {
@@ -34,7 +34,32 @@ const base = {
 };
 const local = { ...base, providerId: "local", capabilityId: "pc.net.http" };
 const mob = { ...base, providerId: "device:d", capabilityId: cap.id };
-const approve = { decision: "approve" as const, grantTtlSec: 30, snapshot: { targetIdentity, networkEpoch: "office" } };
+
+function fullDecision(
+  e: EdgeEngine,
+  id: string,
+  opts: { readonly grantTtlSec?: number; readonly snapshotOverrides?: Record<string, unknown> } = {},
+) {
+  const j = e.getPendingForDevice("d").jobs.find((x) => x.jobId === id)!;
+  return {
+    decision: "approve" as const,
+    grantTtlSec: opts.grantTtlSec ?? 30,
+    snapshot: {
+      requesterScope: j.requesterScope as string,
+      providerId: "device:d",
+      pairingEpoch: j.pairingEpoch as string,
+      capabilityId: j.capabilityId as string,
+      manifestHash: j.manifestHash as string,
+      targetOrigin: (j.targetOrigin as string | null) ?? undefined,
+      targetIdentity,
+      networkEpoch: "office",
+      paramsDigest: j.paramsDigest as string,
+      credentialRef: j.credentialRef as string,
+      credentialVersion: j.credentialVersion as string,
+      ...(opts.snapshotOverrides ?? {}),
+    },
+  };
+}
 
 describe("Edge Phase 1 Security & Protocol Regressions (#6635–#6639, A1–A5)", () => {
   const cleanup: (() => void)[] = [];
@@ -79,8 +104,9 @@ describe("Edge Phase 1 Security & Protocol Regressions (#6635–#6639, A1–A5)"
   it("repeated mobile decision does not create a second grant", async () => {
     const { e } = fixture();
     const { job } = await e.invoke(mob);
-    e.mobileApproval("d", job.id, approve);
-    expect(() => e.mobileApproval("d", job.id, approve)).toThrow();
+    const dec = fullDecision(e, job.id);
+    e.mobileApproval("d", job.id, dec);
+    expect(() => e.mobileApproval("d", job.id, dec)).toThrow();
     expect(e.store.listGrants()).toHaveLength(1);
   });
 
@@ -93,15 +119,17 @@ describe("Edge Phase 1 Security & Protocol Regressions (#6635–#6639, A1–A5)"
   it("network change invalidates a pending mobile approval", async () => {
     const { e, register } = fixture();
     const { job } = await e.invoke(mob);
+    const dec = fullDecision(e, job.id);
     register("field");
-    expect(() => e.mobileApproval("d", job.id, approve)).toThrow();
+    expect(() => e.mobileApproval("d", job.id, dec)).toThrow();
   });
 
   it("changed manifest invalidates a pending mobile approval", async () => {
     const { e, register } = fixture();
     const { job } = await e.invoke(mob);
+    const dec = fullDecision(e, job.id);
     register("office", { ...cap, version: "2" });
-    expect(() => e.mobileApproval("d", job.id, approve)).toThrow();
+    expect(() => e.mobileApproval("d", job.id, dec)).toThrow();
   });
 
   it("pending local PC job belongs to its peer until revocation only", async () => {
@@ -117,7 +145,7 @@ describe("Edge Phase 1 Security & Protocol Regressions (#6635–#6639, A1–A5)"
     const first = stream();
     stream();
     const { job } = await e.invoke(mob);
-    e.mobileApproval("d", job.id, approve);
+    e.mobileApproval("d", job.id, fullDecision(e, job.id));
     first.detach();
     expect(e.store.getJob(job.id)?.executionState).toBe("accepted");
   });
@@ -127,7 +155,7 @@ describe("Edge Phase 1 Security & Protocol Regressions (#6635–#6639, A1–A5)"
     const first = stream();
     stream();
     const { job } = await e.invoke(mob);
-    e.mobileApproval("d", job.id, approve);
+    e.mobileApproval("d", job.id, fullDecision(e, job.id));
     expect(() => e.heartbeatMobileProvider({
       deviceId: "d", pairingEpoch: first.pairingEpoch, connectionEpoch: first.connectionEpoch, networkEpoch: "old", canAcceptNewJob: true,
     })).toThrow();
@@ -137,7 +165,7 @@ describe("Edge Phase 1 Security & Protocol Regressions (#6635–#6639, A1–A5)"
   it("a result from a different dispatch epoch cannot receive the current ACK", async () => {
     const { e } = fixture();
     const { job } = await e.invoke(mob);
-    const lease = e.mobileApproval("d", job.id, approve).lease!;
+    const lease = e.mobileApproval("d", job.id, fullDecision(e, job.id)).lease!;
     e.mobileResult("d", job.id, { dispatchEpoch: lease.dispatchEpoch, state: "succeeded", result: { count: 1 } });
     expect(() => e.mobileResult("d", job.id, { dispatchEpoch: 0, state: "succeeded", result: { count: 1 } })).toThrow();
   });
@@ -192,7 +220,7 @@ describe("Edge Phase 1 Security & Protocol Regressions (#6635–#6639, A1–A5)"
   it("step text outside the fixed protocol cannot be persisted verbatim", async () => {
     const { e } = fixture();
     const { job } = await e.invoke(mob);
-    const { lease } = e.mobileApproval("d", job.id, approve);
+    const { lease } = e.mobileApproval("d", job.id, fullDecision(e, job.id));
     expect(() => e.mobileProgress("d", job.id, { dispatchEpoch: lease!.dispatchEpoch, step: "private fixture text" })).toThrow();
     expect(e.store.getJob(job.id)?.lastCompletedStep).not.toBe("private fixture text");
   });
@@ -200,7 +228,7 @@ describe("Edge Phase 1 Security & Protocol Regressions (#6635–#6639, A1–A5)"
   it("unrecognized failure data cannot become the stored error code", async () => {
     const { e } = fixture();
     const { job } = await e.invoke(mob);
-    const { lease } = e.mobileApproval("d", job.id, approve);
+    const { lease } = e.mobileApproval("d", job.id, fullDecision(e, job.id));
     expect(() => e.mobileResult("d", job.id, { dispatchEpoch: lease!.dispatchEpoch, state: "failed", errorCode: "private fixture text" })).toThrow();
     expect(e.store.getJob(job.id)?.errorCode).not.toBe("private fixture text");
   });
@@ -303,8 +331,10 @@ describe("Edge Phase 1 Security & Protocol Regressions (#6635–#6639, A1–A5)"
     expect(payload.deadlineAt).toBe(job.deadlineAt);
     expect(payload.params).toBeUndefined();
 
-    const { lease } = e.mobileApproval("d", job.id, approve);
+    const { lease } = e.mobileApproval("d", job.id, fullDecision(e, job.id));
     expect(lease?.params).toEqual(mob.params);
+    expect(lease?.canonicalParamsJson).toBe(canonicalJson(mob.params));
+    expect(createHash("sha256").update(lease!.canonicalParamsJson!, "utf8").digest("hex")).toBe(payload.paramsDigest);
   });
 
   it("A2 + #6638 ③: EdgeRedactor rejects compressed Content-Encoding and invalid UTF-8 fail-closed", () => {
@@ -380,5 +410,190 @@ describe("Edge Phase 1 Security & Protocol Regressions (#6635–#6639, A1–A5)"
     const meta = resolveVaultCredentialMeta(book, `vault:${entry.id}`, "https://svc.example:8443");
     expect(meta.version).not.toContain("SecretValue#1");
     expect(spy).not.toHaveBeenCalled();
+  });
+
+  // --- #6646 / #6647 / #6648 Round-3 Regressions ---
+
+  it("#6646 ①: request hint never grants private destination; explicit owner consent does; missing HTTP method rejected", async () => {
+    const { e } = fixture();
+    const { job: j1 } = await e.invoke({ ...local, params: { ...local.params, allowApprovedPrivate: true } });
+    expect(e.listAdminPending().find((p) => p.jobId === j1.id)?.allowApprovedPrivate).toBe(false);
+    await e.adminDecide(j1.id, { decision: "approve" });
+    expect(vi.mocked(PcProvider.prototype.execute).mock.calls[0]?.[0].allowApprovedPrivate).not.toBe(true);
+
+    const { job: j2 } = await e.invoke({ ...local, idempotencyKey: "priv-2" });
+    await e.adminDecide(j2.id, { decision: "approve", allowApprovedPrivate: true });
+    expect(vi.mocked(PcProvider.prototype.execute).mock.calls[1]?.[0].allowApprovedPrivate).toBe(true);
+
+    await expect(e.invoke({ ...local, idempotencyKey: "no-method", params: { path: "/status" } })).rejects.toMatchObject({ status: 400 });
+  });
+
+  it("#6646 ② + #6648 ③: snapshot.expiresAt caps lease even with longer grant; PC network approval creates 0 dead grants", async () => {
+    const f = fixture();
+    const s = f.stream();
+    ping(f, s);
+    const { job } = await f.e.invoke(mob);
+    const req = fullDecision(f.e, job.id, { snapshotOverrides: { expiresAt: 2000 } });
+    const approved = f.e.mobileApproval("d", job.id, req);
+    expect(approved.lease!.leaseExpiresAt).toBeLessThanOrEqual(2000);
+
+    // PC network approval with grantTtlSec creates NO dead grant (networkEpoch is null)
+    const { job: pcJob } = await f.e.invoke({ ...local, idempotencyKey: "pc-no-dead-grant" });
+    await f.e.adminDecide(pcJob.id, { decision: "approve", grantTtlSec: 30 });
+    expect(f.e.store.listGrants().filter((g) => g.providerId === "local")).toHaveLength(0);
+  });
+
+  it("#6646 ③ + #6648 ②: heartbeat(null), credentialRef swap, incomplete snapshot, and unavailable capability block approval/claim", async () => {
+    const f = fixture();
+    const s = f.stream();
+    const heartbeat = (networkEpoch: string | null) =>
+      f.e.heartbeatMobileProvider({ deviceId: "d", pairingEpoch: s.pairingEpoch, connectionEpoch: s.connectionEpoch, networkEpoch, canAcceptNewJob: true });
+    heartbeat("office");
+
+    // 1) Incomplete snapshot rejected
+    const { job: jInc } = await f.e.invoke({ ...mob, idempotencyKey: "inc-1" });
+    expect(() => f.e.mobileApproval("d", jInc.id, {
+      decision: "approve",
+      snapshot: { targetIdentity, networkEpoch: "office" },
+    })).toThrow();
+
+    // 2) Swapping credentialRef rejected
+    const reqInc = fullDecision(f.e, jInc.id, { snapshotOverrides: { credentialRef: "local:fixture", credentialVersion: "test" } });
+    expect(() => f.e.mobileApproval("d", jInc.id, reqInc)).toThrow();
+
+    // 3) heartbeat(null) invalidates pending approval
+    const reqValid = fullDecision(f.e, jInc.id);
+    heartbeat(null);
+    expect(() => f.e.mobileApproval("d", jInc.id, reqValid)).toThrow();
+    heartbeat("office");
+
+    // 4) Establish grant + queued job; verify claim delivers canonicalParamsJson once, then test heartbeat(null) & unavailable cap
+    const r1 = f.e.mobileApproval("d", jInc.id, reqValid);
+    f.e.mobileResult("d", jInc.id, { dispatchEpoch: r1.lease!.dispatchEpoch, state: "succeeded", result: { status: 200 } });
+
+    const { job: q1 } = await f.e.invoke({ ...mob, idempotencyKey: "q-ok" });
+    expect(q1.executionState).toBe("queued");
+    const claimed = f.e.mobileClaimQueued("d", q1.id, q1.dispatchEpoch);
+    expect(claimed.lease.params).toEqual(mob.params);
+    expect(claimed.lease.canonicalParamsJson).toBe(canonicalJson(mob.params));
+    expect(() => f.e.mobileClaimQueued("d", q1.id, q1.dispatchEpoch)).toThrow();
+
+    const { job: q2 } = await f.e.invoke({ ...mob, idempotencyKey: "q-null-net" });
+    expect(q2.executionState).toBe("queued");
+    heartbeat(null);
+    expect(() => f.e.mobileClaimQueued("d", q2.id, q2.dispatchEpoch)).toThrow();
+    heartbeat("office");
+
+    const { job: q3 } = await f.e.invoke({ ...mob, idempotencyKey: "q-unavail" });
+    expect(q3.executionState).toBe("queued");
+    f.register("office", { ...cap, runtimeAvailability: { status: "unavailable" } });
+    expect(() => f.e.mobileClaimQueued("d", q3.id, q3.dispatchEpoch)).toThrow();
+  });
+
+  it("#6646 ④: getJobForScope hides expired resultSummary before periodic sweep", async () => {
+    const { e, advance } = fixture();
+    const { job } = await e.invoke(local);
+    await e.adminDecide(job.id, { decision: "approve" });
+    const row = e.getJobForScope(job.id, base.requesterScope);
+    expect(row.resultSummary).toBeTruthy();
+    advance(row.resultExpiresAt! - 1000);
+    const expired = e.getJobForScope(job.id, base.requesterScope);
+    expect(expired.resultSummary).toBeNull();
+    expect(expired.resultPath).toBeNull();
+  });
+
+  it("#6647 ①–③: restart revokes mutating grants, late local write save failure records unknown, opaque version hides account/sites, room scope binds immutable member", async () => {
+    // 1) Opaque metadata version hides account and unrelated sites while invalidating same-tick rotation
+    const vaultHome = mkdtempSync(join(tmpdir(), "as-edge-opaque-"));
+    cleanup.push(() => rmSync(vaultHome, { recursive: true, force: true }));
+    const book = new PasswordBook(vaultHome, [randomBytes(32)], () => 1000);
+    const id = book.add({ name: "Fixture", sites: [origin, "https://secondary.invalid"], account: "fixture-user", password: "mock1" }).id;
+    const oldMeta = resolveVaultCredentialMeta(book, `vault:${id}`, origin);
+    expect(oldMeta.version).not.toMatch(/fixture-user|secondary\.invalid/);
+    const revealSpy = vi.spyOn(book, "reveal");
+    book.update(id, { password: "mock2" });
+    expect(resolveVaultCredentialMeta(book, `vault:${id}`, origin).version).not.toBe(oldMeta.version);
+    expect(() => oldMeta.revealSecretAfterVerify(oldMeta.version)).toThrow();
+    expect(revealSpy).not.toHaveBeenCalled();
+
+    // 2) Room scope binds immutable member even when timestamp & handle match
+    const scopeOf = (member: string) =>
+      buildLocalRequesterScope("t", { sessionEpoch: "s", rooms: [{ host: "local", roomId: "r", member, handle: "u", leaseEpoch: "seat:1000" }] }, "r").scope;
+    expect(scopeOf("first")).not.toBe(scopeOf("second"));
+
+    // 3) Restart revokes old mutating grants
+    const f = fixture();
+    const s = f.stream();
+    ping(f, s);
+    const { job } = await f.e.invoke(mob);
+    const r = f.e.mobileApproval("d", job.id, fullDecision(f.e, job.id));
+    expect(r.grant?.effectiveRisk).toBe("mutating");
+    f.e.mobileResult("d", job.id, { dispatchEpoch: r.lease!.dispatchEpoch, state: "succeeded", result: { status: 200 } });
+    const unclaimed = await f.e.invoke({ ...mob, idempotencyKey: "old-queued" });
+    expect(unclaimed.job.executionState).toBe("queued");
+
+    f.e.stop();
+    const next = new EdgeEngine({ home: f.home, now: () => 1500 });
+    cleanup.push(() => next.stop());
+    next.start();
+    expect(next.store.getJob(unclaimed.job.id)?.executionState).toBe("expired");
+    next.registerMobileProvider({ deviceId: "d", deviceName: "mock", platform: "ios", capabilities: [cap], networkEpoch: "office", canAcceptNewJob: true });
+    const s2 = next.attachDeviceStream({ deviceId: "d", afterSeq: 0, send: () => {}, close: () => {} });
+    next.heartbeatMobileProvider({ deviceId: "d", pairingEpoch: s2.pairingEpoch, connectionEpoch: s2.connectionEpoch, networkEpoch: "office", canAcceptNewJob: true });
+    const fresh = await next.invoke({ ...mob, idempotencyKey: "post-restart-new" });
+    expect(fresh.job.executionState).toBe("pending_approval");
+
+    // 4) Late local write whose result cannot be saved records `unknown`, NOT `failed`
+    const f2 = fixture();
+    const { job: writeJob } = await f2.e.invoke({ ...local, params: { ...local.params, method: "POST" } });
+    rmSync(join(f2.home, "edge", "results"), { recursive: true, force: true });
+    await f2.e.adminDecide(writeJob.id, { decision: "approve" });
+    expect(PcProvider.prototype.execute).toHaveBeenCalled();
+    expect(f2.e.store.getJob(writeJob.id)?.executionState).toBe("unknown");
+  });
+
+  it("#6648 ①–③: redactUnknown scrubs object keys safely; canonicalJson matches all 7 cross-platform vectors; pre-aborted SSRF never unseals credential", async () => {
+    // 1) Object key redaction scrubs full secrets without breaking harmless keys like "status"
+    const red = new EdgeRedactor({ secrets: [{ label: "vault:1", value: "SuperSecret99" }, { label: "vault:2", value: "status_pass" }] });
+    const res = red.redactUnknown({ leaked_SuperSecret99: "ok", status: "ok", nested: { token_status_pass: "val" } });
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      const obj = res.value as Record<string, unknown>;
+      expect(JSON.stringify(obj)).not.toContain("SuperSecret99");
+      expect(JSON.stringify(obj)).not.toContain("status_pass");
+      expect(obj.status).toBe("ok");
+      expect(obj["leaked_[REDACTED:vault:1]"]).toBe("ok");
+    }
+
+    // 2) All 7 shared cross-platform vectors from edge-params-vectors-6641.json
+    const vectors: { id: string; params: unknown; canonical: string; paramsDigest: string }[] = [
+      { id: "http-base", params: { path: "/status", method: "GET" }, canonical: '{"method":"GET","path":"/status"}', paramsDigest: "66c222dbbed34b5e8a6bb09d96b4fa57a8caa37d8ab8b85d54325c59191eda44" },
+      { id: "http-changed-query", params: { path: "/status?view=more", method: "GET" }, canonical: '{"method":"GET","path":"/status?view=more"}', paramsDigest: "c68d0ae5a377fa9d58b6968a286f33923ac0a4b5964fb44c1329ebf7ebe296bc" },
+      { id: "encoding", params: { text: "中文 🌍", list: [null, false, true, { b: 2, a: 1 }], escaped: 'quote" slash/ backslash\\ newline\n tab\t' }, canonical: '{"escaped":"quote\\" slash/ backslash\\\\ newline\\n tab\\t","list":[null,false,true,{"a":1,"b":2}],"text":"中文 🌍"}', paramsDigest: "7b04ef607f73407889d2667c186888d6da7e4290262ea79f60809b926687fd02" },
+      { id: "utf16-key-order", params: { "\ue000": 1, "😀": 2, "中文": 3, abc: 4 }, canonical: '{"abc":4,"中文":3,"😀":2,"\ue000":1}', paramsDigest: "44ca46237e8accb9e08c83e74c6e280acd5744a063c3c25e79f809449a4188c4" },
+      { id: "numbers", params: { z: 1e-7, y: 0.000001, x: 0.5, w: 0, v: 9007199254740991 }, canonical: '{"v":9007199254740991,"w":0,"x":0.5,"y":0.000001,"z":1e-7}', paramsDigest: "7d9855038f3ab8f5b7cc83420339332c27fc8788e1bac7ee6e342607a4b08ff3" },
+      { id: "composed", params: { text: "é" }, canonical: '{"text":"é"}', paramsDigest: "42d3cbf59fdccced04e5dff14433fb52d34d58e385e9770ffd896ff517d63b92" },
+      { id: "decomposed", params: { text: "e\u0301" }, canonical: '{"text":"e\u0301"}', paramsDigest: "9b53287cd41955684903378d2b1b4a3ddea9d80d67dcd026319a7c5a9a8a8b42" },
+    ];
+    for (const v of vectors) {
+      const c = canonicalJson(v.params);
+      expect(c, v.id).toBe(v.canonical);
+      expect(sha256Hex(c), v.id).toBe(v.paramsDigest);
+    }
+
+    // 3) Pre-aborted AbortSignal blocks SSRF connect before resolveAuthorizationAfterVerify is called
+    const ac = new AbortController();
+    ac.abort();
+    const unsealSpy = vi.fn(() => "Bearer SHOULD_NOT_UNSEAL");
+    await expect(pinnedHttpRequest({
+      origin: "https://example.invalid",
+      path: "/test",
+      method: "GET",
+      signal: ac.signal,
+      resolveAuthorizationAfterVerify: unsealSpy,
+    }, {
+      lookupAll: async () => [{ address: "93.184.216.34", family: 4 }],
+    })).rejects.toMatchObject({ code: "edge_expired" });
+    expect(unsealSpy).not.toHaveBeenCalled();
   });
 });

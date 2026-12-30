@@ -30,46 +30,48 @@ const MIN_FRAGMENT_LEN = 4;
 const STRICT_UTF8 = new TextDecoder("utf-8", { fatal: true });
 
 function buildSecretRules(secrets: readonly InjectedSecret[]): {
-  readonly literals: readonly LiteralRule[];
+  readonly wholeLiterals: readonly LiteralRule[];
+  readonly fragmentLiterals: readonly LiteralRule[];
   readonly rawLowerSecrets: readonly { readonly lower: string; readonly replacement: string }[];
 } {
-  const seen = new Map<string, string>();
+  const wholeSeen = new Map<string, string>();
+  const fragSeen = new Map<string, string>();
   const rawLowerSecrets: { readonly lower: string; readonly replacement: string }[] = [];
 
-  const add = (needle: string, replacement: string): void => {
+  const addWhole = (needle: string, replacement: string): void => {
     if (!needle) return;
     const lower = needle.toLowerCase();
-    if (!seen.has(lower)) seen.set(lower, replacement);
+    if (!wholeSeen.has(lower)) wholeSeen.set(lower, replacement);
   };
 
   for (const s of secrets) {
     if (!s.value) continue;
     const tag = `[REDACTED:${s.label}]`;
     rawLowerSecrets.push({ lower: s.value.toLowerCase(), replacement: tag });
-    add(s.value, tag);
+    addWhole(s.value, tag);
 
     const pct = encodeURIComponent(s.value);
-    if (pct !== s.value) add(pct, tag);
+    if (pct !== s.value) addWhole(pct, tag);
     const form = pct.replace(/%20/g, "+");
-    if (form !== pct && form !== s.value) add(form, tag);
+    if (form !== pct && form !== s.value) addWhole(form, tag);
 
     const hex = Buffer.from(s.value, "utf8").toString("hex");
-    if (hex.length >= 6) add(hex, tag);
+    if (hex.length >= 6) addWhole(hex, tag);
 
     const b64Inputs = s.account ? [s.value, `${s.account}:${s.value}`] : [s.value];
     for (const raw of b64Inputs) {
       const std = Buffer.from(raw, "utf8").toString("base64");
       const url = std.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-      add(std, tag);
-      add(std.replace(/=+$/, ""), tag);
-      add(url, tag);
+      addWhole(std, tag);
+      addWhole(std.replace(/=+$/, ""), tag);
+      addWhole(url, tag);
       if (raw.length >= 6) {
         for (const prefix of ["A", "AA"]) {
           const shifted = Buffer.from(prefix + raw, "utf8").toString("base64");
           const core = shifted.slice(4, shifted.length - 4);
           if (core.length >= 6) {
-            add(core, tag);
-            add(core.replace(/\+/g, "-").replace(/\//g, "_"), tag);
+            addWhole(core, tag);
+            addWhole(core.replace(/\+/g, "-").replace(/\//g, "_"), tag);
           }
         }
       }
@@ -78,16 +80,20 @@ function buildSecretRules(secrets: readonly InjectedSecret[]): {
     if (s.value.length >= 6) {
       const lowerVal = s.value.toLowerCase();
       for (let i = 0; i <= lowerVal.length - MIN_FRAGMENT_LEN; i++) {
-        add(lowerVal.slice(i, i + MIN_FRAGMENT_LEN), tag);
+        const frag = lowerVal.slice(i, i + MIN_FRAGMENT_LEN);
+        if (!wholeSeen.has(frag) && !fragSeen.has(frag)) fragSeen.set(frag, tag);
       }
     }
   }
 
-  const literals = [...seen.entries()]
+  const wholeLiterals = [...wholeSeen.entries()]
+    .sort((a, b) => b[0].length - a[0].length)
+    .map(([needleLower, replacement]) => ({ needleLower, replacement }));
+  const fragmentLiterals = [...fragSeen.entries()]
     .sort((a, b) => b[0].length - a[0].length)
     .map(([needleLower, replacement]) => ({ needleLower, replacement }));
 
-  return { literals, rawLowerSecrets };
+  return { wholeLiterals, fragmentLiterals, rawLowerSecrets };
 }
 
 function tryDecodeBase64(token: string): string | null {
@@ -104,6 +110,8 @@ function tryDecodeBase64(token: string): string | null {
 
 export class EdgeRedactor {
   private readonly literals: readonly LiteralRule[];
+  /** Whole-value & encoded literals + user words (NO 4-char fragments), used to scrub JSON object keys (#6648 ①). */
+  private readonly keyLiterals: readonly LiteralRule[];
   private readonly regexes: readonly RegexRule[];
   private readonly rawLowerSecrets: readonly { readonly lower: string; readonly replacement: string }[];
   private readonly maxBytes: number;
@@ -122,8 +130,11 @@ export class EdgeRedactor {
     const built = buildSecretRules(secrets);
     this.rawLowerSecrets = built.rawLowerSecrets;
 
-    const literalMap = new Map<string, string>();
-    for (const r of built.literals) literalMap.set(r.needleLower, r.replacement);
+    const wholeMap = new Map<string, string>();
+    for (const r of built.wholeLiterals) wholeMap.set(r.needleLower, r.replacement);
+
+    const allMap = new Map<string, string>(wholeMap);
+    for (const r of built.fragmentLiterals) if (!allMap.has(r.needleLower)) allMap.set(r.needleLower, r.replacement);
 
     const regexes: RegexRule[] = [];
     if (opts.store) {
@@ -140,12 +151,16 @@ export class EdgeRedactor {
           } catch { /* skip malformed */ }
         } else {
           const lower = w.value.toLowerCase();
-          if (!literalMap.has(lower)) literalMap.set(lower, replacement);
+          if (!wholeMap.has(lower)) wholeMap.set(lower, replacement);
+          if (!allMap.has(lower)) allMap.set(lower, replacement);
         }
       }
     }
 
-    this.literals = [...literalMap.entries()]
+    this.keyLiterals = [...wholeMap.entries()]
+      .sort((a, b) => b[0].length - a[0].length)
+      .map(([needleLower, replacement]) => ({ needleLower, replacement }));
+    this.literals = [...allMap.entries()]
       .sort((a, b) => b[0].length - a[0].length)
       .map(([needleLower, replacement]) => ({ needleLower, replacement }));
     this.regexes = regexes;
@@ -153,6 +168,15 @@ export class EdgeRedactor {
 
   /** Single-pass span-based redaction on original `input`: never re-scans generated `[REDACTED:...]` placeholders (A3). */
   redactText(input: string): RedactOutcome<string> {
+    return this.redactWithRules(input, this.literals);
+  }
+
+  /** Scrub JSON object keys using non-fragment rules (Base64 decode + regex + whole secrets/words; #6648 ①). */
+  private redactKey(key: string): RedactOutcome<string> {
+    return this.redactWithRules(key, this.keyLiterals);
+  }
+
+  private redactWithRules(input: string, literals: readonly LiteralRule[]): RedactOutcome<string> {
     try {
       if (Buffer.byteLength(input, "utf8") > this.maxBytes) {
         return { ok: false, withheld: true, errorCode: "edge_withheld" };
@@ -186,9 +210,9 @@ export class EdgeRedactor {
         }
       }
 
-      if (this.literals.length > 0) {
+      if (literals.length > 0) {
         const lower = input.toLowerCase();
-        for (const rule of this.literals) {
+        for (const rule of literals) {
           const needle = rule.needleLower;
           let pos = lower.indexOf(needle);
           while (pos >= 0) {
@@ -319,7 +343,10 @@ export class EdgeRedactor {
           const out: Record<string, unknown> = {};
           for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
             if (v === undefined) continue;
-            out[k] = walk(v, depth + 1);
+            const rk = this.redactKey(k);
+            if (!rk.ok) throw new Error("withheld");
+            count += rk.redactedCount;
+            out[rk.value] = walk(v, depth + 1);
           }
           return out;
         }

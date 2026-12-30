@@ -6,7 +6,7 @@
  *  The list goes out without the secrets (`shown`); a password, a note or a code only through `reveal`, which the
  *  Mac asks after Touch ID. Never on the remote allowlist. */
 
-import { createCipheriv, createDecipheriv, createHmac, randomBytes, randomUUID, scryptSync } from "node:crypto";
+import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, randomUUID, scryptSync } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { VAULT_DIR } from "./key.js";
@@ -235,12 +235,13 @@ export class PasswordBook {
     return e;
   }
 
-  /** Non-secret monotonic version identifier for a single entry in caller scope (never returns plaintext; edge-tools-v0 §2.4). */
+  /** Opaque non-secret monotonic version identifier for a single entry in caller scope (never leaks plaintext,
+   *  account name, or unrelated sites; changes on every update including same-millisecond rotations; edge-tools-v0 §2.4). */
   entryVersion(id: string, rooms: readonly string[] = []): { readonly id: string; readonly sites: readonly string[]; readonly account: string; readonly version: string } | null {
     const e = this.entries.find((x) => x.id === id && (x.room === undefined || rooms.includes(x.room)));
     if (!e) return null;
-    const rev = `${e.rev ?? 0}:${e.updatedAt}:${e.account}:${e.sites.join(",")}`;
-    return { id: e.id, sites: e.sites, account: e.account, version: `v:${e.id}:${rev}` };
+    const digest = createHash("sha256").update(`${e.id}:${e.rev ?? 0}:${e.updatedAt}`).digest("hex").slice(0, 16);
+    return { id: e.id, sites: e.sites, account: e.account, version: `v:${digest}` };
   }
 
   /** What only the user sees, after the Mac asked for Touch ID. */

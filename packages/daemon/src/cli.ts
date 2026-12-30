@@ -87,6 +87,7 @@ const { values, positionals } = parseArgs({
     // edge (docs/edge-tools-v0.md §2.1)
     "grant-ttl": { type: "string" },
     "target-identity": { type: "string" },
+    "allow-private": { type: "boolean", default: false },
     // Added by `secret-gate browser` for a Playwright MCP of its own; the bridge has no files of its own to put there.
     "output-dir": { type: "string" },
   },
@@ -285,14 +286,14 @@ async function main(): Promise<number> {
           if (values.json) { out(pending); return 0; }
           if (!pending.length) { console.log("no pending edge approval requests"); return 0; }
           for (const p of pending) {
-            console.log(`${p.jobId}  [${p.effectiveRisk}]  ${p.capabilityId}  ${p.targetOrigin ?? "(local)"}  action="${p.canonicalActionPath}"  cred=${p.credentialRef}  requester=${p.requesterScope}${p.readOnlyUnverified ? "  (read-only unverified)" : ""}`);
+            console.log(`${p.jobId}  [${p.effectiveRisk}]  ${p.capabilityId}  ${p.targetOrigin ?? "(local)"}  action="${p.canonicalActionPath}"  cred=${p.credentialRef}  private=${p.allowApprovedPrivate ? "yes" : "no"}  requester=${p.requesterScope}${p.readOnlyUnverified ? "  (read-only unverified)" : ""}`);
           }
           return 0;
         }
         case "approve":
         case "deny": {
           const decision: "approve" | "deny" = a1 === "approve" ? "approve" : "deny";
-          if (!a2) throw new Error(`edge ${decision} <jobId> [--grant-ttl <sec>] [--target-identity <tls_sha256:...>]`);
+          if (!a2) throw new Error(`edge ${decision} <jobId> [--grant-ttl <sec>] [--target-identity <tls_sha256:...>] [--allow-private]`);
           const grantTtlSec = values["grant-ttl"] ? Number(values["grant-ttl"]) : undefined;
           if (grantTtlSec !== undefined && (!Number.isInteger(grantTtlSec) || grantTtlSec < 1)) {
             throw new Error("--grant-ttl must be a positive integer number of seconds");
@@ -300,6 +301,7 @@ async function main(): Promise<number> {
           const res = await here.edgeAdminDecide(a2, decision, {
             ...(grantTtlSec !== undefined ? { grantTtlSec } : {}),
             ...(values["target-identity"] ? { targetIdentity: values["target-identity"] } : {}),
+            ...(values["allow-private"] ? { allowApprovedPrivate: true } : {}),
           });
           out(res);
           return 0;

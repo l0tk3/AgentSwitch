@@ -88,8 +88,8 @@ export class Client {
   setEdgeDevice(id: string, edgeEnabled: boolean) { return this.call<{ setting: unknown }>("PATCH", `/edge/devices/${encodeURIComponent(id)}`, { edgeEnabled }); }
   edgeGrants(includeRevoked = false) { return this.call<{ grants: { id: string; providerId: string; capabilityId: string; effectiveRisk: string; targetOrigin: string | null; credentialRef: string; expiresAt: number; revokedAt: number | null }[] }>("GET", `/edge/grants${includeRevoked ? "?includeRevoked=1" : ""}`); }
   revokeEdgeGrant(id: string) { return this.call<{ ok: true }>("DELETE", `/edge/grants/${encodeURIComponent(id)}`); }
-  edgeAdminPending() { return this.call<{ pending: { jobId: string; providerId: string; capabilityId: string; effectiveRisk: string; targetOrigin: string | null; targetIdentity: string | null; method: string | null; canonicalActionPath: string; impactSummary: string; credentialRef: string; requesterScope: string; deadlineAt: number; readOnlyUnverified?: boolean }[] }>("GET", "/edge/admin/pending"); }
-  edgeAdminDecide(jobId: string, decision: "approve" | "deny", opts: { grantTtlSec?: number; targetIdentity?: string } = {}) {
+  edgeAdminPending() { return this.call<{ pending: { jobId: string; providerId: string; capabilityId: string; effectiveRisk: string; targetOrigin: string | null; targetIdentity: string | null; method: string | null; canonicalActionPath: string; impactSummary: string; credentialRef: string; requesterScope: string; deadlineAt: number; allowApprovedPrivate: boolean; readOnlyUnverified?: boolean }[] }>("GET", "/edge/admin/pending"); }
+  edgeAdminDecide(jobId: string, decision: "approve" | "deny", opts: { grantTtlSec?: number; targetIdentity?: string; allowApprovedPrivate?: boolean } = {}) {
     return this.call<{ job: unknown; grant?: unknown }>("POST", `/edge/admin/jobs/${encodeURIComponent(jobId)}/decision`, { decision, ...opts });
   }
 }

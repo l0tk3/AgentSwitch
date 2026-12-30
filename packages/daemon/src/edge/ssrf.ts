@@ -325,29 +325,41 @@ export function certSha256Identity(rawDer: Buffer): string {
   return `tls_sha256:${createHash("sha256").update(rawDer).digest("hex")}`;
 }
 
-/** Establish a verified TCP (and for HTTPS, TLS + cert identity + hostname/IP SAN) socket BEFORE sending any app bytes. */
+/** Establish a verified TCP (and for HTTPS, TLS + cert identity + hostname/IP SAN) socket BEFORE sending any app bytes.
+ *  Clears handshake timeout listeners after connect and honors AbortSignal throughout handshake (#6647, #6648 ③). */
 async function connectVerifiedSocket(
   plan: VerifiedDialPlan,
   opts: {
     readonly timeoutMs: number;
     readonly expectedTlsIdentity?: string | null;
     readonly rejectUnauthorized?: boolean;
+    readonly signal?: AbortSignal;
   },
 ): Promise<{ readonly socket: net.Socket; readonly tcpMs: number; readonly tlsMs: number | null; readonly tlsIdentity: string | null }> {
+  if (opts.signal?.aborted) throw new EdgeError(409, "edge_expired", "request aborted before connect");
   const tTcp0 = Date.now();
   const raw = await new Promise<net.Socket>((resolve, reject) => {
     const s = net.connect({ host: plan.pinnedIp, port: plan.target.port, family: plan.family });
+    const onTimeout = () => fail(new EdgeError(504, "edge_expired", "tcp_timeout"));
+    const onAbort = () => fail(new EdgeError(409, "edge_expired", "tcp_aborted"));
+    const cleanup = () => {
+      s.setTimeout(0);
+      s.off("error", fail);
+      s.off("timeout", onTimeout);
+      opts.signal?.removeEventListener("abort", onAbort);
+    };
+    const fail = (err: Error) => { cleanup(); s.destroy(); reject(err); };
     s.setTimeout(opts.timeoutMs);
-    const fail = (err: Error) => { s.destroy(); reject(err); };
     s.once("error", fail);
-    s.once("timeout", () => fail(new EdgeError(504, "edge_expired", "tcp_timeout")));
+    s.once("timeout", onTimeout);
+    opts.signal?.addEventListener("abort", onAbort, { once: true });
     s.once("connect", () => {
       const peerNorm = normalizeIp(s.remoteAddress ?? "");
       if (!peerNorm || peerNorm.ip !== plan.pinnedIp || s.remotePort !== plan.target.port) {
         fail(new EdgeError(403, "edge_ssrf_blocked", "connected peer did not match pinned IP/port"));
         return;
       }
-      s.off("error", fail);
+      cleanup();
       resolve(s);
     });
   });
@@ -357,6 +369,7 @@ async function connectVerifiedSocket(
     return { socket: raw, tcpMs, tlsMs: null, tlsIdentity: null };
   }
 
+  if (opts.signal?.aborted) { raw.destroy(); throw new EdgeError(409, "edge_expired", "request aborted before tls"); }
   const tTls0 = Date.now();
   const isIpHost = net.isIP(plan.target.hostname) !== 0;
   const verifyCa = opts.rejectUnauthorized ?? true;
@@ -381,10 +394,19 @@ async function connectVerifiedSocket(
         return undefined;
       },
     });
+    const onTimeout = () => fail(new EdgeError(504, "edge_expired", "tls_timeout"));
+    const onAbort = () => fail(new EdgeError(409, "edge_expired", "tls_aborted"));
+    const cleanup = () => {
+      s.setTimeout(0);
+      s.off("error", fail);
+      s.off("timeout", onTimeout);
+      opts.signal?.removeEventListener("abort", onAbort);
+    };
+    const fail = (err: Error) => { cleanup(); s.destroy(); reject(err); };
     s.setTimeout(opts.timeoutMs);
-    const fail = (err: Error) => { s.destroy(); reject(err); };
     s.once("error", fail);
-    s.once("timeout", () => fail(new EdgeError(504, "edge_expired", "tls_timeout")));
+    s.once("timeout", onTimeout);
+    opts.signal?.addEventListener("abort", onAbort, { once: true });
     s.once("secureConnect", () => {
       if (!verifiedTlsId) {
         const cert = s.getPeerCertificate(false);
@@ -396,7 +418,7 @@ async function connectVerifiedSocket(
           return;
         }
       }
-      s.off("error", fail);
+      cleanup();
       resolve(s);
     });
   });
@@ -478,6 +500,8 @@ export async function pinnedHttpRequest(
 ): Promise<PinnedHttpResponse> {
   const timeoutMs = Math.min(Math.max(req.timeoutMs ?? 15_000, 500), 30_000);
   const maxBytes = Math.min(Math.max(req.maxResponseBytes ?? 512 * 1024, 1024), 4 * 1024 * 1024);
+  const deadlineMs = Date.now() + timeoutMs;
+  if (req.signal?.aborted) throw new EdgeError(409, "edge_expired", "request aborted");
   const plan = await resolveAndVerifyTarget(req.origin, req.path, opts);
 
   if (req.expectedTlsIdentity && plan.target.scheme !== "https") {
@@ -485,10 +509,17 @@ export async function pinnedHttpRequest(
   }
 
   const conn = await connectVerifiedSocket(plan, {
-    timeoutMs,
+    timeoutMs: Math.max(100, deadlineMs - Date.now()),
     ...(req.expectedTlsIdentity !== undefined ? { expectedTlsIdentity: req.expectedTlsIdentity } : {}),
     ...(req.rejectUnauthorized !== undefined ? { rejectUnauthorized: req.rejectUnauthorized } : {}),
+    ...(req.signal ? { signal: req.signal } : {}),
   });
+
+  // Check abort & absolute deadline AFTER async TCP/TLS connect and BEFORE unsealing credentials (#6647)
+  if (req.signal?.aborted || Date.now() >= deadlineMs) {
+    conn.socket.destroy();
+    throw new EdgeError(req.signal?.aborted ? 409 : 504, "edge_expired", "request aborted or expired before credential unseal");
+  }
 
   const outHeaders: Record<string, string> = {};
   for (const [k, v] of Object.entries(req.headers ?? {})) {

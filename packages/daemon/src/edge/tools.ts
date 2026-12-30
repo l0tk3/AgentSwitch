@@ -87,7 +87,7 @@ export const EDGE_TOOLS: readonly EdgeKitTool[] = [
 
 export type TerminalScopeInfo = {
   readonly sessionEpoch: string;
-  readonly rooms: readonly { readonly host: string; readonly roomId: string; readonly handle: string; readonly leaseEpoch: string }[];
+  readonly rooms: readonly { readonly host: string; readonly roomId: string; readonly member?: string; readonly handle: string; readonly leaseEpoch: string }[];
 };
 
 /** Resolve strict `requester_scope` (§1.4, #6636 ②): ALWAYS bound to `local:terminal:<tid>:<sessionEpoch>`,
@@ -119,8 +119,10 @@ export function buildLocalRequesterScope(
   const r = matches[0]!;
   // Remote federated room IDs may NEVER query local PasswordBook room credentials (#6636 ②)
   const credentialRoomIds = r.host === "local" ? [r.roomId] : [];
+  // Use immutable seat `member` identity in scope (display `handle` is mutable; #6647 ③)
+  const memberId = r.member ?? r.handle;
   return {
-    scope: `${base}+room:${r.host}:${r.roomId}:${r.handle}:${r.leaseEpoch}`,
+    scope: `${base}+room:${r.host}:${r.roomId}:${memberId}:${r.leaseEpoch}`,
     roomId: r.roomId,
     handle: r.handle,
     roomIds: credentialRoomIds,

@@ -88,6 +88,7 @@ export function buildFrozenSnapshot(input: {
   readonly params: Record<string, unknown>;
   readonly credentialRef: string;
   readonly credentialVersion: string;
+  readonly allowApprovedPrivate?: boolean;
   readonly expiresAt: number;
 }): { readonly snapshot: FrozenApprovalSnapshot; readonly approvalDigest: string; readonly paramsDigest: string } {
   const paramsDigest = sha256Hex(canonicalJson(input.params));
@@ -105,6 +106,7 @@ export function buildFrozenSnapshot(input: {
     paramsDigest,
     credentialRef: input.credentialRef,
     credentialVersion: input.credentialVersion,
+    ...(input.allowApprovedPrivate !== undefined ? { allowApprovedPrivate: input.allowApprovedPrivate } : {}),
     expiresAt: input.expiresAt,
   };
   return { snapshot, approvalDigest: computeApprovalDigest(snapshot), paramsDigest };

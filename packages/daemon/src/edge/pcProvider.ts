@@ -77,7 +77,6 @@ export const PC_CAPABILITIES: readonly CapabilityManifest[] = [
       type: "object",
       properties: {
         timeoutSec: { type: "number", minimum: 1, maximum: 30 },
-        allowApprovedPrivate: { type: "boolean" },
       },
       additionalProperties: false,
     },
@@ -128,7 +127,6 @@ export const PC_CAPABILITIES: readonly CapabilityManifest[] = [
         expectedTlsIdentity: { type: "string" },
         credentialRef: { type: "string" },
         authScheme: { type: "string", enum: ["bearer", "basic"] },
-        allowApprovedPrivate: { type: "boolean" },
       },
       additionalProperties: false,
     },

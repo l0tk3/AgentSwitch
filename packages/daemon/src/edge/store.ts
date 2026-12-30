@@ -269,7 +269,11 @@ export class EdgeStore {
     if (!jobCols.has("grant_expires_at")) this.db.exec("ALTER TABLE edge_jobs ADD COLUMN grant_expires_at INTEGER");
   }
 
+  private closed = false;
+
   close(): void {
+    if (this.closed) return;
+    this.closed = true;
     this.db.close();
   }
 
@@ -289,7 +293,7 @@ export class EdgeStore {
   // Startup recovery CAS (#6621, #6623) — MUST run BEFORE opening listeners
   // ---------------------------------------------------------------------------
 
-  startupRecover(now = this.now()): { readonly expiredCount: number; readonly reconcilingCount: number } {
+  startupRecover(now = this.now()): { readonly expiredCount: number; readonly reconcilingCount: number; readonly revokedMutatingGrants: number } {
     return this.tx(() => {
       const exp = this.db.prepare(`
         UPDATE edge_jobs
@@ -301,7 +305,17 @@ export class EdgeStore {
         SET execution_state = 'reconciling', updated_at = ?
         WHERE execution_state IN ('accepted', 'running') AND exec_lease_issued = 1
       `).run(now);
-      return { expiredCount: Number(exp.changes), reconcilingCount: Number(rec.changes) };
+      // §2.2 & #6647 ①: mutating short-window grants MUST expire on Daemon restart
+      const revGrants = this.db.prepare(`
+        UPDATE edge_grants
+        SET revoked_at = ?
+        WHERE effective_risk = 'mutating' AND revoked_at IS NULL
+      `).run(now);
+      return {
+        expiredCount: Number(exp.changes),
+        reconcilingCount: Number(rec.changes),
+        revokedMutatingGrants: Number(revGrants.changes),
+      };
     });
   }
 
@@ -703,6 +717,7 @@ export class EdgeStore {
     readonly grantExpiresAt: number;
     readonly grantInput?: GrantInsertInput;
     readonly params?: Record<string, unknown>;
+    readonly canonicalParamsJson?: string;
     readonly actor: string;
     readonly now?: number;
   }): { readonly job: EdgeJobRow; readonly lease: ExecLease; readonly grant?: EdgeGrantRow } | null {
@@ -710,8 +725,8 @@ export class EdgeStore {
       const now = opts.now ?? this.now();
       const existing = this.getJob(jobId);
       if (!existing || !this.isOriginStillValidInTx(existing)) return null;
-      const leaseExpiresAt = Math.min(existing.deadlineAt, opts.grantExpiresAt);
-      if (leaseExpiresAt <= now) return null;
+      const cappedLeaseExpiresAt = Math.min(existing.deadlineAt, opts.grantExpiresAt);
+      if (cappedLeaseExpiresAt <= now) return null;
 
       const res = this.db.prepare(`
         UPDATE edge_jobs
@@ -739,13 +754,16 @@ export class EdgeStore {
       }
 
       const job = this.getJob(jobId)!;
+      // Strictly cap leaseExpiresAt to the tightest upper bound (existing deadline, snapshot expiresAt, grant expiresAt; #6646 ②)
+      const finalLeaseExpiresAt = Math.min(cappedLeaseExpiresAt, grant?.expiresAt ?? cappedLeaseExpiresAt);
       const lease: ExecLease = {
         jobId: job.id,
         approvalDigest: opts.approvalDigest,
         pairingEpoch: job.pairingEpoch,
         dispatchEpoch: job.dispatchEpoch,
-        leaseExpiresAt: Math.min(job.deadlineAt, grant?.expiresAt ?? opts.grantExpiresAt),
+        leaseExpiresAt: finalLeaseExpiresAt,
         ...(opts.params ? { params: opts.params } : {}),
+        ...(opts.canonicalParamsJson !== undefined ? { canonicalParamsJson: opts.canonicalParamsJson } : {}),
       };
       this.auditInTx(now, job.id, opts.actor, "job_lease_issued", job.providerId, job.capabilityId, job.targetOrigin, null);
       return { job, lease, ...(grant ? { grant } : {}) };
@@ -758,6 +776,7 @@ export class EdgeStore {
     readonly pairingEpoch: string;
     readonly grantExpiresAt?: number;
     readonly params?: Record<string, unknown>;
+    readonly canonicalParamsJson?: string;
     readonly now?: number;
   }): { readonly job: EdgeJobRow; readonly lease: ExecLease } | null {
     return this.tx(() => {
@@ -799,6 +818,7 @@ export class EdgeStore {
         dispatchEpoch: job.dispatchEpoch,
         leaseExpiresAt: capExpires,
         ...(opts.params ? { params: opts.params } : {}),
+        ...(opts.canonicalParamsJson !== undefined ? { canonicalParamsJson: opts.canonicalParamsJson } : {}),
       };
       return { job, lease };
     });

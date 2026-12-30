@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import https from "node:https";
 import type { AddressInfo } from "node:net";
@@ -344,12 +344,17 @@ describe("Edge API Role Matrix, Cross-Node Isolation, Vault Rotation, Mobile Flo
     }));
     expect(enableRes.status).toBe(200);
 
-    // Register with `needs_user_action` (TN3179 first-use)
+    // Register with `needs_user_action` (TN3179 first-use) and current networkEpoch
     const regOn = await app.fetch(
       new Request("http://local/edge/providers/register", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ platform: "ios", capabilities: [MOBILE_HTTP_CAP], canAcceptNewJob: true }),
+        body: JSON.stringify({
+          platform: "ios",
+          capabilities: [MOBILE_HTTP_CAP],
+          canAcceptNewJob: true,
+          networkEpoch: "wifi-office-1",
+        }),
       }),
       phoneEnv,
     );
@@ -376,7 +381,8 @@ describe("Edge API Role Matrix, Cross-Node Isolation, Vault Rotation, Mobile Flo
     expect(pend.snapshot).toBe(true);
     expect(pend.cursor).toBeGreaterThan(0);
     expect(pend.jobs.map((j) => j.jobId)).toContain(inv.job.id);
-    expect(pend.jobs[0]!.params).toBeUndefined();
+    const pendingItem = pend.jobs.find((j) => j.jobId === inv.job.id)!;
+    expect(pendingItem.params).toBeUndefined();
 
     // notice-ack marks deliveryState='delivered' ONLY, does NOT issue exec_lease
     const ackRes = await app.fetch(new Request(`http://local/edge/jobs/${inv.job.id}/notice-ack`, { method: "POST" }), phoneEnv);
@@ -384,7 +390,7 @@ describe("Edge API Role Matrix, Cross-Node Isolation, Vault Rotation, Mobile Flo
     expect(engine.store.getJob(inv.job.id)?.executionState).toBe("pending_approval");
     expect(engine.store.getJob(inv.job.id)?.execLeaseIssued).toBe(false);
 
-    // Approval issues one-time ExecLease atomically WITH execution `params` (A1)
+    // Approval issues one-time ExecLease atomically WITH execution `params` & `canonicalParamsJson` (A1, #6641, #6648 ②)
     const appRes = await app.fetch(
       new Request(`http://local/edge/jobs/${inv.job.id}/approval`, {
         method: "POST",
@@ -392,7 +398,15 @@ describe("Edge API Role Matrix, Cross-Node Isolation, Vault Rotation, Mobile Flo
         body: JSON.stringify({
           decision: "approve",
           snapshot: {
+            requesterScope: pendingItem.requesterScope,
+            providerId: pendingItem.providerId,
             pairingEpoch: pend.pairingEpoch,
+            capabilityId: pendingItem.capabilityId,
+            manifestHash: pendingItem.manifestHash,
+            targetOrigin: pendingItem.targetOrigin,
+            paramsDigest: pendingItem.paramsDigest,
+            credentialRef: pendingItem.credentialRef,
+            credentialVersion: pendingItem.credentialVersion,
             networkEpoch: "wifi-office-1",
             targetIdentity: "tls_sha256:" + "f".repeat(64),
           },
@@ -401,10 +415,14 @@ describe("Edge API Role Matrix, Cross-Node Isolation, Vault Rotation, Mobile Flo
       phoneEnv,
     );
     expect(appRes.status).toBe(200);
-    const appBody = await appRes.json() as { lease: { jobId: string; dispatchEpoch: number; leaseExpiresAt: number; params?: Record<string, unknown> } };
+    const appBody = await appRes.json() as {
+      lease: { jobId: string; dispatchEpoch: number; leaseExpiresAt: number; params?: Record<string, unknown>; canonicalParamsJson?: string };
+    };
     expect(appBody.lease.jobId).toBe(inv.job.id);
     expect(appBody.lease.leaseExpiresAt).toBeLessThanOrEqual(inv.job.deadlineAt);
     expect(appBody.lease.params).toEqual({ method: "GET", path: "/health" });
+    expect(appBody.lease.canonicalParamsJson).toBe('{"method":"GET","path":"/health"}');
+    expect(createHash("sha256").update(appBody.lease.canonicalParamsJson!, "utf8").digest("hex")).toBe(pendingItem.paramsDigest);
 
     // Progress records running evidence
     const progRes = await app.fetch(

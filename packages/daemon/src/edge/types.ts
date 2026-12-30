@@ -184,19 +184,22 @@ export type FrozenApprovalSnapshot = {
   readonly paramsDigest: string;
   readonly credentialRef: string;
   readonly credentialVersion: string;
+  readonly allowApprovedPrivate?: boolean;
   readonly expiresAt: number;
 };
 
-/** Server-issued one-time execution permit (§1.1, §1.3, #6621, A1).
- *  Execution `params` are delivered ONLY inside an issued `ExecLease`, never in `/edge/jobs/pending` or SSE notices. */
+/** Server-issued one-time execution permit (§1.1, §1.3, #6621, #6641, A1).
+ *  Execution `params` and its exact `canonicalParamsJson` (UTF-8 bytes whose SHA-256 === `paramsDigest`)
+ *  are delivered ONLY inside an issued `ExecLease`, never in `/edge/jobs/pending` or SSE notices. */
 export type ExecLease = {
   readonly jobId: string;
   readonly approvalDigest: string;
   readonly pairingEpoch: string;
   readonly dispatchEpoch: number;
-  /** Strictly `<= min(job.deadlineAt, grant.expiresAt)`. */
+  /** Strictly `<= min(job.deadlineAt, snapshot.expiresAt, grant.expiresAt)`. */
   readonly leaseExpiresAt: number;
   readonly params?: Record<string, unknown>;
+  readonly canonicalParamsJson?: string;
 };
 
 export type EdgeDeviceSettingRow = {
@@ -306,6 +309,7 @@ export type PendingApprovalSummary = {
   readonly paramsDigest: string;
   readonly createdAt: number;
   readonly deadlineAt: number;
+  readonly allowApprovedPrivate: boolean;
   readonly readOnlyUnverified?: boolean;
 };
 
