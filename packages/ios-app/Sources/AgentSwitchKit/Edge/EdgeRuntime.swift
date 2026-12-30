@@ -127,8 +127,9 @@ public actor EdgeRuntime {
     }
 
     private var autoApprovalAttempts: [String: AutoAttemptState] = [:]
-    /// Short-lived TLS probe cache strictly bound to `(partitionKey, networkEpoch, origin)` — cleared on ANY network/partition/denial/invalidation change (`#7422 ②`, `#7423 ②`).
-    private var autoProbedIdentities: [AutoProbedIdentityKey: String] = [:]
+    /// Short-lived TLS probe cache strictly bound to `(partitionKey, networkEpoch, jobId, dispatchEpoch, origin)` + 30s TTL —
+    /// only permits same-job re-entry after an overlapping reconcile; NEVER shared across distinct jobs or expired windows (`#7422 ②`, `#7474 ③`, `#7476`).
+    private var autoProbedIdentities: [AutoProbedIdentityKey: AutoProbedIdentityEntry] = [:]
     private var autoApprovingJobIds: Set<String> = []
     private var autoApproveTasks: [String: Task<Void, Never>] = [:]
     private var autoApproveTokens: [String: UUID] = [:]
@@ -138,8 +139,17 @@ public actor EdgeRuntime {
     private struct AutoProbedIdentityKey: Hashable {
         let partitionKey: EdgePartitionKey
         let networkEpoch: String
+        let jobId: String
+        let dispatchEpoch: Int
         let origin: String
     }
+
+    private struct AutoProbedIdentityEntry {
+        let identity: String
+        let expiresAtMs: Int64
+    }
+
+    private static let autoProbeCacheTtlMs: Int64 = 30_000
 
     private static func autoApproveKey(pairingEpoch: String, jobId: String, dispatchEpoch: Int) -> String {
         "\(pairingEpoch):\(jobId):\(dispatchEpoch)"
@@ -884,7 +894,7 @@ public actor EdgeRuntime {
             let jobId = job.jobId
             let task = Task { [weak self] in
                 guard let self else { return }
-                await self.runAutoApprove(
+                let shouldResweep = await self.runAutoApprove(
                     job: job,
                     expectedKey: key,
                     expectedNetworkEpoch: expectedNet,
@@ -893,19 +903,23 @@ public actor EdgeRuntime {
                     attemptKey: attemptKey,
                     token: token
                 )
-                await self.finishAutoApprove(jobId: jobId, token: token)
+                await self.finishAutoApprove(jobId: jobId, token: token, resweepAfterReconcile: shouldResweep)
             }
             autoApproveTasks[job.jobId] = task
         }
     }
 
-    private func finishAutoApprove(jobId: String, token: UUID) {
+    private func finishAutoApprove(jobId: String, token: UUID, resweepAfterReconcile: Bool) {
         guard autoApproveTokens[jobId] == token else { return }
         autoApproveTokens.removeValue(forKey: jobId)
         autoApproveAttemptKeysByJob.removeValue(forKey: jobId)
         autoApproveTasks.removeValue(forKey: jobId)
         autoApprovingJobIds.remove(jobId)
         autoApproveNetworkJobIds.remove(jobId)
+        // If this uncommitted probe was superseded by a newer reconcile that ALREADY finished, resweep once (#7474 ②, #7476).
+        if resweepAfterReconcile && canAcceptNow && !reconciling {
+            autoApproveEligiblePendingJobs()
+        }
     }
 
     private func probeTargetIdentity(origin: String, allowApprovedPrivate: Bool, timeoutSec: Double) async throws -> String? {
@@ -929,7 +943,7 @@ public actor EdgeRuntime {
         expectedReconcileGen: Int,
         attemptKey: String,
         token: UUID
-    ) async {
+    ) async -> Bool {
         func recycleOwnedPreemption() {
             // ONLY release if this exact `token` still owns `.active(token)` — a late retired probe NEVER deletes a newer attempt (#7436).
             if autoApprovalAttempts[attemptKey] == .active(token) {
@@ -954,8 +968,15 @@ public actor EdgeRuntime {
               partitionKey == expectedKey,
               !isCanceled(job.jobId),
               (job.targetOrigin == nil || networkEpoch == expectedNetworkEpoch) else {
+            let needsResweep = !Task.isCancelled && canAcceptNow && !reconciling
+                && reconcileGen != expectedReconcileGen
+                && gateEpoch == expectedGateEpoch
+                && autoApproveTokens[job.jobId] == token
+                && partitionKey == expectedKey
+                && (job.targetOrigin == nil || networkEpoch == expectedNetworkEpoch)
+                && !isCanceled(job.jobId)
             recycleOwnedPreemption()
-            return
+            return needsResweep
         }
 
         var resolvedIdentity = job.targetIdentity
@@ -963,18 +984,27 @@ public actor EdgeRuntime {
            origin.lowercased().hasPrefix("https://"),
            resolvedIdentity?.lowercased().hasPrefix("tls_sha256:") != true {
             let cacheKey: AutoProbedIdentityKey? = expectedNetworkEpoch.map {
-                AutoProbedIdentityKey(partitionKey: expectedKey, networkEpoch: $0, origin: origin)
+                AutoProbedIdentityKey(
+                    partitionKey: expectedKey,
+                    networkEpoch: $0,
+                    jobId: job.jobId,
+                    dispatchEpoch: job.dispatchEpoch,
+                    origin: origin
+                )
             }
-            if let cacheKey, let cached = autoProbedIdentities[cacheKey] {
-                resolvedIdentity = cached
+            if let cacheKey, let cached = autoProbedIdentities[cacheKey], nowMs() < cached.expiresAtMs {
+                resolvedIdentity = cached.identity
             } else {
+                if let cacheKey {
+                    autoProbedIdentities.removeValue(forKey: cacheKey)
+                }
                 // Exact remaining deadline budget — NEVER inflate `< 1s` to `1s`, and abort if already expired (#7422 ③).
                 let remSec: Double
                 if job.deadlineAt > 0 {
                     let remMs = job.deadlineAt - nowMs()
                     guard remMs > 0 else {
                         commitOwnedAttempt()
-                        return
+                        return false
                     }
                     remSec = min(10.0, Double(remMs) / 1000.0)
                 } else {
@@ -988,7 +1018,7 @@ public actor EdgeRuntime {
                     )
                 } catch is CancellationError {
                     recycleOwnedPreemption()
-                    return
+                    return false
                 } catch let err as EdgeFailure where err.localNetworkPolicyDenied {
                     // Only mark current network denied if probe still matches live non-cancelled token, networkEpoch, partition, and gate (#7423 ①).
                     if !Task.isCancelled,
@@ -1006,40 +1036,62 @@ public actor EdgeRuntime {
                     } else {
                         recycleOwnedPreemption()
                     }
-                    return
+                    return false
                 } catch {
                     // If preempted during probe (e.g. non-cancellable stub after network switch/lock), release owned reservation;
                     // otherwise commit failure to prevent retry storms on SSRF/unreachable/TLS errors (#7436).
                     if Task.isCancelled || !canAcceptNow || gateEpoch != expectedGateEpoch
                         || autoApproveTokens[job.jobId] != token || networkEpoch != expectedNetworkEpoch
                         || reconciling || reconcileGen != expectedReconcileGen {
+                        let needsResweep = !Task.isCancelled && canAcceptNow && !reconciling
+                            && reconcileGen != expectedReconcileGen
+                            && gateEpoch == expectedGateEpoch
+                            && autoApproveTokens[job.jobId] == token
+                            && partitionKey == expectedKey
+                            && networkEpoch == expectedNetworkEpoch
+                            && !isCanceled(job.jobId)
                         recycleOwnedPreemption()
+                        return needsResweep
                     } else {
                         commitOwnedAttempt()
                     }
-                    return
+                    return false
                 }
 
-                // Cache verified TLS identity strictly for this `(partitionKey, networkEpoch, origin)` so an overlapping reconcile
-                // does not redundantly redial the TLS probe once authoritative `/pending` confirms the same job (#7422 ②, #7423 ②).
+                // Cache verified TLS identity strictly for this `(partitionKey, networkEpoch, jobId, dispatchEpoch, origin)`
+                // with short TTL so ONLY same-job re-entry after an overlapping reconcile reuses it (#7422 ②, #7474 ③, #7476).
                 if !Task.isCancelled,
                    !invalidated,
                    !disabledByMac,
+                   gateEpoch == expectedGateEpoch,
+                   autoApproveTokens[job.jobId] == token,
                    partitionKey == expectedKey,
                    networkEpoch == expectedNetworkEpoch,
+                   !isCanceled(job.jobId),
                    localNetwork != .denied,
                    let cacheKey,
                    let id = resolvedIdentity, id.lowercased().hasPrefix("tls_sha256:") {
-                    autoProbedIdentities[cacheKey] = id
+                    let ttlExp = nowMs() + Self.autoProbeCacheTtlMs
+                    let boundedExp = job.deadlineAt > 0 ? min(ttlExp, job.deadlineAt) : ttlExp
+                    if boundedExp > nowMs() {
+                        autoProbedIdentities[cacheKey] = AutoProbedIdentityEntry(identity: id, expiresAtMs: boundedExp)
+                    }
                 }
             }
 
-            // If preempted before `/approval` (reconcile/lock/background/network switch/cancel), release owned reservation (#7422 ②, #7423 ②, #7435, #7436).
+            // If preempted before `/approval` (reconcile/lock/background/network switch/cancel), release owned reservation (#7422 ②, #7423 ②, #7435, #7436, #7474 ②).
             if Task.isCancelled || !canAcceptNow || reconciling || reconcileGen != expectedReconcileGen
                 || gateEpoch != expectedGateEpoch || autoApproveTokens[job.jobId] != token
                 || networkEpoch != expectedNetworkEpoch {
+                let needsResweep = !Task.isCancelled && canAcceptNow && !reconciling
+                    && reconcileGen != expectedReconcileGen
+                    && gateEpoch == expectedGateEpoch
+                    && autoApproveTokens[job.jobId] == token
+                    && partitionKey == expectedKey
+                    && networkEpoch == expectedNetworkEpoch
+                    && !isCanceled(job.jobId)
                 recycleOwnedPreemption()
-                return
+                return needsResweep
             }
 
             // Re-verify ALL job preconditions AFTER async TLS probe before calling `/approval` (#7393, #7422 ①②).
@@ -1054,19 +1106,26 @@ public actor EdgeRuntime {
                   liveJob.resolvedCredentialVersion != "pending_device",
                   (liveJob.deadlineAt <= 0 || nowMs() < liveJob.deadlineAt) else {
                 commitOwnedAttempt()
-                return
+                return false
             }
             guard let id = resolvedIdentity, id.lowercased().hasPrefix("tls_sha256:") else {
                 commitOwnedAttempt()
-                return
+                return false
             }
         }
 
         if Task.isCancelled || !canAcceptNow || reconciling || reconcileGen != expectedReconcileGen
             || gateEpoch != expectedGateEpoch || autoApproveTokens[job.jobId] != token
             || (job.targetOrigin != nil && networkEpoch != expectedNetworkEpoch) {
+            let needsResweep = !Task.isCancelled && canAcceptNow && !reconciling
+                && reconcileGen != expectedReconcileGen
+                && gateEpoch == expectedGateEpoch
+                && autoApproveTokens[job.jobId] == token
+                && partitionKey == expectedKey
+                && (job.targetOrigin == nil || networkEpoch == expectedNetworkEpoch)
+                && !isCanceled(job.jobId)
             recycleOwnedPreemption()
-            return
+            return needsResweep
         }
 
         guard partitionKey == expectedKey,
@@ -1081,25 +1140,27 @@ public actor EdgeRuntime {
               liveJob.resolvedCredentialVersion != "pending_device",
               (liveJob.deadlineAt <= 0 || nowMs() < liveJob.deadlineAt) else {
             commitOwnedAttempt()
-            return
+            return false
         }
 
-        // Cross the `/approval` submission boundary: permanently mark `.committed` so cancellation never replays `/approval` (#7436 ②).
-        commitOwnedAttempt()
-
         do {
+            // `autoAttemptToCommit` transitions `.active(token)` -> `.committed` ONLY AFTER `commit(preSubmitState)` succeeds
+            // and immediately BEFORE `POST /approval` (#7474 ①). If disk write fails before any POST, `.active(token)` is released cleanly.
             _ = try await approve(
                 jobId: job.jobId,
                 grantTtlSec: nil,
                 targetIdentity: resolvedIdentity,
                 credentialVersion: nil,
                 allowApprovedPrivate: true,
-                expectedGateEpoch: expectedGateEpoch
+                expectedGateEpoch: expectedGateEpoch,
+                autoAttemptToCommit: (key: attemptKey, token: token)
             )
         } catch {
-            // 401/403 already handled via `handleExplicitDisabled` inside `approve()`;
-            // 409/400/conflict keep `.committed` to prevent retry storms.
+            // If `approve()` threw BEFORE `commit(preSubmitState)` succeeded (0 POSTs sent), release `.active(token)` so recovery works after disk fault (#7474 ①).
+            // Once committed before POST, `.committed` stays set (never replays `/approval`).
+            recycleOwnedPreemption()
         }
+        return false
     }
 
     private func claimEligibleQueuedJobs() async {
@@ -1354,7 +1415,8 @@ public actor EdgeRuntime {
             targetIdentity: targetIdentity,
             credentialVersion: credentialVersion,
             allowApprovedPrivate: allowApprovedPrivate,
-            expectedGateEpoch: nil
+            expectedGateEpoch: nil,
+            autoAttemptToCommit: nil
         )
     }
 
@@ -1365,7 +1427,8 @@ public actor EdgeRuntime {
         targetIdentity: String?,
         credentialVersion: String?,
         allowApprovedPrivate: Bool,
-        expectedGateEpoch: Int?
+        expectedGateEpoch: Int?,
+        autoAttemptToCommit: (key: String, token: UUID)?
     ) async throws -> EdgeApprovalReply {
         guard canAcceptNow else {
             throw EdgeFailure(.approvalUnavailable, localDetail: "foreground, unlocked, and synchronized state required for approval")
@@ -1495,6 +1558,10 @@ public actor EdgeRuntime {
             approvalScopeSeq = nil
         }
         try commit(preSubmitState)
+        // Transition auto-approve token to `.committed` ONLY AFTER intent persisted to disk and BEFORE `POST /approval` (#7474 ①).
+        if let autoCommit = autoAttemptToCommit, autoApprovalAttempts[autoCommit.key] == .active(autoCommit.token) {
+            autoApprovalAttempts[autoCommit.key] = .committed
+        }
         emitSnapshot()
 
         inFlightSubmitJobIds.insert(job.jobId)

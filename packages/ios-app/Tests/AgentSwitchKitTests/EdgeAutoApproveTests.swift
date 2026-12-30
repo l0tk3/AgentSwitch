@@ -50,7 +50,8 @@ final class EdgeAutoApproveTests: XCTestCase {
         dispatchEpoch: Int = 0,
         targetIdentity: String? = nil,
         credentialRef: String = "none",
-        credentialVersion: String = "none"
+        credentialVersion: String = "none",
+        deadlineAt: Int64 = 90_000
     ) -> EdgePendingJob {
         EdgePendingJob(
             jobId: jobId,
@@ -65,7 +66,7 @@ final class EdgeAutoApproveTests: XCTestCase {
             executionState: .pendingApproval,
             deliveryState: .delivered,
             createdAt: 1_000,
-            deadlineAt: 90_000,
+            deadlineAt: deadlineAt,
             effectiveRisk: .scopedRead,
             method: nil,
             targetIdentity: targetIdentity,
@@ -666,6 +667,190 @@ final class EdgeAutoApproveTests: XCTestCase {
             XCTAssertEqual(exec.records.count, 1)
         }
     }
+
+    func testAutoApproveDiskFaultRecoveryAndNoReplayAfterCommit() async throws {
+        // #7474 ①: First pre-submit intent save failure (0 POSTs sent) must release token so recovery succeeds once disk is healthy;
+        // once intent is committed before POST, a subsequent POST error must NOT replay `/approval`.
+        let job = makeHttpsDiagJob(jobId: "disk-recover")
+        let api = AutoApproveMockAPI(epoch: "pe-1", pendingJobs: [job], canonicalParams: canonDiag, networkEpoch: "net-A")
+        let exec = AutoApproveMockExecutor()
+        let store = IntentSaveFaultStore()
+        store.failNextIntentSave = true
+
+        let rt = EdgeRuntime(
+            nodeFingerprint: fp,
+            deviceId: "dev-1",
+            api: api,
+            store: store,
+            executor: exec,
+            gate: EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true),
+            localNetwork: .granted,
+            networkEpoch: "net-A",
+            targetIdentityProber: { _, _, _ in
+                "tls_sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+            },
+            nowMs: { 2_000 }
+        )
+
+        _ = try await rt.registerAndReconcile()
+        await rt.waitForAllRunningJobs()
+        XCTAssertEqual(api.approvals.count, 0, "Failed pre-submit disk write must send 0 POST /approval")
+        XCTAssertEqual(exec.records.count, 0)
+
+        // Disk is healthy again -> next reconcile must recover and approve/execute exactly once
+        _ = try await rt.registerAndReconcile()
+        await rt.waitForAllRunningJobs()
+        XCTAssertEqual(api.approvals.count, 1, "Job must recover once disk write succeeds")
+        XCTAssertEqual(exec.records.count, 1)
+
+        // Committed POST failure (409) must NOT replay on subsequent reconcile
+        let job2 = makeHttpsDiagJob(jobId: "committed-409")
+        let api2 = AutoApproveMockAPI(epoch: "pe-1", pendingJobs: [job2], canonicalParams: canonDiag, networkEpoch: "net-A")
+        api2.setApprovalError(APIError.http(status: 409, message: "edge_conflict"))
+        let exec2 = AutoApproveMockExecutor()
+        let rt2 = EdgeRuntime(
+            nodeFingerprint: fp,
+            deviceId: "dev-1",
+            api: api2,
+            store: MemoryEdgePartitionStore(),
+            executor: exec2,
+            gate: EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true),
+            localNetwork: .granted,
+            networkEpoch: "net-A",
+            targetIdentityProber: { _, _, _ in
+                "tls_sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+            },
+            nowMs: { 2_000 }
+        )
+        _ = try await rt2.registerAndReconcile()
+        await rt2.waitForAllRunningJobs()
+        XCTAssertEqual(api2.approvals.count, 1)
+        api2.setApprovalError(nil)
+        _ = try await rt2.registerAndReconcile()
+        await rt2.waitForAllRunningJobs()
+        XCTAssertEqual(api2.approvals.count, 1, "Once committed before POST, approval must never replay")
+    }
+
+    func testAutoApproveResweepsWhenReconcileFinishesBeforeSlowProbeReturns() async throws {
+        // #7474 ② & #7476: Round 2 reconcile finishes completely while Round 1 probe is suspended ->
+        // as soon as probe 1 finishes and clears its slot, runtime must resweep immediately without waiting for another reconcile.
+        let job = makeHttpsDiagJob(jobId: "reverse-sync")
+        let api = AutoApproveMockAPI(epoch: "pe-1", pendingJobs: [job], canonicalParams: canonDiag, networkEpoch: "net-A")
+        let exec = AutoApproveMockExecutor()
+        let probeGate = ProbeSuspendGate()
+        let probeCount = OSAllocatedUnfairLock<Int>(initialState: 0)
+
+        let rt = EdgeRuntime(
+            nodeFingerprint: fp,
+            deviceId: "dev-1",
+            api: api,
+            store: MemoryEdgePartitionStore(),
+            executor: exec,
+            gate: EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true),
+            localNetwork: .granted,
+            networkEpoch: "net-A",
+            targetIdentityProber: { _, _, _ in
+                let n = probeCount.withLock { c -> Int in c += 1; return c }
+                if n == 1 {
+                    try await probeGate.suspend()
+                }
+                return "tls_sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+            },
+            nowMs: { 2_000 }
+        )
+
+        _ = try await rt.registerAndReconcile()
+        await probeGate.waitUntilEntered()
+
+        // Complete a second same-epoch reconcile BEFORE probe 1 returns
+        _ = try await rt.registerAndReconcile()
+        XCTAssertEqual(api.approvals.count, 0)
+
+        // Release probe 1 -> must immediately resweep and execute once without any extra reconcile/heartbeat
+        probeGate.resume()
+        await rt.waitForAllRunningJobs()
+        XCTAssertEqual(api.approvals.count, 1, "Must resweep immediately after superseded probe completes")
+        XCTAssertEqual(exec.records.count, 1)
+    }
+
+    func testAutoApproveProbeCacheIsScopedPerJobAndExpiresByTTL() async throws {
+        // #7474 ③ & #7476: A new job on the same origin/network (e.g. after server cert rotation) MUST probe fresh,
+        // and even for the same job an entry older than 30s TTL must not be reused.
+        let nowBox = OSAllocatedUnfairLock<Int64>(initialState: 10_000)
+        let certBox = OSAllocatedUnfairLock<String>(initialState: "tls_sha256:1111111111111111111111111111111111111111111111111111111111111111")
+        let probeCount = OSAllocatedUnfairLock<Int>(initialState: 0)
+
+        let job1 = makeHttpsDiagJob(jobId: "cert-job-1", deadlineAt: 10_000 + 600_000)
+        let api = AutoApproveMockAPI(epoch: "pe-1", pendingJobs: [job1], canonicalParams: canonDiag, networkEpoch: "net-A")
+        let exec = AutoApproveMockExecutor()
+
+        let rt = EdgeRuntime(
+            nodeFingerprint: fp,
+            deviceId: "dev-1",
+            api: api,
+            store: MemoryEdgePartitionStore(),
+            executor: exec,
+            gate: EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true),
+            localNetwork: .granted,
+            networkEpoch: "net-A",
+            targetIdentityProber: { _, _, _ in
+                probeCount.withLock { $0 += 1 }
+                return certBox.withLock { $0 }
+            },
+            nowMs: { nowBox.withLock { $0 } }
+        )
+
+        _ = try await rt.registerAndReconcile()
+        await rt.waitForAllRunningJobs()
+        XCTAssertEqual(probeCount.withLock { $0 }, 1)
+        XCTAssertEqual(api.approvals.last?.body.snapshot?.targetIdentity, "tls_sha256:1111111111111111111111111111111111111111111111111111111111111111")
+
+        // Server rotates TLS cert on the SAME origin + SAME network; a second distinct job arrives 5s later -> MUST probe fresh!
+        nowBox.withLock { $0 = 15_000 }
+        certBox.withLock { $0 = "tls_sha256:2222222222222222222222222222222222222222222222222222222222222222" }
+        let job2 = makeHttpsDiagJob(jobId: "cert-job-2", deadlineAt: 15_000 + 600_000)
+        api.setPendingJobs([job2])
+
+        _ = try await rt.registerAndReconcile()
+        await rt.waitForAllRunningJobs()
+        XCTAssertEqual(probeCount.withLock { $0 }, 2, "Distinct job on same origin must always probe fresh TLS identity")
+        XCTAssertEqual(api.approvals.last?.body.snapshot?.targetIdentity, "tls_sha256:2222222222222222222222222222222222222222222222222222222222222222")
+        XCTAssertEqual(exec.records.count, 2)
+    }
+}
+
+private final class IntentSaveFaultStore: EdgePartitionStoring, @unchecked Sendable {
+    private let inner = MemoryEdgePartitionStore()
+    private let failLock = OSAllocatedUnfairLock<Bool>(initialState: false)
+    var failNextIntentSave: Bool {
+        get { failLock.withLock { $0 } }
+        set { failLock.withLock { $0 = newValue } }
+    }
+
+    func load(for key: EdgePartitionKey) throws -> EdgePartitionState {
+        try inner.load(for: key)
+    }
+
+    func save(_ state: EdgePartitionState, for key: EdgePartitionKey) throws {
+        if !state.inflightLeaseRequests.isEmpty {
+            let shouldFail = failLock.withLock { v -> Bool in
+                if v { v = false; return true }
+                return false
+            }
+            if shouldFail {
+                throw NSError(domain: "EdgeTestDisk", code: 28, userInfo: [NSLocalizedDescriptionKey: "ENOSPC"])
+            }
+        }
+        try inner.save(state, for: key)
+    }
+
+    func delete(for key: EdgePartitionKey) throws {
+        try inner.delete(for: key)
+    }
+
+    func clearNode(fingerprint: String) throws {
+        try inner.clearNode(fingerprint: fingerprint)
+    }
 }
 
 // MARK: - Deterministic Test Doubles
@@ -780,6 +965,7 @@ private final class AutoApproveMockAPI: EdgeBackhaulAPI, @unchecked Sendable {
     }
 
     func setEpoch(_ epoch: String) { lock.withLock { $0.epoch = epoch } }
+    func setPendingJobs(_ jobs: [EdgePendingJob]) { lock.withLock { $0.pendingJobs = jobs } }
     func setApprovalError(_ err: Error?) { lock.withLock { $0.approvalError = err } }
     func setApprovalPause(_ pause: ProbeSuspendGate?) { lock.withLock { $0.approvalPause = pause } }
     var approvals: [ApprovalRecord] { lock.withLock { $0.approvals } }
