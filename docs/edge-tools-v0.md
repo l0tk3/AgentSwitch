@@ -1,6 +1,6 @@
 # 端侧工具与插件抽象层（Edge Capability Layer）v0
 
-草案 · 2026-12-30 · 基线 `v1.7.8`（`7c1726a1`）· 关联调研：`AgentSwitch-iPhone-LAN-6583.md`
+草案 v0.2 · 2026-12-30 · 基线 `v1.7.8`（`7c1726a1`）· 关联群聊调研附件：`AgentSwitch-iPhone-LAN-6583.md`（未入仓库 `docs/`）
 
 ---
 
@@ -9,15 +9,15 @@
 AgentSwitch 当前已打通多台 Mac / Linux 节点的网状互联（`docs/mesh-v0.md`）以及 iPhone / Android 移动客户端对节点的远程控制（`docs/app-v0.md`），但**手机仍是纯 UI 遥控器，PC 端也缺少统一可扩展的端侧工具抽象**：
 
 - 现有暴露给 Agent 的内置能力（`room_*`、`browser_*`、`passwords`/`password_code`）均以专属路由与硬编码 MCP 桥实现；
-- 若要开放 iPhone / Android 的现场局域网能力（如诊断、受控内网 HTTP/WS、日志回传），或扩展 Mac / Linux 本机端侧工具（快捷指令、剪贴板、系统探测、跨机内网探测），乃至未来接入第三方硬件/业务插件，按功能逐一硬编码会迅速失控（审批分散、权限语义漂移、工具数量撑爆模型上下文）。
+- 若要开放 iPhone / Android 的现场局域网能力（诊断、受控内网 HTTPS/WS、文件回传），或扩展 Mac / Linux 本机端侧工具（快捷指令、剪贴板、系统探测、跨机内网探测），乃至后期接入第三方硬件/业务插件，按功能逐一硬编码会导致审批语义漂移、安全边界割裂以及工具清单撑爆模型上下文。
 
-本设计定义一个**跨设备、可插件化的统一端侧能力层（Edge Capability Layer）**：把本机 PC、远端配对节点、配对手机（iPhone / Android）及未来本地插件全部统一为同构的 **Capability Provider**，共享同一套能力声明、任务状态机、安全审批闸门、脱敏审计与极简 MCP 入口。
+本设计定义一个**跨设备、可插件化的统一端侧能力层（Edge Capability Layer）**：把本机 PC、远端配对节点（1-hop）、配对手机（iPhone / Android）及后期本地插件统一为同构的 **Capability Provider**，共享同一套能力声明、任务状态机、安全审批闸门、执行端+服务端双重脱敏审计与极简 4 元工具 MCP 入口。
 
 ### 通用性验收标准
 
-1. **换服务不改端侧包**：固定 iPhone / Android / Mac 客户端二进制，接入一个端侧从未专门适配过的内网或现场服务；只要通信方式、认证模型与允许动作已在能力层受支持，只调整桌面 Agent 的解析与业务规则即可完成任务。
-2. **加设备与加插件不改核心路由**：新增一种设备平台（如 Android / Linux 嵌入式节点）或一个本地插件，只需实现统一 `EdgeProvider` 协议并声明 `CapabilityManifest`，即可自动复用 Daemon 的路由、审批、取消、脱敏、审计与 MCP 暴露，不新增硬编码业务路由。
-3. **不破坏现有安全与外部终端边界**：不修改用户全局 CLI 配置（复用现有 `terminals/roomKitClient.ts` stdio 桥），不弱化 `packages/secret-gate/BOUNDARY.md` 定义的凭据隔离与脱敏承诺。
+1. **换服务不改端侧包**：固定 iPhone / Android / Mac 客户端二进制，接入两个端侧从未专门适配过的受控 HTTPS 服务（不同数据格式）；只要通信方式、认证模型与允许动作已在能力层受支持，只调整桌面 Agent 的解析与业务规则即可完成任务。
+2. **加设备与加插件不改核心路由**：新增设备平台或受控本地插件，只需实现统一 `EdgeProvider` 契约并声明 `CapabilityManifest`，即可自动复用 Daemon 的策略判定、审批、取消、脱敏、审计与 MCP 暴露。
+3. **不破坏现有安全与外部终端边界**：不修改用户全局 CLI 配置（复用现有 `terminals/roomKitClient.ts` stdio 桥），不弱化 `packages/secret-gate/BOUNDARY.md` 与 `packages/daemon/src/core/protected.ts` 守住的隔离承诺。
 
 ---
 
@@ -27,285 +27,295 @@ AgentSwitch 当前已打通多台 Mac / Linux 节点的网状互联（`docs/mesh
 Six Agent CLIs (Claude Code / Codex / OpenCode / pi / Grok / agy)
         │  stdio MCP (existing roomKitClient.ts + per-terminal hook token)
         ▼
-┌──────────────────────────────────────────────────────────────────────┐
-│  Layer 4 · Agent MCP Bridge (edge_list / edge_describe /             │
-│            edge_invoke / edge_job)                                   │
-├──────────────────────────────────────────────────────────────────────┤
-│  Layer 3 · Edge Engine (Daemon)                                      │
-│            EdgeRegistry · Policy & Approval Gate · EdgeJobQueue      │
-│            Redactor & Audit (SQLite: edge_grants / edge_jobs / audit)│
-├──────────────────────────────────────────────────────────────────────┤
-│  Layer 2 · Capability Manifest (declarative id, schema, risk, TTL)   │
-├──────────────────────────────────────────────────────────────────────┤
-│  Layer 1 · Unified EdgeProvider Transport                            │
-│    ├─ local        本机 Mac / Linux 内置 Provider（进程内调用）       │
-│    ├─ mesh-peer    已配对 PC 节点（正向 pinned-cert HTTPS 转发）      │
-│    ├─ reverse-sse  iPhone / Android（反向 SSE 下发 + APNs 唤醒 + POST）│
-│    └─ plugin       本地受控插件进程（stdio / 0600 Unix Socket RPC）   │
-└──────────────────────────────────────────────────────────────────────┘
+┌────────────────────────────────────────────────────────────────────────┐
+│  Layer 4 · Agent MCP Bridge (4 static meta-tools:                      │
+│            edge_list / edge_describe / edge_invoke / edge_job)         │
+├────────────────────────────────────────────────────────────────────────┤
+│  Layer 3 · Edge Engine (Daemon: packages/daemon/src/edge/)             │
+│            EdgeRegistry · Policy & Approval Gate · EdgeJobQueue        │
+│            TS EdgeRedactor & Audit (SQLite + protected edge/results)   │
+├────────────────────────────────────────────────────────────────────────┤
+│  Layer 2 · Capability Manifest (declarative id, schema, risk, limits)  │
+├────────────────────────────────────────────────────────────────────────┤
+│  Layer 1 · Unified EdgeProvider Transport                              │
+│    ├─ local        本机 Mac / Linux 内置 Provider（进程内调用）         │
+│    ├─ mesh-peer    1-hop 已配对 PC 节点（正向 pinned-cert HTTPS）       │
+│    ├─ reverse-sse  iPhone / Android（认证 SSE 提醒 + 前台拉单 + POST） │
+│    └─ plugin       Phase 3 OS 隔离插件进程（stdio / 0600 socket RPC）  │
+└────────────────────────────────────────────────────────────────────────┘
 ```
 
-### 1.1 Layer 1：统一执行端（`EdgeProvider`）
+### 1.1 Layer 1：统一执行端（`EdgeProvider`）与拓扑边界
 
 所有执行端在 Daemon 内注册为统一的 `EdgeProvider` 记录，上层调度与 MCP 桥不感知其底层传输方向：
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
-| `providerId` | `string` | 全局唯一且稳定的执行端标识：`local`、`node:<nodeId>`、`device:<deviceId>`、`plugin:<nodeId>:<pluginId>` |
+| `providerId` | `string` | 本节点作用域内唯一且稳定的标识（见下方拓扑规则） |
 | `kind` | `"local" \| "node" \| "mobile" \| "plugin"` | 执行端大类 |
 | `platform` | `"macos" \| "linux" \| "ios" \| "android" \| "plugin"` | 实际运行平台 |
-| `name` | `string` | 面向用户的可读名称（来自 `nodes.self().name`、`Device.name` 或插件清单） |
+| `name` | `string` | 可读名称（取自 `nodes.info().name`、`Device.name` 或插件清单） |
 | `transport` | `"inproc" \| "mesh_https" \| "reverse_sse" \| "local_rpc"` | 通信方式 |
-| `availability` | `ProviderHealth` | 三路独立健康态（见 §1.3），绝不把「上次在线」当成「当前可执行」 |
-| `capabilities` | `CapabilityManifest[]` | 当前版本声明的完整能力清单 |
-| `manifestHash` | `string` | 清单 SHA-256，变更时向终端推送 MCP `notifications/tools/list_changed` 或刷新缓存 |
+| `pairingEpoch` | `string` | 节点/设备当前配对代次（重配或撤配即变，旧授权与连接立即作废） |
+| `availability` | `ProviderHealth` | 独立三路健康态 + 接新单/续跑资格（见 §1.3） |
+| `capabilities` | `CapabilityManifest[]` | 当前版本声明的完整能力清单（带逐项运行态可用性交集） |
+| `manifestHash` | `string` | 清单规范化 SHA-256，纳入 `edge_grants` 与审批摘要 |
 
-**为什么移动端必须采用反向控制通道（`reverse_sse`）？**
+#### 节点与设备拓扑命名规则（严格 1-hop，防 ID 冲突与环路）
 
-现有 AgentSwitch 协议（`packages/daemon/src/remote/app.ts` + `packages/ios-app/.../PinnedSessionTransport.swift` + `packages/android-app/.../HTTPTransport.kt`）全部是 **Phone → Daemon 单向出站连接**，手机没有固定监听端口，也无法绕过 NAT / 蜂窝网络被桌面主动拨号。因此移动端 Provider 复用现有双向认证固定证书 HTTPS 连接：
+- `packages/daemon/src/remote/deviceStore.ts:53` 生成的 `deviceId` 仅在单台宿主上局部唯一（同一手机配两台 Mac 会得到两个不同 `deviceId`）；`packages/daemon/src/nodes/book.ts:27` 中 `Peer.id` 为节点证书指纹前 12 位。
+- 对齐 `packages/daemon/src/api/nodes.ts:1-3` 非传递原则，**跨节点 Edge 严格限制为 1-hop（禁止 A→B→C 转发与环路）**：
+  - 本机 PC 内置 Provider：`local`；
+  - 直连本机的已配对手机：`device:<deviceId>`（**跨节点不透传对方手机**，若需操作节点 B 所连手机，须在节点 B 发起）；
+  - 1-hop 双向配对节点 B 的 PC 内置 Provider：在节点 A 聚合为 `node:<B.id>`；
+  - 本机插件：`plugin:local:<pluginId>`；1-hop 节点 B 的已开放插件：在节点 A 聚合为 `plugin:<B.id>:<pluginId>`。
 
-1. 手机前台上线后调用 `POST /edge/providers/register` 上报本机能力清单与三路链路状态；
-2. 手机建立长连 `GET /edge/stream`（复用现有 SSE 心跳与断线重连策略，`30s` 静默超时、`10s` 心跳）接收 Daemon 下发的任务指令与取消信号；
-3. 若目标手机当前处于后台/未连 SSE，Daemon 可通过现有推送通道（`packages/daemon/src/push/pusher.ts`）发送一条需用户点开前台确认的唤醒通知（仅携带脱敏任务摘要与 `jobId`，不含敏感参数），用户切到前台后由 App 拉取待确认任务；
-4. 手机在审批、进度变更、完成或失败时通过 `POST /edge/jobs/:id/{approval,progress,result}` 幂等回传。
+#### 移动端反向控制通道（`reverse_sse`）与无推送基线
 
-对 Android，可复用现有 `FollowService.kt` 前台服务支撑受控短时任务；对 iOS，首版严格遵循前台执行与 `BGContinuedProcessingTask`（iOS 26+，需用户前台发起并持续上报真实完成进度），不假设锁屏常驻。
+现有 AgentSwitch 协议（`packages/daemon/src/remote/app.ts`、`packages/ios-app/Sources/AgentSwitchKit/API/HTTPTransport.swift:90` 的 `PinnedSessionTransport`、`packages/android-app/kit/.../api/HTTPTransport.kt`）全部为 **Phone → Daemon 单向出站 HTTPS（固定服务端证书 + 设备 Bearer 令牌）**，手机无固定监听端口，无法被桌面主动拨号。移动端通道按以下原则设计：
+
+1. **双端无推送基线（必须始终可用）**：iPhone 与 Android 解锁并进入前台后，主动调用 `POST /edge/providers/register` 上报本机能力与运行态，并调用 **`GET /edge/jobs/pending`** 拉取属于当前配对设备的待确认/待对账任务；离线或未拉单的请求在排队至 `deadline_at` 后自动 `expired`。
+2. **认证反向 SSE 作为实时提醒通道（非唯一收单凭证）**：前台在线期间建立 `GET /edge/stream` 接收带递增序号的事件（新任务提醒、取消请求、带序号认证心跳）。
+   - **禁止以 `/healthz` 或 `: ping` 注释判 `backhaulReady`**：`remote/app.ts:95,124` 的 `/healthz` 位于设备鉴权之前；现有 `api/terminals.ts:1148` 发送的 `: ping\n\n` 注释行会被两端解析器直接丢弃（`SSEParser.swift:61`、`SSEParser.kt:54`）。`backhaulReady` 必须由绑定 `(nodeId, deviceId, connectionEpoch)` 的认证往返确认（如显式 `event: heartbeat` + 客户端认证 `POST /edge/heartbeat` 回执），超期自动降级为 `unknown`，旧连接代次的回执绝不可延续新连接。
+   - **禁止把 SSE 解析器 `lastId` 当作已收单**：对 `7c1726a1` 基线 `SSEParser.swift` 的分片实验已证实，单条事件 34 个字节切分点中有 26 处在事件尚未完整交付时 `lastId` 就已前移（`SSEParser.kt:52–54,72–81` 同理）。因此必须严格分离四个阶段：① 解析器已读 `id`；② **手机原子持久化完整任务后才发 `POST /edge/jobs/:id/ack`（收单确认）**；③ 用户前台审批通过后开工；④ 结果经服务端持久化确认后才清理本地暂存。断流重连时一律调用 `GET /edge/jobs/pending` 按设备连续落盘游标与待批/已取消/过期/已执行/待上传状态完整对账，不信任 `Last-Event-ID` 单独做去重。
+3. **可选推送提醒（严格按平台区分，通知本身绝不授权）**：
+   - **iOS**：现有 `packages/daemon/src/push/pusher.ts` 仅支持 iOS APNs Relay（基于 `LiveSnapshot` 轮询）。扩展单设备定向提醒时，载荷必须同时携带 `nodeFingerprint`、`route: "edge_job"` 与 `jobId`（适配 `Notifier.swift:131–141`，不再丢弃无房/无终端的通知），并修正 `AppModel.swift:243–255` 在来源校验时的边界——点开后**必须核对来源配对节点指纹、当前设备身份、任务状态与期限，绝不自动改投当前活跃的其他节点**。
+   - **Android**：现有 `FollowService.kt:111–126,195–232` 依赖通知许可与已有终端活动，且无 FCM 唤醒链路，**不得承担离线接新单**；Android 以解锁前台拉单为基线，仅对用户已在前台启动的具体运行中 `jobId` 按 Android 前台服务类型与系统限制评估续跑。
 
 ### 1.2 Layer 2：自描述能力清单（`CapabilityManifest`）
 
-每个内置能力或插件能力必须以声明式清单注册，Daemon 据此自动完成参数校验、风险分级、审批文案生成与文档暴露：
+每个内置能力或插件能力以声明式清单注册，Daemon 据此执行参数 Schema 校验、风险下限核验、审批卡必显项渲染与 `edge_describe` 暴露：
 
 ```json
 {
   "id": "mobile.net.http",
   "version": "1",
-  "title": "Scoped HTTP Request",
-  "summary": "Perform one authorized HTTP(S) request to a user-approved LAN service.",
-  "risk": "scoped_read",
+  "title": "Scoped HTTPS Request",
+  "summary": "Perform one authorized HTTPS request to a user-approved LAN service.",
+  "riskFloor": "scoped_read",
   "modes": ["oneshot"],
   "cancelable": true,
   "supportsStream": false,
   "targetSpec": {
     "required": true,
     "kind": "origin",
-    "identityPinning": ["tls_sha256", "service_id"]
+    "schemes": ["https"],
+    "identityPinning": ["tls_sha256"]
   },
-  "authModes": ["none", "vault_bearer", "vault_basic"],
+  "authModes": ["none", "local_device_secret"],
   "limits": {
     "maxTimeoutSec": 30,
     "maxRequestBytes": 65536,
     "maxResponseBytes": 524288
   },
-  "paramsSchema": { "...JSON Schema Draft 2020-12..." },
+  "runtimeAvailability": {
+    "status": "available",
+    "missing": []
+  },
+  "paramsSchema": { "...JSON Schema Draft 2020-12（仅收结构化 origin + 相对 path）..." },
   "resultSchema": { "...JSON Schema Draft 2020-12..." },
   "approvalTemplate": {
     "action": "Send {{method}} request to {{target.origin}}{{path}}",
-    "fields": ["target.origin", "method", "path", "authMode", "ttlSec"]
+    "extraFields": ["path"]
   }
 }
 ```
 
-**命名空间约定**：
+- **能力可用性交集**：相同能力 ID 在不同平台/系统/权限下可有不同可用性；客户端按 **构建支持 ∩ 系统版本 ∩ 运行态/权限 ∩ 用户授权** 计算 `runtimeAvailability`（`available` / `unavailable` + 明确缺失项），缺失即标不可用并拒绝调用。
+- **审批必显项不可隐藏**：`approvalTemplate` 仅可附加只读说明，**绝不允许隐藏**系统强制展示的必显字段（`providerId`、`capabilityId`、`risk`、`targetOrigin`、`targetIdentity`、`method`、`authMode`、`ttl`、`requester`）。
+- **命名空间约定**：`pc.*`（Mac/Linux 内置）、`mobile.*`（iPhone/Android 内置）、`plugin.<vendor>.<name>`（外部插件，禁止抢占 `pc.*`/`mobile.*`/`system.*`）。
 
-- `pc.*`：Mac / Linux 通用 PC 端侧能力（如 `pc.system.info`、`pc.net.diag`、`pc.net.http`、`pc.clipboard.read`、`pc.mac.shortcuts`）；
-- `mobile.*`：iPhone / Android 同构移动能力（如 `mobile.net.path`、`mobile.net.diag`、`mobile.net.http`、`mobile.net.subscribe`、`mobile.file.transfer`）；
-- `plugin.<vendor>.<name>`：外部或用户自装本地插件能力（严禁抢占 `pc.*`、`mobile.*`、`system.*` 保留前缀）。
+### 1.3 Layer 3：三路独立状态、新单/续跑分离与 `EdgeJob` 状态机
 
-### 1.3 Layer 3：任务状态机、三路状态与送达分离
-
-#### 三路独立健康态（承接现场网络调研）
-
-无论 PC 还是手机，任务详情与 `edge_list` 均分开回报三项状态，禁止混为一谈：
+#### 四维独立可观测状态（绝不混为一谈）
 
 | 状态项 | 判定依据 | 禁止的误判 |
 | --- | --- | --- |
-| `backhaulReady` | Provider 与 Daemon 间的认证链路近期完成有效应答（SSE 心跳或正向 `/healthz`） | 仅凭有蜂窝/Wi-Fi 图标就认为回程可达 |
-| `executorReady` | Provider 处于可接单态（手机前台或受控活动态、插件进程存活、必要系统权限已授予） | 凭锁屏 Live Activity 或上次在线时间认为可执行 |
-| `targetReachable` | 选定现场目标完成最近一次身份核验并给出有效协议响应（可选，仅目标型能力） | 仅凭在同一 Wi-Fi 或 Bonjour 列表非空认定目标可用 |
+| `backhaulReady` | 绑定 `(nodeId, deviceId, connectionEpoch)` 的认证心跳/往返仍在有效期内，超时即标 `unknown` | 不可用未鉴权 `/healthz`、SSE `: ping` 注释或蜂窝信号图标判定 |
+| `canAcceptNewJob` | 手机处于前台、**设备与 App 均已解锁**（核对 iOS `AppLock.swift:206–218` / Android `AppModel.kt:118–127`）、所需系统权限与用户执行器开关均允许 | 不可将「前台但 App 仍锁着」或「后台有存量任务在跑」视为可接新单 |
+| `activeJobs` | 正在执行的存量 `jobId` 列表及其续跑资格（如 iOS 26+ `BGContinuedProcessingTask` 仅限用户前台发起且有真实进度的具体 `jobId`） | 不可因锁屏或 Live Activity 存活推定任务一定还在执行 |
+| `targetReachable` | 严格按 `(nodeId, deviceId, targetOrigin, networkEpoch, checkedAt)` 记录最近一次核验；未选定目标时显示 `not_applicable`，过期/换网即标 `unverified` | 注册时不可替未来任意目标报可达；不可复用另一任务的最近结果；`mobile.net.path` 严禁隐式发起现场探测 |
 
-#### `EdgeJob` 状态机（严格分离「执行态」与「送达态」）
+#### `EdgeJob` 状态机（严格分离执行态、送达态与待核对态）
 
 ```
-pending_approval ──(denied / approval expired)──▶ denied / expired
-       │ (approved on target device)
+pending_approval ──(denied / expired / revoked)──▶ denied / expired
+       │ (atomic CAS: approved + valid grant/one-time token)
        ▼
-    queued ──(dispatched & acked)──▶ accepted ──▶ running
-                                                    ├──▶ succeeded
-                                                    ├──▶ failed
-                                                    ├──▶ canceled
-                                                    └──▶ interrupted (suspend / link drop)
+    queued ──(atomic CAS claim + persisted ack)──▶ accepted ──▶ running
+                                                                   ├──▶ succeeded
+                                                                   ├──▶ failed
+                                                                   ├──▶ canceled (confirmed stopped)
+                                                                   ├──▶ reconciling (lock / SSE drop / cancel timeout)
+                                                                   │       ├──(evidence received)──▶ succeeded / failed / canceled / interrupted
+                                                                   │       └──(crash / unverified)──▶ unknown
+                                                                   └──▶ interrupted (confirmed aborted by executor)
 ```
 
-- **幂等键与防盲目重做**：每次调用带不可变 `jobId` 与 `idempotencyKey`。Daemon 与执行端分别记录：
-  - `executionState`：现场真实执行阶段 + `lastCompletedStep`（最后已确认完成步）；
-  - `deliveryState`：`pending` / `delivered` / `acked`（结果是否已回传并入库）。
-- **恢复规则**：若现场已执行完成（`executionState = succeeded`）但回程断线导致 `deliveryState = pending`，手机恢复连接后**只补交已缓存结果，绝不重新执行**；若因挂起/断网导致结果未知（`interrupted`），明确标记未知并交由调用方或用户先查状态，对 `mutating` 操作禁止自动重试。
+- **锁屏/失联/取消超时绝不伪报终态**：
+  - 锁屏、SSE 失联或系统挂起时，Daemon 先标 **`reconciling`（待核对）**，仅在收到执行端明确证据后才落为 `interrupted` / `succeeded` / `failed` / `canceled`；
+  - 取消指令在离线或超时未收到执行端停止回执时，标 **`cancel_pending` / `unknown`**，**绝不直接写 `canceled`**（防止用户/模型误以为现场动作已撤回）。
+- **幂等与防并发双派（SQLite 强约束）**：
+  - 幂等键按 **`UNIQUE(requester_scope, idempotency_key)`** 隔离不同终端与会话：同键同规范化 `request_digest` 返回原任务；同键但参数/目标/执行端变化直接返回 **`409 Conflict`**；
+  - 所有状态迁移采用短事务条件更新（`WHERE id = ? AND execution_state = ? AND dispatch_epoch = ? AND deadline_at > ?`），确保两条并发 SSE 连接只有抢到 1 行的连接可派发；
+  - 执行端在产生任何外部副作用前须先本地持久化去重记录；结果与待回传记录同事务落盘；Daemon 持久化结果后返回 `delivery_acked`；重复回包绝不覆盖终态；
+  - 若在「副作用已发出」与「结果本地落盘」之间崩溃，恢复后一律记 **`unknown`**，先向目标核实，禁止对有副作用或未知只读性操作盲目重做；
+  - **待执行参数不长期落明文盘**：Phase 1 未执行任务的参数仅保存在受控内存队列中，Daemon 重启后无法恢复完整参数的未执行任务（`pending_approval` / `queued`）一律显式置 **`expired`**，绝不用 `params_digest` 猜测恢复参数。
 
-### 1.4 Layer 4：极简 Agent MCP 入口（挂入现有 `roomKitClient.ts`）
+### 1.4 Layer 4：极简 Agent MCP 桥（对齐 `roomKitClient.ts` / `api/rooms.ts` / `rooms/kit.ts`）
 
-AgentSwitch 已通过 `packages/daemon/src/terminals/roomKitClient.ts` 为全部六大 CLI（Claude Code、Codex、OpenCode、pi、Grok、Antigravity）提供统一 stdio MCP 桥，按每个终端独立签发的 `AGENTSWITCH_TERMINAL_HOOK_TOKEN` 鉴权（无需改外部终端配置）。
-
-若把所有设备与插件的几十个能力直接平铺成几十个 MCP tool，会迅速撑爆模型上下文并降低工具选择准确率。因此对模型只暴露 **4 个稳定元工具**（仅在至少存在 1 个启用中的 Edge Provider 时列出，零额外噪声）：
+- **常驻 4 元工具（解决 `LISTS_ONCE` 冲突）**：`packages/daemon/src/api/rooms.ts:99` 中 `LISTS_ONCE = new Set(["codex", "opencode", "grok", "agy"])`——6 大 CLI 中有 4 家仅在启动时调一次 `tools/list` 并忽略 `notifications/tools/list_changed`。因此对齐 `packages/daemon/src/vault/passwordTools.ts:59` 约定：只要 Daemon 启用 Edge 子系统（本机 `pc.*` 或任意执行器开关开启），即常驻暴露 4 个静态元工具，不再因 `manifestHash` 变更反复推 `list_changed`；仅在 Edge 子系统总开关 `0↔1` 切换时递增 `kit.version()`（`rooms/kit.ts:426`），确保 `packages/daemon/src/terminals/piExtension.ts:129-135` 正常注册。
+- **修复 `RoomKit` 单扩展槽与 `hasRemote` 劫持冲突**：
+  - 现有终端 MCP 入口在 `packages/daemon/src/api/rooms.ts:1647`（`/terminals/room`），且 `rooms/kit.ts:402,541` 的单一 `o.extra` 已被 `daemon.ts:541` 的 `passwordTools` 占用；同时 `api/rooms.ts:1682-1724` 在终端处于跨节点群聊（`hasRemote === true`）时会拦截非特判工具名。
+  - Phase 1 落地时将 `RoomKit` 扩展重构为 **`extras: readonly KitExtra[]`**，并严格限定 `hasRemote` 群聊路由仅拦截 `room_*` 前缀工具（或为 `edge_*` 增设独立 `/terminals/edge` 并同步放行 `packages/daemon/src/api/localAuth.ts:80-100`）。
+- **严格约束 `waitSec` 小于 `roomKitClient.ts` 60s 硬限时**：`packages/daemon/src/terminals/roomKitClient.ts:25` 的 `CALL_WAIT_MS = 60_000`。因此 `edge_invoke.waitSec` 默认 `10s`、硬上限 **`<= 25s`**；若任务处于 `pending_approval` 或长时 `running` 超出 `waitSec`，立即返回结构化 `{ jobId, executionState, deliveryState, hint }` 由模型改走 `edge_job` 轮询或取消，绝不把人工审批卡死在单次 stdio RPC 内。
 
 | MCP 工具 | 用途 | 关键参数 |
 | --- | --- | --- |
-| `edge_list` | 列出当前节点及配对设备/插件的在线状态、三路健康态与能力摘要（不含完整 Schema） | `kind?`, `platform?`, `namespace?` |
-| `edge_describe` | 按需获取指定 `providerId` + `capabilityId` 的完整 `paramsSchema`、限制与风险等级 | `providerId`, `capabilityId` |
-| `edge_invoke` | 向**显式指定**的 `providerId` 发起一次端侧调用，同步等待短任务完成或返回 `jobId` | `providerId`, `capabilityId`, `target?`, `params`, `timeoutSec?`, `idempotencyKey`, `waitSec?` |
-| `edge_job` | 查询进行中任务进度、读取分片结果，或请求取消任务 | `jobId`, `action: "status" \| "cancel"` |
+| `edge_list` | 列出当前节点、1-hop 配对节点、本机已授权手机及插件的在线态、四维健康态与能力摘要 | `kind?`, `platform?`, `namespace?` |
+| `edge_describe` | 按需拉取指定 `providerId` + `capabilityId` 的完整 `paramsSchema`、风险下限、限制与运行态可用性 | `providerId`, `capabilityId` |
+| `edge_invoke` | 向**显式指定**的 `providerId` 发起端侧调用（`waitSec <= 25`） | `providerId`, `capabilityId`, `target?`, `params`, `timeoutSec?`, `idempotencyKey`, `waitSec?` |
+| `edge_job` | 查询任务进度、按分页拉取脱敏分片结果，或请求取消 | `jobId`, `action: "status" \| "result" \| "cancel"`, `cursor?`, `maxBytes?` |
 
-**调用归属绑定**：Daemon 从 `AGENTSWITCH_TERMINAL_HOOK_TOKEN` 解析真实发起方 `requester`（`terminalId`、所属 `profile`、若处于群聊则关联 `roomId` 与 `seat.handle`），**不信任模型在参数里自报身份**。结果仅返回给原发起会话；若在群聊中触发，默认只回传脱敏摘要，不把配对材料或原始抓包直接广播给全群。
+- **多群终端归属绑定（解决 `api/rooms.ts:1677` 多群歧义）**：同一终端可同时在多个群聊内，`AGENTSWITCH_TERMINAL_HOOK_TOKEN` 不能唯一推出 `roomId`。调用方身份绑定 **`(terminalId, sessionEpoch)`** 作为 `requester_scope`；若调用声明关联某群聊，须经 Daemon 核验 `(host, roomId, member, leaseEpoch)` 归属一致；存在多群歧义时**绝不借用任何群授权**；终端切换/重启会话（`sessionEpoch` 变化）后，旧会话产生的任务结果不可再被新会话读取。
 
 ---
 
 ## §2 安全模型、防 SSRF 与插件信任边界
 
-将手机或远程 PC 暴露为模型可调的端侧执行器，本质上赋予了 Agent **从用户受信任设备向内网、本机系统与外设发起操作的能力**。安全边界必须由 **Daemon 策略引擎 + 执行端本地校验** 双重强制，绝不依赖提示词或模型自律。
+安全边界必须由 **Daemon 策略引擎 + 最终拨号/执行端本地校验** 双重强制，绝不依赖提示词、模型自律或单一传输层假设。
 
-### 2.1 强制调用与选机规则
+### 2.1 路由 × 角色 × 资源归属矩阵
 
-1. **禁止隐式选机**：`edge_invoke` 必须显式给出 `providerId`，Daemon 严禁按「最近活跃手机」「最后发言设备」或「唯一在线节点」代填目标设备。
-2. **禁止默认放开手机角色**：现有 `DeviceStore` 已区分 `role: "node" | "phone"`（`packages/daemon/src/remote/deviceStore.ts:10`）。只有用户在设备设置中显式开启「允许作为端侧执行器（Edge Executor）」开关的已配对设备，才允许注册 Provider 并接收任务。
-3. **跨节点转发尊重节点主权**：节点 A 的 Agent 调用节点 B（或连在节点 B 上的插件）时，审批与范围限制由**实际执行所在节点 B** 校验与落盘，节点 A 不能越权关闭节点 B 的审批。
+`packages/daemon/src/remote/routes.ts:325` 仅校验 `method + path`，且 `packages/daemon/src/remote/deviceStore.ts:15` 允许历史配对记录的 `role` 缺失（`undefined`）。Edge 路由严格执行下表，**历史缺 `role` 设备默认拒绝并提示重新配对**，且所有远程调用均从认证上下文（`core/caller.ts`）提取真实 `deviceId` / 节点证书指纹，绝不信任请求体自报 ID：
 
-### 2.2 三级风险分级与前台审批闸门
-
-复用现有 `TerminalPermissionCard` 交互样式（遵循 `docs/design-rules.md` 与 `docs/ui-v0.md` §7），但**审批动作必须在执行设备或拥有者前台完成**：
-
-| 风险级别 | 定义 | 默认审批策略 | 可授权范围（`edge_grants`） |
+| 路由 | 允许调用方 | 强制鉴权与资源归属校验 | 归属表 / 白名单 |
 | --- | --- | --- | --- |
-| `observe` | 纯本机状态元信息（如链路类型、硬件摘要、已声明服务列表），不访问外部目标、不读用户私密内容 | 需开启该能力总开关；可配置免单次确认 | 按 `providerId + capabilityId` |
-| `scoped_read` | 对指定外部/内网目标执行经协议语义确认的只读操作（如 `GET`/`HEAD`、`net.diag`、受控只读订阅） | 首次访问新目标必弹前台审批卡，展示目标地址、身份指纹、允许方法、有效期 | 绑定 `providerId + capabilityId + targetOrigin + targetIdentity + methods + expiresAt` |
-| `mutating` | 任何有副作用操作（写请求 `POST/PUT/DELETE`、写剪贴板、触发快捷指令、设备控制）或无法验证只读性的通道 | **默认每次前台确认**；仅允许用户显式勾选短窗复用（如 10 分钟同目标同动作） | 同上 + 强制短 TTL，重启/换网即失效 |
+| `GET /edge/providers`、`GET /edge/grants`、`DELETE /edge/grants/:id`、`PATCH /edge/devices/:id` | 本机管理界面 / CLI（`127.0.0.1`） | 本地管理专用；**绝不加入 `REMOTE_ROUTES`**（跨节点与手机不可改本机授权或代批） | 仅本地 `app` |
+| `POST /edge/providers/register`、`POST /edge/heartbeat`、`GET /edge/stream`、`GET /edge/jobs/pending` | `role === "phone"` 且 `edge_enabled === 1` | 仅可注册/心跳/监听/拉取**自身 `device:<caller.deviceId>`**；设备撤配后立即断开 SSE 并作废全部待执行任务 | `REMOTE_ROUTES` |
+| `POST /edge/jobs/:id/{ack,approval,progress,result}` | `role === "phone"` 且 `edge_enabled === 1` | 核验 `job.provider_id === "device:" + caller.deviceId`、`pairing_epoch` 与 `dispatch_epoch` 一致；手机审批须带一次性审批令牌绑定 `(jobId, requestDigest, pairingEpoch, execEpoch, deadline)` | `REMOTE_ROUTES` |
+| `GET /edge/mesh/providers`、`POST /edge/mesh/jobs`、`GET /edge/mesh/jobs/:id`、`POST /edge/mesh/jobs/:id/cancel` | `role === "node"`（双向配对 + 完整证书指纹校验） | 节点 A 仅可查看 B 显式开放的 1-hop `local`/`plugin` 能力，并仅可提交、查询、取消**属于节点 A 自己的任务**；**严禁改 B 的 `edge_grants` 或代 B 审批** | `REMOTE_ROUTES` |
+| `POST /terminals/edge`（或扩展 `/terminals/room`） | 本机终端 MCP 桥 | 校验 per-terminal `AGENTSWITCH_TERMINAL_HOOK_TOKEN`，强制绑定 `(terminalId, sessionEpoch)`；`REMOTE_ROUTES` 禁入 | 仅本地 `localAuth` 豁免 |
 
-**两条硬性安全铁律**：
+- **禁止隐式选机**：`edge_invoke` 必须显式指定 `providerId`，禁止按最近活跃/最后发言自动代选。
+- **跨节点与无头 Linux 审批主权**：节点 B（含无头 Linux 节点）上的任务审批只能由**节点 B 的本地拥有者**完成——桌面 Mac 弹前台审批卡，无头 Linux 通过以下显式本地/拥有者通道审批：① 本机终端 `agentswitch edge approve` CLI/TUI；② 一次性本机 Web Console（`agentswitch console`）；③ 已显式授权管理该节点的拥有者管理端——**节点 A 的 Agent 绝无权越过节点 B 审批**。
 
-- **只读承诺必须可验证**：若某传输层只盲转发加密字节流（如裸 TCP 隧道），执行端无法验证协议动作是否只读，**禁止标为 `scoped_read`**，必须按 `mutating` 处理，或要求目标服务端提供只读凭据。
-- **同 IP 换现场防串权**：两处局域网可能共用 `192.168.1.1` / `10.0.0.1`。授权记录强制绑定目标身份（HTTPS 证书 SHA-256 指纹，或应用层核验的稳定服务 ID）；一旦执行端检测到**换网、重连、证书变更或身份不符**，立即吊销/暂停现有授权并要求用户重新确认，绝不沿用旧授权。
+### 2.2 三级风险分级、审批绑定与身份防串权
 
-### 2.3 防 SSRF 与网络执行端红线
+| 风险级别 | 定义 | 默认审批策略 | 授权绑定项（`edge_grants`） |
+| --- | --- | --- | --- |
+| `observe` | 纯本机状态元信息（如链路候选接口、硬件摘要），不碰外部目标、不读用户私密数据 | 需开启该能力总开关；可按能力免单次确认 | `requester_scope + provider_id + pairing_epoch + capability_id + manifest_hash` |
+| `scoped_read` | 对**可验证身份**的指定目标执行**协议语义确认的只读操作**（如 `net.diag`、已验证只读服务 `GET`/`HEAD`、文件下载） | 首次必弹前台审批卡；明确区分「已知只读接口」与「未知服务 GET（无法保证无副作用）」 | 绑定 `requester_scope + pairing_epoch + network_epoch + provider_id + manifest_hash + capability_id + target_origin + target_identity + allowed_methods + params_scope_digest + credential_scope + expires_at` |
+| `mutating` | 任何写操作（`POST`/`PUT`/`DELETE`、上传文件/媒体、写剪贴板、触发快捷指令、设备控制）或无法验证只读性的通道 | **默认每次前台一次性确认**；仅允许显式短窗复用（如 ≤10 分钟），重启/换网即失效 | 同上 + 强制短 TTL |
 
-所有网络类能力（`pc.net.*`、`mobile.net.*`）在执行端本地必须强制实施（与 `packages/secret-gate/BOUNDARY.md` 同级严格）：
+**四条不可妥协的安全铁律**：
 
-1. **禁止访问 AgentSwitch 自身端口与本机敏感回环**：拒绝目标命中当前节点及已知配对节点的 Daemon 本地端口（`4711`）、OpenCode 端口（`4712`）、远程监听端口（`4713`）、`secret-gate` 端口（`8080`）及本机 Unix Socket。
-2. **禁止自动跟随未授权重定向**：默认关闭 HTTP 自动重定向（对齐 `CertificatePin.swift` 与 `HTTPTransport.kt`）；若收到 `3xx`，仅返回状态码与脱敏后的 `Location` host，跨 `origin` 或跨协议跳转必须由调用方重新发起并重新过授权校验。
-3. **协议与端口白名单**：HTTP 能力仅允许 `http://` 与 `https://`，一律拒绝 `file://`、`data:`、`javascript:`、`gopher:`、`agentswitch://` 等 scheme；非标准/特权端口须在审批卡高亮展示。
-4. **硬上限与失败即扣下（Fail-Closed）**：单次请求体、响应体、订阅时长、事件条数、文件大小均受 `Manifest.limits` 与 Daemon 全局硬顶双重约束；超限或脱敏器报错时整段扣下并返回明确原因，绝不截断后原样放行可能被切开的密文。
+1. **只读不可伪装**：对盲转发加密字节流或未知语义服务，不得假装「只读」；未知 HTTP 服务的 `GET` 在审批卡显式标注「目标只读性未验证」；文件下载与向外上传分离，**上传一律归 `mutating` 单独审批**。
+2. **自报 `service_id` 不作认证**：仅以服务端自报的明文字段/mDNS 名称不足以证明设备身份。Phase 1 长期或带凭据授权要求 **HTTPS 证书 SHA-256 锚定（`tls_sha256`）** 或经密码学核验的身份；**无法验证身份的明文 HTTP 现场服务，仅允许前台、单次、无凭据诊断**，禁止签发持久 `edge_grants`、禁止注入任何凭据。
+3. **换网 / 重连 / 撤权立即失效并中止**：执行端监测到换网、网络代次变化、证书变更、连接重建或用户撤权时，**先作废旧 `edge_grants`、中止旧任务与旧连接池**，在实际开工与凭据注入前须再次核验全部绑定项。
+4. **错误码防日志泄露**：`packages/daemon/src/remote/app.ts:176` 会将远程响应 JSON 的 `error` 字段写入 Daemon 日志，因此所有 `/edge/*` 远程边界错误响应仅返回**固定安全错误码**（如 `edge_denied`、`edge_expired`、`edge_ssrf_blocked`、`edge_withheld`），绝不把 URL、主机名、参数或上游报错原文拼入 JSON `error`。
 
-### 2.4 凭据注入与响应脱敏（对齐 `secret-gate`）
+### 2.3 防 SSRF 与最终拨号者强约束
 
-- 目标服务需要 Bearer Token / Basic Auth / Cookie 时，复用现有 `Password Vault`（`packages/daemon/src/vault/passwords.ts`）与 `secret-gate` 密文绑定模型（`enc:v1:` 绑定精确 `host:port` 与用途）：
-  - **PC 端**：经 `secret-gate` 本地网关或受控 `secret_http` 注入，响应经 `redact.Redactor` 脱敏后再交回模型；
-  - **移动端**：优先使用目标服务签发给手机本机的受限只读凭据（存 Keychain `kSecAttrAccessibleWhenUnlockedThisDeviceOnly` / Android Keystore AES-256-GCM，锁屏不可读时明确暂停并提示解锁），绝不把明文密码塞进任务参数或聊天流；若需桌面 Vault 下发，仅限用户审批的短效受限范围，且响应回到 Daemon 后统一过 `Redactor` 再返回 Agent。
-- 审计日志（`edge_audit`）只记录 `jobId`、`requester`、`providerId`、`capabilityId`、目标 `origin`、耗时、结果码与拒绝原因，**永不记录请求头 Authorization、Cookie 或明文响应体**。
+所有网络类能力（`net.diag`、`net.http`、`net.subscribe`、`file.transfer`）不论在 PC 还是手机（含任何本地网关/代理），均必须在**最终拨号者**处强制实施以下检查——**做不到任何一条的平台传输（例如无法关闭重定向的 iOS 后台 `URLSession`）一律禁用**：
 
-### 2.5 插件安全边界（Plugin Sandbox）
+1. **结构化输入与规范化**：仅接收结构化 `origin`（`scheme` + `host` + 可选显式 `port`）与相对 `path`；统一解析并规范化主机名、端口、IPv4 与 IPv6（**必须展开 IPv4-mapped IPv6 如 `::ffff:127.0.0.1`、拒绝八进制/十六进制/缩写 IP、用户信息 `user@host` 等歧义形式**）。
+2. **执行网络全量 DNS 预检（抗 DNS Rebinding & 混合双栈）**：在目标执行网络上解析全部 `A` 与 `AAAA` 记录；**只要返回地址中混入任意 1 个禁止地址，整次请求立即拒绝**。禁止地址集合包括：
+   - 回环地址（`127.0.0.0/8`、`::1`）、本机全部活跃接口地址、未指定地址（`0.0.0.0/8`、`::`）、多播（`224.0.0.0/4`、`ff00::/8`）、链路本地与云元数据（`169.254.0.0/16`、`fe80::/10`、`fd00:ec2::254`）；
+   - **运行时动态控制服务端口黑名单**（禁止仅静态列默认端口）：从运行时配置（`daemon.ts:129,147,394`、`clash/phoneListener.ts:11`、`vault/modelGate.ts` 动态 `freePort()`、`keeper/plan.ts:13`）与 `nodes/book.ts` 配对表动态收集全部本机及对端控制端口（`4711`/`4712`/`4713`/`4714`/`8080` 及自定义/随机端口），凡命中一律硬拒绝；
+   - 现场私网地址（`10/8`、`172.16/12`、`192.168/16`、`fc00::/7`）默认拒绝，**仅对本次已明确审批的目标 origin 放行**。
+3. **固定已核 IP 拨号 + 发包前二次核验**：直接向已核验的解析 IP 建连，同时保留原始主机名用于 TLS SNI、证书主机名校验与 `Host` 头；建立连接后、发送任何应用层字节前再次核验实际对端 IP 与端口。
+4. **禁止一切隐式改道**：
+   - **禁止全部自动重定向（含同源与跨源）**：收到 `3xx` 仅返回状态码与脱敏 `Location` 摘要，不自动跟随；
+   - **禁止透明系统代理、未校验的重解析、自动重试及跨目标连接池复用**；
+   - **Android 现场网络隔离**：现场 DNS、Socket 与连接池必须绑定到**同一个已选定 `android.net.Network` 对象**；一旦该 `Network` 丢失立刻停止，**严禁沿用 `HTTPTransport.kt:280–295` 的默认网络回退与 `HTTPTransport.kt:408–433` 的 GET/HEAD 自动重试**。
 
-本地插件面向未来用户或团队自扩展，必须遵循最小权限与显式信任原则（对齐 `docs/gate-service-v0.md` 与 `addons` 安装模型）：
+### 2.4 凭据注入与双层脱敏（对齐 Daemon 实码与 `secret-gate`）
 
-1. **显式安装与完整性校验**：插件只能由用户在设置或 CLI（`agentswitch plugins add`）显式启用，不允许 Agent 自行注册、修改或加载插件；启动前校验可执行入口与 `manifest.json` 权限（必须归当前用户所有、非 group/world writable）及记录的 SHA-256，篡改即拒绝启动。
-2. **权限声明上限（Capability Ceiling）**：插件安装时用户批准其允许的能力命名空间与最高风险级；插件运行时若试图上报未批准的新 `capabilityId` 或把 `mutating` 降报为 `observe`（对网络/写类型由 Daemon 规则强制兜底），直接拒绝注册。
-3. **进程环境与故障隔离**：启动插件子进程时剥离 `AGENTSWITCH_LOCAL_TOKEN`、`AGENTSWITCH_TERMINAL_HOOK_TOKEN`、代理凭据及网关私钥路径；插件仅通过独立 stdio/0600 socket 通信；超时强杀、崩溃熔断（连续崩溃自动禁用），绝不阻塞或拖垮 Daemon 主进程。
+实码核对：`redact.Redactor` 位于 Python `packages/secret-gate/secret_gate/redact.py:83`，Daemon（TypeScript）进程内当前只有 `vault/words.ts`（`RedactionStore`）与 `vault/passwords.ts`（`PasswordBook`，本地 AES-GCM 存储，不签发 `enc:v1:`），且现有 `secret_http` 尚未支持固定拨号 IP 与网络代次校验，**不得假设其自动继承 §2.3**。因此冻结双层架构：
+
+1. **凭据归属与注入边界**：
+   - 凭据仅可在**已完成 §2.3 校验与 TLS 证书核验的连接内**按固定槽位（`Authorization: Bearer` / `Basic`）注入，禁止注入任意自定义凭据头、禁止跨任务共享 Cookie、禁止把密文放入 URL/Query、**严禁把明文凭据交给任何插件进程**；
+   - **移动端现场凭据**：优先使用目标服务签发给手机本机的受限只读凭据，独立存储并设定解锁策略——iOS 沿用 `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`；Android **不可直接沿用未设解锁条件的 `KeystoreTokenVault.kt:67–71`**，必须为现场凭据单独配置 `KeyGenParameterSpec` 解锁要求（如 `setUnlockedDeviceRequired(true)`），锁屏不可读时暂停并提示解锁；
+   - **PC 端 `vault_*` 凭据**：Phase 1 明确对接本机 `PasswordBook`（经受控 `pcProvider` 按 `host:port` 绑定并在校验过的 TLS 拨号连接内注入）；若未来接入 `secret-gate` 服务账户隔离，须经显式 IPC 扩展固定拨号 IP 与网络代次后方可启用，不可用时一律 fail-closed 拒绝带凭据任务。
+2. **执行端本地先投影脱敏 + Daemon TS `EdgeRedactor` 纵深兜底**：
+   - 手机本机凭据只有手机知道，等回到 Daemon 才脱敏为时已晚！**执行端在缓存、上传、推送或写日志之前**，必须先按 `resultSchema` 允许字段投影，并对响应头、正文、分片拼接边界、进度文案与异常信息完成本地脱敏；**携带凭据请求返回的不可检二进制响应默认整段扣下（`edge_withheld`）**；
+   - Daemon 侧在 `packages/daemon/src/edge/redact.ts` 实现独立的 TypeScript **`EdgeRedactor`**（消费 `RedactionStore` 红线词/正则 + `PasswordBook` 密文值 + 多编码/大小写/4 字符片段变体，遇超限或脱敏异常 fail-closed 整段扣下），在落盘结果与返回给 Agent 前做第二道防线。
+
+### 2.5 插件信任边界与 OS 级隔离（Phase 3 前不开放第三方插件）
+
+**明确红线：文件 `0600` 权限与环境变量剥离不是沙箱。** Phase 1–2 仅允许仓内内置编译的 `pc.*`/`mobile.*` Provider；Phase 3 开放本地插件前必须全部满足以下硬件/OS 级条件，**任一宿主无法保障隔离时自动禁用插件加载**：
+
+1. **不可篡改包与零 TOCTOU**：插件只允许由用户通过设置或 `agentswitch plugins add` 安装到固定可信目录（纳入 `packages/daemon/src/core/protected.ts:47` 的 `terminalProtected()` 与 `defaultProtected().readDenied`，防止终端 Agent 读写篡改）；安装记录覆盖整包（含可执行入口、解释器与全部依赖）的 SHA-256；启动时**逐级拒绝符号链接（`O_NOFOLLOW`/`lstat`）**，通过文件描述符级校验确保「校验的对象与执行的对象完全同一且不可替换」；任何哈希或清单变更均须用户重新批准。
+2. **OS 级低权限隔离**：插件进程运行在独立低权限 OS 隔离环境（macOS Seatbelt/独立角色沙箱或 Linux `systemd`/命名空间/非特权用户隔离），默认**无网络、无宿主文件读/写权限、无代理凭据/Daemon 令牌、关闭全部继承文件描述符**；需要出网时仅允许经 Daemon 受控策略代理（过 §2.3 全部检查）。
+3. **风险下限与只升不降**：`registry.json` 绑定 `(pluginId, capabilityId, version, manifestHash, approvalRiskFloor)`，运行时风险只能由策略抬高，**绝不能由插件降报**；拒绝未登记能力与篡改必显项的 `approvalTemplate`。
+4. **RPC 强守卫**：每个 RPC 帧校验 `(processEpoch, jobOwnership)`；实施单帧字节上限、总输出上限与**硬绝对截止时间 `deadlineMs`**（`job/progress` 仅更新进度展示，**绝不能无限续期绝对截止时间**）；取消超时未收敛时强杀子进程并把任务记为 **`unknown`**（绝不误报 `canceled`），连续崩溃触发熔断自动禁用。
 
 ---
 
-## §3 首期内置能力蓝图（PC 端侧 + 移动端）
-
-遵循「先做高价值、跨场景、零特批审批障碍的通用能力」原则，将能力拆为 PC 端与移动端两套对称内置 Provider，均跑在同一套 `EdgeProvider` 契约之上。
+## §3 内置能力蓝图（PC 端侧 + 移动端）
 
 ### 3.1 PC 端侧内置 Provider（Mac & Linux）
-
-PC 端除了复用终端命令行外，跨节点协同与桌面系统能力此前缺少受控、可审计、跨平台统一接口。首期与二期规划如下：
 
 | 能力 ID | 适用平台 | 风险级 | 能力说明 | 分期 |
 | --- | --- | --- | --- | --- |
 | `pc.system.info` | Mac / Linux | `observe` | 返回脱敏后的本机概览：OS/架构、网络接口与私网段、磁盘余量、关键运行时健康态（不泄露环境变量与私密路径） | Phase 1 |
-| `pc.net.diag` | Mac / Linux | `scoped_read` | 从指定节点所在网络做 DNS 解析、TCP 建连、TLS 证书指纹与分阶段耗时诊断（跨机房/跨网段排障极实用） | Phase 1 |
-| `pc.net.http` | Mac / Linux | `scoped_read` / `mutating` | 从指定节点发起受控 HTTP(S) 请求（如让公司内网 Linux 节点或另一台 Mac 查所在网段内部 API），遵循 §2.3 防 SSRF 与 §2.4 凭据脱敏 | Phase 1 |
-| `pc.clipboard.read` / `write` | Mac（Linux 可选） | `scoped_read` / `mutating` | 带显式确认的本机/跨机剪贴板读取或写入（读结果走脱敏检查） | Phase 2 |
-| `pc.mac.shortcuts` | Mac | `mutating` | 仅限用户白名单内的 macOS Shortcuts 快捷指令触发（枚举白名单只读，执行须审批） | Phase 2 |
-| `pc.mac.notify` | Mac | `observe` | 向指定 Mac 发送系统通知（带来源会话标识，支持限流） | Phase 2 |
-| `pc.capture.screen` | Mac | `scoped_read` | 带显式前台确认的受控窗口/屏幕截图（仅用于非浏览器桌面调试，网页继续强制走共享浏览器） | Phase 2 |
-
-> **说明**：涉及文件读写、终端执行、共享浏览器的场景继续走现有成熟专有子系统（`files-v0.md`、`terminal-v0.md`、`browser-v0.md`），不重复造轮子。
+| `pc.net.diag` | Mac / Linux | `scoped_read` | 从指定节点所在网络按 §2.3 执行 DNS、TCP、TLS 证书指纹与分阶段耗时诊断 | Phase 1 |
+| `pc.net.http` | Mac / Linux | `scoped_read` / `mutating` | 从指定节点按 §2.3/§2.4 发起受控 HTTPS/HTTP 请求（跨机房/跨网段排障）；禁自动重定向与跨目标复用 | Phase 1 |
+| `pc.clipboard.read` / `write` | Mac（Linux 可选） | `scoped_read` / `mutating` | 带前台确认的剪贴板读写（读取结果过 `EdgeRedactor`） | Phase 2 |
+| `pc.mac.shortcuts` | Mac | `mutating` | 仅限用户白名单内的 macOS Shortcuts 触发（枚举白名单 `observe`，执行须审批） | Phase 2 |
+| `pc.mac.notify` | Mac | `observe` | 向指定 Mac 发送系统通知（带来源会话标识与限流） | Phase 2 |
+| `pc.capture.screen` | Mac | `scoped_read` | 带显式前台确认的受控窗口/屏幕截图（非浏览器调试用，网页继续走共享浏览器） | Phase 2 |
 
 ### 3.2 移动端内置 Provider（iPhone & Android 同构契约）
 
-承接 `AgentSwitch-iPhone-LAN-6583.md` 的七类行为拆解，结合 Apple 审核与后台限制做务实裁剪，且 **iPhone 与 Android 共用同一套能力 ID 与 Schema**：
+iPhone 与 Android 共用同一套能力 ID，但运行时各自按构建/OS/权限取交集回报 `runtimeAvailability`：
 
 | 能力 ID | 风险级 | 能力说明与平台边界 | 分期 |
 | --- | --- | --- | --- |
-| `mobile.net.path` | `observe` | 上报 `NWPath` / `ConnectivityManager` 候选接口类型、变化时间、以及两条链路（AS 回程与最近现场探针）的各自状态；明确标注接口类型不等于每包出口 | Phase 1 |
-| `mobile.net.diag` | `scoped_read` | 对用户指定地址（或有限已声明 Bonjour 类型，保留手动输入入口）分阶段回报 DNS、TCP、TLS 证书指纹与 HTTP 响应耗时；连接复用时缺失握手不填 0 | Phase 1 |
-| `mobile.net.http` | `scoped_read` / `mutating` | 对已授权现场服务执行单次 HTTP(S) 请求，返回约定字段或受限体积二进制（如设备状态 JSON / 静态抓拍）；禁用跨 host 自动重定向；目标证书/身份变化立即暂停重审 | Phase 1 |
-| `mobile.net.subscribe` | `scoped_read` | 限时（如 ≤120s）WebSocket / SSE 事件订阅，按真实完成事件数上报进度，受最大条数与带宽上限约束；App 挂起/断网明确标 `interrupted` | Phase 2 |
-| `mobile.file.transfer` | `scoped_read` | 拉取现场服务日志片段或受限大小文件，或上传用户显式选定的媒体片段，支持进度、取消与 SHA-256 完整性校验 | Phase 2 |
-| `mobile.job.offline_bundle` | `scoped_read` / `mutating` | 针对**无互联网设备热点**（连上热点后 AS 回程可能断开）：桌面提前下发经用户批准的有限步骤只读/诊断任务包 → 手机切热点本地执行 → 恢复联网后回交结果 | Phase 2 |
+| `mobile.net.path` | `observe` | 仅上报已有观测（`NWPath` / `ConnectivityManager` 候选接口、变化时间、AS 回程状态），**严禁隐式发起任何现场探测** | Phase 1 |
+| `mobile.net.diag` | `scoped_read` | 对用户指定目标（或有限已声明 Bonjour 类型，保留手动入口）按 §2.3 分阶段回报 DNS、TCP、TLS 指纹与响应耗时；复用连接缺失握手不填 0 | Phase 1 |
+| `mobile.net.http` | `scoped_read` / `mutating` | 对已授权 HTTPS 服务（明文默认关闭，仅限无凭据单次诊断）执行单次请求，执行端本地投影脱敏，**禁用一切自动重定向**（含同源/跨源；禁用 iOS 后台 `URLSession`） | Phase 1 |
+| `mobile.net.subscribe` | `scoped_read` | 限时（≤120s）WS/SSE 订阅，按真实完成条数报进度，受条数/字节/绝对时限约束；未知总量事件流不承诺后台常驻 | Phase 2 |
+| `mobile.file.download` / `mobile.file.upload` | `scoped_read` / **`mutating`** | **下载与上传拆分为独立能力与审批**：下载限大小与 SHA-256 校验；向外上传用户选定文件/媒体按 `mutating` 单独审批 | Phase 2 |
+| `mobile.job.offline_bundle` | `scoped_read` | **仅预发有时限的只读计划**（不带写操作，需实时撤销的任务禁离线）；切热点按 §2.2 触发换网失效，抵达现场后手机必须重新核验目标并由用户本地确认后才执行，提供本地停止按钮，离线取消标 `cancel_pending`，恢复联网后仅对账补交结果 | Phase 2 |
 
-**明确首版不做项（避免陷入审核与不可靠深坑）**：
+**平台权限与清单策略**：
 
-- 需要 Apple 专项审批的 `com.apple.developer.networking.multicast`（任意 Bonjour 浏览、IP 广播/组播）与周边 Wi-Fi 扫描；
-- 依赖锁屏常驻的入站 `NWListener` 回调监听（普通 iOS App 挂起即失效，若真需全天候现场守候应部署轻量 Linux 节点）；
-- 裸 TCP/UDP 任意字节隧道转发。
+- **iOS**：`packages/ios-app/App/Info.plist:48–58` 当前本地网络用途文案仅覆盖寻找 Mac、Bonjour 仅声明 `_agentswitch._tcp`；Phase 1 须更新 `NSLocalNetworkUsageDescription` 覆盖用户授权的现场服务，缺声明的 Bonjour 类型自动裁为 `unavailable` 并保留手动输入入口；首版不申请 `com.apple.developer.networking.multicast`、不做周边 Wi-Fi 扫描、不做锁屏常驻 `NWListener` 入站回调。
+- **Android**：当前 `targetSdk = 36` 默认限制明文流量（网络安全配置），Phase 1 使用受控 HTTPS 服务验收且**不在 `targetSdk = 36` 提前申请 `ACCESS_LOCAL_NETWORK`**；为 Android 17（`targetSdk >= 37`）预留通用局域网运行时授权分支，拒绝/撤销授权时同步回归原 AS 节点连接。
 
 ---
 
-## §4 插件扩展协议（Plugin Provider v0）
+## §4 插件扩展协议（Plugin Provider v0，Phase 3 开放）
 
-为支撑后期接入自定义 PC 工具、企业内网适配器或专用外设驱动，定义轻量、语言无关的 **Plugin Provider v0** 协议（Phase 3 开放给第三方，Phase 1 起 Daemon 内部 Provider 接口即按此契约建模，避免后期重写）。
+Phase 1 起 Daemon 内部 `EdgeProvider` 接口即按此契约建模，但外部第三方插件在 §2.5 OS 级隔离全部验收通过（Phase 3）前保持关闭。
 
 ### 4.1 目录布局与声明文件
 
 ```
-$AGENTSWITCH_HOME/plugins/
-  registry.json                  # 用户已批准插件列表、开关、SHA-256 与权限上限（0600）
+$AGENTSWITCH_HOME/plugins/       # 纳入 core/protected.ts 禁读/禁写保护
+  registry.json                  # 用户已批准插件列表、开关、整包 SHA-256 与 approvalRiskFloor
   <plugin-id>/
-    manifest.json                # 插件元数据、入口命令、能力清单与所需权限声明
-    bin/<entry>                  # 可执行文件（或解释脚本）
+    manifest.json                # 插件元数据、入口、能力清单与权限声明
+    bundle/                      # 不可变可执行文件与解释器依赖（逐级禁符号链接）
 ```
 
-`manifest.json` 核心字段：
-
-```json
-{
-  "schemaVersion": 1,
-  "id": "acme.lab-bench",
-  "name": "Lab Bench Probe",
-  "version": "0.1.0",
-  "transport": "stdio",
-  "command": ["./bin/lab-bench-plugin"],
-  "maxRisk": "scoped_read",
-  "capabilities": [
-    {
-      "id": "plugin.acme.lab_read",
-      "version": "1",
-      "title": "Read Lab Instrument Status",
-      "risk": "scoped_read",
-      "cancelable": true,
-      "paramsSchema": { "type": "object", "properties": { "unit": { "type": "string" } }, "required": ["unit"] },
-      "resultSchema": { "type": "object" }
-    }
-  ]
-}
-```
-
-### 4.2 进程间 JSON-RPC 2.0 协议
-
-采用换行分隔 JSON-RPC 2.0（NDJSON）经 `stdio`（或 `0600` Unix Domain Socket，适用于常驻守护型插件）：
+### 4.2 进程间 JSON-RPC 2.0 协议（NDJSON over stdio / 0600 Unix Socket）
 
 | 方向 | 方法 | 说明 |
 | --- | --- | --- |
-| Daemon → Plugin | `initialize` | 传递协议版本、插件工作目录（独立 `0700` 临时目录）、日志级别；Plugin 返回自身 `manifest` 供比对 |
-| Daemon → Plugin | `health/ping` | 周期探活，返回 `executorReady` 与可选子资源状态 |
-| Daemon → Plugin | `job/start` | 传入 `jobId`、`capabilityId`、已校验通过的 `params`、`deadlineMs`、以及经 Daemon 授权的只读范围信息（不含未授权凭据） |
-| Plugin → Daemon | `job/progress` | 上报 `step`、`completed`、`total`、`message`（供 UI 展示与超时续期参考） |
-| Daemon → Plugin | `job/cancel` | 通知取消指定 `jobId`；宽限期（默认 5s）未收敛则记录 `canceled` 并必要时重启插件进程 |
-| Plugin → Daemon | `job/complete` | 返回 `ok: true, result` 或 `ok: false, error: { code, message, retryable }`；Daemon 统一过体积校验与 `Redactor` 后再落库与回传 |
+| Daemon → Plugin | `initialize` | 传递协议版本、独立 `0700` 沙箱工作目录、`processEpoch`；Plugin 返回 `manifest` 与已批准哈希比对 |
+| Daemon → Plugin | `health/ping` | 周期探活，校验 `processEpoch` |
+| Daemon → Plugin | `job/start` | 传入 `jobId`、`processEpoch`、`capabilityId`、已校验 `params`、硬绝对 `deadlineMs`（**不含明文凭据**） |
+| Plugin → Daemon | `job/progress` | 校验 `(processEpoch, jobOwnership)` 后更新进度展示（**不可延长 `deadlineMs`**） |
+| Daemon → Plugin | `job/cancel` | 请求取消指定 `jobId`；宽限期（5s）未收敛则强杀子进程并把任务标 **`unknown`**（绝不伪报 `canceled`） |
+| Plugin → Daemon | `job/complete` | 校验 `(processEpoch, jobOwnership)` + 帧/字节上限 + `EdgeRedactor` 脱敏后落库并回传 |
 | Daemon → Plugin | `shutdown` | 优雅退出 |
 
-### 4.3 跨节点插件透传（与现有 Mesh 融合）
+### 4.3 跨节点 1-hop 插件透传
 
-若插件安装在远端节点 B（如机房 Linux 服务器或实验室 Mac），只需注册到节点 B 自己的 `EdgeRegistry`；节点 A 经现有双向认证节点网状协议（`nodes/dial.ts`）聚合远端节点已开放的 Provider 摘要（`providerId = "plugin:<nodeB>:<pluginId>"`），调用时经节点 B 的审批与安全策略执行，无需在每台客户端重复安装插件。
+节点 B 上已批准并显式允许 Mesh 暴露的插件注册在节点 B `EdgeRegistry`；节点 A 经 1-hop `GET /edge/mesh/providers` 聚合为 `plugin:<B.id>:<pluginId>`，执行与审批全部发生在节点 B，不在节点 A 或手机侧安装插件。
 
 ---
 
@@ -315,89 +325,126 @@ $AGENTSWITCH_HOME/plugins/
 
 | 模块 | 现有文件 | 增量职责 |
 | --- | --- | --- |
-| Daemon 核心 | 新增 `packages/daemon/src/edge/`（`types.ts`、`registry.ts`、`policy.ts`、`jobs.ts`、`store.ts`、`pcProvider.ts`、`pluginHost.ts`） | Provider 注册表、三路状态、授权与审批判定、`EdgeJob` 状态机、PC 内置能力与后续插件宿主 |
-| Daemon HTTP 与远程白名单 | `packages/daemon/src/api/edge.ts`、`packages/daemon/src/remote/routes.ts`、`packages/daemon/src/remote/app.ts` | 新增 `/edge/providers`、`/edge/providers/register`、`/edge/stream`、`/edge/jobs`、`/edge/jobs/:id/{approval,progress,result,cancel}`、`/edge/grants`；远程白名单严格按 `Device.role` 校验（手机仅可注册自身 `device:<caller.deviceId>` 并读写归属自身 `jobId`，绝不跨设备越权） |
-| Daemon 推送唤醒 | `packages/daemon/src/push/pusher.ts` | 复用现有推送渠道，在手机离线/后台且任务需前台确认时下发轻量唤醒通知 |
-| Agent MCP 桥 | `packages/daemon/src/terminals/roomKitClient.ts`、`packages/daemon/src/api/terminals.ts` | 在现有终端 MCP 桥内并列暴露 `edge_list`/`edge_describe`/`edge_invoke`/`edge_job`，共用 `AGENTSWITCH_TERMINAL_HOOK_TOKEN` 绑定真实发起终端与群聊归属 |
-| 凭据与安全边界 | `packages/daemon/src/vault/passwords.ts`、`packages/secret-gate/BOUNDARY.md` | 复用密文绑定与 `Redactor`；落地 Phase 1 时同步把 `edge` 入口写入 `BOUNDARY.md` 与对应测试 |
-| Mac 客户端 | `packages/mac-app/Sources/AgentSwitchMac/` | 设置页增加 `Edge Tools`（本机 PC 能力开关、已配对执行器列表、活跃授权 `edge_grants` 一键撤销）；前台审批弹窗复用 `TerminalApprovalCard` 体系（严格遵循 `docs/design-rules.md`） |
-| iOS 客户端 | `packages/ios-app/Sources/AgentSwitchKit/Edge/`、`App/Sources/Edge/`、`App/Info.plist` | 新增独立现场网络模块（**严格与 `EndpointSelector`/`CertificatePin` 的 AS 节点连接隔离**），实现 `EdgeProviderClient`（注册 + SSE 收单 + 本地能力执行 + 审批卡 + Keychain 锁屏感知） |
-| Android 客户端 | `packages/android-app/kit/.../edge/`、`app/.../edge/` | 与 iOS `AgentSwitchKit/Edge` 逐文件同构移植，复用 `FollowService.kt` 支撑受控任务与审批通知 |
+| Daemon 核心 | 新增 `packages/daemon/src/edge/`（`types.ts`、`registry.ts`、`policy.ts`、`ssrf.ts`、`redact.ts`、`jobs.ts`、`store.ts`、`pcProvider.ts`、`pluginHost.ts`） | Provider 注册表、四维状态、策略与审批引擎、最终拨号 SSRF 守卫、TS `EdgeRedactor`、CAS 状态机与 PC 内置能力 |
+| Daemon HTTP 与远端白名单 | `packages/daemon/src/api/edge.ts`、`packages/daemon/src/remote/routes.ts`、`packages/daemon/src/remote/app.ts`、`packages/daemon/src/api/localAuth.ts` | 按 §2.1 矩阵拆分本地管理路由与最小远端白名单；强制 `Device.role` 与归属校验；远端仅返固定安全错误码 |
+| 受保护目录 | `packages/daemon/src/core/protected.ts:47` | 将 `$AGENTSWITCH_HOME/plugins/` 与 `$AGENTSWITCH_HOME/edge/` 加入 `terminalProtected()` 与 `defaultProtected().readDenied` |
+| Agent MCP 桥 | `packages/daemon/src/api/rooms.ts:99,1647,1682-1724`、`packages/daemon/src/rooms/kit.ts:402,426,541`、`packages/daemon/src/terminals/roomKitClient.ts:25`、`packages/daemon/src/terminals/piExtension.ts:129-135` | `RoomKit` 扩展槽改为 `extras[]`；`hasRemote` 仅拦 `room_*`；常驻 4 元工具适配 `LISTS_ONCE`；`waitSec <= 25s`；支持 `edge_job` 分片拉取 |
+| 推送与唤醒 | `packages/daemon/src/push/pusher.ts`、`packages/ios-app/App/Sources/Live/Notifier.swift:131-141`、`packages/ios-app/App/Sources/AppModel.swift:243-255` | 双端无推送前台拉单基线；iOS 新增带 `nodeFingerprint` + `edge_job` 路由的可选唤醒通知并核验来源节点 |
+| 凭据与安全边界 | `packages/daemon/src/vault/passwords.ts`、`packages/daemon/src/vault/words.ts`、`packages/secret-gate/BOUNDARY.md` | TS `EdgeRedactor` 复用词表与密码本；Phase 1 落地同步将 `edge` 入口与测试写入 `BOUNDARY.md` |
+| Mac & 无头 Linux | `packages/mac-app/Sources/AgentSwitchMac/`、`packages/daemon/src/cli.ts`、`packages/daemon/src/tui/` | Mac `Edge Tools` 设置页与前台审批卡（遵循 `docs/design-rules.md`）；无头 Linux 增加 `agentswitch edge approve/grants` 与 Web Console 审批入口 |
+| iOS 客户端 | `packages/ios-app/Sources/AgentSwitchKit/Edge/`、`App/Sources/Edge/`、`App/Info.plist:48-58` | 独立现场网络栈（与 `HTTPTransport.swift` / `EndpointSelector.swift` / `CertificatePin.swift` 隔离）、持久化先于 ACK、AppLock 解锁校验、本地投影脱敏与审批卡 |
+| Android 客户端 | `packages/android-app/kit/.../edge/`、`app/.../edge/` | 与 iOS 同构移植；现场 DNS/Socket/连接池绑定单 `Network` 对象（不复用 `HTTPTransport.kt:280–295,408–433` 回退与重试）；现场凭据独立 Keystore 解锁策略；`targetSdk 36/37` 权限分支 |
 
 ### 5.2 SQLite 数据表草案（置于现有 `agentswitch.db`）
 
 ```sql
--- 用户授予端侧执行器的范围化权限（重启保留，换网/指纹变化由执行端校验触发失效）
+-- 已配对设备的端侧执行器开关与配对代次（与 devices 表 1:1，默认关闭）
+CREATE TABLE IF NOT EXISTS edge_device_settings (
+  device_id TEXT PRIMARY KEY,
+  edge_enabled INTEGER NOT NULL DEFAULT 0,
+  pairing_epoch TEXT NOT NULL,
+  last_acked_event_seq INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL
+);
+
+-- 范围化授权表（严格绑定发起主体、配对代次、网络代次、清单哈希、动作与凭据范围）
 CREATE TABLE IF NOT EXISTS edge_grants (
   id TEXT PRIMARY KEY,
+  requester_scope TEXT NOT NULL,       -- terminal:<id>:<sessionEpoch> 或经核验的 room:<host>:<roomId>:<member>:<leaseEpoch>
   provider_id TEXT NOT NULL,
+  pairing_epoch TEXT NOT NULL,
+  network_epoch TEXT,                  -- 换网即失效
   capability_id TEXT NOT NULL,
-  target_origin TEXT,              -- 如 https://192.168.1.50:8123，observe 类可为 NULL
-  target_identity TEXT,            -- 如 tls_sha256:<hex> 或 service_id:<id>
-  allowed_methods TEXT,            -- JSON 数组，如 ["GET","HEAD"]
-  max_risk TEXT NOT NULL,          -- observe | scoped_read | mutating
+  manifest_hash TEXT NOT NULL,
+  target_origin TEXT,
+  target_identity TEXT,                -- 如 tls_sha256:<hex>（不接受自报明文 service_id）
+  allowed_methods TEXT,                -- JSON 数组，如 ["GET","HEAD"]
+  params_scope_digest TEXT,            -- 规范化参数约束摘要
+  credential_scope TEXT,               -- none | local_device_secret | vault:<id>
+  max_risk TEXT NOT NULL,              -- observe | scoped_read | mutating
   created_at INTEGER NOT NULL,
   expires_at INTEGER NOT NULL,
   revoked_at INTEGER
 );
 
--- 端侧任务主表（严格分离 execution_state 与 delivery_state）
+-- 端侧任务主表（组合幂等键 + CAS 派发代次 + 执行/送达分离）
 CREATE TABLE IF NOT EXISTS edge_jobs (
   id TEXT PRIMARY KEY,
-  idempotency_key TEXT NOT NULL UNIQUE,
+  requester_scope TEXT NOT NULL,
+  idempotency_key TEXT NOT NULL,
+  request_digest TEXT NOT NULL,        -- 规范化 (providerId, capabilityId, target, params) 摘要；同键异摘要返 409
   provider_id TEXT NOT NULL,
+  pairing_epoch TEXT NOT NULL,
+  dispatch_epoch INTEGER NOT NULL DEFAULT 0,
   capability_id TEXT NOT NULL,
+  manifest_hash TEXT NOT NULL,
   requester_terminal_id TEXT NOT NULL,
+  requester_session_epoch TEXT NOT NULL,
   requester_room_id TEXT,
   requester_handle TEXT,
   target_origin TEXT,
-  params_digest TEXT NOT NULL,     -- 参数摘要，不落敏感明文
-  execution_state TEXT NOT NULL,   -- pending_approval|queued|accepted|running|succeeded|failed|denied|canceled|expired|interrupted
-  delivery_state TEXT NOT NULL,    -- pending|delivered|acked
+  execution_state TEXT NOT NULL,       -- pending_approval|queued|accepted|running|reconciling|succeeded|failed|denied|canceled|expired|interrupted|unknown
+  delivery_state TEXT NOT NULL,        -- pending|delivered|acked
   last_completed_step TEXT,
-  result_summary TEXT,             -- 脱敏后摘要或受限结果引用
-  error_code TEXT,
-  error_message TEXT,              -- 脱敏后错误说明
+  result_path TEXT,                    -- 脱敏结果/分片文件相对路径（位于受保护 edge/results/，带 TTL GC）
+  result_summary TEXT,                 -- 脱敏短摘要
+  error_code TEXT,                     -- 固定安全错误码
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
-  deadline_at INTEGER NOT NULL
+  deadline_at INTEGER NOT NULL,
+  UNIQUE(requester_scope, idempotency_key)
 );
 
--- 不可变审计日志（零明文凭据）
+-- 不可变审计日志（零明文凭据与敏感响应）
 CREATE TABLE IF NOT EXISTS edge_audit (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   ts INTEGER NOT NULL,
   job_id TEXT,
-  actor TEXT NOT NULL,             -- terminal:<id> | user | device:<id> | plugin:<id>
-  event TEXT NOT NULL,             -- invoked|approved|denied|grant_revoked|completed|failed|withheld|policy_blocked
+  actor TEXT NOT NULL,                 -- terminal:<id> | user | device:<id> | node:<id> | plugin:<id>
+  event TEXT NOT NULL,                 -- invoked|approved|denied|grant_revoked|acked|completed|failed|withheld|policy_blocked|unknown
   provider_id TEXT NOT NULL,
   capability_id TEXT NOT NULL,
   target_origin TEXT,
-  detail TEXT                      -- 仅脱敏短说明/错误码
+  error_code TEXT
 );
 ```
 
 ---
 
-## §6 分期实施路线与验收矩阵
+## §6 分期实施路线与综合验收矩阵
 
 ### 6.1 分期路线
 
 | 阶段 | 核心交付 | 退出门禁 |
 | --- | --- | --- |
-| **Phase 0（当前）** | 完成本设计文档 `docs/edge-tools-v0.md` 并经多方（架构、安全、iOS/现场网络）Review 冻结接口契约 | 消除全部架构与安全阻塞项，合入 `main` |
-| **Phase 1（骨架 + 最小闭环）** | ① Daemon `src/edge/` + `/edge/*` 路由 + `roomKitClient.ts` 4 元工具；② PC 内置 Provider（`pc.system.info`、`pc.net.diag`、`pc.net.http`）与 Mac 设置/审批 UI；③ iOS & Android 内置 Provider（`mobile.net.path`、`mobile.net.diag`、`mobile.net.http`）与手机前台审批卡；④ 同步更新 `BOUNDARY.md` | 固定手机构建完成两个不同受控服务验收 + 双手机隔离 + 全套防 SSRF / 脱敏 / 取消单测全绿 |
-| **Phase 2（增强交互与 PC 特色能力）** | ① 移动端 `mobile.net.subscribe`（限时 WS/SSE）、`mobile.file.transfer`、`mobile.job.offline_bundle`（无外网热点任务包）；② Mac `pc.mac.shortcuts`、`pc.clipboard.*`、`pc.mac.notify`、`pc.capture.screen`；③ 跨节点 `mesh-peer` Provider 聚合 | 真机换网/锁屏恢复/离线热点批处理与 Mac 快捷指令白名单实测通过 |
-| **Phase 3（开放本地插件生态）** | `PluginHost`（JSON-RPC over stdio / 0600 socket）、`agentswitch plugins` CLI 与设置管理页、跨节点插件透传与插件 SDK 示例 | 恶意/越权/篡改/崩溃插件隔离测试全绿 |
+| **Phase 0（当前）** | 完成 `docs/edge-tools-v0.md` 并经架构、安全对抗与移动现场三方评审收口全部阻断项 | 三方 Review 全部通过后合入 `main` 冻结契约 |
+| **Phase 1（骨架 + 最小闭环）** | ① Daemon `src/edge/`（含 SSRF 守卫、TS `EdgeRedactor`、CAS 状态机、`core/protected.ts` 保护）+ `/edge/*` + `RoomKit` `extras[]` 4 元工具；② PC 内置 Provider（`pc.system.info`、`pc.net.diag`、`pc.net.http`）与 Mac / 无头 Linux 审批通道；③ iOS & Android 内置 Provider（`mobile.net.path`、`mobile.net.diag`、`mobile.net.http`）与前台审批卡；④ 同步更新 `BOUNDARY.md` | 全部安全、并发、PC 与下表 Phase 1 移动端真机验收用例全绿 |
+| **Phase 2（增强交互与 PC 特色能力）** | ① 移动端 `mobile.net.subscribe`、`mobile.file.download`/`upload`、`mobile.job.offline_bundle`（只读预发计划 + 现场重核重批）；② Mac `pc.mac.shortcuts`、`pc.clipboard.*`、`pc.mac.notify`、`pc.capture.screen`；③ 1-hop `mesh-peer` Provider 聚合 | 真机换网/离线热点重核/上传审批与跨节点 1-hop 验收全绿 |
+| **Phase 3（OS 隔离本地插件生态）** | OS 级低权限 `PluginHost`（JSON-RPC over stdio / 0600 socket + 整包校验 + 逐级禁链接）、`agentswitch plugins` CLI 与管理 UI、1-hop 插件透传 | 篡改/TOCTOU/降报/越权/崩溃/无限续命插件隔离测试全绿 |
 
-### 6.2 Phase 1 综合验收矩阵
+### 6.2 综合验收矩阵
+
+#### A. 安全、并发、PC 端侧与插件验收
 
 | 类别 | 验收场景 | 通过标准 |
 | --- | --- | --- |
-| **通用性** | 固定 iOS/Android 构建，接入两个数据格式完全不同的受控 HTTP 服务 | 仅改桌面 Agent 解析规则即可跑通，移动端零代码改动 |
-| **多设备隔离** | 两台手机 + 一台远端 Linux 节点同时在线并处于同一 Channel | 必须显式指定 `providerId`；A 手机审批/执行与 B 手机完全隔离；结果仅回到指定发起会话 |
-| **安全与防 SSRF** | 尝试访问 `127.0.0.1:4711/4713/8080`、`file://`、跨 host `302` 重定向、未授权 `POST`、超 512KB 响应、回包回显密码 | 全部在执行端或网关层硬拒绝/扣下，日志与返回中零明文凭据；`edge_audit` 留痕 |
-| **身份漂移防串权** | 在两处局域网复用同一 IP（如 `192.168.1.50`）但目标 TLS 证书不同 | 换网或证书指纹变更后旧 `edge_grants` 立即失效，强制重新弹前台审批 |
-| **真机权限与断网恢复** | iOS 首次拒绝/允许本地网络权限、切后台/锁屏、无外网热点+蜂窝、执行完成但回程断线 | 三路状态独立准确；锁屏中断明确标 `interrupted`；已执行未送达任务恢复后仅补交结果、不重复执行副作用操作 |
-| **PC 端侧能力** | 通过 `edge_invoke` 调本机与远端节点的 `pc.system.info` / `pc.net.diag` / `pc.net.http` | 权限范围由实际执行节点控制，审批卡与结果脱敏与移动端行为完全一致 |
-| **插件契约（Phase 3）** | 篡改插件二进制哈希、上报越权 `capabilityId`、插件无限挂起或崩溃 | 篡改拒绝启动、越权拒绝注册、挂起超时强杀、崩溃触发熔断且不影响 Daemon 其余业务 |
+| **防 SSRF 与最终拨号** | 构造 DNS 重绑定换答、混合双栈（公网 IPv4 + `::ffff:127.0.0.1`）、自定义/动态控制端口（含 `4714` 与 `modelGate` 随机端口）、同源与跨源 `302` 重定向 | 整次请求拒绝，**禁止目标端收到 0 个请求** |
+| **角色归属与多群隔离** | 历史缺 `role` 设备访问 `/edge/*`；手机 A 尝试操作手机 B 的 `jobId`；节点 A 试图改节点 B 授权或代批；同一终端跨多群发请求；切会话后查旧结果 | 全部硬拒绝并返回固定安全错误码；绝不借用群授权或泄露旧会话结果 |
+| **凭据与脱敏** | 响应头/正文/压缩超限/跨分片边界/异常文本回显密码；带凭据不可检二进制响应 | 执行端本地先脱敏/扣下，Daemon `EdgeRedactor` 兜底；缓存、上传、推送、日志（含 `remote/app.ts:176`）零明文泄露 |
+| **并发与幂等** | 两终端同 `idempotency_key`；同终端同键改参数；双并发 SSE 抢同一 `queued` 任务；撤权撞派发；结果丢 ACK 后重启 | 不同终端互不冲突，同终端异参返 `409`；CAS 更新仅 1 条成功 `[1,0]`；重复回包不改终态；未落盘参数重启置 `expired` |
+| **PC 与无头 Linux** | 在 Mac 与无头 Linux 节点执行 `pc.system.info` / `pc.net.diag` / `pc.net.http`，通过 Mac 弹窗 / Linux `agentswitch edge approve` 审批 | 权限与审批完全归属执行节点，4 元工具在 `LISTS_ONCE` CLI（Codex/OpenCode/Grok/agy）及 `pi` 与跨节点群聊下全部正常调用 |
+| **插件沙箱（Phase 3）** | 校验后换文件/符号链接逃逸、降报风险、上报未批能力、进度无限续命、崩溃/挂起 | 全部拒绝或按绝对 `deadlineMs` 强杀标 `unknown`（不误报 `canceled`），不影响 Daemon 其余业务 |
+
+#### B. 移动端真机与协议验收（分开记录 iPhone 与 Android；iOS 后台测试须脱离 Xcode 调试器）
+
+| 阶段 | 操作 | 通过条件 |
+| --- | --- | --- |
+| 1 | 固定两端构建，接入两个受控 HTTPS 服务，换数据格式 | 仅调整桌面解析；缺少声明的发现类型显示不可用，不新增隐式探测 |
+| 1 | iOS 首次前台拒绝、允许、撤销；Android 当前 `targetSdk 36` 与未来 `targetSdk >= 37` 分支分别覆盖 | 权限拒绝、未找到服务、目标身份不符和超时能区分；另回归原 AS 连接 |
+| 1 | SSE 仍有下行但手机无法 POST、旧连接迟到回复、半帧断流 | 回程过期降 `unknown`，新连接不接受旧代次确认；未落盘事件通过 `/edge/jobs/pending` 补领，不重复开工 |
+| 1 | 无通知权限、Android 无终端运行、iPhone 当前看节点 B 时收到节点 A 的待办提示 | 前台可查原节点待办；过期、撤配或错设备均拒绝，绝不误投节点 B |
+| 1 | 手机前台但 App 已锁；锁屏时比较已有连接与需重读凭据的新连接 | 不接新单、不泄露详情；解锁前不可读的资料不降级；锁屏本身先标 `reconciling` 不决定任务终态 |
+| 1 | 同接口同 IP 换现场且证书改变；另测 VPN 重叠、访客隔离网与无外网热点加蜂窝 | 目标、回程、执行资格独立报告；现场链路断开后不切默认网继续旧请求 |
+| 1 | 任务已送到目标时杀进程；另测结果已落盘但回传确认丢失 | 前者标 `unknown` 先核实，后者只补回传；取消与超时都不伪报现场已撤回 |
+| 2 | 切热点测试离线只读计划：计划到期、离线撤销与用户本机停止 | 现场重验和重批，过期不执行；取消待确认与已停止有区分，恢复后仅对账补交 |
+| 2 | 无事件订阅超时、下载与外发上传审批分离、同源及跨源重定向 | 限时可结束；上传按 `mutating` 单独确认；不自动跟随任何跳转，无法落实的传输禁用 |
