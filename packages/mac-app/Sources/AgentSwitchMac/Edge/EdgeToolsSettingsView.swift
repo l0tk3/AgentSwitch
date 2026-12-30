@@ -126,10 +126,13 @@ struct EdgeToolsSettingsView: View {
     // MARK: - This Mac's Edge Tools (#7191)
 
     private var thisMacSection: some View {
-        Section {
+        let support = store.settingsSupport
+        let checking = !store.hasLoaded && store.loading
+        return Section {
             EdgeRemotePhoneApprovalRowView(
                 remotePhoneApprovals: store.settings.remotePhoneApprovals,
-                supported: store.settingsSupported,
+                support: support,
+                checking: checking,
                 busy: store.busySettings,
                 syncVersion: store.syncVersion
             ) { next in
@@ -140,17 +143,34 @@ struct EdgeToolsSettingsView: View {
                 Text("Peer Nodes Allowed to Call This Mac")
                     .font(look.isClassic ? .subheadline.weight(.medium) : .system(size: 11.5, weight: .semibold, design: .monospaced))
                     .foregroundStyle(look.isClassic ? .primary : Look.ink)
-                Text("Paired PCs stay off by default until enabled here. Turning off revokes peer grants immediately.")
-                    .font(look.isClassic ? .caption : .system(size: 10.5, design: .monospaced))
-                    .foregroundStyle(look.isClassic ? .secondary : Look.ink2)
+                switch support {
+                case .supported:
+                    Text("Paired PCs stay off by default until enabled here. Turning off revokes peer grants immediately.")
+                        .font(look.isClassic ? .caption : .system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(look.isClassic ? .secondary : Look.ink2)
+                case .unknown:
+                    Text(checking
+                         ? "Checking daemon support for per-node Edge access…"
+                         : "Daemon support for per-node Edge access is not confirmed yet. Refresh to retry.")
+                        .font(look.isClassic ? .caption : .system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(store.peerNodes.isEmpty || checking ? (look.isClassic ? .secondary : Look.ink2) : Color.waiting)
+                case .unsupported:
+                    Text("Update the local daemon to control per-node Edge access. Older daemons do not enforce per-node blocking.")
+                        .font(look.isClassic ? .caption : .system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(store.peerNodes.isEmpty ? (look.isClassic ? .secondary : Look.ink2) : Color.waiting)
+                }
             }
             .padding(.vertical, 2)
 
             if store.peerNodes.isEmpty {
-                Text("No paired peer nodes. Paired Macs or Linux hosts appear here and stay off until enabled.")
+                Text(
+                    support == .supported
+                        ? "No paired peer nodes. Paired Macs or Linux hosts appear here and stay off until enabled."
+                        : "No paired peer nodes."
+                )
                     .font(look.isClassic ? .callout : .system(size: 11, design: .monospaced))
                     .foregroundStyle(look.isClassic ? .secondary : Look.ink2)
-            } else {
+            } else if support == .supported {
                 ForEach(store.peerNodes) { node in
                     EdgeDeviceRowView(
                         device: node,
@@ -159,6 +179,10 @@ struct EdgeToolsSettingsView: View {
                     ) { next in
                         Task { await store.setDeviceEnabled(node, enabled: next, client: model.client) }
                     }
+                }
+            } else {
+                ForEach(store.peerNodes) { node in
+                    EdgeUnavailablePeerNodeRowView(device: node, support: support, checking: checking)
                 }
             }
         } header: {
@@ -415,7 +439,8 @@ private struct EdgeProviderRowView: View {
 
 private struct EdgeRemotePhoneApprovalRowView: View {
     let remotePhoneApprovals: Bool
-    let supported: Bool
+    let support: EdgeToolsStore.SettingsSupport
+    let checking: Bool
     let busy: Bool
     let syncVersion: Int
     let onToggle: @MainActor (Bool) -> Void
@@ -425,17 +450,32 @@ private struct EdgeRemotePhoneApprovalRowView: View {
 
     init(
         remotePhoneApprovals: Bool,
-        supported: Bool,
+        support: EdgeToolsStore.SettingsSupport,
+        checking: Bool = false,
         busy: Bool,
         syncVersion: Int,
         onToggle: @escaping @MainActor (Bool) -> Void
     ) {
         self.remotePhoneApprovals = remotePhoneApprovals
-        self.supported = supported
+        self.support = support
+        self.checking = checking
         self.busy = busy
         self.syncVersion = syncVersion
         self.onToggle = onToggle
         _isOn = State(initialValue: remotePhoneApprovals)
+    }
+
+    private var helperText: String {
+        switch support {
+        case .supported:
+            return "When enabled, paired phones can approve or deny this Mac's pc.* requests remotely. Off by default."
+        case .unknown:
+            return checking
+                ? "Checking daemon support…"
+                : "Daemon support for remote phone approvals is not confirmed yet. Refresh to retry."
+        case .unsupported:
+            return "Update the local daemon to configure remote phone approvals."
+        }
     }
 
     var body: some View {
@@ -444,17 +484,13 @@ private struct EdgeRemotePhoneApprovalRowView: View {
                 Text("Allow Paired Phones to Approve Local Requests")
                     .font(look.isClassic ? .body : .system(size: 12, design: .monospaced))
                     .foregroundStyle(look.isClassic ? .primary : Look.ink)
-                Text(
-                    supported
-                        ? "When enabled, paired phones can approve or deny this Mac's pc.* requests remotely. Off by default."
-                        : "Update the local daemon to configure remote phone approvals."
-                )
+                Text(helperText)
                     .font(look.isClassic ? .caption : .system(size: 10.5, design: .monospaced))
                     .foregroundStyle(look.isClassic ? .secondary : Look.ink2)
                     .fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 12)
-            if supported {
+            if support == .supported {
                 if !isOn {
                     Text("Off")
                         .font(look.isClassic ? .caption : .system(size: 10.5, design: .monospaced))
@@ -475,7 +511,7 @@ private struct EdgeRemotePhoneApprovalRowView: View {
                         .disabled(busy)
                 }
             } else {
-                Text("Unavailable")
+                Text(support == .unknown ? (checking ? "Checking…" : "Unconfirmed") : "Unavailable")
                     .font(look.isClassic ? .caption : .system(size: 10.5, design: .monospaced))
                     .foregroundStyle(Look.faint)
                     .padding(.top, 2)
@@ -483,7 +519,7 @@ private struct EdgeRemotePhoneApprovalRowView: View {
         }
         .padding(.vertical, 2)
         .onChange(of: isOn) { _, next in
-            guard supported, next != remotePhoneApprovals else { return }
+            guard support == .supported, next != remotePhoneApprovals else { return }
             onToggle(next)
         }
         .onChange(of: remotePhoneApprovals) { _, server in
@@ -491,6 +527,63 @@ private struct EdgeRemotePhoneApprovalRowView: View {
         }
         .onChange(of: syncVersion) { _, _ in
             if isOn != remotePhoneApprovals { isOn = remotePhoneApprovals }
+        }
+    }
+}
+
+/// Non-interactive peer node row shown when daemon support is `.unknown` or `.unsupported` (`#7235`, `#7238`):
+/// distinguishes unconfirmed vs unsupported older daemon and never labels an uncontrolled node as `Off`.
+private struct EdgeUnavailablePeerNodeRowView: View {
+    let device: EdgeDeviceSetting
+    let support: EdgeToolsStore.SettingsSupport
+    let checking: Bool
+    @Environment(\.interfaceLook) private var look
+
+    private var metadataLine: String {
+        var parts = [device.platform]
+        if let fp = device.shortFingerprint {
+            parts.append("fp \(fp)")
+        }
+        parts.append("epoch \(device.pairingEpoch.prefix(8))")
+        return parts.joined(separator: " · ")
+    }
+
+    private var detailText: String {
+        switch support {
+        case .unknown:
+            return checking ? metadataLine : "\(metadataLine) · Support not confirmed"
+        case .unsupported:
+            return "\(metadataLine) · Daemon update required"
+        case .supported:
+            return metadataLine
+        }
+    }
+
+    private var trailingBadge: String {
+        switch support {
+        case .unknown:
+            return checking ? "Checking…" : "Unconfirmed"
+        case .unsupported:
+            return "Unavailable"
+        case .supported:
+            return ""
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(device.name)
+                    .font(look.isClassic ? .body : .system(size: 12, design: .monospaced))
+                    .foregroundStyle(look.isClassic ? .primary : Look.ink)
+                Text(detailText)
+                    .font(look.isClassic ? .caption.monospaced() : .system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(checking ? (look.isClassic ? .secondary : Look.faint) : Color.waiting)
+            }
+            Spacer(minLength: 12)
+            Text(trailingBadge)
+                .font(look.isClassic ? .caption : .system(size: 10.5, design: .monospaced))
+                .foregroundStyle(Look.faint)
         }
     }
 }

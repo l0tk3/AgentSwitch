@@ -651,17 +651,27 @@ final class EdgeToolsStoreTests: XCTestCase {
         actor SovereignTransport: HTTPTransport {
             var remotePhoneApprovals = false
             var settings404 = false
+            var settings503 = false
             var failSettingsPatch = false
             var peerEnabled = false
+            var peerEpoch = "ep-n1"
             var phoneEnabled = true
             var peerGrantActive = true
+            var pendingJSON: String?
             var heldPath: String?
+            var holdMethod: String?
             var holdContinuation: CheckedContinuation<Void, Never>?
             var readPaths = Set<String>()
+            var patchedPaths: [String] = []
 
             func setSettings404(_ value: Bool) { settings404 = value }
+            func setSettings503(_ value: Bool) { settings503 = value }
             func setFailSettingsPatch(_ value: Bool) { failSettingsPatch = value }
-            func hold(_ path: String) { heldPath = path; readPaths.removeAll() }
+            func setPeerEpoch(_ value: String) { peerEpoch = value }
+            func setPendingJSON(_ value: String?) { pendingJSON = value }
+            func clearPatchedPaths() { patchedPaths.removeAll() }
+            func recordedPatchedPaths() -> [String] { patchedPaths }
+            func hold(_ path: String, method: String? = nil) { heldPath = path; holdMethod = method; readPaths.removeAll() }
             func waitHeld() async throws {
                 for _ in 0..<500 {
                     if holdContinuation != nil { return }
@@ -688,6 +698,9 @@ final class EdgeToolsStoreTests: XCTestCase {
                     if settings404 {
                         status = 404
                         body = "404 Not Found"
+                    } else if settings503 {
+                        status = 503
+                        body = #"{"error":"service_unavailable"}"#
                     } else {
                         body = #"{"settings":{"remotePhoneApprovals":\#(remotePhoneApprovals)}}"#
                     }
@@ -711,7 +724,7 @@ final class EdgeToolsStoreTests: XCTestCase {
                 case ("GET", "/edge/devices"):
                     body = """
                     {"devices":[
-                      {"deviceId":"node-1","name":"Mac Studio","platform":"macos","role":"node","fingerprint":"a1b2c3d4e5f67890","edgeEnabled":\(peerEnabled),"pairingEpoch":"ep-n1","updatedAt":100},
+                      {"deviceId":"node-1","name":"Mac Studio","platform":"macos","role":"node","fingerprint":"a1b2c3d4e5f67890","edgeEnabled":\(peerEnabled),"pairingEpoch":"\(peerEpoch)","updatedAt":100},
                       {"deviceId":"phone-1","name":"iPhone","platform":"ios","role":"phone","fingerprint":null,"edgeEnabled":\(phoneEnabled),"pairingEpoch":"ep-p1","updatedAt":100},
                       {"deviceId":"legacy-1","name":"Old Device","platform":"ios","role":null,"edgeEnabled":false,"pairingEpoch":"ep-old","updatedAt":90}
                     ]}
@@ -721,9 +734,12 @@ final class EdgeToolsStoreTests: XCTestCase {
                        let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                        let next = obj["edgeEnabled"] as? Bool {
                         peerEnabled = next
-                        if !next { peerGrantActive = false }
+                        if !next {
+                            peerGrantActive = false
+                            pendingJSON = nil
+                        }
                     }
-                    body = #"{"setting":{"deviceId":"node-1","edgeEnabled":\#(peerEnabled),"pairingEpoch":"ep-n1","updatedAt":200}}"#
+                    body = #"{"setting":{"deviceId":"node-1","edgeEnabled":\#(peerEnabled),"pairingEpoch":"\#(peerEpoch)","updatedAt":200}}"#
                 case ("PATCH", "/edge/devices/phone-1"):
                     if let data = request.httpBody,
                        let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -736,14 +752,16 @@ final class EdgeToolsStoreTests: XCTestCase {
                         ? #"{"grants":[{"id":"g-peer","requesterScope":"peer:node-1","providerId":"local","pairingEpoch":"ep-n1","capabilityId":"pc.system.info","manifestHash":"mh","effectiveRisk":"observe","credentialRef":"none","credentialVersion":"0","createdAt":10,"expiresAt":2000000000000}]}"#
                         : #"{"grants":[]}"#
                 case ("GET", "/edge/admin/pending"):
-                    body = #"{"pending":[]}"#
+                    body = pendingJSON.map { "{\"pending\":[\($0)]}" } ?? #"{"pending":[]}"#
                 default:
                     status = 404
                     body = "404 Not Found"
                 }
                 if verb == "GET" { readPaths.insert(path) }
-                if path == heldPath {
+                if verb == "PATCH" { patchedPaths.append(path) }
+                if path == heldPath, holdMethod == nil || holdMethod == verb {
                     heldPath = nil
+                    holdMethod = nil
                     await withCheckedContinuation { holdContinuation = $0 }
                 }
                 let headers = status == 404 && body == "404 Not Found"
@@ -753,10 +771,12 @@ final class EdgeToolsStoreTests: XCTestCase {
             }
         }
 
-        // 1) Initial load separates pairedPhones, peerNodes, and legacyUnroledDevices; remotePhoneApprovals defaults false.
+        // 1) Initial load starts fail-closed (`settingsSupported == false`, `remotePhoneApprovals == false`),
+        //    then separates pairedPhones, peerNodes, and legacyUnroledDevices once daemon responds 200.
         let transport = SovereignTransport()
         let client = DaemonClient(port: 4711, transport: transport)
         let store = EdgeToolsStore()
+        XCTAssertFalse(store.settingsSupported)
         XCTAssertFalse(store.settings.remotePhoneApprovals)
         await store.refreshAll(client: client)
         XCTAssertFalse(store.unsupported)
@@ -795,11 +815,15 @@ final class EdgeToolsStoreTests: XCTestCase {
         XCTAssertTrue(store.settings.remotePhoneApprovals)
         XCTAssertEqual(store.peerNodes.first?.edgeEnabled, true)
 
-        // Turning peer node OFF refreshes grants immediately so revoked peer grant disappears.
+        // Turning peer node OFF refreshes grants AND pending immediately so revoked peer grant & cancelled pending disappear (#7236).
+        await transport.setPendingJSON(samplePendingJSON(jobId: "job-peer-1"))
+        await store.pollPending(client: client, notify: false)
+        XCTAssertEqual(store.pending.map(\.jobId), ["job-peer-1"])
         let enabledNode = try XCTUnwrap(store.peerNodes.first)
         await store.setDeviceEnabled(enabledNode, enabled: false, client: client)
         XCTAssertEqual(store.peerNodes.first?.edgeEnabled, false)
         XCTAssertTrue(store.grants.isEmpty)
+        XCTAssertTrue(store.pending.isEmpty)
 
         // 3) Failed PATCH /edge/settings preserves server value and bumps syncVersion so UI switch snaps back.
         await transport.setFailSettingsPatch(true)
@@ -810,26 +834,101 @@ final class EdgeToolsStoreTests: XCTestCase {
         XCTAssertGreaterThan(store.syncVersion, syncBeforeFail)
         await transport.setFailSettingsPatch(false)
 
-        // 4) Older daemon (< 07b11db8): /edge/settings returns 404 while other 4 Edge routes return 200.
-        // Must degrade ONLY settingsSupported to false, fail-closed remotePhoneApprovals = false, keep unsupported = false and errorMessage = nil.
+        // 4) Older daemon (< 07b11db8): /edge/settings returns 404 while other 4 Edge routes return 200 (#7235).
+        // Must degrade settingsSupport to .unsupported, block peer-node PATCH without hitting network, keep phone PATCH working,
+        // fail-closed remotePhoneApprovals = false, keep unsupported = false and errorMessage = nil on refresh.
         await transport.setSettings404(true)
         await store.refreshAll(client: client)
         XCTAssertFalse(store.unsupported)
+        XCTAssertEqual(store.settingsSupport, .unsupported)
         XCTAssertFalse(store.settingsSupported)
         XCTAssertFalse(store.settings.remotePhoneApprovals)
         XCTAssertNil(store.errorMessage)
         XCTAssertEqual(store.pairedPhones.map(\.deviceId), ["phone-1"])
 
-        // 5) Late pre-restart 404 on /edge/settings after resetUnsupported() must NOT hide newly upgraded /edge/settings.
-        await transport.hold("/edge/settings")
+        await transport.clearPatchedPaths()
+        let legacyDaemonNode = try XCTUnwrap(store.peerNodes.first)
+        let syncBeforeBlockedNode = store.syncVersion
+        await store.setDeviceEnabled(legacyDaemonNode, enabled: true, client: client)
+        XCTAssertGreaterThan(store.syncVersion, syncBeforeBlockedNode)
+        XCTAssertNotNil(store.errorMessage)
+        let patchesAfterNodeBlock = await transport.recordedPatchedPaths()
+        XCTAssertTrue(patchesAfterNodeBlock.isEmpty, "Older daemon must not receive PATCH for role=node")
+
+        // Paired phone toggle remains operable on older daemons.
+        let legacyDaemonPhone = try XCTUnwrap(store.pairedPhones.first)
+        await store.setDeviceEnabled(legacyDaemonPhone, enabled: false, client: client)
+        XCTAssertEqual(store.pairedPhones.first?.edgeEnabled, false)
+        let patchesAfterPhoneToggle = await transport.recordedPatchedPaths()
+        XCTAssertEqual(patchesAfterPhoneToggle, ["/edge/devices/phone-1"])
+
+        // 5) First /edge/settings returning 503 leaves settingsSupport == .unknown (fail-closed) and blocks peer-node PATCH (#7238).
+        do {
+            let t503 = SovereignTransport()
+            let c503 = DaemonClient(port: 4711, transport: t503)
+            let s503 = EdgeToolsStore()
+            await t503.setSettings503(true)
+            await s503.refreshAll(client: c503)
+            XCTAssertEqual(s503.settingsSupport, .unknown)
+            XCTAssertFalse(s503.settingsSupported)
+            let n503 = try XCTUnwrap(s503.peerNodes.first)
+            let p503 = try XCTUnwrap(s503.pairedPhones.first)
+            await s503.setDeviceEnabled(n503, enabled: true, client: c503)
+            await s503.setDeviceEnabled(p503, enabled: false, client: c503)
+            let patches503 = await t503.recordedPatchedPaths()
+            XCTAssertEqual(patches503, ["/edge/devices/phone-1"])
+        }
+
+        // 6) Late pre-restart 404 on /edge/settings after resetUnsupported() must NOT hide newly upgraded /edge/settings,
+        //    and resetUnsupported() stays fail-closed (.unknown) until post-restart 200 arrives.
+        await transport.hold("/edge/settings", method: "GET")
         let late404 = Task { await store.refreshAll(client: client) }
         try await transport.waitHeld()
         store.resetUnsupported()
+        XCTAssertEqual(store.settingsSupport, .unknown)
+        XCTAssertFalse(store.settingsSupported)
         await transport.setSettings404(false)
         await transport.release()
         await late404.value
         await store.refreshAll(client: client)
+        XCTAssertEqual(store.settingsSupport, .supported)
         XCTAssertTrue(store.settingsSupported)
         XCTAssertTrue(store.settings.remotePhoneApprovals)
+
+        // 7) Late pre-restart PATCH responses (settings 200/404 and peer-node 200) must be dropped after resetUnsupported() (#7237, #7238).
+        do {
+            let tLate = SovereignTransport()
+            let cLate = DaemonClient(port: 4711, transport: tLate)
+            let sLate = EdgeToolsStore()
+            await sLate.refreshAll(client: cLate)
+            await tLate.hold("/edge/settings", method: "PATCH")
+            let latePatch = Task { await sLate.setRemotePhoneApprovals(true, client: cLate) }
+            try await tLate.waitHeld()
+            sLate.resetUnsupported()
+            await tLate.setSettings404(true)
+            await sLate.refreshAll(client: cLate)
+            XCTAssertEqual(sLate.settingsSupport, .unsupported)
+            await tLate.release()
+            await latePatch.value
+            XCTAssertEqual(sLate.settingsSupport, .unsupported)
+            XCTAssertFalse(sLate.settings.remotePhoneApprovals)
+            XCTAssertNil(sLate.statusMessage)
+        }
+
+        // 8) Stale row callback after pairingEpoch rotation on same deviceId must NOT send PATCH (#7237).
+        do {
+            let tRot = SovereignTransport()
+            let cRot = DaemonClient(port: 4711, transport: tRot)
+            let sRot = EdgeToolsStore()
+            await sRot.refreshAll(client: cRot)
+            let oldEpochNode = try XCTUnwrap(sRot.peerNodes.first)
+            await tRot.setPeerEpoch("ep-n2")
+            await sRot.refreshAll(client: cRot)
+            XCTAssertEqual(sRot.peerNodes.first?.pairingEpoch, "ep-n2")
+            await tRot.clearPatchedPaths()
+            await sRot.setDeviceEnabled(oldEpochNode, enabled: true, client: cRot)
+            let patchesRot = await tRot.recordedPatchedPaths()
+            XCTAssertTrue(patchesRot.isEmpty, "Stale pairingEpoch row callback must not send PATCH")
+        }
     }
 }
