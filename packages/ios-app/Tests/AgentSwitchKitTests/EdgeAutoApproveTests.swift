@@ -486,6 +486,186 @@ final class EdgeAutoApproveTests: XCTestCase {
             XCTAssertTrue(snap.pendingApprovals.isEmpty, "SSRF-blocked auto-job must not fall back to popping manual sheet")
         }
     }
+
+    // MARK: - 7. Hardening Regressions (#7422, #7423, #7435)
+
+    func testLockUnlockDuringInFlightApprovalAndExactProbeDeadlineBudget() async throws {
+        // 1) Probe timeout budget respects exact remaining deadline (< 1s never inflated to 1s, #7422 ③)
+        do {
+            let job = makeHttpsDiagJob(jobId: "budget-25ms")
+            let api = AutoApproveMockAPI(epoch: "pe-1", pendingJobs: [job], canonicalParams: canonDiag, networkEpoch: "net-A")
+            let seenTimeout = OSAllocatedUnfairLock<Double>(initialState: 0)
+            let rt = EdgeRuntime(
+                nodeFingerprint: fp,
+                deviceId: "dev-1",
+                api: api,
+                store: MemoryEdgePartitionStore(),
+                executor: AutoApproveMockExecutor(),
+                gate: EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true),
+                localNetwork: .granted,
+                networkEpoch: "net-A",
+                targetIdentityProber: { _, _, timeout in
+                    seenTimeout.withLock { $0 = timeout }
+                    return "tls_sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                },
+                nowMs: { 89_975 }
+            )
+            _ = try await rt.registerAndReconcile()
+            await rt.waitForAllRunningJobs()
+            let t = seenTimeout.withLock { $0 }
+            XCTAssertGreaterThan(t, 0)
+            XCTAssertLessThanOrEqual(t, 0.025)
+        }
+
+        // 2) Lock -> Unlock while `/approval` is suspended MUST NOT start executor (#7422 ①)
+        do {
+            let job = makePathJob(jobId: "lock-during-approval")
+            let api = AutoApproveMockAPI(epoch: "pe-1", pendingJobs: [job], canonicalParams: canonPath)
+            let gate = ProbeSuspendGate()
+            api.setApprovalPause(gate)
+            let exec = AutoApproveMockExecutor()
+            let open = EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true)
+            let locked = EdgeExecutionGate(isForeground: true, isDeviceUnlocked: false, isAppUnlocked: true, edgeEnabled: true)
+            let rt = EdgeRuntime(
+                nodeFingerprint: fp,
+                deviceId: "dev-1",
+                api: api,
+                store: MemoryEdgePartitionStore(),
+                executor: exec,
+                gate: open,
+                localNetwork: .granted,
+                networkEpoch: "net-A",
+                nowMs: { 2_000 }
+            )
+            _ = try await rt.registerAndReconcile()
+            await gate.waitUntilEntered()
+            await rt.updateGate(locked)
+            await rt.updateGate(open)
+            gate.resume()
+            await rt.waitForAllRunningJobs()
+            XCTAssertEqual(exec.records.count, 0, "Auto-approved job spanning lock->unlock must not execute")
+        }
+    }
+
+    func testRetiredProbeDoesNotPoisonNewNetworkAndPreemptedOrDeniedJobRecoversWithoutOrphaning() async throws {
+        // 1) Stale net-A localNetworkPolicyDenied does NOT poison net-B (#7423 ①)
+        do {
+            let job = makeHttpsDiagJob(jobId: "stale-net-deny")
+            let api = AutoApproveMockAPI(epoch: "pe-1", pendingJobs: [job], canonicalParams: canonDiag, networkEpoch: "net-B")
+            let gate = ProbeSuspendGate()
+            let deniedCount = OSAllocatedUnfairLock<Int>(initialState: 0)
+            let rt = EdgeRuntime(
+                nodeFingerprint: fp,
+                deviceId: "dev-1",
+                api: api,
+                store: MemoryEdgePartitionStore(),
+                executor: AutoApproveMockExecutor(),
+                gate: EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true),
+                localNetwork: .granted,
+                networkEpoch: "net-A",
+                targetIdentityProber: { _, _, _ in
+                    try? await gate.suspend()
+                    throw EdgeFailure(.edgeCapabilityUnavailable, localNetworkPolicyDenied: true)
+                },
+                nowMs: { 2_000 },
+                onLocalNetworkPolicyDenied: { deniedCount.withLock { $0 += 1 } }
+            )
+            _ = try await rt.registerAndReconcile()
+            await gate.waitUntilEntered()
+            await rt.updateNetwork(localNetwork: .granted, networkEpoch: "net-B")
+            gate.resume()
+            await rt.waitForAllRunningJobs()
+            XCTAssertEqual(deniedCount.withLock { $0 }, 0, "Retired net-A probe must not poison net-B")
+        }
+
+        // 2) Preempted probe before `/approval` (lock->unlock) AND TN3179 denial->grant recover cleanly (no permanent orphan, #7435)
+        do {
+            let job = makeHttpsDiagJob(jobId: "orphan-recover")
+            let api = AutoApproveMockAPI(epoch: "pe-1", pendingJobs: [job], canonicalParams: canonDiag, networkEpoch: "net-A")
+            let exec = AutoApproveMockExecutor()
+            let failFirstAsLocalNetDenied = OSAllocatedUnfairLock<Bool>(initialState: true)
+            let rt = EdgeRuntime(
+                nodeFingerprint: fp,
+                deviceId: "dev-1",
+                api: api,
+                store: MemoryEdgePartitionStore(),
+                executor: exec,
+                gate: EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true),
+                localNetwork: .undetermined,
+                networkEpoch: "net-A",
+                targetIdentityProber: { _, _, _ in
+                    let shouldFail = failFirstAsLocalNetDenied.withLock { v -> Bool in
+                        if v { v = false; return true }
+                        return false
+                    }
+                    if shouldFail {
+                        throw EdgeFailure(.edgeCapabilityUnavailable, localNetworkPolicyDenied: true)
+                    }
+                    return "tls_sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                },
+                nowMs: { 2_000 }
+            )
+            _ = try await rt.registerAndReconcile()
+            await rt.waitForAllRunningJobs()
+            XCTAssertEqual(api.approvals.count, 0)
+
+            // User later grants Local Network permission -> job recovers automatically without being orphaned!
+            await rt.updateNetwork(localNetwork: .granted, networkEpoch: "net-A")
+            await rt.waitForAllRunningJobs()
+            XCTAssertEqual(api.approvals.count, 1)
+            XCTAssertEqual(exec.records.count, 1)
+        }
+
+        // 3) Pre-approval lock -> unlock with slow non-cancellable probe 1:
+        //    Cancellation synchronously releases active reservation so unlock immediately runs attempt 2 once,
+        //    and late probe 1 returning afterwards NEVER clobbers attempt 2's committed state (#7435, #7436 ①).
+        do {
+            let job = makeHttpsDiagJob(jobId: "lock-unlock-probe")
+            let api = AutoApproveMockAPI(epoch: "pe-1", pendingJobs: [job], canonicalParams: canonDiag, networkEpoch: "net-A")
+            let exec = AutoApproveMockExecutor()
+            let firstProbeGate = ProbeSuspendGate()
+            let probeCount = OSAllocatedUnfairLock<Int>(initialState: 0)
+            let open = EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true)
+            let locked = EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: false, edgeEnabled: true)
+
+            let rt = EdgeRuntime(
+                nodeFingerprint: fp,
+                deviceId: "dev-1",
+                api: api,
+                store: MemoryEdgePartitionStore(),
+                executor: exec,
+                gate: open,
+                localNetwork: .granted,
+                networkEpoch: "net-A",
+                targetIdentityProber: { _, _, _ in
+                    let n = probeCount.withLock { c -> Int in c += 1; return c }
+                    if n == 1 {
+                        // Ignore cancellation to simulate slow blocking probe returning late
+                        try? await firstProbeGate.suspend()
+                    }
+                    return "tls_sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+                },
+                nowMs: { 2_000 }
+            )
+
+            _ = try await rt.registerAndReconcile()
+            await firstProbeGate.waitUntilEntered()
+            // Lock cancels probe 1 & synchronously releases active reservation; unlock immediately launches attempt 2
+            await rt.updateGate(locked)
+            await rt.updateGate(open)
+            await rt.waitForAllRunningJobs()
+            XCTAssertEqual(api.approvals.count, 1, "Unlock must immediately recover job without orphaning")
+            XCTAssertEqual(exec.records.count, 1)
+
+            // Late probe 1 finally returns -> must NOT clear committed state or double-approve on subsequent heartbeat!
+            firstProbeGate.resume()
+            for _ in 0..<20 { await Task.yield() }
+            await rt.handleSSEMessage(SSEMessage(id: nil, event: "heartbeat", data: #"{"deviceId":"dev-1","pairingEpoch":"pe-1","connectionEpoch":"c1","ts":2500}"#))
+            await rt.waitForAllRunningJobs()
+            XCTAssertEqual(api.approvals.count, 1, "Late probe 1 must never clear committed reservation or trigger duplicate approval")
+            XCTAssertEqual(exec.records.count, 1)
+        }
+    }
 }
 
 // MARK: - Deterministic Test Doubles
@@ -583,6 +763,7 @@ private final class AutoApproveMockAPI: EdgeBackhaulAPI, @unchecked Sendable {
         var canonicalParams: String
         var networkEpoch: String?
         var approvalError: Error?
+        var approvalPause: ProbeSuspendGate?
         var approvals: [ApprovalRecord] = []
         var results: [EdgeResultBody] = []
     }
@@ -593,12 +774,14 @@ private final class AutoApproveMockAPI: EdgeBackhaulAPI, @unchecked Sendable {
             pendingJobs: pendingJobs,
             canonicalParams: canonicalParams,
             networkEpoch: networkEpoch,
-            approvalError: nil
+            approvalError: nil,
+            approvalPause: nil
         ))
     }
 
     func setEpoch(_ epoch: String) { lock.withLock { $0.epoch = epoch } }
     func setApprovalError(_ err: Error?) { lock.withLock { $0.approvalError = err } }
+    func setApprovalPause(_ pause: ProbeSuspendGate?) { lock.withLock { $0.approvalPause = pause } }
     var approvals: [ApprovalRecord] { lock.withLock { $0.approvals } }
     var results: [EdgeResultBody] { lock.withLock { $0.results } }
 
@@ -625,10 +808,11 @@ private final class AutoApproveMockAPI: EdgeBackhaulAPI, @unchecked Sendable {
     }
 
     func edgeSubmitApproval(jobId: String, body: EdgeApprovalBody) async throws -> EdgeApprovalReply {
-        let (ep, canon, net, err) = lock.withLock { state -> (String, String, String?, Error?) in
+        let (ep, canon, net, err, pause) = lock.withLock { state -> (String, String, String?, Error?, ProbeSuspendGate?) in
             state.approvals.append(ApprovalRecord(jobId: jobId, body: body))
-            return (state.epoch, state.canonicalParams, state.networkEpoch, state.approvalError)
+            return (state.epoch, state.canonicalParams, state.networkEpoch, state.approvalError, state.approvalPause)
         }
+        if let pause { try? await pause.suspend() }
         if let err { throw err }
         let lease = EdgeExecLease(
             jobId: jobId,
