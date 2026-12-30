@@ -90,6 +90,8 @@ describe("Edge API Role Matrix, Cross-Node Isolation, Vault Rotation, Mobile Flo
   it("enforces REMOTE_ROUTES boundary and rejects remote callers, missing-role devices, and cross-role calls", async () => {
     // Admin routes MUST NOT be on REMOTE_ROUTES
     for (const [m, p] of [
+      ["GET", "/edge/settings"],
+      ["PATCH", "/edge/settings"],
       ["GET", "/edge/providers"],
       ["GET", "/edge/devices"],
       ["PATCH", "/edge/devices/abc"],
@@ -110,6 +112,8 @@ describe("Edge API Role Matrix, Cross-Node Isolation, Vault Rotation, Mobile Flo
       ["POST", "/edge/jobs/j1/approval"],
       ["POST", "/edge/jobs/j1/progress"],
       ["POST", "/edge/jobs/j1/result"],
+      ["GET", "/edge/local-approvals/pending"],
+      ["POST", "/edge/local-approvals/j1/decision"],
       ["GET", "/edge/mesh/providers"],
       ["POST", "/edge/mesh/jobs"],
       ["GET", "/edge/mesh/jobs/j1"],
@@ -180,6 +184,23 @@ describe("Edge API Role Matrix, Cross-Node Isolation, Vault Rotation, Mobile Flo
       requesterSessionEpoch: "sess-1",
       waitSec: 2,
     };
+
+    // Peer nodes default OFF until explicitly enabled by this PC (#7191)
+    const deniedDefault = await app.fetch(
+      new Request("http://local/edge/mesh/jobs", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(payload) }),
+      markRemote({}, { deviceId: devA.id, platform: "macos", role: "node" }),
+    );
+    expect(deniedDefault.status).toBe(403);
+    expect(await deniedDefault.json()).toEqual({ error: "edge_disabled" });
+
+    for (const d of [devA, devC]) {
+      const en = await app.fetch(new Request(`http://local/edge/devices/${d.id}`, {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ edgeEnabled: true }),
+      }));
+      expect(en.status).toBe(200);
+    }
 
     const resA = await app.fetch(
       new Request("http://local/edge/mesh/jobs", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(payload) }),
@@ -324,7 +345,14 @@ describe("Edge API Role Matrix, Cross-Node Isolation, Vault Rotation, Mobile Flo
     const phone = devices.createDevice({ name: "iPhone 16", platform: "ios", tokenHash: "h-p1", role: "phone" });
     const phoneEnv = markRemote({}, { deviceId: phone.id, platform: "ios", role: "phone" });
 
-    // Disabled by default -> register returns 403 edge_disabled
+    // Paired phone defaults allowed on PC consumer side (#7191); explicit PC pause blocks with 403 edge_disabled
+    const pauseRes = await app.fetch(new Request(`http://local/edge/devices/${phone.id}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ edgeEnabled: false }),
+    }));
+    expect(pauseRes.status).toBe(200);
+
     const regOff = await app.fetch(
       new Request("http://local/edge/providers/register", {
         method: "POST",
@@ -336,7 +364,7 @@ describe("Edge API Role Matrix, Cross-Node Isolation, Vault Rotation, Mobile Flo
     expect(regOff.status).toBe(403);
     expect(await regOff.json()).toEqual({ error: "edge_disabled" });
 
-    // Local admin enables device
+    // Local admin re-enables phone
     const enableRes = await app.fetch(new Request(`http://local/edge/devices/${phone.id}`, {
       method: "PATCH",
       headers: { "content-type": "application/json" },
@@ -762,5 +790,249 @@ describe("Edge API Role Matrix, Cross-Node Isolation, Vault Rotation, Mobile Flo
     } finally {
       stream.detach();
     }
+  });
+
+  it("enforces provider-sovereign defaults (phones allowed, peer nodes OFF, legacy migration, peer disable cancels pending) and remote phone local-approvals (#7191)", async () => {
+    const { app, devices, nodeBook, engine } = setup();
+    const phone = devices.createDevice({ name: "iPhone 17", platform: "ios", tokenHash: "h-p-sov", role: "phone" });
+    const nodeDev = devices.createDevice({ name: "Office Mac", platform: "macos", tokenHash: "h-n-sov", role: "node" });
+    const legacy = devices.createDevice({ name: "LegacyDev", platform: "ios", tokenHash: "h-l-sov" });
+    nodeBook.put({
+      name: "Office Mac", kind: "mac", port: 4713, fingerprint: "b".repeat(64),
+      lan: [], tailnet: [], last: null, gate: null, deviceId: "out-b", token: "tok-b", pairedAt: 1, inbound: nodeDev.id,
+    });
+    const phoneEnv = markRemote({}, { deviceId: phone.id, platform: "ios", role: "phone" });
+    const nodeEnv = markRemote({}, { deviceId: nodeDev.id, platform: "macos", role: "node" });
+    const legacyEnv = markRemote({}, { deviceId: legacy.id, platform: "ios" });
+
+    // Simulate legacy v1.8.1 auto-inserted row (`edge_enabled = 0, explicit = 0`) for paired phone -> auto-migrates to true on GET /edge/devices
+    engine.store.ensureDeviceSetting(phone.id, { edgeEnabled: false });
+    const devsRes = await app.fetch(new Request("http://local/edge/devices"));
+    expect(devsRes.status).toBe(200);
+    const devsBody = await devsRes.json() as { devices: Array<{ deviceId: string; role: string | null; edgeEnabled: boolean; fingerprint: string | null }> };
+    const phoneRow = devsBody.devices.find((d) => d.deviceId === phone.id)!;
+    const nodeRow = devsBody.devices.find((d) => d.deviceId === nodeDev.id)!;
+    const legacyRow = devsBody.devices.find((d) => d.deviceId === legacy.id)!;
+    expect(phoneRow.edgeEnabled).toBe(true);
+    expect(phoneRow.fingerprint).toBeNull();
+    expect(nodeRow.edgeEnabled).toBe(false);
+    expect(nodeRow.fingerprint).toBe("b".repeat(64));
+    expect(legacyRow.edgeEnabled).toBe(false);
+
+    // Legacy device cannot be toggled
+    expect((await app.fetch(new Request(`http://local/edge/devices/${legacy.id}`, {
+      method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ edgeEnabled: true }),
+    }))).status).toBe(403);
+
+    // Peer node is blocked by default on /edge/mesh/providers -> 403 edge_disabled
+    expect((await app.fetch(new Request("http://local/edge/mesh/providers"), nodeEnv)).status).toBe(403);
+
+    // Enable peer node -> succeeds on /edge/mesh/providers and can submit a pending local job
+    expect((await app.fetch(new Request(`http://local/edge/devices/${nodeDev.id}`, {
+      method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ edgeEnabled: true }),
+    }))).status).toBe(200);
+    expect((await app.fetch(new Request("http://local/edge/mesh/providers"), nodeEnv)).status).toBe(200);
+
+    const meshPending = await app.fetch(new Request("http://local/edge/mesh/jobs", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        capabilityId: "pc.net.diag",
+        target: "https://192.168.31.1",
+        params: { timeoutSec: 5 },
+        idempotencyKey: "mesh-cancel-on-disable",
+        requesterTerminalId: "t-node",
+        requesterSessionEpoch: "s-node",
+        waitSec: 0,
+      }),
+    }), nodeEnv);
+    expect(meshPending.status).toBe(200);
+    const meshJob = await meshPending.json() as { jobId: string; executionState: string };
+    expect(meshJob.executionState).toBe("pending_approval");
+
+    // Disabling peer node immediately cancels its unleased pending job and blocks mesh routes
+    expect((await app.fetch(new Request(`http://local/edge/devices/${nodeDev.id}`, {
+      method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ edgeEnabled: false }),
+    }))).status).toBe(200);
+    expect(engine.store.getJob(meshJob.jobId)?.executionState).toBe("canceled");
+    expect(engine.store.getJob(meshJob.jobId)?.errorCode).toBe("edge_disabled");
+    expect((await app.fetch(new Request("http://local/edge/mesh/providers"), nodeEnv)).status).toBe(403);
+
+    // /edge/settings is local-only
+    expect((await app.fetch(new Request("http://local/edge/settings"), phoneEnv)).status).toBe(403);
+    expect((await app.fetch(new Request("http://local/edge/settings"), nodeEnv)).status).toBe(403);
+    const settingsGet = await app.fetch(new Request("http://local/edge/settings"));
+    expect(settingsGet.status).toBe(200);
+    expect(await settingsGet.json()).toEqual({ settings: { remotePhoneApprovals: true } });
+
+    // Create a local pending pc.net.diag job and verify remote phone local-approval flow
+    const localInv = await engine.invoke({
+      requesterScope: "local:terminal:t-local:s-local",
+      requesterTerminalId: "t-local",
+      requesterSessionEpoch: "s-local",
+      providerId: "local",
+      capabilityId: "pc.net.diag",
+      target: "https://192.168.31.1",
+      params: { timeoutSec: 5 },
+      idempotencyKey: "local-remote-approve-1",
+      waitSec: 0,
+    });
+    expect(localInv.job.executionState).toBe("pending_approval");
+
+    // Peer node & legacy device are rejected on /edge/local-approvals/*
+    expect((await app.fetch(new Request("http://local/edge/local-approvals/pending"), nodeEnv)).status).toBe(403);
+    expect((await app.fetch(new Request("http://local/edge/local-approvals/pending"), legacyEnv)).status).toBe(403);
+
+    // Paired phone fetches pending local PC jobs
+    const lpRes = await app.fetch(new Request("http://local/edge/local-approvals/pending"), phoneEnv);
+    expect(lpRes.status).toBe(200);
+    const lpBody = await lpRes.json() as { enabled: boolean; pending: Array<Record<string, unknown>> };
+    expect(lpBody.enabled).toBe(true);
+    const item = lpBody.pending.find((p) => p.jobId === localInv.job.id)!;
+    expect(item).toBeTruthy();
+
+    // Missing snapshot on approve -> 400
+    const noSnap = await app.fetch(new Request(`http://local/edge/local-approvals/${localInv.job.id}/decision`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ decision: "approve" }),
+    }), phoneEnv);
+    expect(noSnap.status).toBe(400);
+
+    // Tampered snapshot (wrong targetOrigin or method) -> 409 edge_stale_epoch
+    const validSnap = {
+      capabilityId: item.capabilityId,
+      manifestHash: item.manifestHash,
+      paramsDigest: item.paramsDigest,
+      effectiveRisk: item.effectiveRisk,
+      requesterScope: item.requesterScope,
+      targetOrigin: item.targetOrigin,
+      method: item.method,
+      canonicalActionPath: item.canonicalActionPath,
+      credentialRef: item.credentialRef,
+      credentialVersion: item.credentialVersion,
+      pairingEpoch: item.pairingEpoch,
+    };
+    const badSnap = await app.fetch(new Request(`http://local/edge/local-approvals/${localInv.job.id}/decision`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ decision: "approve", snapshot: { ...validSnap, targetOrigin: "https://10.0.0.1" } }),
+    }), phoneEnv);
+    expect(badSnap.status).toBe(409);
+    expect(await badSnap.json()).toEqual({ error: "edge_stale_epoch" });
+
+    // Turning off remotePhoneApprovals immediately blocks phone polling & decisions with 403 edge_disabled
+    expect((await app.fetch(new Request("http://local/edge/settings", {
+      method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ remotePhoneApprovals: false }),
+    }))).status).toBe(200);
+    expect((await app.fetch(new Request("http://local/edge/local-approvals/pending"), phoneEnv)).status).toBe(403);
+    expect((await app.fetch(new Request(`http://local/edge/local-approvals/${localInv.job.id}/decision`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ decision: "deny" }),
+    }), phoneEnv)).status).toBe(403);
+
+    // Re-enable remotePhoneApprovals, pause phone -> still blocked 403 edge_disabled
+    await app.fetch(new Request("http://local/edge/settings", {
+      method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ remotePhoneApprovals: true }),
+    }));
+    await app.fetch(new Request(`http://local/edge/devices/${phone.id}`, {
+      method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ edgeEnabled: false }),
+    }));
+    expect((await app.fetch(new Request("http://local/edge/local-approvals/pending"), phoneEnv)).status).toBe(403);
+
+    // Re-enable phone -> deny local job succeeds cleanly and audits actor=device:<phoneId>
+    await app.fetch(new Request(`http://local/edge/devices/${phone.id}`, {
+      method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ edgeEnabled: true }),
+    }));
+    const denyRes = await app.fetch(new Request(`http://local/edge/local-approvals/${localInv.job.id}/decision`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ decision: "deny" }),
+    }), phoneEnv);
+    expect(denyRes.status).toBe(200);
+    expect(await denyRes.json()).toMatchObject({ ok: true, jobId: localInv.job.id, executionState: "denied" });
+
+    // Approve path with exact frozen snapshot succeeds on a local job; mobile jobs are rejected with 403 edge_forbidden
+    const cert = makeSelfSignedCert();
+    const srv = https.createServer({ key: cert.key, cert: cert.cert }, (_req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+    });
+    cleanups.push(() => new Promise<void>((r) => srv.close(() => r())));
+    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+    const port = (srv.address() as AddressInfo).port;
+    const { app: app2, devices: devices2, engine: engine2 } = setup({
+      testAllowSelfSignedTls: true,
+      ssrf: {
+        testAllowLoopbackHosts: new Set([`127.0.0.1:${port}`]),
+        lookupAll: async () => [{ address: "127.0.0.1", family: 4 }],
+      },
+    });
+    const phone2 = devices2.createDevice({ name: "iPhone 17 Pro", platform: "ios", tokenHash: "h-p-sov2", role: "phone" });
+    const phone2Env = markRemote({}, { deviceId: phone2.id, platform: "ios", role: "phone" });
+    const localInv2 = await engine2.invoke({
+      requesterScope: "local:terminal:t-local:s-local",
+      requesterTerminalId: "t-local",
+      requesterSessionEpoch: "s-local",
+      providerId: "local",
+      capabilityId: "pc.net.diag",
+      target: `https://127.0.0.1:${port}`,
+      params: { timeoutSec: 5 },
+      idempotencyKey: "local-remote-approve-2",
+      waitSec: 0,
+    });
+    const lp2 = await (await app2.fetch(new Request("http://local/edge/local-approvals/pending"), phone2Env)).json() as { pending: Array<Record<string, unknown>> };
+    const item2 = lp2.pending.find((p) => p.jobId === localInv2.job.id)!;
+    const approveRes = await app2.fetch(new Request(`http://local/edge/local-approvals/${localInv2.job.id}/decision`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        decision: "approve",
+        allowApprovedPrivate: true,
+        snapshot: {
+          capabilityId: item2.capabilityId,
+          manifestHash: item2.manifestHash,
+          paramsDigest: item2.paramsDigest,
+          effectiveRisk: item2.effectiveRisk,
+          requesterScope: item2.requesterScope,
+          targetOrigin: item2.targetOrigin,
+          method: item2.method,
+          canonicalActionPath: item2.canonicalActionPath,
+          credentialRef: item2.credentialRef,
+          credentialVersion: item2.credentialVersion,
+          pairingEpoch: item2.pairingEpoch,
+        },
+      }),
+    }), phone2Env);
+    expect(approveRes.status).toBe(200);
+    expect(await approveRes.json()).toMatchObject({ ok: true, jobId: localInv2.job.id, executionState: "succeeded" });
+
+    // Mobile-provider job cannot be approved or denied via /edge/local-approvals/:id/decision
+    await app.fetch(new Request("http://local/edge/providers/register", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ platform: "ios", capabilities: [MOBILE_HTTP_CAP], canAcceptNewJob: true, networkEpoch: "wifi-1" }),
+    }), phoneEnv);
+    const mobInv = await engine.invoke({
+      requesterScope: "local:terminal:t-local:s-local",
+      requesterTerminalId: "t-local",
+      requesterSessionEpoch: "s-local",
+      providerId: `device:${phone.id}`,
+      capabilityId: "mobile.net.http",
+      target: "https://192.168.1.50:8443",
+      params: { method: "GET", path: "/health" },
+      idempotencyKey: "mob-not-local-1",
+      waitSec: 0,
+    });
+    const mobDecide = await app.fetch(new Request(`http://local/edge/local-approvals/${mobInv.job.id}/decision`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ decision: "deny" }),
+    }), phoneEnv);
+    expect(mobDecide.status).toBe(403);
+    expect(await mobDecide.json()).toEqual({ error: "edge_forbidden" });
+
+    // Revoking phone keeps it strictly disabled even after ensureDeviceSetting({ role: "phone" })
+    engine.onDeviceRevoked(phone.id);
+    expect(engine.store.ensureDeviceSetting(phone.id, { role: "phone" }).edgeEnabled).toBe(false);
   });
 });

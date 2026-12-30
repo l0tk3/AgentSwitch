@@ -210,11 +210,30 @@ export type ExecLease = {
 export type EdgeDeviceSettingRow = {
   readonly deviceId: string;
   readonly edgeEnabled: boolean;
+  readonly explicit?: boolean;
   readonly pairingEpoch: string;
   readonly eventSeq: number;
   readonly lastAckedEventSeq: number;
   readonly trimmedThroughSeq: number;
   readonly updatedAt: number;
+};
+
+export type EdgeSettings = {
+  readonly remotePhoneApprovals: boolean;
+};
+
+export type RemoteLocalApprovalSnapshot = {
+  readonly capabilityId: string;
+  readonly manifestHash: string;
+  readonly paramsDigest: string;
+  readonly effectiveRisk: RiskLevel;
+  readonly requesterScope: string;
+  readonly targetOrigin: string | null;
+  readonly method: string | null;
+  readonly canonicalActionPath: string;
+  readonly credentialRef: string;
+  readonly credentialVersion: string;
+  readonly pairingEpoch: string;
 };
 
 export type EdgeGrantRow = {

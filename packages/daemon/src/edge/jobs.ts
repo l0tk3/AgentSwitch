@@ -34,11 +34,13 @@ import {
   type EdgeGrantRow,
   type EdgeJobRow,
   type EdgeProvider,
+  type EdgeSettings,
   type ExecLease,
   type FrozenApprovalSnapshot,
   type PendingApprovalSummary,
   type ProviderKind,
   type ProviderPlatform,
+  type RemoteLocalApprovalSnapshot,
   type RiskLevel,
 } from "./types.js";
 
@@ -239,7 +241,24 @@ export class EdgeEngine {
     }
   }
 
-  /** Toggle edge enablement for a paired phone; disabling immediately closes live SSE streams & cancels unleased jobs (A5 #2). */
+  getSettings(): EdgeSettings {
+    return this.store.getSettings();
+  }
+
+  updateSettings(patch: Partial<EdgeSettings>): EdgeSettings {
+    return this.store.updateSettings(patch);
+  }
+
+  /** Require a paired peer node (`role === "node"`) to be explicitly enabled by this PC before using `/edge/mesh/*` (#7191). */
+  requireEnabledPeerNode(deviceId: string) {
+    const setting = this.store.ensureDeviceSetting(deviceId, { role: "node" });
+    if (!setting.edgeEnabled) {
+      throw new EdgeError(403, "edge_disabled", "edge mesh access is not enabled for this peer node");
+    }
+    return setting;
+  }
+
+  /** Toggle edge enablement for a paired phone (consumer kill-switch) or peer node (provider allow-list); disabling immediately closes live SSE streams & cancels unleased jobs (A5 #2, #7191). */
   setDeviceEnabled(deviceId: string, enabled: boolean) {
     const setting = this.store.setDeviceEnabled(deviceId, enabled);
     if (!enabled) {
@@ -251,8 +270,8 @@ export class EdgeEngine {
         }
       }
       for (const [jobId, ctx] of [...this.pendingContexts.entries()]) {
-        if (ctx.providerId === `device:${deviceId}`) {
-          const j = this.store.getJob(jobId);
+        const j = this.store.getJob(jobId);
+        if (ctx.providerId === `device:${deviceId}` || j?.originDeviceId === deviceId) {
           if (!j || TERMINAL_STATES.has(j.executionState)) {
             this.pendingContexts.delete(jobId);
             this.notifyJob(jobId);
@@ -601,6 +620,64 @@ export class EdgeEngine {
       });
     }
     return out;
+  }
+
+  listRemoteLocalPending(phoneDeviceId: string): PendingApprovalSummary[] {
+    this.requireEnabledDevice(phoneDeviceId);
+    if (!this.store.getSettings().remotePhoneApprovals) {
+      throw new EdgeError(403, "edge_disabled", "remote phone approvals for local PC jobs are disabled");
+    }
+    return this.listAdminPending();
+  }
+
+  async remoteLocalDecide(phoneDeviceId: string, jobId: string, input: {
+    readonly decision: "approve" | "deny";
+    readonly grantTtlSec?: number;
+    readonly targetIdentity?: string | null;
+    readonly allowApprovedPrivate?: boolean;
+    readonly snapshot?: RemoteLocalApprovalSnapshot;
+  }): Promise<{ readonly job: EdgeJobRow; readonly grant?: EdgeGrantRow }> {
+    this.requireEnabledDevice(phoneDeviceId);
+    if (!this.store.getSettings().remotePhoneApprovals) {
+      throw new EdgeError(403, "edge_disabled", "remote phone approvals for local PC jobs are disabled");
+    }
+    const job = this.store.getJob(jobId);
+    if (!job) throw new EdgeError(404, "edge_not_found", "job not found");
+    if (job.providerId !== "local") {
+      throw new EdgeError(403, "edge_forbidden", "only local PC jobs can be decided via remote local-approval route");
+    }
+    if (job.executionState !== "pending_approval") {
+      throw new EdgeError(409, "edge_expired", "job is no longer pending approval");
+    }
+    if (input.decision === "approve") {
+      const ctx = this.pendingContexts.get(jobId);
+      if (!ctx) throw new EdgeError(409, "edge_expired", "pending job parameters no longer in memory");
+      if (this.now() > job.deadlineAt) throw new EdgeError(409, "edge_expired", "approval deadline elapsed");
+      const snap = input.snapshot;
+      if (!snap) throw new EdgeError(400, "edge_bad_request", "frozen approval snapshot is required");
+      const mismatch =
+        snap.capabilityId !== job.capabilityId ||
+        snap.manifestHash !== job.manifestHash ||
+        snap.paramsDigest !== ctx.paramsDigest ||
+        snap.effectiveRisk !== ctx.effectiveRisk ||
+        snap.requesterScope !== job.requesterScope ||
+        snap.targetOrigin !== job.targetOrigin ||
+        snap.method !== ctx.method ||
+        snap.canonicalActionPath !== ctx.canonicalActionPath ||
+        snap.credentialRef !== ctx.credentialRef ||
+        snap.credentialVersion !== ctx.credentialVersion ||
+        snap.pairingEpoch !== job.pairingEpoch;
+      if (mismatch) {
+        throw new EdgeError(409, "edge_stale_epoch", "approval snapshot no longer matches live pending job");
+      }
+    }
+    return this.adminDecide(jobId, {
+      decision: input.decision,
+      ...(input.grantTtlSec !== undefined ? { grantTtlSec: input.grantTtlSec } : {}),
+      ...(input.targetIdentity !== undefined ? { targetIdentity: input.targetIdentity } : {}),
+      ...(input.allowApprovedPrivate !== undefined ? { allowApprovedPrivate: input.allowApprovedPrivate } : {}),
+      actor: `device:${phoneDeviceId}`,
+    });
   }
 
   async adminDecide(jobId: string, input: {
@@ -1460,8 +1537,8 @@ export class EdgeEngine {
   // ---------------------------------------------------------------------------
 
   private requireEnabledDevice(deviceId: string) {
-    const setting = this.store.getDeviceSetting(deviceId);
-    if (!setting || !setting.edgeEnabled) {
+    const setting = this.store.ensureDeviceSetting(deviceId, { role: "phone" });
+    if (!setting.edgeEnabled) {
       throw new EdgeError(403, "edge_disabled", "edge execution is not enabled for this device");
     }
     return setting;

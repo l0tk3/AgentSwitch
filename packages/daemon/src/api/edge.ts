@@ -148,6 +148,30 @@ const DevicePatchSchema = z.object({
   edgeEnabled: z.boolean(),
 });
 
+const SettingsPatchSchema = z.object({
+  remotePhoneApprovals: z.boolean(),
+}).strict();
+
+const RemoteLocalDecisionSchema = z.object({
+  decision: z.enum(["approve", "deny"]),
+  grantTtlSec: z.number().int().min(1).max(86_400).optional(),
+  targetIdentity: z.string().max(256).nullable().optional(),
+  allowApprovedPrivate: z.boolean().optional(),
+  snapshot: z.object({
+    capabilityId: z.string().min(1).max(128),
+    manifestHash: z.string().min(1).max(128),
+    paramsDigest: z.string().min(1).max(128),
+    effectiveRisk: RiskEnum,
+    requesterScope: z.string().min(1).max(256),
+    targetOrigin: z.string().max(256).nullable(),
+    method: z.string().max(32).nullable(),
+    canonicalActionPath: z.string().min(1).max(256),
+    credentialRef: z.string().min(1).max(128),
+    credentialVersion: z.string().min(1).max(128),
+    pairingEpoch: z.string().min(1).max(128),
+  }).optional(),
+});
+
 const MeshInvokeSchema = z.object({
   capabilityId: z.string().min(1).max(128),
   target: z.string().max(256).nullable().optional(),
@@ -213,7 +237,13 @@ function requireNodeCaller(c: Context, deps: EdgeApiDeps): {
     return c.json({ error: "edge_forbidden" }, 403);
   }
   // Resolve `pairingEpoch` from local `edge_device_settings` keyed by the same authenticated `deviceId` (#6621)
-  const setting = deps.engine.store.ensureDeviceSetting(caller.deviceId);
+  // AND enforce explicit PC-side peer-node opt-in (#7191: default OFF per peer node).
+  let setting;
+  try {
+    setting = deps.engine.requireEnabledPeerNode(caller.deviceId);
+  } catch (err) {
+    return safeError(c, err, true);
+  }
   const scopePrefix = `node:${peer.fingerprint}:${setting.pairingEpoch}`;
   return { caller, fingerprint: peer.fingerprint, pairingEpoch: setting.pairingEpoch, scopePrefix };
 }
@@ -224,6 +254,21 @@ export function mountEdge(app: Hono, deps: EdgeApiDeps): void {
   // =========================================================================
   // 1. LOCAL-ONLY ADMIN & APPROVAL ROUTES (NEVER in REMOTE_ROUTES)
   // =========================================================================
+
+  app.get("/edge/settings", (c) => {
+    const blocked = requireLocalOnly(c);
+    if (blocked) return blocked;
+    return c.json({ settings: engine.getSettings() });
+  });
+
+  app.patch("/edge/settings", async (c) => {
+    const blocked = requireLocalOnly(c);
+    if (blocked) return blocked;
+    const raw = await c.req.json().catch(() => null);
+    const parsed = SettingsPatchSchema.safeParse(raw);
+    if (!parsed.success) return c.json({ error: "edge_bad_request" }, 400);
+    return c.json({ settings: engine.updateSettings(parsed.data) });
+  });
 
   app.get("/edge/providers", (c) => {
     const blocked = requireLocalOnly(c);
@@ -237,12 +282,14 @@ export function mountEdge(app: Hono, deps: EdgeApiDeps): void {
     const devices = deps.devices.listDevices()
       .filter((d) => d.revokedAt === null)
       .map((d) => {
-        const setting = engine.store.ensureDeviceSetting(d.id);
+        const setting = engine.store.ensureDeviceSetting(d.id, d.role ? { role: d.role } : {});
+        const fingerprint = d.role === "node" ? (deps.nodeBook?.byInbound(d.id)?.fingerprint ?? null) : null;
         return {
           deviceId: d.id,
           name: d.name,
           platform: d.platform,
           role: d.role ?? null,
+          fingerprint,
           edgeEnabled: setting.edgeEnabled,
           pairingEpoch: setting.pairingEpoch,
           updatedAt: setting.updatedAt,
@@ -257,8 +304,8 @@ export function mountEdge(app: Hono, deps: EdgeApiDeps): void {
     const id = c.req.param("id");
     const dev = deps.devices.getDevice(id);
     if (!dev || dev.revokedAt !== null) return c.json({ error: "edge_not_found" }, 404);
-    if (dev.role !== "phone") {
-      return c.json({ error: "edge_forbidden", detail: "only paired phones with explicit role='phone' can be toggled as edge providers" }, 403);
+    if (dev.role !== "phone" && dev.role !== "node") {
+      return c.json({ error: "edge_forbidden", detail: "only paired phones or peer nodes with explicit role can be toggled for edge access" }, 403);
     }
     const raw = await c.req.json().catch(() => null);
     const parsed = DevicePatchSchema.safeParse(raw);
@@ -517,6 +564,46 @@ export function mountEdge(app: Hono, deps: EdgeApiDeps): void {
         alreadyTerminal: out.alreadyTerminal,
         jobId: out.job.id,
         executionState: out.job.executionState,
+      });
+    } catch (err) {
+      return safeError(c, err, true);
+    }
+  });
+
+  // =========================================================================
+  // 2b. PHONE-ONLY REMOTE APPROVAL ROUTES FOR LOCAL PC JOBS (on REMOTE_ROUTES)
+  // =========================================================================
+
+  app.get("/edge/local-approvals/pending", (c) => {
+    const caller = requirePhoneCaller(c, deps);
+    if (caller instanceof Response) return caller;
+    try {
+      const pending = engine.listRemoteLocalPending(caller.deviceId);
+      return c.json({ enabled: true, pending });
+    } catch (err) {
+      return safeError(c, err, true);
+    }
+  });
+
+  app.post("/edge/local-approvals/:id/decision", async (c) => {
+    const caller = requirePhoneCaller(c, deps);
+    if (caller instanceof Response) return caller;
+    const raw = await c.req.json().catch(() => null);
+    const parsed = RemoteLocalDecisionSchema.safeParse(raw);
+    if (!parsed.success) return c.json({ error: "edge_bad_request" }, 400);
+    try {
+      const out = await engine.remoteLocalDecide(caller.deviceId, c.req.param("id"), {
+        decision: parsed.data.decision,
+        ...(parsed.data.grantTtlSec !== undefined ? { grantTtlSec: parsed.data.grantTtlSec } : {}),
+        ...(parsed.data.targetIdentity !== undefined ? { targetIdentity: parsed.data.targetIdentity } : {}),
+        ...(parsed.data.allowApprovedPrivate !== undefined ? { allowApprovedPrivate: parsed.data.allowApprovedPrivate } : {}),
+        ...(parsed.data.snapshot !== undefined ? { snapshot: parsed.data.snapshot } : {}),
+      });
+      return c.json({
+        ok: true,
+        jobId: out.job.id,
+        executionState: out.job.executionState,
+        ...(out.grant ? { grantId: out.grant.id, grantExpiresAt: out.grant.expiresAt } : {}),
       });
     } catch (err) {
       return safeError(c, err, true);

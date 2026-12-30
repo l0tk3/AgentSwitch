@@ -321,6 +321,8 @@ export const REMOTE_ROUTES: readonly (readonly [Method, string])[] = [
   ["POST", "/edge/jobs/:id/claim"],
   ["POST", "/edge/jobs/:id/progress"],
   ["POST", "/edge/jobs/:id/result"],
+  ["GET", "/edge/local-approvals/pending"],
+  ["POST", "/edge/local-approvals/:id/decision"],
   ["GET", "/edge/mesh/providers"],
   ["POST", "/edge/mesh/jobs"],
   ["GET", "/edge/mesh/jobs/:id"],

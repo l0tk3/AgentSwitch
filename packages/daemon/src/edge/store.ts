@@ -14,6 +14,7 @@ import {
   type EdgeExecutionState,
   type EdgeGrantRow,
   type EdgeJobRow,
+  type EdgeSettings,
   type ExecLease,
   type RiskLevel,
 } from "./types.js";
@@ -22,10 +23,17 @@ const SCHEMA = `
 CREATE TABLE IF NOT EXISTS edge_device_settings (
   device_id TEXT PRIMARY KEY,
   edge_enabled INTEGER NOT NULL DEFAULT 0,
+  explicit INTEGER NOT NULL DEFAULT 0,
   pairing_epoch TEXT NOT NULL,
   event_seq INTEGER NOT NULL DEFAULT 0,
   last_acked_event_seq INTEGER NOT NULL DEFAULT 0,
   trimmed_through_seq INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS edge_settings (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
   updated_at INTEGER NOT NULL
 );
 
@@ -137,6 +145,7 @@ function toDeviceSetting(r: RawRow): EdgeDeviceSettingRow {
   return {
     deviceId: String(r.device_id),
     edgeEnabled: Number(r.edge_enabled) === 1,
+    explicit: Number(r.explicit ?? 0) === 1,
     pairingEpoch: String(r.pairing_epoch),
     eventSeq: Number(r.event_seq),
     lastAckedEventSeq: Number(r.last_acked_event_seq),
@@ -279,6 +288,9 @@ export class EdgeStore {
     if (!devCols.has("trimmed_through_seq")) {
       this.db.exec("ALTER TABLE edge_device_settings ADD COLUMN trimmed_through_seq INTEGER NOT NULL DEFAULT 0");
     }
+    if (!devCols.has("explicit")) {
+      this.db.exec("ALTER TABLE edge_device_settings ADD COLUMN explicit INTEGER NOT NULL DEFAULT 0");
+    }
     const jobCols = new Set((this.db.prepare("PRAGMA table_info(edge_jobs)").all() as RawRow[]).map((r) => String(r.name)));
     if (!jobCols.has("origin_device_id")) this.db.exec("ALTER TABLE edge_jobs ADD COLUMN origin_device_id TEXT");
     if (!jobCols.has("origin_pairing_epoch")) this.db.exec("ALTER TABLE edge_jobs ADD COLUMN origin_pairing_epoch TEXT");
@@ -339,18 +351,50 @@ export class EdgeStore {
   }
 
   // ---------------------------------------------------------------------------
+  // Global PC Edge settings (`edge_settings`)
+  // ---------------------------------------------------------------------------
+
+  getSettings(): EdgeSettings {
+    const r = this.db.prepare("SELECT value FROM edge_settings WHERE key = 'remotePhoneApprovals'").get() as RawRow | undefined;
+    const remotePhoneApprovals = r === undefined ? true : String(r.value) !== "0" && String(r.value) !== "false";
+    return { remotePhoneApprovals };
+  }
+
+  updateSettings(patch: Partial<EdgeSettings>): EdgeSettings {
+    return this.tx(() => {
+      const now = this.now();
+      if (patch.remotePhoneApprovals !== undefined) {
+        this.db.prepare(`
+          INSERT INTO edge_settings (key, value, updated_at) VALUES ('remotePhoneApprovals', ?, ?)
+          ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+        `).run(patch.remotePhoneApprovals ? "1" : "0", now);
+      }
+      return this.getSettings();
+    });
+  }
+
+  // ---------------------------------------------------------------------------
   // Device / node pairing epoch & enablement (`edge_device_settings`)
   // ---------------------------------------------------------------------------
 
-  ensureDeviceSetting(deviceId: string, opts: { readonly edgeEnabled?: boolean; readonly pairingEpoch?: string } = {}): EdgeDeviceSettingRow {
+  ensureDeviceSetting(deviceId: string, opts: { readonly role?: "phone" | "node"; readonly edgeEnabled?: boolean; readonly pairingEpoch?: string } = {}): EdgeDeviceSettingRow {
     const existing = this.getDeviceSetting(deviceId);
-    if (existing) return existing;
+    if (existing) {
+      // Provider-sovereign migration (#7191): paired phones default allowed on the PC consumer side unless explicitly paused/revoked.
+      if (opts.role === "phone" && !existing.edgeEnabled && !existing.explicit) {
+        const now = this.now();
+        this.db.prepare("UPDATE edge_device_settings SET edge_enabled = 1, updated_at = ? WHERE device_id = ? AND explicit = 0").run(now, deviceId);
+        return this.getDeviceSetting(deviceId)!;
+      }
+      return existing;
+    }
     const now = this.now();
     const epoch = opts.pairingEpoch ?? newEpoch();
+    const defaultEnabled = opts.edgeEnabled !== undefined ? opts.edgeEnabled : opts.role === "phone";
     this.db.prepare(`
-      INSERT OR IGNORE INTO edge_device_settings (device_id, edge_enabled, pairing_epoch, event_seq, last_acked_event_seq, trimmed_through_seq, updated_at)
-      VALUES (?, ?, ?, 0, 0, 0, ?)
-    `).run(deviceId, opts.edgeEnabled ? 1 : 0, epoch, now);
+      INSERT OR IGNORE INTO edge_device_settings (device_id, edge_enabled, explicit, pairing_epoch, event_seq, last_acked_event_seq, trimmed_through_seq, updated_at)
+      VALUES (?, ?, 0, ?, 0, 0, 0, ?)
+    `).run(deviceId, defaultEnabled ? 1 : 0, epoch, now);
     return this.getDeviceSetting(deviceId)!;
   }
 
@@ -367,15 +411,16 @@ export class EdgeStore {
     return this.tx(() => {
       const cur = this.ensureDeviceSetting(deviceId);
       const now = this.now();
-      this.db.prepare("UPDATE edge_device_settings SET edge_enabled = ?, updated_at = ? WHERE device_id = ?").run(enabled ? 1 : 0, now, deviceId);
+      this.db.prepare("UPDATE edge_device_settings SET edge_enabled = ?, explicit = 1, updated_at = ? WHERE device_id = ?").run(enabled ? 1 : 0, now, deviceId);
       if (!enabled) {
         const providerId = `device:${deviceId}`;
-        this.db.prepare("UPDATE edge_grants SET revoked_at = ? WHERE provider_id = ? AND revoked_at IS NULL").run(now, providerId);
+        this.db.prepare("UPDATE edge_grants SET revoked_at = ? WHERE (provider_id = ? OR requester_scope LIKE ?) AND revoked_at IS NULL")
+          .run(now, providerId, `node:%:${cur.pairingEpoch}:%`);
         this.db.prepare(`
           UPDATE edge_jobs
           SET execution_state = 'canceled', cancel_requested_at = COALESCE(cancel_requested_at, ?), error_code = 'edge_disabled', updated_at = ?
-          WHERE provider_id = ? AND execution_state IN ('pending_approval', 'queued') AND exec_lease_issued = 0
-        `).run(now, now, providerId);
+          WHERE (provider_id = ? OR origin_device_id = ?) AND execution_state IN ('pending_approval', 'queued') AND exec_lease_issued = 0
+        `).run(now, now, providerId, deviceId);
         this.appendEventInTx(deviceId, cur.pairingEpoch, "device_disabled", null, { reason: "edge_disabled" }, now);
       }
       return this.getDeviceSetting(deviceId)!;
@@ -389,14 +434,15 @@ export class EdgeStore {
       const now = this.now();
       const nextEpoch = newEpoch();
       const providerId = `device:${deviceId}`;
+      const keepEnabled = opts.disable === false;
       if (prev) {
-        this.db.prepare("UPDATE edge_device_settings SET edge_enabled = ?, pairing_epoch = ?, event_seq = 0, trimmed_through_seq = 0, updated_at = ? WHERE device_id = ?")
-          .run(opts.disable === false ? (prev.edgeEnabled ? 1 : 0) : 0, nextEpoch, now, deviceId);
+        this.db.prepare("UPDATE edge_device_settings SET edge_enabled = ?, explicit = ?, pairing_epoch = ?, event_seq = 0, trimmed_through_seq = 0, updated_at = ? WHERE device_id = ?")
+          .run(keepEnabled ? (prev.edgeEnabled ? 1 : 0) : 0, keepEnabled ? (prev.explicit ? 1 : 0) : 1, nextEpoch, now, deviceId);
       } else {
         this.db.prepare(`
-          INSERT INTO edge_device_settings (device_id, edge_enabled, pairing_epoch, event_seq, last_acked_event_seq, trimmed_through_seq, updated_at)
-          VALUES (?, 0, ?, 0, 0, 0, ?)
-        `).run(deviceId, nextEpoch, now);
+          INSERT INTO edge_device_settings (device_id, edge_enabled, explicit, pairing_epoch, event_seq, last_acked_event_seq, trimmed_through_seq, updated_at)
+          VALUES (?, 0, ?, ?, 0, 0, 0, ?)
+        `).run(deviceId, keepEnabled ? 0 : 1, nextEpoch, now);
       }
       this.db.prepare("UPDATE edge_grants SET revoked_at = ? WHERE provider_id = ? AND revoked_at IS NULL").run(now, providerId);
       if (prev) {
