@@ -79,6 +79,10 @@ class AppModel(
     val settings: AppSettings? = null,
     /** Where files wait on their way to the Mac or to be shared (the cache directory); null: the JVM's temporary one. */
     tempDir: java.io.File? = null,
+    /** Application context for Android Edge single-network & unlocked-keystore storage; null in JVM unit tests. */
+    context: android.content.Context? = null,
+    /** Root directory for partitioned Edge provider state; null uses in-memory storage. */
+    edgeStorageDir: java.io.File? = null,
 ) {
     /** The app's cache directory: the pages' kept first reads go under it (ResponseCache); null in a preview. */
     private val cacheDir: java.io.File? = tempDir
@@ -128,6 +132,9 @@ class AppModel(
 
     /** The terminals tab (its list, the Mac's other sessions, the colours). */
     val terminals = TerminalsStore()
+
+    /** Edge Capability Layer provider controller (`docs/edge-tools-v0.md`; default Off). */
+    val edge = com.agentswitch.android.edge.AndroidEdgeController(context, settings, scope, edgeStorageDir)
     /** The New Terminal sheet's folder, each Mac's its own. */
     private val terminalFolders = settings?.let { com.agentswitch.android.terminals.TerminalFolders(it::string, it::putString) }
     private var terminalCues = TerminalCueTracker()

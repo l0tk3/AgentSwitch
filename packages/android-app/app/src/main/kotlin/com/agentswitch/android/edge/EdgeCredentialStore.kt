@@ -1,0 +1,163 @@
+package com.agentswitch.android.edge
+
+import android.app.KeyguardManager
+import android.content.Context
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.security.keystore.UserNotAuthenticatedException
+import android.util.Base64
+import com.agentswitch.kit.edge.EdgeCanonicalJson
+import com.agentswitch.kit.edge.EdgeErrorCode
+import com.agentswitch.kit.edge.EdgeException
+import com.agentswitch.kit.edge.EdgeFieldCredentialProvider
+import java.security.KeyStore
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+
+/**
+ * Dedicated Android Keystore credential vault for on-site Edge capabilities (`docs/edge-tools-v0.md §2.4`).
+ *
+ * Strictly isolated from `KeystoreTokenVault` (separate Keystore alias & separate SharedPreferences file):
+ * - Enforces `setUnlockedDeviceRequired(true)` on its AES-256-GCM Keystore key (API 28+, app `minSdk = 29`).
+ * - Verifies `KeyguardManager.isDeviceLocked == false` before sealing or unsealing.
+ * - Tracks concrete non-secret `credentialVersion` per entry so secret rotation immediately invalidates old grants.
+ * - Plaintext is unsealed ONLY via [revealAfterVerify] after DNS + peer IP/port + TLS identity verification succeed.
+ */
+class EdgeCredentialStore(
+    context: Context,
+    private val alias: String = DEFAULT_ALIAS,
+) : EdgeFieldCredentialProvider {
+    private val appContext = context.applicationContext
+    private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val keyguard: KeyguardManager? = appContext.getSystemService(KeyguardManager::class.java)
+
+    val isDeviceUnlocked: Boolean
+        get() = keyguard?.isDeviceLocked != true
+
+    /** Store or rotate a local on-site credential (`local:<id>`). Requires device to be unlocked. */
+    fun save(credentialRef: String, secret: String, account: String? = null): String {
+        val id = normalizeLocalRef(credentialRef)
+        requireUnlocked()
+        val version = computeCredentialVersion(id, secret, account)
+        try {
+            val cipher = Cipher.getInstance(TRANSFORMATION).apply { init(Cipher.ENCRYPT_MODE, key()) }
+            val sealed = cipher.doFinal(secret.toByteArray(Charsets.UTF_8))
+            val encoded = Base64.encodeToString(cipher.iv + sealed, Base64.NO_WRAP)
+            val ok = prefs.edit()
+                .putString(secretKey(id), encoded)
+                .putString(versionKey(id), version)
+                .apply {
+                    if (account.isNullOrEmpty()) remove(accountKey(id)) else putString(accountKey(id), account)
+                }
+                .commit()
+            if (!ok) throw EdgeException(EdgeErrorCode.EDGE_INTERNAL_ERROR, "failed to persist edge credential")
+            return version
+        } catch (e: EdgeException) {
+            throw e
+        } catch (_: UserNotAuthenticatedException) {
+            throw EdgeException(EdgeErrorCode.EDGE_DENIED, "device unlock required for edge credential")
+        } catch (e: Exception) {
+            throw EdgeException(EdgeErrorCode.EDGE_INTERNAL_ERROR, "edge keystore save failed: ${e.javaClass.simpleName}")
+        }
+    }
+
+    fun delete(credentialRef: String) {
+        val id = normalizeLocalRef(credentialRef)
+        prefs.edit()
+            .remove(secretKey(id))
+            .remove(versionKey(id))
+            .remove(accountKey(id))
+            .commit()
+    }
+
+    /** Non-secret version lookup for approval snapshots (does NOT unseal plaintext). */
+    override fun versionOf(credentialRef: String): String? {
+        if (!credentialRef.startsWith(LOCAL_PREFIX)) return null
+        val id = credentialRef.removePrefix(LOCAL_PREFIX).trim()
+        if (id.isEmpty()) return null
+        return prefs.getString(versionKey(id), null)
+    }
+
+    /** Unseal plaintext ONLY when unlocked and concrete [expectedVersion] still matches. */
+    override fun revealAfterVerify(credentialRef: String, expectedVersion: String): EdgeFieldCredentialProvider.RevealedSecret {
+        val id = normalizeLocalRef(credentialRef)
+        requireUnlocked()
+        val currentVersion = prefs.getString(versionKey(id), null)
+            ?: throw EdgeException(EdgeErrorCode.EDGE_NOT_FOUND, "edge credential not found")
+        if (currentVersion != expectedVersion) {
+            throw EdgeException(EdgeErrorCode.EDGE_STALE_EPOCH, "edge credential rotated since approval")
+        }
+        val stored = prefs.getString(secretKey(id), null)
+            ?: throw EdgeException(EdgeErrorCode.EDGE_NOT_FOUND, "edge credential payload missing")
+        try {
+            val bytes = Base64.decode(stored, Base64.NO_WRAP)
+            if (bytes.size <= NONCE_BYTES) {
+                throw EdgeException(EdgeErrorCode.EDGE_INTERNAL_ERROR, "corrupt edge credential")
+            }
+            val cipher = Cipher.getInstance(TRANSFORMATION).apply {
+                init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(TAG_BITS, bytes, 0, NONCE_BYTES))
+            }
+            val plaintext = String(cipher.doFinal(bytes, NONCE_BYTES, bytes.size - NONCE_BYTES), Charsets.UTF_8)
+            val account = prefs.getString(accountKey(id), null)
+            return EdgeFieldCredentialProvider.RevealedSecret(
+                label = "$LOCAL_PREFIX$id",
+                secret = plaintext,
+                account = account,
+                version = currentVersion,
+            )
+        } catch (e: EdgeException) {
+            throw e
+        } catch (_: UserNotAuthenticatedException) {
+            throw EdgeException(EdgeErrorCode.EDGE_DENIED, "device unlock required for edge credential")
+        } catch (e: Exception) {
+            throw EdgeException(EdgeErrorCode.EDGE_DENIED, "edge credential unavailable while locked: ${e.javaClass.simpleName}")
+        }
+    }
+
+    private fun requireUnlocked() {
+        if (!isDeviceUnlocked) {
+            throw EdgeException(EdgeErrorCode.EDGE_DENIED, "device must be unlocked to access field credentials")
+        }
+    }
+
+    private fun key(): SecretKey {
+        val store = KeyStore.getInstance(KEYSTORE).apply { load(null) }
+        (store.getKey(alias, null) as? SecretKey)?.let { return it }
+        val spec = KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            .setKeySize(256)
+            .setUnlockedDeviceRequired(true)
+            .build()
+        return KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE).apply { init(spec) }.generateKey()
+    }
+
+    private fun normalizeLocalRef(ref: String): String {
+        if (!ref.startsWith(LOCAL_PREFIX)) {
+            throw EdgeException(EdgeErrorCode.EDGE_BAD_REQUEST, "only local:<id> credentials are supported on device")
+        }
+        val id = ref.removePrefix(LOCAL_PREFIX).trim()
+        if (id.isEmpty()) throw EdgeException(EdgeErrorCode.EDGE_BAD_REQUEST, "empty local credential id")
+        return id
+    }
+
+    private fun secretKey(id: String) = "sec:$id"
+    private fun versionKey(id: String) = "ver:$id"
+    private fun accountKey(id: String) = "acc:$id"
+
+    companion object {
+        const val DEFAULT_ALIAS = "com.agentswitch.android.edge-field-secret"
+        const val LOCAL_PREFIX = "local:"
+        private const val PREFS_NAME = "edge-field-secrets"
+        private const val KEYSTORE = "AndroidKeyStore"
+        private const val TRANSFORMATION = "AES/GCM/NoPadding"
+        private const val NONCE_BYTES = 12
+        private const val TAG_BITS = 128
+
+        /** Non-secret version fingerprint derived from `(id, secret, account)` without storing plaintext. */
+        fun computeCredentialVersion(id: String, secret: String, account: String?): String =
+            "v1:${EdgeCanonicalJson.sha256Hex("$id|${account.orEmpty()}|$secret").take(16)}"
+    }
+}

@@ -1,0 +1,549 @@
+package com.agentswitch.kit.edge
+
+import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Proxy
+import java.net.Socket
+import java.security.cert.X509Certificate
+import java.util.Base64
+import java.util.concurrent.TimeUnit
+import javax.net.SocketFactory
+import javax.net.ssl.HttpsURLConnection
+import javax.net.ssl.SNIHostName
+import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.SSLSocketFactory
+import javax.net.ssl.X509TrustManager
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import okhttp3.ConnectionPool
+import okhttp3.CookieJar
+import okhttp3.Dns
+import okhttp3.EventListener
+import okhttp3.Headers
+import okhttp3.Interceptor
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+
+/**
+ * Isolated single-network binding for on-site Android Edge execution (`docs/edge-tools-v0.md §2.3`).
+ *
+ * On Android, DNS (`network.getAllByName`) and sockets (`network.socketFactory`) are strictly bound to one
+ * `android.net.Network`. If that network is lost, [isLost] becomes true and execution aborts immediately — NEVER
+ * falling back to default routing or retrying GET/HEAD like `HTTPTransport.kt`.
+ */
+interface EdgeNetworkBinding {
+    val networkEpoch: String?
+    val socketFactory: SocketFactory
+    fun resolveAll(hostname: String): List<InetAddress>
+    fun isLost(): Boolean
+    fun localInterfaceIps(): Set<String> = EdgeSsrfGuard.collectLocalInterfaceIps()
+    /** Read-only snapshot of existing network observations for `mobile.net.path` (ZERO implicit probing). */
+    fun observeNetPath(): JsonObject
+}
+
+/**
+ * Deferred credential provider: plaintext secret is revealed ONLY AFTER DNS, single-network binding, peer IP/port,
+ * and TLS `tls_sha256` identity verification all succeed (§2.4).
+ */
+interface EdgeFieldCredentialProvider {
+    data class RevealedSecret(
+        val label: String,
+        val secret: String,
+        val account: String? = null,
+        val version: String,
+    )
+
+    /** Non-secret version lookup for approval snapshots (must NOT require unsealing plaintext if avoidable). */
+    fun versionOf(credentialRef: String): String?
+
+    /** Unseal plaintext ONLY when device is unlocked and version still matches [expectedVersion]. */
+    fun revealAfterVerify(credentialRef: String, expectedVersion: String): RevealedSecret
+}
+
+object EdgeFieldTransport {
+    data class NetDiagResult(
+        val origin: String,
+        val resolvedIps: List<String>,
+        val connectedIp: String,
+        val port: Int,
+        val dnsMs: Long,
+        val tcpMs: Long,
+        val tlsMs: Long?,
+        val tlsIdentity: String?,
+    ) {
+        fun toJson(): JsonObject = buildJsonObject {
+            put("origin", JsonPrimitive(origin))
+            put("resolvedIps", JsonArray(resolvedIps.map { JsonPrimitive(it) }))
+            put("connectedIp", JsonPrimitive(connectedIp))
+            put("port", JsonPrimitive(port))
+            put("dnsMs", JsonPrimitive(dnsMs))
+            put("tcpMs", JsonPrimitive(tcpMs))
+            put("tlsMs", tlsMs?.let { JsonPrimitive(it) } ?: JsonNull)
+            put("tlsIdentity", tlsIdentity?.let { JsonPrimitive(it) } ?: JsonNull)
+        }
+    }
+
+    data class NetHttpResult(
+        val status: Int,
+        val headers: Map<String, String>,
+        val body: String,
+        val connectedIp: String,
+        val tlsIdentity: String?,
+        val redirectBlocked: Boolean,
+        val redactedCount: Int,
+    ) {
+        fun toJson(): JsonObject = buildJsonObject {
+            put("status", JsonPrimitive(status))
+            put("headers", JsonObject(headers.mapValues { JsonPrimitive(it.value) }))
+            put("body", JsonPrimitive(body))
+            put("connectedIp", JsonPrimitive(connectedIp))
+            put("tlsIdentity", tlsIdentity?.let { JsonPrimitive(it) } ?: JsonNull)
+            put("redirectBlocked", JsonPrimitive(redirectBlocked))
+            put("redactedCount", JsonPrimitive(redactedCount))
+        }
+    }
+
+    data class TlsConfig(
+        val sslSocketFactory: SSLSocketFactory,
+        val trustManager: X509TrustManager,
+        val verifyHostname: (String, javax.net.ssl.SSLSession) -> Boolean = { host, session ->
+            HttpsURLConnection.getDefaultHostnameVerifier().verify(host, session)
+        },
+    )
+
+    private val FORBIDDEN_CALLER_HEADERS = setOf(
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "host",
+        "content-length",
+        "accept-encoding",
+        "connection",
+        "transfer-encoding",
+    )
+
+    /** Compute `tls_sha256:<lowercase-hex>` from a leaf X.509 certificate. */
+    fun tlsIdentityOf(cert: X509Certificate): String =
+        "tls_sha256:${EdgeCanonicalJson.sha256Hex(cert.encoded)}"
+
+    /**
+     * Perform SSRF-guarded DNS, TCP, and TLS diagnostic (`mobile.net.diag`) strictly bound to [binding].
+     * No connection reuse; missing TLS handshake on `http://` reports `tlsMs = null`, `tlsIdentity = null`.
+     */
+    fun executeNetDiag(
+        targetOrigin: String,
+        binding: EdgeNetworkBinding,
+        policy: EdgeSsrfGuard.Policy,
+        timeoutMs: Int,
+        deadlineMs: Long,
+        expectedTlsIdentity: String? = null,
+        nowMs: () -> Long = System::currentTimeMillis,
+        onStep: (EdgeProgressStep) -> Unit = {},
+        customTls: TlsConfig? = null,
+    ): NetDiagResult {
+        ensureNetworkAlive(binding, deadlineMs, nowMs)
+        val target = EdgeSsrfGuard.parseStructuredTarget(targetOrigin, "/", allowHttp = policy.allowHttp)
+        val effectivePolicy = policy.copy(localInterfaceIps = policy.localInterfaceIps.ifEmpty { binding.localInterfaceIps() })
+
+        val dnsStart = System.nanoTime()
+        val rawAddresses = try {
+            binding.resolveAll(target.hostname)
+        } catch (e: EdgeException) {
+            throw e
+        } catch (e: Exception) {
+            throw EdgeException(EdgeErrorCode.EDGE_INTERNAL_ERROR, "DNS lookup failed: ${e.javaClass.simpleName}")
+        }
+        val dnsMs = elapsedMs(dnsStart)
+        val validated = EdgeSsrfGuard.validateResolvedAddresses(target, rawAddresses, effectivePolicy)
+        val pinnedAddr = validated.first()
+        val pinnedNorm = EdgeSsrfGuard.normalizeIp(pinnedAddr)?.ip
+            ?: throw EdgeException(EdgeErrorCode.EDGE_SSRF_BLOCKED, "unable to normalize pinned IP")
+        onStep(EdgeProgressStep.DNS_RESOLVED)
+
+        ensureNetworkAlive(binding, deadlineMs, nowMs)
+        val remainingTcp = remainingTimeoutMs(timeoutMs, deadlineMs, nowMs)
+
+        val tcpStart = System.nanoTime()
+        val rawSocket = binding.socketFactory.createSocket()
+        var sslSocket: SSLSocket? = null
+        try {
+            rawSocket.soTimeout = remainingTcp
+            rawSocket.connect(InetSocketAddress(pinnedAddr, target.port), remainingTcp)
+            val tcpMs = elapsedMs(tcpStart)
+            verifyConnectedPeer(rawSocket, pinnedNorm, target.port, binding)
+            onStep(EdgeProgressStep.TCP_CONNECTED)
+
+            if (target.scheme != "https") {
+                return NetDiagResult(
+                    origin = target.origin,
+                    resolvedIps = validated.mapNotNull { EdgeSsrfGuard.normalizeIp(it)?.ip }.distinct(),
+                    connectedIp = pinnedNorm,
+                    port = target.port,
+                    dnsMs = dnsMs,
+                    tcpMs = tcpMs,
+                    tlsMs = null,
+                    tlsIdentity = null,
+                )
+            }
+
+            ensureNetworkAlive(binding, deadlineMs, nowMs)
+            val remainingTls = remainingTimeoutMs(timeoutMs, deadlineMs, nowMs)
+            val sslFactory = customTls?.sslSocketFactory ?: (SSLSocketFactory.getDefault() as SSLSocketFactory)
+            val tlsStart = System.nanoTime()
+            sslSocket = (sslFactory.createSocket(rawSocket, target.hostname, target.port, true) as SSLSocket).apply {
+                soTimeout = remainingTls
+                if (EdgeSsrfGuard.normalizeIp(target.hostname) == null) {
+                    val params = sslParameters
+                    params.serverNames = listOf(SNIHostName(target.hostname))
+                    sslParameters = params
+                }
+            }
+            sslSocket.startHandshake()
+            val session = sslSocket.session
+            val verifyHost = customTls?.verifyHostname ?: { h, s -> HttpsURLConnection.getDefaultHostnameVerifier().verify(h, s) }
+            if (!verifyHost(target.hostname, session)) {
+                throw EdgeException(EdgeErrorCode.EDGE_DENIED, "TLS hostname verification failed")
+            }
+            val leaf = session.peerCertificates.firstOrNull() as? X509Certificate
+                ?: throw EdgeException(EdgeErrorCode.EDGE_DENIED, "missing TLS peer certificate")
+            val tlsIdentity = tlsIdentityOf(leaf)
+            if (!expectedTlsIdentity.isNullOrBlank() && !EdgeCanonicalJson.digestEquals(tlsIdentity, expectedTlsIdentity)) {
+                throw EdgeException(EdgeErrorCode.EDGE_CONFLICT, "TLS certificate identity mismatch")
+            }
+            val tlsMs = elapsedMs(tlsStart)
+            onStep(EdgeProgressStep.TLS_VERIFIED)
+
+            return NetDiagResult(
+                origin = target.origin,
+                resolvedIps = validated.mapNotNull { EdgeSsrfGuard.normalizeIp(it)?.ip }.distinct(),
+                connectedIp = pinnedNorm,
+                port = target.port,
+                dnsMs = dnsMs,
+                tcpMs = tcpMs,
+                tlsMs = tlsMs,
+                tlsIdentity = tlsIdentity,
+            )
+        } catch (e: EdgeException) {
+            throw e
+        } catch (e: Exception) {
+            throw EdgeException(EdgeErrorCode.EDGE_INTERNAL_ERROR, "net.diag failed: ${e.javaClass.simpleName}")
+        } finally {
+            runCatching { sslSocket?.close() }
+            runCatching { rawSocket.close() }
+        }
+    }
+
+    /**
+     * Perform one SSRF-guarded, single-network-bound, no-redirect, no-retry, no-proxy HTTP(S) request (`mobile.net.http`).
+     *
+     * Deferred credential unseal happens strictly inside OkHttp's network interceptor AFTER DNS validation, peer IP/port
+     * verification, and TLS `tls_sha256` identity verification succeed. Response is projected and redacted locally
+     * BEFORE returning; any redaction/size/encoding failure fails closed with [EdgeErrorCode.EDGE_WITHHELD].
+     */
+    fun executeNetHttp(
+        targetOrigin: String,
+        method: String,
+        relativePath: String,
+        headers: Map<String, String>,
+        body: String?,
+        binding: EdgeNetworkBinding,
+        policy: EdgeSsrfGuard.Policy,
+        expectedTlsIdentity: String?,
+        credentialRef: String,
+        expectedCredentialVersion: String,
+        authScheme: String?,
+        credentialProvider: EdgeFieldCredentialProvider?,
+        maxRequestBytes: Int,
+        maxResponseBytes: Int,
+        timeoutMs: Int,
+        deadlineMs: Long,
+        nowMs: () -> Long = System::currentTimeMillis,
+        onStep: (EdgeProgressStep) -> Unit = {},
+        customTls: TlsConfig? = null,
+    ): NetHttpResult {
+        ensureNetworkAlive(binding, deadlineMs, nowMs)
+        val upperMethod = method.trim().uppercase()
+        if (upperMethod !in setOf("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE")) {
+            throw EdgeException(EdgeErrorCode.EDGE_BAD_REQUEST, "unsupported HTTP method")
+        }
+        val allowHttp = policy.allowHttp && credentialRef == "none"
+        val target = EdgeSsrfGuard.parseStructuredTarget(targetOrigin, relativePath, allowHttp = allowHttp)
+        if (credentialRef != "none" && target.scheme != "https") {
+            throw EdgeException(EdgeErrorCode.EDGE_DENIED, "credentials require https origin")
+        }
+        if (credentialRef != "none" && expectedTlsIdentity.isNullOrBlank()) {
+            throw EdgeException(EdgeErrorCode.EDGE_DENIED, "credentials require tls_sha256 target identity pinning")
+        }
+        val bodyBytes = body?.toByteArray(Charsets.UTF_8)
+        if (bodyBytes != null && bodyBytes.size > maxRequestBytes) {
+            throw EdgeException(EdgeErrorCode.EDGE_BAD_REQUEST, "request body exceeds limit")
+        }
+
+        val effectivePolicy = policy.copy(localInterfaceIps = policy.localInterfaceIps.ifEmpty { binding.localInterfaceIps() })
+        val rawAddresses = try {
+            binding.resolveAll(target.hostname)
+        } catch (e: EdgeException) {
+            throw e
+        } catch (e: Exception) {
+            throw EdgeException(EdgeErrorCode.EDGE_INTERNAL_ERROR, "DNS lookup failed: ${e.javaClass.simpleName}")
+        }
+        val validated = EdgeSsrfGuard.validateResolvedAddresses(target, rawAddresses, effectivePolicy)
+        val pinnedAddr = validated.first()
+        val pinnedNorm = EdgeSsrfGuard.normalizeIp(pinnedAddr)?.ip
+            ?: throw EdgeException(EdgeErrorCode.EDGE_SSRF_BLOCKED, "unable to normalize pinned IP")
+        onStep(EdgeProgressStep.DNS_RESOLVED)
+
+        val remaining = remainingTimeoutMs(timeoutMs, deadlineMs, nowMs)
+        var verifiedTlsIdentity: String? = null
+        val injectedSecrets = ArrayList<EdgeRedactor.InjectedSecret>()
+        var responseSeen = false
+
+        val pinnedDns = Dns { host ->
+            if (!host.equals(target.hostname, ignoreCase = true)) {
+                throw EdgeException(EdgeErrorCode.EDGE_SSRF_BLOCKED, "unexpected DNS host re-resolution")
+            }
+            listOf(pinnedAddr)
+        }
+
+        val guardedSocketFactory = object : SocketFactory() {
+            private fun checkAlive() {
+                if (binding.isLost()) throw EdgeException(EdgeErrorCode.EDGE_INTERNAL_ERROR, "bound network lost")
+            }
+            override fun createSocket(): Socket {
+                checkAlive()
+                return binding.socketFactory.createSocket()
+            }
+            override fun createSocket(host: String?, port: Int): Socket {
+                checkAlive()
+                return binding.socketFactory.createSocket(pinnedAddr, port)
+            }
+            override fun createSocket(host: String?, port: Int, localHost: InetAddress?, localPort: Int): Socket {
+                checkAlive()
+                return binding.socketFactory.createSocket(pinnedAddr, port, localHost, localPort)
+            }
+            override fun createSocket(host: InetAddress?, port: Int): Socket {
+                checkAlive()
+                return binding.socketFactory.createSocket(pinnedAddr, port)
+            }
+            override fun createSocket(address: InetAddress?, port: Int, localAddress: InetAddress?, localPort: Int): Socket {
+                checkAlive()
+                return binding.socketFactory.createSocket(pinnedAddr, port, localAddress, localPort)
+            }
+        }
+
+        // NetworkInterceptor runs AFTER TCP + TLS handshake and BEFORE writing HTTP headers/body to the wire.
+        val postVerifyInterceptor = Interceptor { chain ->
+            ensureNetworkAlive(binding, deadlineMs, nowMs)
+            val conn = chain.connection()
+                ?: throw EdgeException(EdgeErrorCode.EDGE_INTERNAL_ERROR, "missing connection")
+            verifyConnectedPeer(conn.socket(), pinnedNorm, target.port, binding)
+            onStep(EdgeProgressStep.TCP_CONNECTED)
+
+            if (target.scheme == "https") {
+                val handshake = conn.handshake()
+                    ?: throw EdgeException(EdgeErrorCode.EDGE_DENIED, "missing TLS handshake")
+                val leaf = handshake.peerCertificates.firstOrNull() as? X509Certificate
+                    ?: throw EdgeException(EdgeErrorCode.EDGE_DENIED, "missing TLS peer certificate")
+                val tlsId = tlsIdentityOf(leaf)
+                if (!expectedTlsIdentity.isNullOrBlank() && !EdgeCanonicalJson.digestEquals(tlsId, expectedTlsIdentity)) {
+                    throw EdgeException(EdgeErrorCode.EDGE_CONFLICT, "TLS certificate identity mismatch")
+                }
+                verifiedTlsIdentity = tlsId
+                onStep(EdgeProgressStep.TLS_VERIFIED)
+            }
+
+            val reqBuilder = chain.request().newBuilder()
+                .header("Accept-Encoding", "identity")
+                .removeHeader("Authorization")
+                .removeHeader("Proxy-Authorization")
+                .removeHeader("Cookie")
+
+            if (credentialRef != "none") {
+                val provider = credentialProvider
+                    ?: throw EdgeException(EdgeErrorCode.EDGE_DENIED, "credential provider unavailable")
+                val revealed = provider.revealAfterVerify(credentialRef, expectedCredentialVersion)
+                val authValue = when {
+                    authScheme.equals("basic", ignoreCase = true) || (!revealed.account.isNullOrEmpty() && !authScheme.equals("bearer", ignoreCase = true)) -> {
+                        val user = revealed.account.orEmpty()
+                        val b64 = Base64.getEncoder().encodeToString("$user:${revealed.secret}".toByteArray(Charsets.UTF_8))
+                        "Basic $b64"
+                    }
+                    else -> "Bearer ${revealed.secret}"
+                }
+                injectedSecrets.add(EdgeRedactor.InjectedSecret(label = revealed.label, value = revealed.secret, account = revealed.account))
+                reqBuilder.header("Authorization", authValue)
+            }
+
+            onStep(EdgeProgressStep.REQUEST_SENT)
+            chain.proceed(reqBuilder.build())
+        }
+
+        val clientBuilder = OkHttpClient.Builder()
+            .dns(pinnedDns)
+            .socketFactory(guardedSocketFactory)
+            .proxy(Proxy.NO_PROXY)
+            .cookieJar(CookieJar.NO_COOKIES)
+            .cache(null)
+            .connectionPool(ConnectionPool(0, 1, TimeUnit.MILLISECONDS))
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .retryOnConnectionFailure(false)
+            .connectTimeout(remaining.toLong(), TimeUnit.MILLISECONDS)
+            .readTimeout(remaining.toLong(), TimeUnit.MILLISECONDS)
+            .writeTimeout(remaining.toLong(), TimeUnit.MILLISECONDS)
+            .callTimeout(remaining.toLong(), TimeUnit.MILLISECONDS)
+            .addNetworkInterceptor(postVerifyInterceptor)
+            .eventListener(object : EventListener() {})
+
+        if (customTls != null) {
+            clientBuilder.sslSocketFactory(customTls.sslSocketFactory, customTls.trustManager)
+            clientBuilder.hostnameVerifier { h, s -> customTls.verifyHostname(h, s) }
+        }
+
+        val client = clientBuilder.build()
+        val reqHeaders = Headers.Builder().apply {
+            for ((k, v) in headers) {
+                val lk = k.trim().lowercase()
+                if (lk.isEmpty() || lk in FORBIDDEN_CALLER_HEADERS) continue
+                if (k.any { it == '\r' || it == '\n' } || v.any { it == '\r' || it == '\n' }) {
+                    throw EdgeException(EdgeErrorCode.EDGE_BAD_REQUEST, "invalid header characters")
+                }
+                add(k.trim(), v)
+            }
+            set("Accept-Encoding", "identity")
+        }.build()
+
+        val reqBody = when {
+            upperMethod == "GET" || upperMethod == "HEAD" -> null
+            bodyBytes != null -> bodyBytes.toRequestBody(reqHeaders["Content-Type"]?.toMediaTypeOrNull())
+            else -> ByteArray(0).toRequestBody(null)
+        }
+
+        val request = Request.Builder()
+            .url("${target.origin}${target.relativePath}")
+            .headers(reqHeaders)
+            .method(upperMethod, reqBody)
+            .build()
+
+        try {
+            client.newCall(request).execute().use { response ->
+                responseSeen = true
+                onStep(EdgeProgressStep.RESPONSE_RECEIVED)
+                if (response.code in 300..399) {
+                    throw EdgeException(EdgeErrorCode.EDGE_REDIRECT_BLOCKED, "automatic redirects are disabled", responseReceived = true)
+                }
+
+                // Read bounded response bytes; oversize fails closed (`edge_withheld`) preserving `responseReceived = true`.
+                val rawBytes = readBoundedBytes(response.body.byteStream(), maxResponseBytes, binding, deadlineMs, nowMs)
+                    ?: throw EdgeException(EdgeErrorCode.EDGE_WITHHELD, "response exceeded maxResponseBytes", responseReceived = true)
+
+                onStep(EdgeProgressStep.REDACTING)
+                val redactor = EdgeRedactor(secrets = injectedSecrets, maxBytes = maxResponseBytes)
+                val bodyOut = if (upperMethod == "HEAD" && rawBytes.isEmpty()) {
+                    EdgeRedactor.Outcome.Ok("", 0)
+                } else {
+                    redactor.redactHttpBody(
+                        bytes = rawBytes,
+                        contentType = response.header("Content-Type"),
+                        contentEncoding = response.header("Content-Encoding"),
+                    )
+                }
+                if (bodyOut !is EdgeRedactor.Outcome.Ok) {
+                    throw EdgeException(EdgeErrorCode.EDGE_WITHHELD, "response body withheld by redactor", responseReceived = true)
+                }
+
+                // Project & redact safe headers (strip Set-Cookie / Authorization echoes).
+                var redactedCount = bodyOut.redactedCount
+                val safeHeaders = LinkedHashMap<String, String>()
+                for (name in response.headers.names()) {
+                    val lower = name.lowercase()
+                    if (lower == "set-cookie" || lower == "authorization" || lower == "www-authenticate") continue
+                    val joined = response.headers.values(name).joinToString(", ")
+                    val rh = redactor.redactText(joined)
+                    if (rh !is EdgeRedactor.Outcome.Ok) {
+                        throw EdgeException(EdgeErrorCode.EDGE_WITHHELD, "response header withheld by redactor", responseReceived = true)
+                    }
+                    redactedCount += rh.redactedCount
+                    safeHeaders[lower] = rh.value
+                }
+
+                return NetHttpResult(
+                    status = response.code,
+                    headers = safeHeaders,
+                    body = bodyOut.value,
+                    connectedIp = pinnedNorm,
+                    tlsIdentity = verifiedTlsIdentity,
+                    redirectBlocked = false,
+                    redactedCount = redactedCount,
+                )
+            }
+        } catch (e: EdgeException) {
+            throw e
+        } catch (e: IOException) {
+            // Unwrap EdgeException thrown inside NetworkInterceptor or SocketFactory.
+            (e.cause as? EdgeException)?.let { throw it }
+            throw EdgeException(EdgeErrorCode.EDGE_INTERNAL_ERROR, "HTTP transport failed: ${e.javaClass.simpleName}", responseReceived = responseSeen)
+        } finally {
+            client.connectionPool.evictAll()
+            client.dispatcher.executorService.shutdown()
+        }
+    }
+
+    private fun readBoundedBytes(
+        stream: java.io.InputStream?,
+        maxBytes: Int,
+        binding: EdgeNetworkBinding,
+        deadlineMs: Long,
+        nowMs: () -> Long,
+    ): ByteArray? {
+        if (stream == null) return ByteArray(0)
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        while (true) {
+            if (binding.isLost()) throw EdgeException(EdgeErrorCode.EDGE_INTERNAL_ERROR, "bound network lost during body read", responseReceived = true)
+            if (nowMs() >= deadlineMs) throw EdgeException(EdgeErrorCode.EDGE_EXPIRED, "deadline exceeded during body read", responseReceived = true)
+            val n = stream.read(buf)
+            if (n < 0) break
+            if (out.size() + n > maxBytes) return null
+            out.write(buf, 0, n)
+        }
+        return out.toByteArray()
+    }
+
+    private fun ensureNetworkAlive(binding: EdgeNetworkBinding, deadlineMs: Long, nowMs: () -> Long) {
+        if (binding.isLost()) {
+            throw EdgeException(EdgeErrorCode.EDGE_INTERNAL_ERROR, "bound network lost")
+        }
+        if (nowMs() >= deadlineMs) {
+            throw EdgeException(EdgeErrorCode.EDGE_EXPIRED, "execution deadline exceeded")
+        }
+    }
+
+    private fun remainingTimeoutMs(timeoutMs: Int, deadlineMs: Long, nowMs: () -> Long): Int {
+        val left = deadlineMs - nowMs()
+        if (left <= 0L) throw EdgeException(EdgeErrorCode.EDGE_EXPIRED, "execution deadline exceeded")
+        return minOf(timeoutMs.toLong(), left).coerceAtLeast(1L).toInt()
+    }
+
+    private fun verifyConnectedPeer(socket: Socket, expectedIp: String, expectedPort: Int, binding: EdgeNetworkBinding) {
+        if (binding.isLost()) {
+            throw EdgeException(EdgeErrorCode.EDGE_INTERNAL_ERROR, "bound network lost after connect")
+        }
+        val actualIp = socket.inetAddress?.let { EdgeSsrfGuard.normalizeIp(it)?.ip }
+        val actualPort = socket.port
+        if (actualIp != expectedIp || actualPort != expectedPort) {
+            throw EdgeException(EdgeErrorCode.EDGE_SSRF_BLOCKED, "connected peer IP/port mismatch")
+        }
+    }
+
+    private fun elapsedMs(startNano: Long): Long =
+        ((System.nanoTime() - startNano) / 1_000_000L).coerceAtLeast(0L)
+}

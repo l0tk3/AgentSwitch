@@ -76,6 +76,7 @@ sealed class SettingsRoute(val key: String) {
     data object RoomsAndTopics : SettingsRoute("settings/roomsandtopics")
     data object AlertsAndVoice : SettingsRoute("settings/alertsandvoice")
     data object Voice : SettingsRoute("settings/voice")
+    data object EdgeTools : SettingsRoute("settings/edgetools")
     data object SafeguardRewind : SettingsRoute("settings/safeguardrewind")
     data object Storage : SettingsRoute("settings/storage")
 
@@ -300,6 +301,7 @@ internal fun RouteContent(route: SettingsRoute) {
         SettingsRoute.RoomsAndTopics -> RoomsAndTopicsPage()
         SettingsRoute.AlertsAndVoice -> AlertsAndVoicePage(rememberOpen())
         SettingsRoute.Voice -> SpeechVoiceView()
+        SettingsRoute.EdgeTools -> com.agentswitch.android.edge.EdgeSettingsPage(onOpenApproval = { job -> model.edge.activeApproval = job })
         SettingsRoute.SafeguardRewind -> SafeguardRewindPage()
         SettingsRoute.Storage -> StoragePage()
         is SettingsRoute.StorageRoom -> RoomStoragePage(route.room, route.ticket)

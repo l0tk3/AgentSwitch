@@ -31,8 +31,9 @@ class AgentSwitchApp : Application() {
     val pictures: RecordPictureStore by lazy { RecordPictureStore(cacheDir) }
 
     val model: AppModel by lazy {
-        val store = try { LocalStore(File(filesDir, "agentswitch").apply { mkdirs() }) } catch (_: Exception) { null }
-        AppModel(store, KeystoreTokenVault(this), Services(), feedback = Feedback(this, settings), speaker = Speaker(this, settings), settings = settings, tempDir = cacheDir).also {
+        val edgeDir = File(filesDir, "agentswitch").apply { mkdirs() }
+        val store = try { LocalStore(edgeDir) } catch (_: Exception) { null }
+        AppModel(store, KeystoreTokenVault(this), Services(), feedback = Feedback(this, settings), speaker = Speaker(this, settings), settings = settings, tempDir = cacheDir, context = this, edgeStorageDir = edgeDir).also {
             if (store == null) it.banner = "无法打开本地存储，配对信息将无法保存。"
             it.notifier = notifier
             it.follower = follower

@@ -142,6 +142,11 @@ fun RootView(model: AppModel, settings: AppSettings) {
         LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { lock.ask(activity) }
         AppSwitcherCover(lock.enabled)
         SideEffect { model.locked = lock.locked }
+        if (!demo) {
+            LaunchedEffect(model.inFront, model.locked, model.api, model.profile, model.connection, model.edge.enabled) {
+                model.edge.syncGateAndStream(model)
+            }
+        }
         val hidden = if (lock.locked) Modifier.clearAndSetSemantics { } else Modifier
         // Only web links open from model output (Markdown's inline parser also drops other schemes): an agentswitch://
         // link in a result must not start pairing with a Mac someone else chose. They open in the Mac's shared browser,
@@ -168,6 +173,24 @@ fun RootView(model: AppModel, settings: AppSettings) {
             }
             LaunchedEffect(model.addingMac) {
                 if (model.addingMac) nav.present("addmac", stays = true) { AddMacSheet() }
+            }
+            val pendingEdge = model.edge.activeApproval
+            if (!lock.locked && pendingEdge != null) {
+                Box(Modifier.fillMaxSize().background(Theme.base).clickable(remember { MutableInteractionSource() }, null) { }) {
+                    com.agentswitch.android.edge.EdgeApprovalSheet(
+                        job = pendingEdge,
+                        snapshot = model.edge.snapshot,
+                        verifiedIdentity = model.edge.verifiedIdentities[pendingEdge.jobId],
+                        busy = model.edge.actionBusy,
+                        error = model.edge.actionError,
+                        onVerifyIdentity = { model.edge.verifyTlsIdentity(pendingEdge) },
+                        onApproveOnce = { model.edge.approve(pendingEdge.jobId) },
+                        onGrant = { ttl -> model.edge.approve(pendingEdge.jobId, grantTtlSec = ttl) },
+                        onDeny = { model.edge.deny(pendingEdge.jobId) },
+                        onDismiss = { model.edge.dismissApprovalCard() },
+                    )
+                }
+                BackHandler { if (!model.edge.actionBusy) model.edge.dismissApprovalCard() }
             }
             BackHandler(enabled = !nav.isEmpty) { nav.pop() }
         }

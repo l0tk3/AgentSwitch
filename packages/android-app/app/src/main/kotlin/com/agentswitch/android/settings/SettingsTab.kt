@@ -102,6 +102,7 @@ fun SettingsTab() {
             "roomsettings", "roomsettingsoff", "roomsettingsold" -> open(SettingsRoute.RoomsOnMac)
             "macapp", "macappchangelog" -> open(SettingsRoute.MacApp)
             "settingstopics" -> open(SettingsRoute.RoomsAndTopics)
+            "edgesettings" -> open(SettingsRoute.EdgeTools)
             "about" -> open(SettingsRoute.About)
             // Appearance › Color Palettes, Customizer & Holiday Themes (#5564).
             "palettelight" -> open(SettingsRoute.PalettePicker(dark = false))
@@ -189,6 +190,16 @@ fun SettingsTab() {
                 "Alerts & Voice",
                 value = if (model.feedback.sound || model.feedback.voiceMode) "On" else "Muted",
             ) { open(SettingsRoute.AlertsAndVoice) }
+            val edgePending = model.edge.snapshot.pendingJobs.size
+            NavRow(
+                "Edge Tools",
+                value = when {
+                    edgePending > 0 -> "$edgePending pending"
+                    model.edge.enabled -> "On"
+                    else -> "Off"
+                },
+                valueColor = if (edgePending > 0) Theme.waiting else Theme.secondaryInk,
+            ) { open(SettingsRoute.EdgeTools) }
             ToggleRow("Unlock with ${lock.biometryName}", lock.enabled) { lock.setEnabled(it, activity) }
             lock.lastError?.let { NoteRow(it, color = Theme.failed) }
         }

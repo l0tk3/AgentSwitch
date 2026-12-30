@@ -134,6 +134,9 @@ object Demo {
             "lost" -> { connection = ConnectionState.Unreachable; progress = ConnectionProgress(everConnected = true, failures = 40, failingSince = System.currentTimeMillis() - 400_000) }
         }
         model.setDemo(macs, connection, progress, report, signals)
+        if (screen == "edgesettings" || screen == "edgeapproval") {
+            model.edge.setDemo(screen)
+        }
         open(model, screen, phoneScreen)
         return model
     }
@@ -190,6 +193,8 @@ object Demo {
         "storage", "storagecleared", "storageroom",
         // Settings › Appearance › Color Palettes, Customizer & Holiday Themes (#5564).
         "palettelight", "palettedark", "palettecustom", "palettecustomdark", "holidays",
+        // Edge Capability Layer Phase 1 (#6592).
+        "edgesettings", "edgeapproval",
     )
     private val terminalPageScreens = setOf(
         "terminal", "terminalsealed", "terminalslash", "terminalclose", "terminalkeyboard", "terminalquestion", "terminallink", "terminalpath",
