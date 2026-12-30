@@ -95,8 +95,10 @@ final class TerminalsModel {
     var readOnlyActing: Set<Int> = []
     /// Per-pane generation guarding async `/elsewhere` poll responses against pane/session switches (`#6312`).
     @ObservationIgnored var readOnlyPollGen: [Int: Int] = [:]
-    /// Terminals currently executing "Hand off to ChatGPT" (`#6312`).
+    /// Terminals currently executing "Hand off to ChatGPT" (`#6312`, `#7228`).
     var handingOff: Set<String> = []
+    /// Normalized Codex `sessionId`s currently executing "Hand off to ChatGPT" across terminals and history (`#7228`).
+    var handingOffSessions: Set<String> = []
     /// Injectable check for `codex://` handler availability on this Mac (overridden in unit tests, `#6312`).
     @ObservationIgnored var isCodexAppInstalled: () -> Bool = {
         NSWorkspace.shared.urlForApplication(toOpen: ChatGPTHandoff.probeURL) != nil
@@ -351,6 +353,7 @@ final class TerminalsModel {
         readOnlyActing = []
         readOnlyPollGen = [:]
         handingOff = []
+        handingOffSessions = []
         for pane in panes.values { pane.stop() }
         panes = [:]
     }

@@ -212,9 +212,158 @@ final class SessionElsewhereTests: XCTestCase {
         XCTAssertNil(ChatGPTHandoff.url(sessionId: "../escape"))
         XCTAssertNil(ChatGPTHandoff.url(sessionId: "a/b"))
 
-        XCTAssertTrue(ChatGPTHandoff.needsConfirmation(status: "working"))
-        XCTAssertTrue(ChatGPTHandoff.needsConfirmation(status: "waiting"))
-        XCTAssertFalse(ChatGPTHandoff.needsConfirmation(status: "idle"))
-        XCTAssertFalse(ChatGPTHandoff.needsConfirmation(status: "exited"))
+        XCTAssertTrue(ChatGPTHandoff.isActiveTurn(status: "working"))
+        XCTAssertTrue(ChatGPTHandoff.isActiveTurn(status: "waiting"))
+        XCTAssertFalse(ChatGPTHandoff.isActiveTurn(status: "idle"))
+        XCTAssertFalse(ChatGPTHandoff.isActiveTurn(status: "exited"))
+
+        let activeCopy = ChatGPTHandoff.confirmationBody(activeTurn: true)
+        XCTAssertTrue(activeCopy.contains(":read-only"))
+        XCTAssertTrue(activeCopy.contains("stop the active turn"))
+        let idleCopy = ChatGPTHandoff.confirmationBody(activeTurn: false)
+        XCTAssertTrue(idleCopy.contains(":read-only"))
+        XCTAssertFalse(idleCopy.contains("stop the active turn"))
+    }
+
+    func testChatGPTHandoffSessionEligibilityAndFailureNotices() {
+        func sampleSession(harness: String = "codex", id: String = "019c-sess", profile: String? = nil) -> SessionSummary {
+            SessionSummary(harness: harness, id: id, cwd: "/tmp/p", title: "Fix bug", updatedAt: 1_700_000_000_000, profile: profile)
+        }
+
+        XCTAssertTrue(ChatGPTHandoff.isEligible(session: sampleSession(), isRemote: false, isAppInstalled: { true }))
+        XCTAssertTrue(ChatGPTHandoff.isEligible(session: sampleSession(profile: "default"), isRemote: false, isAppInstalled: { true }))
+        XCTAssertFalse(ChatGPTHandoff.isEligible(session: sampleSession(), isRemote: true, isAppInstalled: { true }))
+        XCTAssertFalse(ChatGPTHandoff.isEligible(session: sampleSession(harness: "claude-code"), isRemote: false, isAppInstalled: { true }))
+        XCTAssertFalse(ChatGPTHandoff.isEligible(session: sampleSession(profile: "work"), isRemote: false, isAppInstalled: { true }))
+        XCTAssertFalse(ChatGPTHandoff.isEligible(session: sampleSession(id: "../bad"), isRemote: false, isAppInstalled: { true }))
+        XCTAssertFalse(ChatGPTHandoff.isEligible(session: sampleSession(), isRemote: false, isAppInstalled: { false }))
+
+        let verifyFail = CodexHandoffError.rejected(
+            status: 502,
+            message: "Verification failed.",
+            code: "codex_handoff_verify_failed",
+            permissionChanged: true
+        )
+        let notice = ChatGPTHandoff.failureNotice(for: verifyFail, fallbackReason: "", afterClosingTerminal: true)
+        XCTAssertTrue(notice.contains(":read-only"))
+        XCTAssertTrue(notice.contains("retry"))
+
+        let oldDaemon = ChatGPTHandoff.failureNotice(for: CodexHandoffError.unsupportedDaemon, fallbackReason: "", afterClosingTerminal: false)
+        XCTAssertTrue(oldDaemon.contains("daemon"))
+    }
+
+    func testPrepareCodexChatGPTHandoffClientContract() async throws {
+        final class StubTransport: HTTPTransport, @unchecked Sendable {
+            private let lock = NSLock()
+            private let handler: (URLRequest) throws -> (Data, Int, String)
+            private var _requests: [URLRequest] = []
+            var requests: [URLRequest] { lock.withLock { _requests } }
+
+            init(_ handler: @escaping (URLRequest) throws -> (Data, Int, String)) {
+                self.handler = handler
+            }
+
+            func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+                let (data, status, contentType) = try lock.withLock {
+                    _requests.append(request)
+                    return try handler(request)
+                }
+                let resp = HTTPURLResponse(
+                    url: request.url!,
+                    statusCode: status,
+                    httpVersion: nil,
+                    headerFields: ["Content-Type": contentType]
+                )!
+                return (data, resp)
+            }
+        }
+
+        // 1) Remote client must refuse locally with zero network calls.
+        let remoteTransport = StubTransport { _ in
+            XCTFail("Remote node client must never call handoff-chatgpt")
+            return (Data(), 200, "application/json")
+        }
+        let remoteClient = DaemonClient(port: 4711, transport: remoteTransport).onNode("peer-1")
+        do {
+            _ = try await remoteClient.prepareCodexChatGPTHandoff(sessionId: "019c-abc")
+            XCTFail("Expected remoteNotAllowed")
+        } catch let error as CodexHandoffError {
+            XCTAssertEqual(error, .remoteNotAllowed)
+        }
+        XCTAssertTrue(remoteTransport.requests.isEmpty)
+
+        // 2) 200 success decodes full CodexHandoffResult and sets extended timeout (>= 60s).
+        let okTransport = StubTransport { req in
+            XCTAssertEqual(req.httpMethod, "POST")
+            XCTAssertEqual(req.url?.path, "/sessions/codex/019c-abc/handoff-chatgpt")
+            XCTAssertEqual(req.timeoutInterval, DaemonClient.codexHandoffTimeout)
+            return (Data(#"{"ok":true,"threadId":"019c-abc","status":"converted","permissionChanged":true,"profile":":read-only","approvalPolicy":"on-request"}"#.utf8), 200, "application/json")
+        }
+        let okResult = try await DaemonClient(port: 4711, transport: okTransport).prepareCodexChatGPTHandoff(sessionId: " 019c-abc ")
+        XCTAssertTrue(okResult.ok)
+        XCTAssertEqual(okResult.threadId, "019c-abc")
+        XCTAssertEqual(okResult.status, "converted")
+        XCTAssertTrue(okResult.permissionChanged)
+        XCTAssertEqual(okResult.profile, ":read-only")
+        XCTAssertEqual(okResult.approvalPolicy, "on-request")
+
+        // 2b) 200 with ok=false, mismatched threadId, unknown status, or malformed JSON throws invalidResponse (#7315).
+        for badBody in [
+            #"{"ok":false,"threadId":"019c-abc","status":"converted","permissionChanged":false}"#,
+            #"{"ok":true,"threadId":"other-thread","status":"converted","permissionChanged":true}"#,
+            #"{"ok":true,"threadId":"019c-abc","status":"unexpected","permissionChanged":false}"#,
+            #"not-json"#,
+        ] {
+            let badTransport = StubTransport { _ in (Data(badBody.utf8), 200, "application/json") }
+            do {
+                _ = try await DaemonClient(port: 4711, transport: badTransport).prepareCodexChatGPTHandoff(sessionId: "019c-abc")
+                XCTFail("Expected invalidResponse for \(badBody)")
+            } catch let error as CodexHandoffError {
+                XCTAssertEqual(error, .invalidResponse)
+            }
+        }
+
+        // 2c) Timeout is never auto-retried and produces unknown-status read-only notice (#7315).
+        let timeoutTransport = StubTransport { _ in throw URLError(.timedOut) }
+        do {
+            _ = try await DaemonClient(port: 4711, transport: timeoutTransport).prepareCodexChatGPTHandoff(sessionId: "019c-abc")
+            XCTFail("Expected timeout error")
+        } catch {
+            let notice = ChatGPTHandoff.failureNotice(for: error, fallbackReason: error.localizedDescription, afterClosingTerminal: true)
+            XCTAssertTrue(notice.contains("status unknown"))
+            XCTAssertTrue(notice.contains(":read-only"))
+            XCTAssertTrue(notice.contains("retry"))
+        }
+        XCTAssertEqual(timeoutTransport.requests.count, 1, "POST handoff-chatgpt must never auto-retry on timeout")
+
+        // 3) 502 error preserves code and permissionChanged=true.
+        let errTransport = StubTransport { _ in
+            (Data(#"{"error":"Resume verification failed.","code":"codex_handoff_verify_failed","permissionChanged":true}"#.utf8), 502, "application/json")
+        }
+        do {
+            _ = try await DaemonClient(port: 4711, transport: errTransport).prepareCodexChatGPTHandoff(sessionId: "019c-abc")
+            XCTFail("Expected rejected error")
+        } catch let error as CodexHandoffError {
+            XCTAssertEqual(error, .rejected(status: 502, message: "Resume verification failed.", code: "codex_handoff_verify_failed", permissionChanged: true))
+        }
+
+        // 4) Older daemon plain 404 maps to unsupportedDaemon; JSON 404 with code=no_such_session preserves rejected.
+        let oldTransport = StubTransport { _ in (Data("404 Not Found".utf8), 404, "text/plain") }
+        do {
+            _ = try await DaemonClient(port: 4711, transport: oldTransport).prepareCodexChatGPTHandoff(sessionId: "019c-abc")
+            XCTFail("Expected unsupportedDaemon")
+        } catch let error as CodexHandoffError {
+            XCTAssertEqual(error, .unsupportedDaemon)
+        }
+
+        let missingSessionTransport = StubTransport { _ in
+            (Data(#"{"error":"未找到该 Codex 会话记录。","code":"no_such_session","permissionChanged":false}"#.utf8), 404, "application/json")
+        }
+        do {
+            _ = try await DaemonClient(port: 4711, transport: missingSessionTransport).prepareCodexChatGPTHandoff(sessionId: "019c-missing")
+            XCTFail("Expected rejected no_such_session")
+        } catch let error as CodexHandoffError {
+            XCTAssertEqual(error, .rejected(status: 404, message: "未找到该 Codex 会话记录。", code: "no_such_session", permissionChanged: false))
+        }
     }
 }

@@ -7,11 +7,11 @@ import XCTest
 private final class ScriptedTransport: HTTPTransport, @unchecked Sendable {
     private let lock = NSLock()
     private var _requests: [URLRequest] = []
-    private let handler: (URLRequest) throws -> (Data, HTTPURLResponse)
+    private let handler: @Sendable (URLRequest) throws -> (Data, HTTPURLResponse)
 
     var requests: [URLRequest] { lock.withLock { _requests } }
 
-    init(_ handler: @escaping (URLRequest) throws -> (Data, HTTPURLResponse)) {
+    init(_ handler: @escaping @Sendable (URLRequest) throws -> (Data, HTTPURLResponse)) {
         self.handler = handler
     }
 
@@ -249,22 +249,38 @@ final class SessionElsewhereUITests: XCTestCase {
         XCTAssertNil(model.readOnlyPanes[1])
     }
 
-    func testChatGPTHandoffIdleExecutesImmediatelyAndBusyRequiresConfirmation() async {
-        let deletedPaths = LockedBox<[String]>([])
+    func testChatGPTHandoffLiveHistoryErrorsDeduplicationAndNodeSwitch() async {
+        let events = LockedBox<[String]>([])
         let failDelete = LockedBox(false)
+        let handoffStatus = LockedBox(200)
+        let handoffBody = LockedBox<String?>(nil)
+        let handoffContentType = LockedBox("application/json")
         let emptyTerminalsJSON = terminalListJSON([])
+        let preservedSessionsJSON = #"{"sessions":[{"harness":"codex","id":"sess-fail-prep","title":"Preserved","cwd":"/tmp/demo","updatedAt":1700000000000}]}"#
+        let sessionsJSON = LockedBox(#"{"sessions":[]}"#)
+
         let transport = ScriptedTransport { req in
             let url = req.url!
             if req.httpMethod == "DELETE" {
-                deletedPaths.withLock { $0.append(url.absoluteString) }
+                events.withLock { $0.append("DELETE \(url.path)\(url.query.map { "?\($0)" } ?? "")") }
                 if failDelete.get() { return ScriptedTransport.json(url, status: 500, #"{"error":"kill timeout"}"#) }
                 return ScriptedTransport.json(url, status: 200, "{}")
+            }
+            if req.httpMethod == "POST", url.path.hasSuffix("/handoff-chatgpt") {
+                events.withLock { $0.append("POST \(url.path)") }
+                let status = handoffStatus.get()
+                let parts = url.path.split(separator: "/")
+                let reqThreadId = parts.count >= 4 ? String(parts[2]) : "unknown"
+                let body = handoffBody.get() ?? #"{"ok":true,"threadId":"\#(reqThreadId)","status":"converted","permissionChanged":true,"profile":":read-only","approvalPolicy":"on-request"}"#
+                let contentType = handoffContentType.get()
+                let resp = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: ["Content-Type": contentType])!
+                return (Data(body.utf8), resp)
             }
             if url.path == "/terminals" {
                 return ScriptedTransport.json(url, status: 200, emptyTerminalsJSON)
             }
             if url.path == "/sessions" {
-                return ScriptedTransport.json(url, status: 200, #"{"sessions":[]}"#)
+                return ScriptedTransport.json(url, status: 200, sessionsJSON.get())
             }
             return ScriptedTransport.json(url, status: 200, "{}")
         }
@@ -274,33 +290,227 @@ final class SessionElsewhereUITests: XCTestCase {
         defer { model.stop() }
         var openedURLs: [URL] = []
         model.isCodexAppInstalled = { true }
-        model.openExternalURL = { url in openedURLs.append(url); return true }
+        model.openExternalURL = { url in
+            events.withLock { $0.append("OPEN \(url.absoluteString)") }
+            openedURLs.append(url)
+            return true
+        }
 
-        // 1) Idle codex terminal: executes immediately with `?wait=1`, no confirmation sheet.
+        // 1) Idle codex terminal: requires explicit read-only confirmation, then runs DELETE(?wait=1) -> POST handoff-chatgpt -> openURL.
         let idle = sampleTerminal(id: "t-idle", status: "idle", sessionId: "sess-idle-1")
         XCTAssertTrue(model.canHandOffToChatGPT(idle))
         model.handOffToChatGPT(idle)
+        // Duplicate click while sheet is open is ignored (no duplicate sheet or extra calls).
+        model.handOffToChatGPT(idle)
+        await waitUntil { model.sheet != nil }
+        XCTAssertEqual(model.sheet?.confirm, "Hand off")
+        XCTAssertTrue(model.sheet?.body.contains(":read-only") == true)
+        model.answerSheet(ok: true)
         await waitUntil { openedURLs.count == 1 }
-        XCTAssertNil(model.sheet)
-        XCTAssertEqual(deletedPaths.get().last, "http://127.0.0.1:1/terminals/t-idle?wait=1")
-        XCTAssertEqual(openedURLs.last?.absoluteString, "codex://threads/sess-idle-1")
+        XCTAssertEqual(events.get(), [
+            "DELETE /terminals/t-idle?wait=1",
+            "POST /sessions/codex/sess-idle-1/handoff-chatgpt",
+            "OPEN codex://threads/sess-idle-1",
+        ])
 
-        // 2) Working codex terminal: prompts confirmation; cancelling performs neither DELETE nor openURL.
+        // 2) Working codex terminal: confirmation mentions stopping active turn; cancelling sends nothing.
+        events.set([])
         let busy = sampleTerminal(id: "t-busy", status: "working", sessionId: "sess-busy-1")
         model.handOffToChatGPT(busy)
         await waitUntil { model.sheet != nil }
-        XCTAssertEqual(model.sheet?.confirm, "Hand off")
+        XCTAssertTrue(model.sheet?.body.contains("stop the active turn") == true)
         model.answerSheet(ok: false)
         try? await Task.sleep(for: .milliseconds(50))
-        XCTAssertEqual(deletedPaths.get().count, 1)
+        XCTAssertTrue(events.get().isEmpty)
         XCTAssertEqual(openedURLs.count, 1)
 
-        // 3) DELETE failure: surfaces error notice and must NOT open codex:// URL.
+        // 3) History session (no open terminal): confirms -> POST handoff-chatgpt -> openURL (no DELETE).
+        events.set([])
+        let history = sampleSession(harness: "codex", id: "sess-hist-1")
+        XCTAssertTrue(model.canHandOffToChatGPT(history))
+        model.handOffToChatGPT(history)
+        await waitUntil { model.sheet != nil }
+        model.answerSheet(ok: true)
+        await waitUntil { openedURLs.count == 2 }
+        XCTAssertEqual(events.get(), [
+            "POST /sessions/codex/sess-hist-1/handoff-chatgpt",
+            "OPEN codex://threads/sess-hist-1",
+        ])
+
+        // 4) Prepare failure with permissionChanged=true: refreshes preserved history record, shows retryable read-only notice, must NOT open codex://.
+        events.set([])
+        sessionsJSON.set(preservedSessionsJSON)
+        handoffStatus.set(502)
+        handoffBody.set(#"{"error":"Verification failed.","code":"codex_handoff_verify_failed","permissionChanged":true}"#)
+        let prepFailTerm = sampleTerminal(id: "t-prep-fail", status: "exited", sessionId: "sess-fail-prep")
+        model.handOffToChatGPT(prepFailTerm)
+        await waitUntil { model.sheet != nil }
+        model.answerSheet(ok: true)
+        await waitUntil { model.notice?.contains(":read-only") == true }
+        XCTAssertEqual(events.get(), [
+            "DELETE /terminals/t-prep-fail",
+            "POST /sessions/codex/sess-fail-prep/handoff-chatgpt",
+        ])
+        XCTAssertEqual(openedURLs.count, 2, "must not open deep link when prepare fails")
+        XCTAssertEqual(model.sessions.first?.sessionId, "sess-fail-prep", "preserved history record must be refreshed for retry")
+
+        // 5) Older daemon plain 404 on prepare: clear upgrade/restart notice, no deep link.
+        handoffStatus.set(404)
+        handoffBody.set("404 Not Found")
+        handoffContentType.set("text/plain")
+        model.handOffToChatGPT(sampleSession(harness: "codex", id: "sess-old-daemon"))
+        await waitUntil { model.sheet != nil }
+        model.answerSheet(ok: true)
+        await waitUntil { model.notice?.contains("daemon") == true }
+        XCTAssertEqual(openedURLs.count, 2)
+
+        // 5b) Mismatched threadId on 200 is treated as invalid/unknown state and must NOT open codex:// (#7315).
+        handoffStatus.set(200)
+        handoffBody.set(#"{"ok":true,"threadId":"wrong-id","status":"converted","permissionChanged":true}"#)
+        handoffContentType.set("application/json")
+        model.handOffToChatGPT(sampleSession(harness: "codex", id: "sess-bad-resp"))
+        await waitUntil { model.sheet != nil }
+        model.answerSheet(ok: true)
+        await waitUntil { model.notice?.contains("status unknown") == true }
+        XCTAssertEqual(openedURLs.count, 2, "must not open codex:// when 200 threadId mismatches")
+
+        // 6) DELETE failure: surfaces error notice and skips prepare & openURL.
+        events.set([])
         failDelete.set(true)
+        handoffStatus.set(200)
+        handoffBody.set(nil)
+        handoffContentType.set("application/json")
         let failed = sampleTerminal(id: "t-fail", status: "idle", sessionId: "sess-fail-1")
         model.handOffToChatGPT(failed)
+        await waitUntil { model.sheet != nil }
+        model.answerSheet(ok: true)
         await waitUntil { model.notice?.contains("kill timeout") == true }
-        XCTAssertEqual(openedURLs.count, 1, "must not open deep link when DELETE fails")
+        XCTAssertEqual(events.get(), ["DELETE /terminals/t-fail?wait=1"])
+        XCTAssertEqual(openedURLs.count, 2)
+    }
+
+    func testChatGPTHandoffHistoryRoutesThroughLiveTerminalAndNodeSwitchAborts() async throws {
+        actor GateTransport: HTTPTransport {
+            var events: [String] = []
+            var holdPath: String?
+            var continuation: CheckedContinuation<Void, Never>?
+            var terminalsJSON: String
+
+            init(terminalsJSON: String) { self.terminalsJSON = terminalsJSON }
+            func hold(_ path: String) { holdPath = path }
+            func waitHeld() async throws {
+                for _ in 0..<500 {
+                    if continuation != nil { return }
+                    try await Task.sleep(for: .milliseconds(2))
+                }
+                throw URLError(.timedOut)
+            }
+            func release() { continuation?.resume(); continuation = nil }
+            func recorded() -> [String] { events }
+
+            func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+                let url = request.url!
+                let verb = request.httpMethod ?? "GET"
+                if verb == "DELETE" || url.path.hasSuffix("/handoff-chatgpt") {
+                    events.append("\(verb) \(url.path)")
+                }
+                if let holdPath, url.path.hasSuffix(holdPath) {
+                    self.holdPath = nil
+                    await withCheckedContinuation { continuation = $0 }
+                }
+                let body: String
+                if url.path == "/terminals" {
+                    body = terminalsJSON
+                } else if url.path == "/sessions" {
+                    body = #"{"sessions":[]}"#
+                } else if url.path.hasSuffix("/handoff-chatgpt") {
+                    body = #"{"ok":true,"threadId":"sess-live-shared","status":"converted","permissionChanged":true}"#
+                } else {
+                    body = "{}"
+                }
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+                return (Data(body.utf8), resp)
+            }
+        }
+
+        func terminalDict(id: String, status: String = "idle", sessionId: String) -> [String: Any] {
+            [
+                "id": id,
+                "name": "Refactor lock watcher",
+                "harness": "codex",
+                "cwd": "/Users/demo/AgentSwitch",
+                "workdir": "/Users/demo/AgentSwitch",
+                "status": status,
+                "createdAt": 1_700_000_000_000,
+                "agentSessionId": sessionId,
+            ]
+        }
+
+        // 1) History session matching an open terminal routes through live-terminal close -> prepare -> openURL.
+        do {
+            let t = GateTransport(terminalsJSON: terminalListJSON([terminalDict(id: "t-shared", sessionId: "sess-live-shared")]))
+            let client = DaemonClient(port: 1, transport: t)
+            let model = TerminalsModel(client: { client }, defaults: nil)
+            defer { model.stop() }
+            await model.refresh()
+            var opened: [URL] = []
+            model.isCodexAppInstalled = { true }
+            model.openExternalURL = { url in opened.append(url); return true }
+
+            let matchingHistory = sampleSession(harness: "codex", id: "sess-live-shared")
+            model.handOffToChatGPT(matchingHistory)
+            await waitUntil { model.sheet != nil }
+            model.answerSheet(ok: true)
+            await waitUntil { opened.count == 1 }
+            let calls = await t.recorded()
+            XCTAssertEqual(calls, [
+                "DELETE /terminals/t-shared",
+                "POST /sessions/codex/sess-live-shared/handoff-chatgpt",
+            ])
+        }
+
+        // 2) Switching nodes (`model.stop()`) mid-DELETE aborts before POST handoff-chatgpt and openExternalURL.
+        do {
+            let liveTerm = sampleTerminal(id: "t-abort", status: "idle", sessionId: "sess-abort")
+            let t = GateTransport(terminalsJSON: terminalListJSON([terminalDict(id: "t-abort", sessionId: "sess-abort")]))
+            await t.hold("/terminals/t-abort")
+            let client = DaemonClient(port: 1, transport: t)
+            let model = TerminalsModel(client: { client }, defaults: nil)
+            var opened: [URL] = []
+            model.isCodexAppInstalled = { true }
+            model.openExternalURL = { url in opened.append(url); return true }
+
+            model.handOffToChatGPT(liveTerm)
+            await waitUntil { model.sheet != nil }
+            model.answerSheet(ok: true)
+            try await t.waitHeld()
+            model.stop()
+            await t.release()
+            try? await Task.sleep(for: .milliseconds(50))
+            let calls = await t.recorded()
+            XCTAssertEqual(calls, ["DELETE /terminals/t-abort"])
+            XCTAssertTrue(opened.isEmpty, "Node switch mid-handoff must never call prepare or openExternalURL")
+        }
+
+        // 3) Switching nodes (`model.stop()`) mid-prepare aborts before openExternalURL.
+        do {
+            let t = GateTransport(terminalsJSON: terminalListJSON([]))
+            await t.hold("/handoff-chatgpt")
+            let client = DaemonClient(port: 1, transport: t)
+            let model = TerminalsModel(client: { client }, defaults: nil)
+            var opened: [URL] = []
+            model.isCodexAppInstalled = { true }
+            model.openExternalURL = { url in opened.append(url); return true }
+
+            model.handOffToChatGPT(sampleSession(harness: "codex", id: "sess-abort-prep"))
+            await waitUntil { model.sheet != nil }
+            model.answerSheet(ok: true)
+            try await t.waitHeld()
+            model.stop()
+            await t.release()
+            try? await Task.sleep(for: .milliseconds(50))
+            XCTAssertTrue(opened.isEmpty, "Node switch mid-prepare must never open codex://")
+        }
     }
 
     // MARK: - Real Component Visual Previews

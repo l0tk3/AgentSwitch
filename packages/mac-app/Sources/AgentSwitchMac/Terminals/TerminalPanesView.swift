@@ -322,7 +322,15 @@ struct PaneHeader: View {
         }
         .contextMenu {
             if let info, model.canHandOffToChatGPT(info) {
-                Button("Hand off to ChatGPT") { model.handOffToChatGPT(info) }
+                Button(model.isHandingOff(terminal: info) ? "Handing off to ChatGPT…" : "Hand off to ChatGPT") {
+                    model.handOffToChatGPT(info)
+                }
+                .disabled(model.isHandingOff(terminal: info))
+            } else if let readOnly = model.readOnlyPanes[pane], model.canHandOffToChatGPT(readOnly.summary) {
+                Button(model.isHandingOff(sessionId: readOnly.summary.sessionId) ? "Handing off to ChatGPT…" : "Hand off to ChatGPT") {
+                    model.handOffToChatGPT(readOnly.summary)
+                }
+                .disabled(model.isHandingOff(sessionId: readOnly.summary.sessionId))
             }
         }
         .lineLimit(1)

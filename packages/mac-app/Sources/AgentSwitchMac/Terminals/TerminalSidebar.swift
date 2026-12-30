@@ -730,8 +730,10 @@ private struct TerminalRow: View {
             Button("Rewind…") { model.startRewind(terminal) }
         }
         if model.canHandOffToChatGPT(terminal) {
-            Button("Hand off to ChatGPT") { model.handOffToChatGPT(terminal) }
-                .disabled(model.handingOff.contains(terminal.id))
+            Button(model.isHandingOff(terminal: terminal) ? "Handing off to ChatGPT…" : "Hand off to ChatGPT") {
+                model.handOffToChatGPT(terminal)
+            }
+            .disabled(model.isHandingOff(terminal: terminal))
         }
         Button("Show in Files") { model.files?.show(folder: terminal.workdir) }
         // What was attached to it, in the system's temporary folder (user #1015).
@@ -875,6 +877,12 @@ private struct SessionRow: View {
                     }
                     .pickerStyle(.inline)
                 }
+            }
+            if model.canHandOffToChatGPT(session) {
+                Button(model.isHandingOff(sessionId: session.sessionId) ? "Handing off to ChatGPT…" : "Hand off to ChatGPT") {
+                    model.handOffToChatGPT(session)
+                }
+                .disabled(model.isHandingOff(sessionId: session.sessionId))
             }
             Divider()
         }

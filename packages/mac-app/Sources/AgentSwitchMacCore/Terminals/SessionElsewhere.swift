@@ -128,9 +128,63 @@ public enum ReadOnlyElsewhereState: Equatable, Sendable {
     }
 }
 
-/// Pure eligibility & deep-link logic for one-click "Hand off to ChatGPT" on Mac (`#6312`).
+/// Result of `POST /sessions/codex/:id/handoff-chatgpt` (`#7204`, `#7228`).
+public struct CodexHandoffResult: Decodable, Equatable, Sendable {
+    public let ok: Bool
+    public let threadId: String
+    public let status: String
+    public let permissionChanged: Bool
+    public let profile: String?
+    public let approvalPolicy: String?
+
+    public init(
+        ok: Bool,
+        threadId: String,
+        status: String,
+        permissionChanged: Bool,
+        profile: String? = nil,
+        approvalPolicy: String? = nil
+    ) {
+        self.ok = ok
+        self.threadId = threadId
+        self.status = status
+        self.permissionChanged = permissionChanged
+        self.profile = profile
+        self.approvalPolicy = approvalPolicy
+    }
+}
+
+/// Structured error payload returned by `POST /sessions/codex/:id/handoff-chatgpt` (`#7204`, `#7228`).
+public struct CodexHandoffErrorBody: Decodable, Equatable, Sendable {
+    public let error: String
+    public let code: String?
+    public let permissionChanged: Bool?
+
+    public init(error: String, code: String? = nil, permissionChanged: Bool? = nil) {
+        self.error = error
+        self.code = code
+        self.permissionChanged = permissionChanged
+    }
+}
+
+/// Typed failure for `DaemonClient.prepareCodexChatGPTHandoff(sessionId:)` preserving `code` and `permissionChanged` (`#7228`, `#7315`).
+public enum CodexHandoffError: Error, Equatable, Sendable {
+    case remoteNotAllowed
+    case unsupportedDaemon
+    case invalidResponse
+    case rejected(status: Int, message: String, code: String?, permissionChanged: Bool)
+}
+
+/// Pure eligibility, confirmation copy, error messaging, & deep-link logic for "Hand off to ChatGPT" on Mac (`#6312`, `#7228`).
 public enum ChatGPTHandoff {
     public static let probeURL = URL(string: "codex://")!
+
+    /// Trims whitespace and rejects empty or path-traversal / slash-bearing session IDs.
+    public static func normalizedSessionId(_ sessionId: String?) -> String? {
+        guard let raw = sessionId?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+        guard !raw.contains(".."), !raw.contains("/"), !raw.contains("\\") else { return nil }
+        return raw
+    }
 
     /// Eligible only for local Mac (`!isRemote`), default-profile `codex` terminals with a non-empty `agentSessionId`
     /// when a handler for `codex://` (ChatGPT / Codex app) is installed on this Mac.
@@ -146,22 +200,125 @@ public enum ChatGPTHandoff {
         return isAppInstalled()
     }
 
+    /// Eligible only for local Mac (`!isRemote`), default-profile `codex` history sessions with a valid `sessionId`
+    /// when a handler for `codex://` (ChatGPT / Codex app) is installed on this Mac (`#7228`).
+    public static func isEligible(
+        session: SessionSummary,
+        isRemote: Bool,
+        isAppInstalled: () -> Bool
+    ) -> Bool {
+        guard !isRemote else { return false }
+        guard session.harness == "codex" else { return false }
+        guard url(sessionId: session.sessionId) != nil else { return false }
+        guard session.profile == nil || session.profile == "default" else { return false }
+        return isAppInstalled()
+    }
+
     /// Builds `codex://threads/<percentEncodedSessionId>`, returning `nil` if empty or containing unsafe path characters.
     public static func url(sessionId: String?) -> URL? {
-        guard let raw = sessionId?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
-        guard !raw.contains(".."), !raw.contains("/"), !raw.contains("\\") else { return nil }
+        guard let raw = normalizedSessionId(sessionId) else { return nil }
         let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_.~"))
         guard let encoded = raw.addingPercentEncoding(withAllowedCharacters: allowed), !encoded.isEmpty else { return nil }
         return URL(string: "codex://threads/\(encoded)")
     }
 
-    /// Active turns (`working` / `waiting`) prompt for confirmation before stopping; `idle` and `exited` run immediately.
-    public static func needsConfirmation(status: String) -> Bool {
+    /// Whether the terminal currently has an active turn (`working` / `waiting`) that will be stopped first.
+    public static func isActiveTurn(status: String) -> Bool {
         status == "working" || status == "waiting"
+    }
+
+    /// Explicit confirmation body explaining conditional per-session read-only conversion and external permission differences (`#7228`, `#7315`).
+    public static func confirmationBody(activeTurn: Bool) -> String {
+        let prefix = activeTurn ? "This will stop the active turn in AgentSwitch. " : ""
+        return "\(prefix)Only if the AgentSwitch permission profile is unavailable outside AgentSwitch, this switches the session to ChatGPT's read-only (:read-only, on-request) profile (existing compatible profiles stay unchanged) and opens it in ChatGPT. AgentSwitch's room-write and protected-path rules do not apply outside AgentSwitch."
+    }
+
+    /// User-facing retryable notice when preparing handoff fails or ends in an unknown transport/response state (`#7228`, `#7315`).
+    public static func failureNotice(for error: Error, fallbackReason: String, afterClosingTerminal: Bool) -> String {
+        switch error {
+        case CodexHandoffError.remoteNotAllowed:
+            return "Hand off to ChatGPT is only available for local Mac sessions."
+        case CodexHandoffError.unsupportedDaemon:
+            let retryHint = afterClosingTerminal ? " Your session record is preserved in history." : ""
+            return "Hand off failed: update or restart the local AgentSwitch daemon to support per-session ChatGPT handoff.\(retryHint)"
+        case CodexHandoffError.invalidResponse:
+            return "Hand off status unknown: daemon returned an unexpected handoff response. Session permissions may already have been switched to read-only (:read-only); your session record is preserved and you can retry from session history."
+        case CodexHandoffError.rejected(_, let message, _, let permissionChanged):
+            if permissionChanged {
+                return "Hand off failed: \(message) Session permissions may already have been switched to read-only (:read-only); your session record is preserved and you can retry from session history."
+            }
+            if afterClosingTerminal {
+                return "Hand off failed: \(message) Your session record is preserved in history so you can retry."
+            }
+            return "Hand off failed: \(message)"
+        default:
+            // Timeout, disconnect, or malformed payload: treat state as unknown, never auto-retry, and preserve history for manual retry (#7315).
+            return "Hand off status unknown (\(fallbackReason)). Session permissions may already have been switched to read-only (:read-only); your session record is preserved and you can retry from session history."
+        }
     }
 }
 
 extension DaemonClient {
+    /// Extended timeout for `POST /sessions/codex/:id/handoff-chatgpt` (two app-server spawns + 12s RPC waits; `#7315`).
+    public static let codexHandoffTimeout: TimeInterval = 60
+
+    /// Local-only `POST /sessions/codex/:id/handoff-chatgpt` (`#7204`, `#7228`, `#7315`).
+    /// Converts the session to ChatGPT's built-in `:read-only` / `on-request` profile and verifies clean resume.
+    /// Strictly refuses remote node-proxied clients (`isRemote == true`), validates `ok`, `threadId`, and `status`,
+    /// and never auto-retries on timeout/disconnect.
+    public func prepareCodexChatGPTHandoff(sessionId: String) async throws -> CodexHandoffResult {
+        if isRemote {
+            throw CodexHandoffError.remoteNotAllowed
+        }
+        guard let cleanId = ChatGPTHandoff.normalizedSessionId(sessionId) else {
+            throw CodexHandoffError.rejected(
+                status: 400,
+                message: "Invalid Codex session id.",
+                code: "invalid_session_id",
+                permissionChanged: false
+            )
+        }
+        let data = try await call(
+            "POST",
+            "/sessions/codex/\(Self.segment(cleanId))/handoff-chatgpt",
+            timeout: Self.codexHandoffTimeout
+        ) { status, data in
+            guard !(200..<300).contains(status) else { return nil }
+            if let body = try? JSONDecoder().decode(CodexHandoffErrorBody.self, from: data) {
+                if status == 404, body.code == nil, body.error.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "not found" {
+                    return CodexHandoffError.unsupportedDaemon
+                }
+                return CodexHandoffError.rejected(
+                    status: status,
+                    message: body.error,
+                    code: body.code,
+                    permissionChanged: body.permissionChanged ?? false
+                )
+            }
+            if status == 404, DaemonClient.jsonError(data) == nil {
+                return CodexHandoffError.unsupportedDaemon
+            }
+            return CodexHandoffError.rejected(
+                status: status,
+                message: DaemonClient.errorMessage(data),
+                code: nil,
+                permissionChanged: false
+            )
+        }
+        let result: CodexHandoffResult
+        do {
+            result = try JSONDecoder().decode(CodexHandoffResult.self, from: data)
+        } catch {
+            throw CodexHandoffError.invalidResponse
+        }
+        guard result.ok,
+              result.threadId == cleanId,
+              result.status == "converted" || result.status == "already_compatible" else {
+            throw CodexHandoffError.invalidResponse
+        }
+        return result
+    }
+
     /// Conditional `GET /sessions/:h/:id/record` with ETag / `If-None-Match` (`304 Not Modified` returns `nil`, `#6312`).
     public func sessionRecord(harness: String, id: String, limit: Int = 60, before: Int64? = nil, unless version: String?) async throws -> Versioned<SessionRecord>? {
         let query = "?limit=\(limit)" + (before.map { "&before=\($0)" } ?? "")

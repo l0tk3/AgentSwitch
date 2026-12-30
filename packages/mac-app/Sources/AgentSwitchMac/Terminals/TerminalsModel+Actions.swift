@@ -563,39 +563,126 @@ extension TerminalsModel {
         }
     }
 
-    // MARK: AS -> ChatGPT handoff (`#6312`, Mac-only)
+    // MARK: AS -> ChatGPT handoff (`#6312`, `#7228`, Mac-only)
 
     /// True only for local Mac, default-profile `codex` terminals with a valid session id and installed `codex://` app.
     func canHandOffToChatGPT(_ terminal: TerminalInfo) -> Bool {
         ChatGPTHandoff.isEligible(terminal: terminal, isRemote: client().isRemote, isAppInstalled: isCodexAppInstalled)
     }
 
-    /// Stops the AgentSwitch Codex terminal (awaiting full lock release via `?wait=1`) and opens it in ChatGPT (`codex://threads/<id>`).
+    /// True only for local Mac, default-profile `codex` history sessions with a valid session id and installed `codex://` app.
+    func canHandOffToChatGPT(_ session: SessionSummary) -> Bool {
+        ChatGPTHandoff.isEligible(session: session, isRemote: client().isRemote, isAppInstalled: isCodexAppInstalled)
+    }
+
+    func isHandingOff(terminal: TerminalInfo) -> Bool {
+        handingOff.contains(terminal.id) || isHandingOff(sessionId: terminal.agentSessionId)
+    }
+
+    func isHandingOff(sessionId: String?) -> Bool {
+        guard let normalized = ChatGPTHandoff.normalizedSessionId(sessionId) else { return false }
+        return handingOffSessions.contains(normalized)
+    }
+
+    /// Confirms per-session read-only conversion, closes the terminal preserving its record (`?wait=1` when running),
+    /// prepares the Codex thread via `POST /sessions/codex/:id/handoff-chatgpt`, and opens it in ChatGPT (`codex://threads/<id>`).
     func handOffToChatGPT(_ terminal: TerminalInfo) {
-        guard !stopped, canHandOffToChatGPT(terminal), let url = ChatGPTHandoff.url(sessionId: terminal.agentSessionId) else { return }
-        guard !handingOff.contains(terminal.id) else { return }
+        guard !stopped, canHandOffToChatGPT(terminal),
+              let sessionId = ChatGPTHandoff.normalizedSessionId(terminal.agentSessionId),
+              let url = ChatGPTHandoff.url(sessionId: sessionId) else { return }
+        guard !handingOff.contains(terminal.id), !handingOffSessions.contains(sessionId) else { return }
         let c = client()
+        guard !c.isRemote else { return }
+        let terminalId = terminal.id
+        let terminalName = terminal.name
+        let activeTurn = ChatGPTHandoff.isActiveTurn(status: terminal.status)
+        let wait = terminal.status != "exited"
+
+        handingOff.insert(terminalId)
+        handingOffSessions.insert(sessionId)
         Task {
-            if ChatGPTHandoff.needsConfirmation(status: terminal.status) {
-                let answer = await ask(TerminalSheet(
-                    title: "Hand off 「\(terminal.name)」 to ChatGPT?",
-                    body: "This will stop the active turn in AgentSwitch and open the session in ChatGPT.",
-                    confirm: "Hand off"
-                ))
-                guard answer.ok, !stopped else { return onFocusScreen(focusPane) }
+            defer {
+                handingOff.remove(terminalId)
+                handingOffSessions.remove(sessionId)
             }
-            handingOff.insert(terminal.id)
-            defer { handingOff.remove(terminal.id) }
+            let answer = await ask(TerminalSheet(
+                title: "Hand off 「\(terminalName)」 to ChatGPT?",
+                body: ChatGPTHandoff.confirmationBody(activeTurn: activeTurn),
+                confirm: "Hand off"
+            ))
+            guard answer.ok, !stopped else {
+                if !stopped { onFocusScreen(focusPane) }
+                return
+            }
             do {
-                let wait = terminal.status != "exited"
-                try await c.closeTerminal(id: terminal.id, deleteRecord: false, wait: wait)
+                try await c.closeTerminal(id: terminalId, deleteRecord: false, wait: wait)
             } catch {
+                guard !stopped else { return }
                 say("Hand off failed: \(Self.reason(error))")
                 return
             }
+            guard !stopped else { return }
+            do {
+                _ = try await c.prepareCodexChatGPTHandoff(sessionId: sessionId)
+            } catch {
+                guard !stopped else { return }
+                await refresh()
+                await refreshSessions()
+                afterRemoval()
+                guard !stopped else { return }
+                say(ChatGPTHandoff.failureNotice(for: error, fallbackReason: Self.reason(error), afterClosingTerminal: true))
+                return
+            }
+            guard !stopped else { return }
             await refresh()
             await refreshSessions()
             afterRemoval()
+            guard !stopped else { return }
+            if !openExternalURL(url) {
+                say("Could not open ChatGPT for this session.")
+            }
+        }
+    }
+
+    /// Hands off a Codex history session (or read-only session) to ChatGPT. If a matching open terminal already
+    /// exists on this Mac, routes through the live-terminal path so it closes cleanly before converting (`#7228`).
+    func handOffToChatGPT(_ session: SessionSummary) {
+        guard !stopped, canHandOffToChatGPT(session),
+              let sessionId = ChatGPTHandoff.normalizedSessionId(session.sessionId),
+              let url = ChatGPTHandoff.url(sessionId: sessionId) else { return }
+        if let existing = terminals.first(where: {
+            $0.harness == "codex" && ChatGPTHandoff.normalizedSessionId($0.agentSessionId) == sessionId
+        }), canHandOffToChatGPT(existing) {
+            handOffToChatGPT(existing)
+            return
+        }
+        guard !handingOffSessions.contains(sessionId) else { return }
+        let c = client()
+        guard !c.isRemote else { return }
+        let title = session.title.isEmpty ? "(Untitled)" : session.title
+
+        handingOffSessions.insert(sessionId)
+        Task {
+            defer { handingOffSessions.remove(sessionId) }
+            let answer = await ask(TerminalSheet(
+                title: "Hand off 「\(title)」 to ChatGPT?",
+                body: ChatGPTHandoff.confirmationBody(activeTurn: false),
+                confirm: "Hand off"
+            ))
+            guard answer.ok, !stopped else {
+                if !stopped { onFocusScreen(focusPane) }
+                return
+            }
+            do {
+                _ = try await c.prepareCodexChatGPTHandoff(sessionId: sessionId)
+            } catch {
+                guard !stopped else { return }
+                say(ChatGPTHandoff.failureNotice(for: error, fallbackReason: Self.reason(error), afterClosingTerminal: false))
+                return
+            }
+            guard !stopped else { return }
+            await refreshSessions()
+            guard !stopped else { return }
             if !openExternalURL(url) {
                 say("Could not open ChatGPT for this session.")
             }

@@ -363,7 +363,7 @@ struct TerminalRecordPane: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .disabled(model.handingOff.contains(info.id))
+                .disabled(model.isHandingOff(terminal: info))
                 .padding(.top, 2)
             }
         }
@@ -376,6 +376,7 @@ struct TerminalRecordPane: View {
         let baseModels = model.models[summary.harness] ?? []
         let modelName = RecordDisplay.modelLabel(record.usage?.model, in: baseModels)
         let title = summary.title.isEmpty ? "(Untitled)" : summary.title
+        let canHandoff = model.canHandOffToChatGPT(summary)
         return HStack(alignment: .top, spacing: 12) {
             AgentLogo(harness: summary.harness, size: 34, bare: true).padding(.top, 4)
             VStack(alignment: .leading, spacing: 5) {
@@ -384,6 +385,24 @@ struct TerminalRecordPane: View {
                     .mono(Look.size(11.5, look)).foregroundStyle(Look.ink2).lineLimit(1)
                 Text(DisplayPath.short(summary.cwd, home: NSHomeDirectory())).font(.system(size: Look.size(11.5, look), design: .monospaced)).foregroundStyle(Look.ink2)
                     .lineLimit(1).truncationMode(.middle)
+            }
+            if canHandoff {
+                Spacer(minLength: 8)
+                MenuButton(entries: {
+                    [
+                        MenuEntry(title: "Hand off to ChatGPT", symbol: "arrow.up.forward.app", action: { model.handOffToChatGPT(summary) }),
+                        .separator,
+                        MenuEntry(title: record.verbose ? "Transcript: Normal" : "Transcript: Verbose", action: { record.verbose.toggle() }),
+                    ]
+                }, help: "Session Actions") {
+                    LookGlyph(glyph: "⋯", symbol: "ellipsis", size: 13)
+                        .foregroundStyle(Look.ink2)
+                        .frame(width: 26, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(model.isHandingOff(sessionId: summary.sessionId))
+                .padding(.top, 2)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -1139,7 +1158,10 @@ private struct RecordDock: View {
         .onChange(of: record.draft) { record.keepDraftFiles() }
         .contextMenu {
             if let info, model.canHandOffToChatGPT(info) {
-                Button("Hand off to ChatGPT") { model.handOffToChatGPT(info) }
+                Button(model.isHandingOff(terminal: info) ? "Handing off to ChatGPT…" : "Hand off to ChatGPT") {
+                    model.handOffToChatGPT(info)
+                }
+                .disabled(model.isHandingOff(terminal: info))
                 Divider()
             }
             Button(record.verbose ? "Transcript: Normal" : "Transcript: Verbose") { record.verbose.toggle() }
