@@ -12,6 +12,7 @@ export const EDGE_ERROR_CODES = [
   "edge_withheld",
   "approval_unavailable",
   "edge_disabled",
+  "edge_canceled",
   "edge_unauthorized",
   "edge_forbidden",
   "edge_not_found",
@@ -44,16 +45,18 @@ export const ALLOWED_PROGRESS_STEP_SET: ReadonlySet<string> = new Set(ALLOWED_PR
 
 export class EdgeError extends Error {
   readonly responseReceived: boolean;
+  readonly requestSent: boolean;
   constructor(
     readonly status: number,
     readonly code: EdgeErrorCode,
     /** Local-only human detail; remote HTTP routes MUST serialize only `code` as `error`. */
     readonly localDetail?: string,
-    opts?: { readonly responseReceived?: boolean },
+    opts?: { readonly responseReceived?: boolean; readonly requestSent?: boolean },
   ) {
     super(localDetail ?? code);
     this.name = "EdgeError";
     this.responseReceived = opts?.responseReceived === true;
+    this.requestSent = opts?.requestSent === true;
   }
 }
 

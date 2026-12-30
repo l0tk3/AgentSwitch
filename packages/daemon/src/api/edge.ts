@@ -441,47 +441,72 @@ export function mountEdge(app: Hono, deps: EdgeApiDeps): void {
 
     return streamSSE(c, async (stream) => {
       let closed = false;
+      let timer: ReturnType<typeof setInterval> | null = null;
+      let attached: { readonly connectionEpoch: string; readonly pairingEpoch: string; readonly detach: () => void } | null = null;
+      let resolveDone!: () => void;
+      const done = new Promise<void>((r) => { resolveDone = r; });
+      let writeChain = Promise.resolve();
+
+      const cleanup = (): void => {
+        if (timer) { clearInterval(timer); timer = null; }
+        if (attached) {
+          const prev = attached;
+          attached = null;
+          prev.detach();
+        }
+      };
+
       const send = (event: string, data: unknown, id?: string): void => {
         if (closed) return;
-        void stream.writeSSE({
+        writeChain = writeChain.then(() => stream.writeSSE({
           event,
           data: JSON.stringify(data),
           ...(id !== undefined ? { id } : {}),
-        }).catch(() => { closed = true; });
+        })).catch(() => {
+          closed = true;
+          cleanup();
+          resolveDone();
+        });
       };
       const close = (): void => {
         if (closed) return;
         closed = true;
-        void stream.close();
+        cleanup();
+        void writeChain.finally(() => {
+          void stream.close();
+          resolveDone();
+        });
       };
 
-      const attached = engine.attachDeviceStream({
+      attached = engine.attachDeviceStream({
         deviceId: caller.deviceId,
         afterSeq,
         send,
         close,
       });
 
-      const timer = setInterval(() => {
-        if (closed) return;
-        // Explicit authenticated `event: heartbeat` (NOT `: ping` comment which SSEParser drops; §1.1 #2)
-        send("heartbeat", {
-          deviceId: caller.deviceId,
-          pairingEpoch: attached.pairingEpoch,
-          connectionEpoch: attached.connectionEpoch,
-          ts: Date.now(),
-        });
-      }, heartbeatMs);
-      timer.unref();
+      if (!closed) {
+        timer = setInterval(() => {
+          if (closed || !attached) return;
+          // Explicit authenticated `event: heartbeat` (NOT `: ping` comment which SSEParser drops; §1.1 #2)
+          send("heartbeat", {
+            deviceId: caller.deviceId,
+            pairingEpoch: attached.pairingEpoch,
+            connectionEpoch: attached.connectionEpoch,
+            ts: Date.now(),
+          });
+        }, heartbeatMs);
+        timer.unref();
+      }
 
-      await new Promise<void>((resolve) => {
-        stream.onAbort(() => {
-          closed = true;
-          clearInterval(timer);
-          attached.detach();
-          resolve();
-        });
+      stream.onAbort(() => {
+        closed = true;
+        cleanup();
+        resolveDone();
       });
+
+      await done;
+      await writeChain;
     });
   });
 
@@ -710,7 +735,12 @@ export function mountEdge(app: Hono, deps: EdgeApiDeps): void {
       const wantResult = c.req.query("result") === "1";
       if (wantResult) {
         const cursor = /^\d+$/.test(c.req.query("cursor") ?? "") ? Number(c.req.query("cursor")) : 0;
-        const out = engine.readJobResultForScope(job.id, expectedScope, { cursor });
+        const rawMax = c.req.query("maxBytes");
+        const maxBytes = rawMax && /^\d+$/.test(rawMax) ? Number(rawMax) : undefined;
+        const out = engine.readJobResultForScope(job.id, expectedScope, {
+          cursor,
+          ...(maxBytes !== undefined ? { maxBytes } : {}),
+        });
         return c.json({
           jobId: out.job.id,
           executionState: out.job.executionState,

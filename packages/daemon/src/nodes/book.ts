@@ -77,7 +77,13 @@ export class NodeBook {
     if (!existsSync(path)) return [];
     try {
       const parsed = JSON.parse(readFileSync(path, "utf8")) as { peers?: unknown };
-      return Array.isArray(parsed.peers) ? (parsed.peers as Peer[]).filter((p) => typeof p?.fingerprint === "string" && typeof p?.token === "string") : [];
+      if (!Array.isArray(parsed.peers)) return [];
+      return (parsed.peers as Peer[])
+        .filter((p) => typeof p?.fingerprint === "string" && typeof p?.token === "string")
+        .map((p) => ({
+          ...p,
+          inbound: typeof p.inbound === "string" && p.inbound.length > 0 ? p.inbound : null,
+        }));
     } catch { return []; }
   }
 
@@ -126,7 +132,8 @@ export class NodeBook {
 
   /** Strict reverse-pairing lookup: resolves the paired peer whose inbound `deviceId` authenticated this request (#6064). */
   byInbound(deviceId: string): Peer | undefined {
-    return this.peers.find((p) => p.inbound !== null && same(p.inbound, deviceId));
+    if (typeof deviceId !== "string" || deviceId.length === 0) return undefined;
+    return this.peers.find((p) => typeof p.inbound === "string" && p.inbound.length > 0 && same(p.inbound, deviceId));
   }
 
   /** A node paired now. One with the same certificate is the same node paired again: the new token and addresses

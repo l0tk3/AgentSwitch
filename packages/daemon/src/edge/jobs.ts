@@ -3,6 +3,8 @@
 import { randomBytes } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
+import type { Dialer } from "../nodes/dial.js";
+import type { Peer } from "../nodes/book.js";
 import type { PasswordBook } from "../vault/passwords.js";
 import type { RedactionStore } from "../vault/words.js";
 import {
@@ -31,6 +33,7 @@ import {
   sha256Hex,
   TERMINAL_STATES,
   type CapabilityManifest,
+  type EdgeErrorCode,
   type EdgeGrantRow,
   type EdgeJobRow,
   type EdgeProvider,
@@ -70,6 +73,7 @@ type PendingJobContext = {
   readonly credentialRef: string;
   readonly credentialVersion: string;
   readonly allowApprovedPrivate: boolean;
+  readonly autoApprovedBy: "local_setting" | "peer_switch" | null;
   readonly credentialRooms: readonly string[];
   readonly redactionRooms: readonly string[];
   readonly timeoutMs: number;
@@ -105,10 +109,19 @@ export type EdgeInvokeRequest = {
   readonly waitSec?: number;
 };
 
+export type EdgePeerMesh = {
+  readonly book: {
+    list(): readonly Peer[];
+    getById(id: string): Peer | undefined;
+  };
+  readonly dialer: Pick<Dialer, "reach" | "json">;
+};
+
 export type EdgeEngineDeps = {
   readonly home: string;
   readonly dbPath?: string;
   readonly nodeName?: () => string;
+  readonly peerMesh?: () => EdgePeerMesh | null;
   readonly ssrf?: SsrfPolicyOptions;
   readonly passwords?: PasswordBook | null;
   readonly redactionStore?: Pick<RedactionStore, "words"> | null;
@@ -216,6 +229,10 @@ export class EdgeEngine {
     if (this.sweepTimer) { clearInterval(this.sweepTimer); this.sweepTimer = null; }
     for (const ac of this.runningAborts.values()) ac.abort();
     this.runningAborts.clear();
+    for (const set of [...this.waiters.values()]) {
+      for (const fn of [...set]) fn();
+    }
+    this.waiters.clear();
     for (const s of [...this.streams]) s.close();
     this.streams.clear();
     this.store.close();
@@ -249,7 +266,24 @@ export class EdgeEngine {
   }
 
   updateSettings(patch: Partial<EdgeSettings>): EdgeSettings {
-    return this.store.updateSettings(patch);
+    const updated = this.store.updateSettings(patch);
+    // Turning localAutoApprove OFF immediately cancels/aborts queued & in-flight jobs that were auto-approved by this setting
+    // without touching manually-approved local jobs or peer-node-authorized jobs (#7410 ②).
+    if (patch.localAutoApprove === false) {
+      for (const [jobId, ctx] of [...this.pendingContexts.entries()]) {
+        if (ctx.autoApprovedBy !== "local_setting") continue;
+        const j = this.store.getJob(jobId);
+        if (j && !TERMINAL_STATES.has(j.executionState)) {
+          const canceled = this.store.requestCancel(jobId, { actor: "local-admin", now: this.now() });
+          this.runningAborts.get(jobId)?.abort();
+          if (!canceled || TERMINAL_STATES.has(canceled.executionState)) {
+            this.pendingContexts.delete(jobId);
+            this.notifyJob(jobId);
+          }
+        }
+      }
+    }
+    return updated;
   }
 
   /** Require a paired peer node (`role === "node"`) to be explicitly enabled by this PC before using `/edge/mesh/*` (#7191). */
@@ -265,6 +299,8 @@ export class EdgeEngine {
   setDeviceEnabled(deviceId: string, enabled: boolean) {
     const setting = this.store.setDeviceEnabled(deviceId, enabled);
     if (!enabled) {
+      // Push committed `device_disabled` event to active same-epoch streams BEFORE closing them (#7415 ①).
+      this.pushDeviceEvents(deviceId, setting.pairingEpoch);
       this.registry.remove(`device:${deviceId}`);
       for (const s of [...this.streams]) {
         if (s.deviceId === deviceId) {
@@ -338,6 +374,7 @@ export class EdgeEngine {
   // ---------------------------------------------------------------------------
 
   async invoke(req: EdgeInvokeRequest): Promise<{ readonly job: EdgeJobRow; readonly result?: Record<string, unknown>; readonly hint?: string }> {
+    if (this.stopped) throw new EdgeError(503, "edge_disabled", "Edge engine is stopped");
     if (!this._enabled) throw new EdgeError(503, "edge_disabled", "Edge subsystem is disabled");
     if (!req.idempotencyKey || req.idempotencyKey.length > 128) {
       throw new EdgeError(400, "edge_bad_request", "idempotencyKey must be 1..128 chars");
@@ -498,8 +535,12 @@ export class EdgeEngine {
     let matchedGrantId: string | null = null;
     let matchedGrantExpiresAt: number | null = null;
 
+    const autoApprovedBy: "local_setting" | "peer_switch" | null = autoApproveLocal
+      ? (isPeerOrigin ? "peer_switch" : "local_setting")
+      : null;
+
     if (capability.runtimeAvailability.status === "available") {
-      if (autoApproveLocal || (provider.kind === "local" && effectiveRisk === "observe" && targetOrigin === null && credentialRef === "none")) {
+      if (autoApproveLocal) {
         initialState = "queued";
         initialApprovalDigest = approvalDigest;
       } else {
@@ -585,6 +626,7 @@ export class EdgeEngine {
         credentialRef,
         credentialVersion,
         allowApprovedPrivate,
+        autoApprovedBy,
         credentialRooms,
         redactionRooms: [...redactionRooms],
         timeoutMs,
@@ -601,6 +643,9 @@ export class EdgeEngine {
     const waitSec = Math.min(Math.max(req.waitSec ?? DEFAULT_EDGE_WAIT_SEC, 0), MAX_EDGE_WAIT_SEC);
     if (waitSec > 0 && job.executionState !== "pending_approval" && !TERMINAL_STATES.has(job.executionState)) {
       await this.waitForJob(job.id, waitSec * 1000);
+    }
+    if (this.stopped) {
+      throw new EdgeError(503, "edge_disabled", "Edge engine stopped while waiting for job");
     }
 
     const latest = this.store.getJob(job.id) ?? job;
@@ -720,6 +765,7 @@ export class EdgeEngine {
     readonly allowApprovedPrivate?: boolean;
     readonly actor?: string;
   }): Promise<{ readonly job: EdgeJobRow; readonly grant?: EdgeGrantRow }> {
+    if (this.stopped) throw new EdgeError(503, "edge_disabled", "Edge engine is stopped");
     const job = this.store.getJob(jobId);
     if (!job) throw new EdgeError(404, "edge_not_found", "job not found");
     if (job.providerId !== "local") {
@@ -807,6 +853,9 @@ export class EdgeEngine {
     const execPromise = this.dispatchLocalJob(approved.job);
     // Let fast/synchronous local executions settle briefly without blocking slow network calls
     await Promise.race([execPromise, new Promise<void>((r) => { setTimeout(r, 50).unref(); })]);
+    if (this.stopped) {
+      throw new EdgeError(503, "edge_disabled", "Edge engine stopped while executing job");
+    }
     const latest = this.store.getJob(jobId) ?? approved.job;
     return { job: latest, ...(approved.grant ? { grant: approved.grant } : {}) };
   }
@@ -922,8 +971,9 @@ export class EdgeEngine {
       const canceled = ac.signal.aborted || this.store.getJob(job.id)?.cancelRequestedAt !== null;
       const code = err instanceof EdgeError ? err.code : (canceled ? "edge_canceled" : "edge_internal_error");
       const responseReceived = err instanceof EdgeError && err.responseReceived;
-      // §1.3, #6647 ② & #6654 ②: failure AFTER side-effecting execution/HTTP response completed MUST be `unknown`
-      const terminalState = (executed || responseReceived) && ctx.effectiveRisk === "mutating"
+      const requestSent = err instanceof EdgeError && err.requestSent;
+      // §1.3, #6647 ②, #6654 ② & #7408 ①: failure/abort AFTER a mutating request was written to the wire MUST be `unknown`
+      const terminalState = (executed || responseReceived || requestSent) && ctx.effectiveRisk === "mutating"
         ? "unknown"
         : canceled ? "canceled" : "failed";
       this.store.completeTerminal(job.id, {
@@ -1113,7 +1163,7 @@ export class EdgeEngine {
         this.streams.delete(listener);
         // Only mark jobs `reconciling` if THIS stream was the currently active connection (never on stale replaced detach; #6636 ③)
         const wasActive = this.registry.disconnectConnectionEpoch(providerId, connectionEpoch);
-        if (wasActive) {
+        if (wasActive && !this.stopped) {
           const active = this.store.listJobs({ providerId, states: ["accepted", "running"] });
           for (const j of active) {
             this.store.markReconciling(j.id, { dispatchEpoch: j.dispatchEpoch, now: this.now() });
@@ -1577,6 +1627,349 @@ export class EdgeEngine {
       this.notifyJob(job.id);
     }
     return updated;
+  }
+
+  // ---------------------------------------------------------------------------
+  // 1-Hop Peer Node Consumer Mesh (#7393, #7407)
+  // ---------------------------------------------------------------------------
+
+  private requirePeer(providerOrPeerId: string): { readonly mesh: EdgePeerMesh; readonly peer: Peer } {
+    const mesh = this.deps.peerMesh?.();
+    if (!mesh) throw new EdgeError(404, "edge_not_found", `unknown node provider: node:${providerOrPeerId}`);
+    const peer = mesh.book.getById(providerOrPeerId);
+    if (!peer) throw new EdgeError(404, "edge_not_found", `unknown node provider: node:${providerOrPeerId}`);
+    return { mesh, peer };
+  }
+
+  private async dialPeerJson(
+    mesh: EdgePeerMesh,
+    peer: Peer,
+    method: string,
+    path: string,
+    opts: { readonly json?: unknown; readonly timeoutMs?: number } = {},
+  ): Promise<{ readonly status: number; readonly body: Record<string, unknown> }> {
+    const host = await mesh.dialer.reach({
+      fingerprint: peer.fingerprint,
+      port: peer.port,
+      last: peer.last,
+      lan: peer.lan,
+      tailnet: peer.tailnet,
+    });
+    if (!host) {
+      throw new EdgeError(503, "edge_capability_unavailable", `peer node ${peer.id} is unreachable`);
+    }
+    try {
+      return await mesh.dialer.json(
+        { host, port: peer.port, fingerprint: peer.fingerprint },
+        method,
+        path,
+        {
+          token: peer.token,
+          ...(opts.json !== undefined ? { json: opts.json } : {}),
+          ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
+        },
+      );
+    } catch {
+      throw new EdgeError(503, "edge_capability_unavailable", `peer node ${peer.id} request failed`);
+    }
+  }
+
+  private throwPeerHttpError(status: number, body: Record<string, unknown>): never {
+    const raw = typeof body.error === "string" ? body.error : "";
+    const code: EdgeErrorCode = EDGE_ERROR_CODE_SET.has(raw as EdgeErrorCode)
+      ? (raw as EdgeErrorCode)
+      : status === 403 ? "edge_disabled"
+      : status === 401 ? "edge_unauthorized"
+      : status === 404 ? "edge_not_found"
+      : status === 409 ? "edge_conflict"
+      : status === 400 ? "edge_bad_request"
+      : status === 503 ? "edge_capability_unavailable"
+      : "edge_internal_error";
+    const safeStatus = status >= 400 && status < 600 ? status : 502;
+    throw new EdgeError(safeStatus, code);
+  }
+
+  private parsePeerLocalProvider(peer: Peer, body: Record<string, unknown>): EdgeProvider | null {
+    const list = Array.isArray(body.providers) ? body.providers : [];
+    // Strictly 1-hop: accept ONLY the peer's own `kind === "local"` provider (never re-expose mobile/nested nodes).
+    const raw = list.find(
+      (item): item is Record<string, unknown> =>
+        Boolean(item) && typeof item === "object" && (item as Record<string, unknown>).kind === "local",
+    );
+    if (!raw) return null;
+    const platform = raw.platform;
+    if (platform !== "macos" && platform !== "linux" && platform !== "ios" && platform !== "android" && platform !== "plugin") {
+      return null;
+    }
+    const capabilities = Array.isArray(raw.capabilities)
+      ? (raw.capabilities as CapabilityManifest[]).filter((c) => Boolean(c) && typeof c.id === "string")
+      : [];
+    const availRaw = raw.availability && typeof raw.availability === "object"
+      ? (raw.availability as EdgeProvider["availability"])
+      : {
+          backhaulReady: "ready" as const,
+          canAcceptNewJob: true,
+          activeJobs: [],
+          networkEpoch: null,
+          targetReachable: {},
+          lastHeartbeatAt: this.now(),
+          connectionEpoch: null,
+        };
+    return {
+      providerId: `node:${peer.id}`,
+      kind: "node",
+      platform,
+      name: peer.name,
+      transport: "mesh_https",
+      pairingEpoch: typeof raw.pairingEpoch === "string" ? raw.pairingEpoch : "",
+      manifestHash: typeof raw.manifestHash === "string" ? raw.manifestHash : "",
+      capabilities,
+      availability: availRaw,
+    };
+  }
+
+  async listPeerProviders(filter?: {
+    readonly platform?: ProviderPlatform;
+    readonly namespace?: string;
+  }): Promise<EdgeProvider[]> {
+    const mesh = this.deps.peerMesh?.();
+    if (!mesh) return [];
+    const peers = mesh.book.list();
+    if (peers.length === 0) return [];
+    const settled = await Promise.allSettled(
+      peers.map(async (peer): Promise<EdgeProvider | null> => {
+        const res = await this.dialPeerJson(mesh, peer, "GET", "/edge/mesh/providers", { timeoutMs: 3_000 });
+        if (res.status !== 200) return null;
+        return this.parsePeerLocalProvider(peer, res.body);
+      }),
+    );
+    const out: EdgeProvider[] = [];
+    for (const s of settled) {
+      if (s.status !== "fulfilled" || !s.value) continue;
+      let p = s.value;
+      if (filter?.platform && p.platform !== filter.platform) continue;
+      if (filter?.namespace) {
+        const prefix = `${filter.namespace}.`;
+        const caps = p.capabilities.filter((c) => c.id.startsWith(prefix));
+        if (caps.length === 0) continue;
+        p = { ...p, capabilities: caps };
+      }
+      out.push(p);
+    }
+    return out;
+  }
+
+  async describePeerCapability(providerId: string, capabilityId: string): Promise<{
+    readonly provider: EdgeProvider;
+    readonly capability: CapabilityManifest;
+  }> {
+    if (!providerId.startsWith("node:")) {
+      throw new EdgeError(404, "edge_not_found", `unknown provider: ${providerId}`);
+    }
+    const { mesh, peer } = this.requirePeer(providerId.slice("node:".length));
+    const res = await this.dialPeerJson(mesh, peer, "GET", "/edge/mesh/providers", { timeoutMs: 5_000 });
+    if (res.status !== 200) this.throwPeerHttpError(res.status, res.body);
+    const provider = this.parsePeerLocalProvider(peer, res.body);
+    if (!provider) throw new EdgeError(404, "edge_not_found", `peer provider unavailable: ${providerId}`);
+    const capability = provider.capabilities.find((c) => c.id === capabilityId);
+    if (!capability) {
+      throw new EdgeError(404, "edge_capability_unavailable", `capability ${capabilityId} not found on ${providerId}`);
+    }
+    return { provider, capability };
+  }
+
+  async invokePeerJob(req: {
+    readonly providerId: string;
+    readonly capabilityId: string;
+    readonly target: string | null;
+    readonly params: Record<string, unknown>;
+    readonly timeoutSec?: number;
+    readonly idempotencyKey: string;
+    readonly requesterTerminalId: string;
+    readonly requesterSessionEpoch: string;
+    readonly requesterHandle?: string | null;
+    readonly waitSec?: number;
+    readonly redactionRooms?: readonly string[];
+  }): Promise<{
+    readonly jobId: string;
+    readonly providerId: string;
+    readonly capabilityId: string;
+    readonly executionState: string;
+    readonly deliveryState: string;
+    readonly cancelRequested: boolean;
+    readonly errorCode: string | null;
+    readonly result?: Record<string, unknown>;
+  }> {
+    if (!this._enabled) throw new EdgeError(503, "edge_disabled", "Edge subsystem is disabled");
+    if (!req.providerId.startsWith("node:")) {
+      throw new EdgeError(404, "edge_not_found", `unknown provider: ${req.providerId}`);
+    }
+    if (!req.idempotencyKey || req.idempotencyKey.length > 128) {
+      throw new EdgeError(400, "edge_bad_request", "idempotencyKey must be 1..128 chars");
+    }
+    const { mesh, peer } = this.requirePeer(req.providerId.slice("node:".length));
+    const redactionRooms = req.redactionRooms ?? [];
+    if (redactionRooms.length > 0 && this.deps.redactionStore) {
+      const redactor = new EdgeRedactor({ store: this.deps.redactionStore, rooms: redactionRooms, maxBytes: MAX_EDGE_RESULT_BYTES });
+      for (const [label, val] of [
+        ["target", req.target],
+        ["path", typeof req.params.path === "string" ? req.params.path : null],
+        ["credentialRef", typeof req.params.credentialRef === "string" ? req.params.credentialRef : null],
+        ["requesterHandle", req.requesterHandle ?? null],
+      ] as const) {
+        if (!val) continue;
+        const chk = redactor.redactText(val);
+        if (!chk.ok || chk.redactedCount > 0) {
+          throw new EdgeError(400, "edge_withheld", `request ${label} contains redacted term`);
+        }
+      }
+      const paramsChk = redactor.redactUnknown(req.params);
+      if (!paramsChk.ok || paramsChk.redactedCount > 0) {
+        throw new EdgeError(400, "edge_withheld", "request params contain redacted term");
+      }
+    }
+
+    const waitSec = Math.min(Math.max(req.waitSec ?? DEFAULT_EDGE_WAIT_SEC, 0), MAX_EDGE_WAIT_SEC);
+    const dialTimeoutMs = Math.max((waitSec + 10) * 1000, 15_000);
+    const res = await this.dialPeerJson(mesh, peer, "POST", "/edge/mesh/jobs", {
+      json: {
+        capabilityId: req.capabilityId,
+        target: req.target,
+        params: req.params,
+        ...(req.timeoutSec !== undefined ? { timeoutSec: req.timeoutSec } : {}),
+        idempotencyKey: req.idempotencyKey,
+        requesterTerminalId: req.requesterTerminalId,
+        requesterSessionEpoch: req.requesterSessionEpoch,
+        requesterHandle: req.requesterHandle ?? null,
+        waitSec,
+      },
+      timeoutMs: dialTimeoutMs,
+    });
+    if (res.status !== 200) this.throwPeerHttpError(res.status, res.body);
+    const remoteJobId = typeof res.body.jobId === "string" ? res.body.jobId : "";
+    if (!remoteJobId || !/^[A-Za-z0-9_.-]+$/.test(remoteJobId)) {
+      throw new EdgeError(502, "edge_internal_error", "peer returned invalid jobId");
+    }
+
+    let result = res.body.result !== undefined && typeof res.body.result === "object" && res.body.result !== null
+      ? (res.body.result as Record<string, unknown>)
+      : undefined;
+    let errorCode = typeof res.body.errorCode === "string" ? res.body.errorCode : null;
+    if (result !== undefined && redactionRooms.length > 0 && this.deps.redactionStore) {
+      const redactor = new EdgeRedactor({ store: this.deps.redactionStore, rooms: redactionRooms, maxBytes: MAX_EDGE_RESULT_BYTES });
+      const scrubbed = redactor.redactUnknown(result);
+      if (!scrubbed.ok) {
+        result = undefined;
+        errorCode = "edge_withheld";
+      } else {
+        result = scrubbed.value as Record<string, unknown>;
+      }
+    }
+
+    return {
+      jobId: `node:${peer.id}:${remoteJobId}`,
+      providerId: `node:${peer.id}`,
+      capabilityId: req.capabilityId,
+      executionState: typeof res.body.executionState === "string" ? res.body.executionState : "unknown",
+      deliveryState: typeof res.body.deliveryState === "string" ? res.body.deliveryState : "acked",
+      cancelRequested: Boolean(res.body.cancelRequested),
+      errorCode,
+      ...(result !== undefined ? { result } : {}),
+    };
+  }
+
+  async peerJobAction(req: {
+    readonly jobId: string;
+    readonly action: "status" | "result" | "cancel";
+    readonly requesterTerminalId: string;
+    readonly requesterSessionEpoch: string;
+    readonly cursor?: number;
+    readonly maxBytes?: number;
+    readonly redactionRooms?: readonly string[];
+  }): Promise<Record<string, unknown>> {
+    if (!req.jobId.startsWith("node:")) {
+      throw new EdgeError(400, "edge_bad_request", "not a peer node jobId");
+    }
+    const rest = req.jobId.slice("node:".length);
+    const sep = rest.indexOf(":");
+    if (sep <= 0 || sep >= rest.length - 1) {
+      throw new EdgeError(400, "edge_bad_request", "invalid peer node jobId format");
+    }
+    const peerId = rest.slice(0, sep);
+    const remoteJobId = rest.slice(sep + 1);
+    if (!/^[A-Za-z0-9_.-]+$/.test(remoteJobId)) {
+      throw new EdgeError(400, "edge_bad_request", "invalid remote jobId");
+    }
+    const { mesh, peer } = this.requirePeer(peerId);
+    const redactionRooms = req.redactionRooms ?? [];
+
+    if (req.action === "cancel") {
+      const res = await this.dialPeerJson(mesh, peer, "POST", `/edge/mesh/jobs/${encodeURIComponent(remoteJobId)}/cancel`, {
+        json: { requesterTerminalId: req.requesterTerminalId, requesterSessionEpoch: req.requesterSessionEpoch },
+        timeoutMs: 10_000,
+      });
+      if (res.status !== 200) this.throwPeerHttpError(res.status, res.body);
+      return {
+        jobId: req.jobId,
+        executionState: res.body.executionState,
+        cancelRequested: Boolean(res.body.cancelRequested),
+      };
+    }
+
+    const qs = new URLSearchParams({
+      requesterTerminalId: req.requesterTerminalId,
+      requesterSessionEpoch: req.requesterSessionEpoch,
+    });
+    if (req.action === "result") {
+      qs.set("result", "1");
+      if (req.cursor !== undefined) qs.set("cursor", String(Math.max(0, Math.floor(req.cursor))));
+      if (req.maxBytes !== undefined) qs.set("maxBytes", String(Math.min(Math.max(Math.floor(req.maxBytes), 256), MAX_EDGE_RESULT_BYTES)));
+    }
+    const res = await this.dialPeerJson(mesh, peer, "GET", `/edge/mesh/jobs/${encodeURIComponent(remoteJobId)}?${qs.toString()}`, {
+      timeoutMs: 10_000,
+    });
+    if (res.status !== 200) this.throwPeerHttpError(res.status, res.body);
+
+    if (req.action === "result") {
+      let chunk = typeof res.body.chunk === "string" ? res.body.chunk : null;
+      let errorCode = typeof res.body.errorCode === "string" ? res.body.errorCode : null;
+      if (chunk !== null && redactionRooms.length > 0 && this.deps.redactionStore) {
+        const redactor = new EdgeRedactor({ store: this.deps.redactionStore, rooms: redactionRooms, maxBytes: MAX_EDGE_RESULT_BYTES });
+        const scrubbed = redactor.redactText(chunk);
+        if (!scrubbed.ok) {
+          chunk = null;
+          errorCode = "edge_withheld";
+        } else {
+          chunk = scrubbed.value;
+        }
+      }
+      return {
+        jobId: req.jobId,
+        executionState: res.body.executionState,
+        chunk,
+        nextCursor: res.body.nextCursor ?? null,
+        totalBytes: typeof res.body.totalBytes === "number" ? res.body.totalBytes : 0,
+        errorCode,
+      };
+    }
+
+    let resultSummary = typeof res.body.resultSummary === "string" ? res.body.resultSummary : null;
+    if (resultSummary !== null && redactionRooms.length > 0 && this.deps.redactionStore) {
+      const redactor = new EdgeRedactor({ store: this.deps.redactionStore, rooms: redactionRooms, maxBytes: MAX_EDGE_RESULT_BYTES });
+      const scrubbed = redactor.redactText(resultSummary);
+      resultSummary = scrubbed.ok ? scrubbed.value : null;
+    }
+    return {
+      jobId: req.jobId,
+      providerId: `node:${peer.id}`,
+      executionState: res.body.executionState,
+      deliveryState: res.body.deliveryState,
+      cancelRequested: Boolean(res.body.cancelRequested),
+      hasResult: Boolean(res.body.hasResult),
+      resultSummary,
+      errorCode: typeof res.body.errorCode === "string" ? res.body.errorCode : null,
+      deadlineAt: res.body.deadlineAt ?? null,
+    };
   }
 
   // ---------------------------------------------------------------------------

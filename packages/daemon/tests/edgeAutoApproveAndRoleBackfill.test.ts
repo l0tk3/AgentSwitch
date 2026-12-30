@@ -1,20 +1,25 @@
 /** Tests for #7393 (per-node switch auto-approve without per-request popups) & #7397 (zero-repair legacy role backfill). */
 
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import https from "node:https";
-import type { AddressInfo } from "node:net";
+import { createServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Hono } from "hono";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { mountEdge } from "../src/api/edge.js";
 import { markRemote } from "../src/core/caller.js";
+import { buildDaemon, startRemote } from "../src/daemon.js";
 import { EdgeEngine } from "../src/edge/jobs.js";
 import { PcProvider } from "../src/edge/pcProvider.js";
-import { NodeBook } from "../src/nodes/book.js";
+import { EdgeTools } from "../src/edge/tools.js";
+import { NodeBook, NODES_KEY_HEADER } from "../src/nodes/book.js";
 import { backfillLegacyDeviceRoles, DeviceStore } from "../src/remote/deviceStore.js";
+import { remoteRuntime } from "../src/remote/runtime.js";
+import { ensureTls } from "../src/remote/tls.js";
 import { PasswordBook } from "../src/vault/passwords.js";
+import { TARGETS_PATH } from "./helpers.js";
 
 function makeSelfSignedCert(): { key: string; cert: string } {
   const dir = mkdtempSync(join(tmpdir(), "as-edge-auto-cert-"));
@@ -359,5 +364,236 @@ describe("Edge Auto-Approve (#7393) & Legacy Device Role Backfill (#7397)", () =
     const jobs = engine.store.listJobs({ limit: 10 });
     const abortedJob = jobs.find((j) => j.id !== body1.jobId)!;
     expect(abortedJob.executionState).toBe("canceled");
+  });
+
+  it("#7407 ②: buildDaemon handles legacy peers.json missing `inbound` safely without crashing role backfill", () => {
+    const home = mkdtempSync(join(tmpdir(), "as-legacy-no-inbound-"));
+    cleanups.push(() => rmSync(home, { recursive: true, force: true }));
+    const store = new DeviceStore({ dbPath: join(home, "agentswitch.db") });
+    store.createDevice({ platform: "ios", name: "Old iPhone", tokenHash: "h-no-inb" });
+    store.close();
+    const book = new NodeBook(join(home, "nodes"));
+    const p = book.put({
+      fingerprint: "d".repeat(64), name: "LegacyPeer", kind: "mac", lan: [], tailnet: [],
+      port: 4713, last: null, gate: null, pairedAt: 1, inbound: null, deviceId: "out-d", token: "tok-d",
+    });
+    const { inbound: _drop, ...withoutInbound } = p;
+    writeFileSync(join(home, "nodes", "peers.json"), JSON.stringify({ peers: [withoutInbound] }));
+
+    const d = buildDaemon({ home, targetsPath: TARGETS_PATH, port: 0, opencodeBinary: "" }, { remote: null });
+    cleanups.push(() => d.close());
+    expect(d.devices.listDevices()[0]?.role).toBe("phone");
+    expect(d.nodes.book.byInbound("anything")).toBeUndefined();
+  });
+
+  it("#7407 ①: 1-hop consumer EdgeTools supports node:* discovery, describe, invoke, and job status/result/cancel over real HTTPS", async () => {
+    const freePort = (): Promise<number> => new Promise((resolve, reject) => {
+      const s = createServer();
+      s.once("error", reject);
+      s.listen(0, "127.0.0.1", () => { const { port } = s.address() as AddressInfo; s.close(() => resolve(port)); });
+    });
+    const makeNode = async (name: string) => {
+      const home = mkdtempSync(join(tmpdir(), `as-mesh-edge-${name}-`));
+      const runtime = remoteRuntime({
+        home, port: await freePort(), name, gate: () => null, tls: ensureTls(join(home, "remote")),
+        addresses: async () => ({ lan: ["127.0.0.1"], tailnet: [] }),
+        gateKey: async () => ({ publicKey: Buffer.alloc(32, 9).toString("base64url"), keypair: "default" }),
+      });
+      const d = buildDaemon({ home, targetsPath: TARGETS_PATH, port: 0, opencodeBinary: "" }, { remote: runtime });
+      const listener = await startRemote(d, runtime, "127.0.0.1");
+      const key = readFileSync(join(home, "nodes", "key"), "utf8").trim();
+      cleanups.push(async () => { await listener.close(); d.close(); rmSync(home, { recursive: true, force: true }); });
+      const local = async (method: string, path: string, json?: unknown) => {
+        const res = await d.app.request(path, {
+          method,
+          headers: { [NODES_KEY_HEADER]: key, ...(json !== undefined ? { "content-type": "application/json" } : {}) },
+          ...(json !== undefined ? { body: JSON.stringify(json) } : {}),
+        });
+        return { status: res.status, body: await res.json().catch(() => ({})) as Record<string, unknown> };
+      };
+      return { d, local };
+    };
+
+    const a = await makeNode("A");
+    const b = await makeNode("B");
+    const shown = await b.local("POST", "/pairing");
+    expect(shown.status).toBe(200);
+    expect((await a.local("POST", "/nodes", { link: shown.body.link })).status).toBe(200);
+    const peer = a.d.nodes.book.list()[0]!;
+    const providerId = `node:${peer.id}`;
+    const tools = new EdgeTools({ engine: a.d.edge, scopeOf: () => ({ sessionEpoch: "S1", rooms: [] }) });
+
+    // Peer disabled on B -> omitted from edge_list and 403 edge_disabled on describe/invoke
+    const beforeList = JSON.parse((await tools.call("T1", "edge_list", { kind: "node" })).text) as { providers: Array<{ providerId: string }> };
+    expect(beforeList.providers).toHaveLength(0);
+    const beforeDesc = await tools.call("T1", "edge_describe", { providerId, capabilityId: "pc.system.info" });
+    expect(beforeDesc.isError).toBe(true);
+    expect(JSON.parse(beforeDesc.text)).toMatchObject({ error: "edge_disabled" });
+
+    // Enable A on B -> edge_list/describe/invoke/job(status, result) all succeed
+    expect((await b.local("PATCH", `/edge/devices/${peer.deviceId}`, { edgeEnabled: true })).status).toBe(200);
+    const afterList = JSON.parse((await tools.call("T1", "edge_list", { kind: "node" })).text) as { providers: Array<{ providerId: string; kind: string }> };
+    expect(afterList.providers.map((p) => p.providerId)).toContain(providerId);
+
+    const desc = await tools.call("T1", "edge_describe", { providerId, capabilityId: "pc.system.info" });
+    expect(desc.isError).toBeUndefined();
+    expect(JSON.parse(desc.text)).toMatchObject({ providerId, kind: "node" });
+
+    const inv = await tools.call("T1", "edge_invoke", {
+      providerId, capabilityId: "pc.system.info", params: {}, idempotencyKey: "mesh-mcp-1", waitSec: 3,
+    });
+    expect(inv.isError).toBeUndefined();
+    const invJson = JSON.parse(inv.text) as { jobId: string; executionState: string };
+    expect(invJson.jobId.startsWith(`${providerId}:`)).toBe(true);
+    expect(invJson.executionState).toBe("succeeded");
+
+    const status = await tools.call("T1", "edge_job", { jobId: invJson.jobId, action: "status" });
+    expect(status.isError).toBeUndefined();
+    expect(JSON.parse(status.text)).toMatchObject({ jobId: invJson.jobId, executionState: "succeeded", hasResult: true });
+
+    const resChunk = await tools.call("T1", "edge_job", { jobId: invJson.jobId, action: "result", cursor: 0, maxBytes: 4096 });
+    expect(resChunk.isError).toBeUndefined();
+    expect((JSON.parse(resChunk.text) as { chunk: string | null }).chunk).toBeTruthy();
+
+    // Disable A on B -> immediately blocked again
+    expect((await b.local("PATCH", `/edge/devices/${peer.deviceId}`, { edgeEnabled: false })).status).toBe(200);
+    const revokedList = JSON.parse((await tools.call("T1", "edge_list", { kind: "node" })).text) as { providers: Array<{ providerId: string }> };
+    expect(revokedList.providers).toHaveLength(0);
+  });
+
+  it("#7408 ①–② & #7410 ①–②: mutating POST sent before disable records unknown; stop wakes waiters cleanly; localAutoApprove=false holds pc.system.info and aborts local auto jobs only", async () => {
+    // 1. Mutating POST already written to wire before peer disable -> unknown + cancelRequestedAt != null
+    const cert = makeSelfSignedCert();
+    let received = 0;
+    let engineRef!: EdgeEngine;
+    const srv = https.createServer({ key: cert.key, cert: cert.cert }, (req, _res) => {
+      let body = "";
+      req.on("data", (c) => { body += String(c); });
+      req.on("end", () => {
+        if (body === "mut-body") received += 1;
+        engineRef.setDeviceEnabled("peer-mut", false);
+      });
+    });
+    cleanups.push(() => new Promise<void>((r) => { srv.closeAllConnections(); srv.close(() => r()); }));
+    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+    const port = (srv.address() as AddressInfo).port;
+    const { engine } = setup({
+      testAllowSelfSignedTls: true,
+      ssrf: { testAllowLoopbackHosts: new Set([`127.0.0.1:${port}`]) },
+    });
+    engineRef = engine;
+    const pe = engine.setDeviceEnabled("peer-mut", true).pairingEpoch;
+    const mutOut = await engine.invoke({
+      requesterScope: `node:${"e".repeat(64)}:${pe}:terminal:t:s`,
+      requesterTerminalId: "t",
+      requesterSessionEpoch: "s",
+      originDeviceId: "peer-mut",
+      originPairingEpoch: pe,
+      providerId: "local",
+      capabilityId: "pc.net.http",
+      target: `https://127.0.0.1:${port}`,
+      params: { method: "POST", path: "/write", body: "mut-body" },
+      idempotencyKey: "mut-sent-disable",
+      waitSec: 2,
+      timeoutSec: 4,
+    });
+    expect(received).toBe(1);
+    expect(mutOut.job.cancelRequestedAt).not.toBeNull();
+    expect(mutOut.job.executionState).toBe("unknown");
+
+    // 2. localAutoApprove=false aborts running local auto-approved probe AND holds pc.system.info in pending_approval
+    let localSignal: AbortSignal | undefined;
+    let finishLocal!: () => void;
+    vi.spyOn(PcProvider.prototype, "execute").mockImplementationOnce((i) => new Promise((resolve) => {
+      localSignal = i.signal;
+      finishLocal = () => resolve({ ok: true });
+    }));
+    const localRun = await engine.invoke({
+      requesterScope: "local:terminal:t:s",
+      requesterTerminalId: "t",
+      requesterSessionEpoch: "s",
+      providerId: "local",
+      capabilityId: "pc.net.diag",
+      target: "https://example.invalid",
+      params: {},
+      idempotencyKey: "local-optout-abort",
+      waitSec: 0,
+    });
+    expect(localRun.job.executionState).toBe("running");
+    engine.updateSettings({ localAutoApprove: false });
+    finishLocal();
+    await Promise.resolve();
+    expect(localSignal?.aborted).toBe(true);
+    expect(engine.store.getJob(localRun.job.id)?.executionState).toBe("canceled");
+
+    const sysPending = await engine.invoke({
+      requesterScope: "local:terminal:t:s",
+      requesterTerminalId: "t",
+      requesterSessionEpoch: "s",
+      providerId: "local",
+      capabilityId: "pc.system.info",
+      params: {},
+      idempotencyKey: "sys-optout-pending",
+      waitSec: 0,
+    });
+    expect(sysPending.job.executionState).toBe("pending_approval");
+
+    // 3. stop() wakes waiting invoke() cleanly with EdgeError("edge_disabled"), never SQLite ERR_INVALID_STATE
+    const { engine: stopEng } = setup();
+    let startedResolve!: () => void;
+    const started = new Promise<void>((r) => { startedResolve = r; });
+    vi.spyOn(PcProvider.prototype, "execute").mockImplementationOnce((i) => new Promise((_r, reject) => {
+      startedResolve();
+      i.signal?.addEventListener("abort", () => reject(new Error("stopped")), { once: true });
+    }));
+    const waitOutcome = stopEng.invoke({
+      requesterScope: "local:terminal:t:s",
+      requesterTerminalId: "t",
+      requesterSessionEpoch: "s",
+      providerId: "local",
+      capabilityId: "pc.net.diag",
+      target: "https://example.invalid",
+      params: {},
+      idempotencyKey: "stop-wake",
+      waitSec: 2,
+    }).then(() => "ok", (err: { code?: string; message?: string }) => err.code ?? err.message);
+    await started;
+    stopEng.stop();
+    expect(await waitOutcome).toBe("edge_disabled");
+
+    // 4. #7415 ①–②: Hono /edge/stream flushes committed device_disabled before EOF & clears heartbeat; adminDecide handles stop() cleanly
+    const { app: sseApp, devices: sseDevs, engine: sseEng } = setup();
+    const ssePhone = sseDevs.createDevice({ name: "PhoneSSE", platform: "ios", tokenHash: "h-sse", role: "phone" });
+    const sseEnv = markRemote({}, { deviceId: ssePhone.id, platform: "ios", role: "phone" });
+    const sseSetting = sseEng.setDeviceEnabled(ssePhone.id, true);
+    const streamRes = await sseApp.request(`/edge/stream?after=${sseSetting.eventSeq}`, {}, sseEnv);
+    expect(streamRes.status).toBe(200);
+    const reader = streamRes.body!.getReader();
+    const dec = new TextDecoder();
+    const firstChunk = await reader.read();
+    expect(dec.decode(firstChunk.value)).toContain("event: heartbeat");
+    const disabledSetting = sseEng.setDeviceEnabled(ssePhone.id, false);
+    let rest = "";
+    for (;;) {
+      const next = await reader.read();
+      if (next.done) break;
+      rest += dec.decode(next.value);
+    }
+    expect(rest).toContain("event: device_disabled");
+    expect(rest).toContain(`id: ${disabledSetting.eventSeq}`);
+
+    const { engine: admEng } = setup();
+    admEng.updateSettings({ localAutoApprove: false });
+    let finishAdm!: () => void;
+    vi.spyOn(PcProvider.prototype, "execute").mockImplementationOnce(() => new Promise((r) => { finishAdm = () => r({ ok: true }); }));
+    const admInv = await admEng.invoke({
+      requesterScope: "local:terminal:t:s", requesterTerminalId: "t", requesterSessionEpoch: "s",
+      providerId: "local", capabilityId: "pc.net.diag", target: "https://example.invalid", params: {},
+      idempotencyKey: "adm-stop", waitSec: 0,
+    });
+    const admPromise = admEng.adminDecide(admInv.job.id, { decision: "approve" });
+    admEng.stop();
+    finishAdm();
+    await expect(admPromise).rejects.toMatchObject({ code: "edge_disabled" });
   });
 });

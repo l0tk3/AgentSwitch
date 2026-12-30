@@ -157,11 +157,18 @@ export class EdgeTools {
           const kind = typeof args.kind === "string" ? (args.kind as ProviderKind) : undefined;
           const platform = typeof args.platform === "string" ? (args.platform as ProviderPlatform) : undefined;
           const namespace = typeof args.namespace === "string" ? args.namespace : undefined;
-          const providers = this.o.engine.listProviders({
+          const localProviders = this.o.engine.listProviders({
             ...(kind ? { kind } : {}),
             ...(platform ? { platform } : {}),
             ...(namespace ? { namespace } : {}),
-          }).map((p) => ({
+          });
+          const peerProviders = (!kind || kind === "node")
+            ? await this.o.engine.listPeerProviders({
+                ...(platform ? { platform } : {}),
+                ...(namespace ? { namespace } : {}),
+              })
+            : [];
+          const providers = [...localProviders, ...peerProviders].map((p) => ({
             providerId: p.providerId,
             kind: p.kind,
             platform: p.platform,
@@ -181,7 +188,9 @@ export class EdgeTools {
         case "edge_describe": {
           const providerId = typeof args.providerId === "string" ? args.providerId : "";
           const capabilityId = typeof args.capabilityId === "string" ? args.capabilityId : "";
-          const { provider, capability } = this.o.engine.describeCapability(providerId, capabilityId);
+          const { provider, capability } = providerId.startsWith("node:")
+            ? await this.o.engine.describePeerCapability(providerId, capabilityId)
+            : this.o.engine.describeCapability(providerId, capabilityId);
           return {
             text: JSON.stringify({
               providerId: provider.providerId,
@@ -205,6 +214,26 @@ export class EdgeTools {
           const timeoutSec = typeof args.timeoutSec === "number" ? args.timeoutSec : undefined;
           const waitSec = typeof args.waitSec === "number" ? args.waitSec : undefined;
           const scoped = buildLocalRequesterScope(terminal, termInfo, askedRoom);
+
+          if (providerId.startsWith("node:")) {
+            const peerOut = await this.o.engine.invokePeerJob({
+              providerId,
+              capabilityId,
+              target,
+              params,
+              ...(timeoutSec !== undefined ? { timeoutSec } : {}),
+              idempotencyKey,
+              requesterTerminalId: terminal,
+              requesterSessionEpoch: termInfo.sessionEpoch,
+              requesterHandle: scoped.handle,
+              ...(waitSec !== undefined ? { waitSec } : {}),
+              redactionRooms: scoped.redactionRoomIds,
+            });
+            return {
+              text: JSON.stringify(peerOut, null, 2),
+              ...(peerOut.executionState === "failed" || peerOut.executionState === "denied" ? { isError: true as const } : {}),
+            };
+          }
 
           const out = await this.o.engine.invoke({
             requesterScope: scoped.scope,
@@ -243,6 +272,24 @@ export class EdgeTools {
           const jobId = typeof args.jobId === "string" ? args.jobId : "";
           const action = typeof args.action === "string" ? args.action : "";
           const scoped = buildLocalRequesterScope(terminal, termInfo, askedRoom);
+
+          if (jobId.startsWith("node:")) {
+            if (action !== "status" && action !== "result" && action !== "cancel") {
+              return { text: JSON.stringify({ error: "edge_bad_request", detail: "action must be status, result, or cancel" }), isError: true };
+            }
+            const cursor = typeof args.cursor === "number" ? args.cursor : 0;
+            const maxBytes = typeof args.maxBytes === "number" ? args.maxBytes : undefined;
+            const peerRes = await this.o.engine.peerJobAction({
+              jobId,
+              action,
+              requesterTerminalId: terminal,
+              requesterSessionEpoch: termInfo.sessionEpoch,
+              cursor,
+              ...(maxBytes !== undefined ? { maxBytes } : {}),
+              redactionRooms: scoped.redactionRoomIds,
+            });
+            return { text: JSON.stringify(peerRes, null, 2) };
+          }
 
           if (action === "status") {
             const job = this.o.engine.getJobForScope(jobId, scoped.scope);

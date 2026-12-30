@@ -537,6 +537,7 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
   const edge = new EdgeEngine({
     home: cfg.home,
     nodeName: () => edgeNodesRef?.self().name ?? hostname(),
+    peerMesh: () => edgeNodesRef,
     passwords: passwords ?? null,
     redactionStore: vault ?? null,
     ssrf: {
