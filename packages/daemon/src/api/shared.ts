@@ -5,6 +5,19 @@ import { createHash } from "node:crypto";
 import type { EngineKit } from "../browser/engine/kit.js";
 import type { Context } from "hono";
 import type { z } from "zod";
+
+/** Per-`ApiDeps` in-flight session lock set (`<harness>:<sessionId>`) shared between `/terminals/resume`,
+ *  `/sessions/codex/:id/handoff-chatgpt`, and session deletion so concurrent resume/handoff/delete on the same
+ *  session serialize cleanly (#7310). */
+const SESSION_LOCKS = new WeakMap<object, Set<string>>();
+export function sessionLocks(deps: object): Set<string> {
+  let set = SESSION_LOCKS.get(deps);
+  if (!set) {
+    set = new Set<string>();
+    SESSION_LOCKS.set(deps, set);
+  }
+  return set;
+}
 import type { Uploads } from "../files/uploads.js";
 import type { Targets } from "../models/targets.js";
 import { zodIssues } from "../util/zod.js";
@@ -92,7 +105,7 @@ export type ApiDeps = {
   /** AgentSwitch's own terminals, the manual entry (docs/terminal-v0.md); absent = off. */
   readonly terminals?: Terminals;
   /** Local-only per-session Codex -> ChatGPT read-only handoff helper (#7204, #7228); absent = unavailable. */
-  readonly codexHandoff?: (req: { readonly threadId: string; readonly cwd: string }) => Promise<import("../terminals/codexHandoff.js").CodexHandoffResult>;
+  readonly codexHandoff?: (req: { readonly threadId: string; readonly cwd: string; readonly codexHome: string }) => Promise<import("../terminals/codexHandoff.js").CodexHandoffResult>;
   /** The shared browser (docs/browser-v0.md); absent = off. */
   readonly browser?: SharedBrowser;
   /** The browser engine — Camoufox and its Playwright — on disk and its updates (docs/browser-v0.md §7); absent = off. */

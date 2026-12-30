@@ -42,7 +42,7 @@ import { subagentDoing } from "./live.js";
 import { selectableModels } from "../models/targets.js";
 import { modelName } from "../util/modelName.js";
 import { checkTerminalCwd } from "./cwdPolicy.js";
-import { parseBody, type ApiDeps } from "./shared.js";
+import { parseBody, sessionLocks, type ApiDeps } from "./shared.js";
 import { whereNow } from "../sessions/moved.js";
 import type { SessionMonitor } from "../sessions/monitor.js";
 import { fileRev, type RecordItem } from "../sessions/record.js";
@@ -749,8 +749,8 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
       return failed(c, err);
     }
   };
-  // Serialize starts of a given session, including the stop/continue interval of Continue As.
-  const starting = new Set<string>();
+  // Serialize starts of a given session, including the stop/continue interval of Continue As and ChatGPT handoff (#7310).
+  const starting = sessionLocks(deps);
   const start = async (c: Context, resume: boolean) => {
     const request = (await c.req.raw.clone().json().catch(() => ({})) ?? {}) as { harness?: string; agentSessionId?: string };
     const key = resume ? `${request.harness}:${request.agentSessionId}` : null;

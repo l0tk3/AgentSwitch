@@ -107,7 +107,7 @@ rl.on("line", (line) => {
       return;
     }
     if (st.mode === "other_missing_profile") {
-      send({ id: msg.id, error: { code: -32000, message: "Could not load saved permission profile 'corp-custom'" } });
+      send({ id: msg.id, error: { code: -32000, message: "Could not load saved permission profile '" + (st.missingProfileName || "corp-custom") + "'" } });
       return;
     }
     if (!p.permissions) {
@@ -123,6 +123,9 @@ rl.on("line", (line) => {
       return;
     }
     if (p.permissions === ":read-only" && p.approvalPolicy === "on-request" && p.excludeTurns === true) {
+      if (st.disconnectOnWrite) {
+        process.exit(1);
+      }
       st.converted = true;
       writeState(st);
       send({ id: msg.id, result: { thread: { id: p.threadId }, activePermissionProfile: { id: ":read-only" }, sandbox: { type: "readOnly" }, approvalPolicy: "on-request" } });
@@ -137,7 +140,10 @@ rl.on("line", (line) => {
   }
   send({ id: msg.id, error: { code: -32601, message: "unknown method " + msg.method } });
 });
-rl.on("close", () => process.exit(0));
+rl.on("close", () => {
+  const st = readState();
+  process.exit(st.exitCodeOnRun && st.exitCodeOnRun[String(runIndex)] ? st.exitCodeOnRun[String(runIndex)] : 0);
+});
 `, "utf8");
   chmodSync(script, 0o755);
   return script;
@@ -210,6 +216,55 @@ describe("prepareCodexChatGPTHandoff (#7204, #7228)", () => {
       code: "codex_handoff_failed",
       permissionChanged: false,
     });
+
+    // Exact case-sensitive profile matching: prefix or different-case profiles MUST NOT be treated as `agentswitch` (#7308, #7309, #7311).
+    for (const name of ["agentswitch-team", "AgentSwitch"]) {
+      const bin = makeFakeCodexBinary(dir, join(dir, `${name}.json`), { mode: "other_missing_profile", missingProfileName: name });
+      await expect(prepareCodexChatGPTHandoff({ binary: bin, threadId: `th-${name}`, cwd })).rejects.toMatchObject({
+        status: 502,
+        code: "codex_handoff_failed",
+        permissionChanged: false,
+      });
+    }
+  });
+
+  it("handles spawn ENOENT without unhandled rejection, rejects non-zero exit codes, and marks permissionChanged=true on write disconnect (#7308, #7309)", async () => {
+    const dir = makeTempDir("as-handoff-err-");
+    const cwd = makeTempDir("as-handoff-err-cwd-");
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      await expect(prepareCodexChatGPTHandoff({ binary: join(dir, "missing-codex-bin"), threadId: "th-enoent", cwd })).rejects.toMatchObject({
+        status: 502,
+        code: "codex_handoff_failed",
+        permissionChanged: false,
+      });
+      await new Promise((r) => setTimeout(r, 40));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+
+    const discBin = makeFakeCodexBinary(dir, join(dir, "disc.json"), { disconnectOnWrite: true });
+    await expect(prepareCodexChatGPTHandoff({ binary: discBin, threadId: "th-disc", cwd })).rejects.toMatchObject({
+      status: 502,
+      code: "codex_handoff_verify_failed",
+      permissionChanged: true,
+    });
+
+    const badExit1 = makeFakeCodexBinary(dir, join(dir, "exit1.json"), { mode: "already_compatible", exitCodeOnRun: { "1": 17 } });
+    await expect(prepareCodexChatGPTHandoff({ binary: badExit1, threadId: "th-exit1", cwd })).rejects.toMatchObject({
+      status: 502,
+      permissionChanged: false,
+    });
+
+    const badExit2 = makeFakeCodexBinary(dir, join(dir, "exit2.json"), { exitCodeOnRun: { "2": 17 } });
+    await expect(prepareCodexChatGPTHandoff({ binary: badExit2, threadId: "th-exit2", cwd })).rejects.toMatchObject({
+      status: 502,
+      code: "codex_handoff_verify_failed",
+      permissionChanged: true,
+    });
   });
 
   it("reports permissionChanged=true when Phase 1 switched permissions but Phase 2 verification fails", async () => {
@@ -246,6 +301,13 @@ describe("POST /sessions/codex/:id/handoff-chatgpt route guards (#7204, #7228)",
     writeCodexRollout(defaultSessions, "sess-def-1", cwd);
     writeCodexRollout(defaultSessions, "sess-prof-1", cwd);
     writeCodexRollout(isolatedSessions, "sess-iso-1", cwd);
+    // API-key relay session (`model_provider: "agentswitch"`) must be rejected (#7314).
+    const keyDir = join(defaultSessions, "2026", "12", "30");
+    writeFileSync(
+      join(keyDir, "rollout-2026-12-30T10-00-00-sess-key-1.jsonl"),
+      `${JSON.stringify({ timestamp: "2026-12-30T10:00:00.000Z", type: "session_meta", payload: { id: "sess-key-1", cwd, originator: "codex_cli_rs", model_provider: "agentswitch" } })}\n${JSON.stringify({ timestamp: "2026-12-30T10:00:01.000Z", type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "api key session" }] } })}\n`,
+      "utf8",
+    );
 
     const sessions = new SessionMonitor({
       claudeProjects: join(dir, "no-claude"),
@@ -268,7 +330,7 @@ describe("POST /sessions/codex/:id/handoff-chatgpt route guards (#7204, #7228)",
     let releaseHandoff: (() => void) | null = null;
     let notifyEntered!: () => void;
     const handoffEntered = new Promise<void>((resolve) => { notifyEntered = resolve; });
-    const handoffCalls: { threadId: string; cwd: string }[] = [];
+    const handoffCalls: { threadId: string; cwd: string; codexHome: string }[] = [];
     const app = new Hono();
     const deps = {
       sessions,
@@ -280,7 +342,7 @@ describe("POST /sessions/codex/:id/handoff-chatgpt route guards (#7204, #7228)",
         style: () => ({}),
         elsewhere: async () => external,
       },
-      codexHandoff: async (req: { threadId: string; cwd: string }) => {
+      codexHandoff: async (req: { threadId: string; cwd: string; codexHome: string }) => {
         handoffCalls.push(req);
         if (releaseHandoff === null && req.threadId === "sess-def-1") {
           await new Promise<void>((resolve) => {
@@ -304,6 +366,7 @@ describe("POST /sessions/codex/:id/handoff-chatgpt route guards (#7204, #7228)",
     expect((await app.request("/sessions/codex/no-such-id/handoff-chatgpt", { method: "POST" })).status).toBe(404);
     expect((await app.request("/sessions/codex/sess-prof-1/handoff-chatgpt", { method: "POST" })).status).toBe(400);
     expect((await app.request("/sessions/codex/sess-iso-1/handoff-chatgpt", { method: "POST" })).status).toBe(400);
+    expect((await app.request("/sessions/codex/sess-key-1/handoff-chatgpt", { method: "POST" })).status).toBe(400);
 
     // 3. Rejects when occupied by external writer.
     external = { pid: 99999, app: "ChatGPT" };
@@ -333,6 +396,12 @@ describe("POST /sessions/codex/:id/handoff-chatgpt route guards (#7204, #7228)",
     expect(entered).toBe("entered");
     const dupRes = await app.request("/sessions/codex/sess-def-1/handoff-chatgpt", { method: "POST" });
     expect(dupRes.status).toBe(409);
+    const resumeDuring = await app.request("/terminals/resume", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ harness: "codex", cwd, agentSessionId: "sess-def-1" }),
+    });
+    expect(resumeDuring.status).toBe(409);
     const delDuring = await app.request("/sessions/codex/sess-def-1", { method: "DELETE" });
     expect(delDuring.status).toBe(409);
 
@@ -340,7 +409,7 @@ describe("POST /sessions/codex/:id/handoff-chatgpt route guards (#7204, #7228)",
     const okRes = await firstPromise;
     expect(okRes.status).toBe(200);
     expect(await okRes.json()).toMatchObject({ ok: true, threadId: "sess-def-1", status: "converted", permissionChanged: true });
-    expect(handoffCalls).toEqual([{ threadId: "sess-def-1", cwd }]);
+    expect(handoffCalls).toEqual([{ threadId: "sess-def-1", cwd, codexHome: join(dir, "default-codex") }]);
   });
 });
 
@@ -389,7 +458,7 @@ describe("CodexCompanion server-mode permission rebind on resume (#7228 §6)", (
     const dir = makeTempDir("as-codex-rebind-");
     const okMock = await wsMock((method, params) => {
       if (method === "initialize") return {};
-      if (method === "thread/resume") return { thread: { id: params.threadId }, activePermissionProfile: { id: "agentswitch" } };
+      if (method === "thread/resume") return { thread: { id: params.threadId }, activePermissionProfile: { id: "agentswitch" }, approvalPolicy: "on-request" };
       if (method === "thread/unsubscribe") return { status: "unsubscribed" };
       return {};
     });
@@ -430,5 +499,21 @@ describe("CodexCompanion server-mode permission rebind on resume (#7228 §6)", (
     const fallback = await badComp.start();
     expect(fallback).toBeNull();
     expect(stopped).toBeGreaterThanOrEqual(1);
+
+    // Mismatched thread.id or approvalPolicy !== "on-request" must also stop server and fall back (#7310).
+    const badPolicyMock = await wsMock((method, params) => {
+      if (method === "initialize") return {};
+      if (method === "thread/resume") return { thread: { id: params.threadId }, activePermissionProfile: { id: "agentswitch" }, approvalPolicy: "never" };
+      return {};
+    });
+    const badPolicyComp = new CodexCompanion({
+      binary: "codex",
+      cwd: dir,
+      env: {},
+      dir,
+      args: ["resume", "-C", dir, "th-rebind-3", "-a", "on-request", "-c", 'default_permissions="agentswitch"'],
+      serve: async () => ({ url: badPolicyMock.url, token: "t3", proc: { onExit: () => {}, stop: async () => { stopped++; }, detach: () => {} } }),
+    });
+    expect(await badPolicyComp.start()).toBeNull();
   });
 });

@@ -252,11 +252,20 @@ export class CodexCompanion implements Companion {
       try {
         const rpc = await this.rpc();
         const resumed = await rpc.request("thread/resume", { threadId: rebindId, permissions: "agentswitch", approvalPolicy: "on-request", excludeTurns: true }, CALL_TIMEOUT_MS);
+        const resumedThread = (resumed.thread && typeof resumed.thread === "object" && !Array.isArray(resumed.thread))
+          ? (resumed.thread as Json).id
+          : null;
+        if (resumedThread !== rebindId) {
+          throw new Error(`expected thread.id=${rebindId}, got ${String(resumedThread ?? "missing")}`);
+        }
         const profile = (resumed.activePermissionProfile && typeof resumed.activePermissionProfile === "object" && !Array.isArray(resumed.activePermissionProfile))
           ? (resumed.activePermissionProfile as Json).id
           : null;
         if (profile !== "agentswitch") {
           throw new Error(`expected activePermissionProfile=agentswitch, got ${String(profile ?? "missing")}`);
+        }
+        if (resumed.approvalPolicy !== "on-request") {
+          throw new Error(`expected approvalPolicy=on-request, got ${String(resumed.approvalPolicy ?? "missing")}`);
         }
         const unsub = await rpc.request("thread/unsubscribe", { threadId: rebindId }, CALL_TIMEOUT_MS);
         if (unsub.status !== "unsubscribed") {

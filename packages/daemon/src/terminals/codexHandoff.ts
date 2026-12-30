@@ -20,8 +20,7 @@
  *     before Mac opens `codex://threads/<id>`. */
 
 import { spawn } from "node:child_process";
-import { once } from "node:events";
-import { existsSync } from "node:fs";
+import { statSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -31,7 +30,8 @@ const DEFAULT_RPC_TIMEOUT_MS = 12_000;
 const DEFAULT_SHUTDOWN_TIMEOUT_MS = 3_000;
 const MAX_PROFILE_LIST_PAGES = 20;
 
-const MISSING_AGENTSWITCH_RE = /Could not load saved permission profile ['"`]?agentswitch['"`]?/i;
+/** Strictly matches only the exact case-sensitive `agentswitch` profile name enclosed in matching quotes (#7308, #7309, #7311). */
+const MISSING_AGENTSWITCH_RE = /Could not load saved permission profile (?:`agentswitch`|'agentswitch'|"agentswitch")(?=$|[^A-Za-z0-9_.-])/;
 const BUSY_LOCK_RE = /active writer|already.*open|writer[- ]?lock|lock(?:ed)?/i;
 
 export type CodexHandoffErrorCode =
@@ -70,11 +70,26 @@ export type CodexHandoffOptions = {
   readonly verifyBinary?: string;
   readonly threadId: string;
   readonly cwd: string;
+  /** Explicit Codex home directory pinned for both phases so inherited `process.env.CODEX_HOME` cannot redirect
+   *  the handoff to a different Codex root than `SessionMonitor` verified (#7312, #7313). */
+  readonly codexHome?: string;
   /** Clean base environment (defaults to `process.env`). Never injects AgentSwitch hook/permission flags. */
   readonly env?: NodeJS.ProcessEnv;
   readonly rpcTimeoutMs?: number;
   readonly shutdownTimeoutMs?: number;
 };
+
+/** Strips transient AgentSwitch terminal/thread variables and pins `CODEX_HOME` when specified (#7312, #7313, #7314). */
+function cleanHandoffEnv(base: NodeJS.ProcessEnv, codexHome?: string): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = {};
+  for (const [k, v] of Object.entries(base)) {
+    if (v === undefined) continue;
+    if (k.startsWith("AGENTSWITCH_TERMINAL_") || k === "CODEX_THREAD_ID") continue;
+    out[k] = v;
+  }
+  if (codexHome) out.CODEX_HOME = codexHome;
+  return out;
+}
 
 type RpcFn = (method: string, params?: Json) => Promise<Json>;
 
@@ -108,7 +123,15 @@ async function runCleanAppServer<T>(
     env: opts.env,
     stdio: ["pipe", "pipe", "pipe"],
   });
-  const closed = once(child, "close");
+  type ExitInfo = { readonly code: number | null; readonly signal: NodeJS.Signals | null };
+  let exitInfo: ExitInfo | null = null;
+  // Never use `events.once(child, "close")`: it rejects on `error` (e.g. ENOENT) and causes unhandled rejections (#7308, #7309).
+  const closed = new Promise<ExitInfo>((resolve) => {
+    child.once("close", (code, signal) => {
+      exitInfo = { code, signal };
+      resolve(exitInfo);
+    });
+  });
   const pending = new Map<number, { resolve: (v: Json) => void; reject: (e: Error) => void }>();
   let stderr = "";
   let exited = false;
@@ -195,18 +218,29 @@ async function runCleanAppServer<T>(
   } finally {
     rl.close();
     try { child.stdin.end(); } catch { /* ignore */ }
-    if (!exited && !spawnErr) {
-      const clean = await Promise.race([
-        closed.then(() => true),
-        delay(opts.shutdownTimeoutMs, false, { ref: false }),
-      ]);
-      if (!clean) {
-        try { child.kill("SIGKILL"); } catch { /* ignore */ }
-        await Promise.race([closed, delay(1_000, undefined, { ref: false })]);
-        if (!hasBodyError) {
-          hasBodyError = true;
-          bodyError = new Error("codex app-server did not exit cleanly after handoff");
+    if (!spawnErr) {
+      let info: ExitInfo | null = exitInfo;
+      if (!info) {
+        const waited = await Promise.race([
+          closed,
+          delay(opts.shutdownTimeoutMs, null, { ref: false }),
+        ]);
+        if (waited === null) {
+          try { child.kill("SIGKILL"); } catch { /* ignore */ }
+          await Promise.race([closed, delay(1_000, null, { ref: false })]);
+          if (!hasBodyError) {
+            hasBodyError = true;
+            bodyError = new Error("codex app-server did not exit cleanly after handoff");
+          }
+        } else {
+          info = waited;
         }
+      }
+      // Require normal exit (code === 0, signal === null) before reporting success (#7308, #7309).
+      if (!hasBodyError && info && (info.code !== 0 || info.signal !== null)) {
+        const suffix = stderr.trim() ? `: ${stderr.trim().slice(-240)}` : "";
+        hasBodyError = true;
+        bodyError = new Error(`codex app-server exited abnormally (code=${info.code ?? "null"}, signal=${info.signal ?? "null"})${suffix}`);
       }
     }
   }
@@ -265,14 +299,16 @@ async function isReadOnlyProfileAllowed(rpc: RpcFn, cwd: string): Promise<boolea
 
 /** Prepares a single default-profile Codex thread for external opening in ChatGPT without mutating global config. */
 export async function prepareCodexChatGPTHandoff(opts: CodexHandoffOptions): Promise<CodexHandoffResult> {
-  if (!existsSync(opts.cwd)) {
-    throw new CodexHandoffError(400, "codex_handoff_missing_cwd", `会话工作目录不存在：${opts.cwd}`, false);
+  let isDir = false;
+  try { isDir = statSync(opts.cwd).isDirectory(); } catch { isDir = false; }
+  if (!isDir) {
+    throw new CodexHandoffError(400, "codex_handoff_missing_cwd", `会话工作目录不存在或不是目录：${opts.cwd}`, false);
   }
-  const env = opts.env ?? process.env;
+  const env = cleanHandoffEnv(opts.env ?? process.env, opts.codexHome);
   const rpcTimeoutMs = opts.rpcTimeoutMs ?? DEFAULT_RPC_TIMEOUT_MS;
   const shutdownTimeoutMs = opts.shutdownTimeoutMs ?? DEFAULT_SHUTDOWN_TIMEOUT_MS;
 
-  let convertedInPhase1 = false;
+  let conversionSent = false;
   let alreadyCompatible = false;
 
   // Phase 0 + Phase 1 in Process #1 (clean app-server, zero AS flags).
@@ -313,6 +349,9 @@ export async function prepareCodexChatGPTHandoff(opts: CodexHandoffOptions): Pro
           throw new CodexHandoffError(403, "codex_handoff_policy_denied", "当前 Codex 策略不允许切换到内置只读权限档，无法自动交接。", false);
         }
 
+        // Mark conversion in-flight BEFORE sending the write RPC: a disconnect/timeout afterwards leaves state
+        // ambiguous (permissions may already have persisted as `:read-only`), so callers must be told (#7309 ②).
+        conversionSent = true;
         let switched: Json;
         try {
           switched = await rpc("thread/resume", {
@@ -324,12 +363,12 @@ export async function prepareCodexChatGPTHandoff(opts: CodexHandoffOptions): Pro
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           if (BUSY_LOCK_RE.test(msg)) {
+            conversionSent = false;
             throw new CodexHandoffError(409, "codex_handoff_busy", "会话刚被其他进程占用，请稍候重试。", false);
           }
-          throw new CodexHandoffError(502, "codex_handoff_failed", `切换会话为只读权限失败：${msg}`, false);
+          throw new CodexHandoffError(502, "codex_handoff_verify_failed", `切换会话为只读权限时中断，权限可能已变更（记录已保留，可重试）：${msg}`, true);
         }
 
-        convertedInPhase1 = true;
         try {
           assertReadOnlyResume(switched, opts.threadId);
           await unsubscribeThread(rpc, opts.threadId);
@@ -342,7 +381,7 @@ export async function prepareCodexChatGPTHandoff(opts: CodexHandoffOptions): Pro
   } catch (err) {
     if (err instanceof CodexHandoffError) throw err;
     const msg = err instanceof Error ? err.message : String(err);
-    if (convertedInPhase1) {
+    if (conversionSent) {
       throw new CodexHandoffError(502, "codex_handoff_verify_failed", `会话权限可能已切换为只读，但原进程未能正常退出释放锁（可重试）：${msg}`, true);
     }
     if (BUSY_LOCK_RE.test(msg)) {

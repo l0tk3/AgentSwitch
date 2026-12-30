@@ -13,7 +13,7 @@ import { join } from "node:path";
 import { remoteCaller } from "../core/caller.js";
 import { TerminalAudit } from "../terminals/audit.js";
 import { CodexHandoffError } from "../terminals/codexHandoff.js";
-import { limitParam, parseBody, versionedJson, type ApiDeps } from "./shared.js";
+import { limitParam, parseBody, sessionLocks, versionedJson, type ApiDeps } from "./shared.js";
 import { FORKS } from "./terminals.js";
 import { typedFolder } from "../sessions/shownFolders.js";
 
@@ -214,7 +214,7 @@ export function mountSessions(app: Hono, deps: ApiDeps): void {
   // Deleting a session's record (docs/terminal-v0.md §5): not one in use (just active, open in a terminal here, or held
   // by another program); always audited, terminals on or off.
   const audit = deps.terminals?.audit ?? (deps.home ? new TerminalAudit(join(deps.home, "terminals", "audit.jsonl")) : null);
-  const inFlightHandoffs = new Set<string>();
+  const locks = sessionLocks(deps);
   const activeCodexTerminal = (id: string): boolean =>
     deps.terminals?.host.list().some((t) => t.status !== "exited" && t.harness === "codex" && t.agentSessionId === id) ?? false;
 
@@ -231,10 +231,11 @@ export function mountSessions(app: Hono, deps: ApiDeps): void {
     if (profileBefore && profileBefore !== "default") {
       return c.json({ error: "仅支持默认配置的 Codex 会话交接给 ChatGPT。", code: "codex_handoff_non_default_profile", permissionChanged: false }, 400);
     }
-    if (inFlightHandoffs.has(id)) {
-      return c.json({ error: "该会话正在准备交接，请稍候。", code: "codex_handoff_in_progress", permissionChanged: false }, 409);
+    const lockKey = `codex:${id}`;
+    if (locks.has(lockKey)) {
+      return c.json({ error: "该会话正在准备交接或恢复，请稍候。", code: "codex_handoff_in_progress", permissionChanged: false }, 409);
     }
-    inFlightHandoffs.add(id);
+    locks.add(lockKey);
     try {
       const session = monitor.find("codex", id);
       if (!session) {
@@ -242,6 +243,9 @@ export function mountSessions(app: Hono, deps: ApiDeps): void {
       }
       if (!monitor.isDefaultCodexSession(id)) {
         return c.json({ error: "仅支持默认配置的 Codex 会话交接给 ChatGPT。", code: "codex_handoff_non_default_profile", permissionChanged: false }, 400);
+      }
+      if (monitor.codexProvider(id) === "agentswitch") {
+        return c.json({ error: "仅支持默认登录的 Codex 会话交接给 ChatGPT（API Key 中转会话无法在 ChatGPT 中打开）。", code: "codex_handoff_non_default_profile", permissionChanged: false }, 400);
       }
       if (activeCodexTerminal(id)) {
         return c.json({ error: "会话仍在 AgentSwitch 终端中运行，请先关闭终端后再交接。", code: "codex_handoff_busy", permissionChanged: false }, 409);
@@ -262,10 +266,13 @@ export function mountSessions(app: Hono, deps: ApiDeps): void {
       if (!fresh || !monitor.isDefaultCodexSession(id)) {
         return c.json({ error: "未找到该 Codex 会话记录。", code: "no_such_session", permissionChanged: false }, 404);
       }
+      if (monitor.codexProvider(id) === "agentswitch") {
+        return c.json({ error: "仅支持默认登录的 Codex 会话交接给 ChatGPT（API Key 中转会话无法在 ChatGPT 中打开）。", code: "codex_handoff_non_default_profile", permissionChanged: false }, 400);
+      }
       if (!deps.codexHandoff) {
         return c.json({ error: "本机未找到可用的 Codex CLI，无法准备交接。", code: "codex_handoff_unavailable", permissionChanged: false }, 503);
       }
-      const result = await deps.codexHandoff({ threadId: id, cwd: fresh.cwd });
+      const result = await deps.codexHandoff({ threadId: id, cwd: fresh.cwd, codexHome: monitor.defaultCodexHome() });
       audit?.record({ terminal: "-", action: "codex-handoff-chatgpt", via: "local", detail: { session: id, status: result.status, permissionChanged: result.permissionChanged } });
       return c.json(result, 200);
     } catch (err) {
@@ -277,7 +284,7 @@ export function mountSessions(app: Hono, deps: ApiDeps): void {
       audit?.record({ terminal: "-", action: "codex-handoff-chatgpt", via: "local", detail: { session: id, code: "codex_handoff_failed", permissionChanged: false } });
       return c.json({ error: `交接准备失败：${msg}`, code: "codex_handoff_failed", permissionChanged: false }, 502);
     } finally {
-      inFlightHandoffs.delete(id);
+      locks.delete(lockKey);
     }
   });
 
@@ -305,13 +312,13 @@ export function mountSessions(app: Hono, deps: ApiDeps): void {
     if (session.active && UNSEEN.has(harness) && !owned && !deps.terminals?.host.list().some((t) => t.agentSessionId === id)) {
       return { status: 409, body: { error: "会话刚刚还在写入，可能正在别处使用；请稍后再删。" } };
     }
-    if (harness === "codex" && inFlightHandoffs.has(id)) return { status: 409, body: { error: "会话正在准备交接给 ChatGPT，请稍后再删。" } };
+    if (locks.has(`${harness}:${id}`)) return { status: 409, body: { error: "会话正在准备交接或恢复，请稍后再删。" } };
     if (deps.terminals?.host.list().some((t) => t.status !== "exited" && t.agentSessionId === id)) return { status: 409, body: { error: "会话正在终端中打开，请先关闭终端。" } };
     if (auto && roomUsesSession(id)) return { status: 409, body: { error: "会话仍被聊天室引用，保留记录。" } };
     const other = await deps.terminals?.elsewhere(harness as SessionHarness, id, []).catch(() => null);
     if (other) return { status: 409, body: { error: `会话正在${other.app ?? "其他程序"}中打开，请先在那里退出。` } };
     // Re-check after awaiting `elsewhere` so a terminal or (for automatic cleanup) a room seat bound in the meantime is never deleted.
-    if (harness === "codex" && inFlightHandoffs.has(id)) return { status: 409, body: { error: "会话正在准备交接给 ChatGPT，请稍后再删。" } };
+    if (locks.has(`${harness}:${id}`)) return { status: 409, body: { error: "会话正在准备交接或恢复，请稍后再删。" } };
     if (deps.terminals?.host.list().some((t) => t.status !== "exited" && t.agentSessionId === id)) return { status: 409, body: { error: "会话正在终端中打开，请先关闭终端。" } };
     if (auto && roomUsesSession(id)) return { status: 409, body: { error: "会话仍被聊天室引用，保留记录。" } };
     const { removed, failed } = await monitor.remove(harness as SessionHarness, id);

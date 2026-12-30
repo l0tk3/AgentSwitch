@@ -210,6 +210,11 @@ export class SessionMonitor {
     return at === root || at.startsWith(root === "/" ? "/" : `${root}/`);
   }
 
+  /** The Mac's default Codex home (`dirname(codexSessions)`), pinned for ChatGPT handoff (#7312, #7313). */
+  defaultCodexHome(): string {
+    return dirname(this.sources.codexSessions);
+  }
+
   /** A listed session by its agent and id, wherever it falls in the list; null for one not listed. */
   find(harness: SessionHarness, id: string): SessionSummary | null {
     return this.list().find((s) => s.harness === harness && s.id === id) ?? null;
