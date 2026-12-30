@@ -303,7 +303,7 @@ fun RoomPage(id: String, openSeq: Int? = null, openCard: String? = null, desk: B
             "roomtasks", "roomtask", "roomtasknew" -> board(opening = if (demoScreen == "roomtask") 2 else null, adding = demoScreen == "roomtasknew")
             "roomfiles" -> nav.present("roomfiles:$id") { RoomFilesSheet(model) }
             "roommembers", "roommembersremote" -> members()
-            "roomaddpeers" -> nav.present("roomadd:$id") { RoomSessionsSheet(RoomSessionsPurpose.Add.of(id, model.detail?.sessions), onDone = { act { } }) }
+            "roomaddpeers", "roomaddpeersloading", "roomaddpeerserror" -> nav.present("roomadd:$id") { RoomSessionsSheet(RoomSessionsPurpose.Add.of(id, model.detail?.sessions), onDone = { act { } }) }
             "roomcardremote" -> members("gpu-worker")
             "roomcard", "roomturnfailed", "roomturnasks" -> members(model.detail?.sessions?.firstOrNull()?.handle)
             "roomsearch" -> search()

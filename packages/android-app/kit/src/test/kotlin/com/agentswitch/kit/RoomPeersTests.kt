@@ -9,11 +9,14 @@ import com.agentswitch.kit.api.RoomDetail
 import com.agentswitch.kit.api.RoomPeer
 import com.agentswitch.kit.api.RoomPeerSearch
 import com.agentswitch.kit.api.RoomPeerTerminal
+import com.agentswitch.kit.api.RoomPeersLoader
+import com.agentswitch.kit.api.RoomPeersOutcome
 import com.agentswitch.kit.api.SeatState
 import com.agentswitch.kit.api.TerminalStatus
 import com.agentswitch.kit.api.roomPeers
 import com.agentswitch.kit.api.seat
 import com.agentswitch.kit.support.KitJson
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.jsonPrimitive
@@ -189,5 +192,69 @@ class RoomPeersTests {
         assertEquals(listOf("1"), RoomPeerSearch.filter(list, "opus ml").map { it.id })
         assertEquals(listOf("2"), RoomPeerSearch.filter(list, "codex").map { it.id })
         assertTrue(RoomPeerSearch.filter(list, "missing").isEmpty())
+    }
+
+    @Test
+    fun roomPeersThrowsOnTransientAndServerFailuresWhileKeeping403And404Silent() = runTest {
+        val err500 = FakeTransport({ req, _ -> """{"error":"internal error"}""".toByteArray() to httpResponse(req.url, status = 500) })
+        val http500 = assertFailsWith<APIError.Http> {
+            AgentSwitchAPI(endpoints = FixedEndpoint(lan), transport = err500, token = "tok").roomPeers()
+        }
+        assertEquals(500, http500.status)
+
+        val err502 = FakeTransport({ req, _ -> """{"error":"bad gateway"}""".toByteArray() to httpResponse(req.url, status = 502) })
+        val http502 = assertFailsWith<APIError.Http> {
+            AgentSwitchAPI(endpoints = FixedEndpoint(lan), transport = err502, token = "tok").roomPeers()
+        }
+        assertEquals(502, http502.status)
+
+        val timeout = FakeTransport({ _, _ -> throw APIError.Transport("timeout") })
+        assertFailsWith<APIError.Transport> {
+            AgentSwitchAPI(endpoints = FixedEndpoint(lan), transport = timeout, token = "tok").roomPeers()
+        }
+
+        // RoomPeersLoader preserves 403/404 as silent Loaded(empty), surfaces 5xx/transport/unreachable as Failed, and rethrows CancellationException.
+        val old404Api = AgentSwitchAPI(endpoints = FixedEndpoint(lan), transport = FakeTransport({ req, _ -> """{}""".toByteArray() to httpResponse(req.url, status = 404) }), token = "tok")
+        assertEquals(RoomPeersOutcome.Loaded(emptyList()), RoomPeersLoader.load { old404Api.roomPeers() })
+
+        val old403Direct = RoomPeersLoader.load { throw APIError.Http(403, "forbidden") }
+        assertEquals(RoomPeersOutcome.Loaded(emptyList()), old403Direct)
+
+        val failed502 = RoomPeersLoader.load { AgentSwitchAPI(endpoints = FixedEndpoint(lan), transport = err502, token = "tok").roomPeers() }
+        assertTrue(failed502 is RoomPeersOutcome.Failed)
+        assertTrue(failed502.message.contains("bad gateway"))
+
+        val failedTransport = RoomPeersLoader.load { AgentSwitchAPI(endpoints = FixedEndpoint(lan), transport = timeout, token = "tok").roomPeers() }
+        assertTrue(failedTransport is RoomPeersOutcome.Failed)
+        assertTrue(failedTransport.message.contains("timeout"))
+
+        val failedUnreachable = RoomPeersLoader.load { throw APIError.Unreachable }
+        assertTrue(failedUnreachable is RoomPeersOutcome.Failed)
+        assertTrue(failedUnreachable.message.isNotEmpty())
+
+        assertFailsWith<CancellationException> {
+            RoomPeersLoader.load { throw CancellationException("cancelled") }
+        }
+    }
+
+    @Test
+    fun loaderPrunesOfflineOrRemovedSelectionAndPickedTerminals() {
+        val peers = listOf(
+            RoomPeer(
+                id = "node-a",
+                name = "Mac Studio",
+                online = true,
+                terminals = listOf(RoomPeerTerminal(id = "t1", name = "train")),
+            ),
+            RoomPeer(id = "node-b", name = "Linux GPU", online = false, terminals = emptyList()),
+        )
+        assertEquals("node-a", RoomPeersLoader.pruneSelectedNode("node-a", peers))
+        assertNull(RoomPeersLoader.pruneSelectedNode("node-b", peers))
+        assertNull(RoomPeersLoader.pruneSelectedNode("node-gone", peers))
+        assertNull(RoomPeersLoader.pruneSelectedNode(null, peers))
+
+        val picked = setOf("node-a" to "t1", "node-a" to "t-exited", "node-b" to "t2", "node-gone" to "t3")
+        assertEquals(setOf("node-a" to "t1"), RoomPeersLoader.prunePickedRemote(picked, peers))
+        assertTrue(RoomPeersLoader.prunePickedRemote(emptySet(), peers).isEmpty())
     }
 }

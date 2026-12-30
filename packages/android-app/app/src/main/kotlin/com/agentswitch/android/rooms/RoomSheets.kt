@@ -25,6 +25,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -50,6 +51,7 @@ import com.agentswitch.android.demo.LocalDemo
 import com.agentswitch.android.demo.LocalDemoScreen
 import com.agentswitch.android.design.BarBack
 import com.agentswitch.android.design.BarWord
+import com.agentswitch.android.design.BrailleSpinner
 import com.agentswitch.android.design.FormPage
 import com.agentswitch.android.design.FormRow
 import com.agentswitch.android.design.FormSection
@@ -70,11 +72,14 @@ import com.agentswitch.android.terminals.LookSymbol
 import com.agentswitch.android.terminals.LookSymbolIcon
 import com.agentswitch.android.terminals.ProfileDot
 import com.agentswitch.android.terminals.TerminalStatusMark
+import com.agentswitch.kit.api.AgentSwitchAPI
 import com.agentswitch.kit.api.RemoteSeatModels
 import com.agentswitch.kit.api.RoomClaim
 import com.agentswitch.kit.api.RoomPeer
 import com.agentswitch.kit.api.RoomPeerSearch
 import com.agentswitch.kit.api.RoomPeerTerminal
+import com.agentswitch.kit.api.RoomPeersLoader
+import com.agentswitch.kit.api.RoomPeersOutcome
 import com.agentswitch.kit.api.RoomQuiet
 import com.agentswitch.kit.api.RoomSeat
 import com.agentswitch.kit.api.RoomSessionSearch
@@ -674,8 +679,20 @@ fun RoomSessionsSheet(purpose: RoomSessionsPurpose, onDone: (String) -> Unit = {
     var picked by remember { mutableStateOf(setOf<String>()) }
     var pickedRemote by remember { mutableStateOf(setOf<Pair<String, String>>()) }
     var canAdd by remember { mutableStateOf(false) }
+    val api = app.api
+    val connected = app.connection.endpoint != null
     // Paired remote nodes from `GET /rooms/peers` (empty on older Macs or when none are mutually paired).
     var peers by remember { mutableStateOf<List<RoomPeer>>(if (demo && BuildConfig.DEBUG) DemoRooms.peers(demoScreen) else emptyList()) }
+    var peersLoading by remember { mutableStateOf(demo && BuildConfig.DEBUG && demoScreen == "roomaddpeersloading") }
+    var peersError by remember {
+        mutableStateOf(
+            if (demo && BuildConfig.DEBUG && demoScreen == "roomaddpeerserror") "网络错误：timeout" else null,
+        )
+    }
+    var peersReload by remember { mutableIntStateOf(0) }
+    var handledPeersReload by remember { mutableIntStateOf(0) }
+    var loadedPeersApi by remember { mutableStateOf<AgentSwitchAPI?>(null) }
+    var hasLoadedPeers by remember { mutableStateOf(false) }
     // Null: local Mac; non-null: `RoomPeer.id`.
     var selectedNodeId by remember {
         mutableStateOf(
@@ -735,21 +752,57 @@ fun RoomSessionsSheet(purpose: RoomSessionsPurpose, onDone: (String) -> Unit = {
         return problems
     }
 
-    LaunchedEffect(Unit) {
-        app.refreshTerminals()
+    // Refresh local terminals and paired remote nodes in parallel whenever `app.api` or connection readiness changes (#6564).
+    LaunchedEffect(api, connected) {
+        if (demo && BuildConfig.DEBUG) return@LaunchedEffect
+        if (api != null && (connected || app.terminals.terminals.isEmpty())) {
+            app.refreshTerminals()
+        }
+    }
+
+    LaunchedEffect(api, connected, peersReload) {
         if (demo && BuildConfig.DEBUG) {
             peers = DemoRooms.peers(demoScreen)
-        } else {
-            val api = app.api
-            if (api != null) {
-                peers = try {
-                    api.roomPeers()
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (_: Exception) {
-                    emptyList()
+            peersLoading = demoScreen == "roomaddpeersloading"
+            peersError = if (demoScreen == "roomaddpeerserror") "网络错误：timeout" else null
+            return@LaunchedEffect
+        }
+        val manualRetry = peersReload != handledPeersReload
+        handledPeersReload = peersReload
+        if (api !== loadedPeersApi) {
+            loadedPeersApi = api
+            hasLoadedPeers = false
+            peers = emptyList()
+            peersError = null
+            selectedNodeId = null
+            pickedRemote = emptySet()
+        }
+        if (api == null) {
+            peersLoading = false
+            peersError = null
+            return@LaunchedEffect
+        }
+        // Keep already-loaded peers (including empty) during a brief disconnect until reconnect or explicit Retry.
+        if (!connected && hasLoadedPeers && !manualRetry) return@LaunchedEffect
+        peersLoading = true
+        peersError = null
+        try {
+            val outcome = RoomPeersLoader.load { api.roomPeers() }
+            if (!app.isCurrent(api)) return@LaunchedEffect
+            when (outcome) {
+                is RoomPeersOutcome.Loaded -> {
+                    hasLoadedPeers = true
+                    peers = outcome.peers
+                    peersError = null
+                    selectedNodeId = RoomPeersLoader.pruneSelectedNode(selectedNodeId, outcome.peers)
+                    pickedRemote = RoomPeersLoader.prunePickedRemote(pickedRemote, outcome.peers)
+                }
+                is RoomPeersOutcome.Failed -> {
+                    peersError = outcome.message
                 }
             }
+        } finally {
+            if (app.isCurrent(api)) peersLoading = false
         }
     }
 
@@ -836,6 +889,46 @@ fun RoomSessionsSheet(purpose: RoomSessionsPurpose, onDone: (String) -> Unit = {
                             Text(label, color = Theme.secondaryInk, style = mono(12))
                             if (classic && on) Text("✓", color = Theme.signal, style = plain(16, FontWeight.SemiBold))
                         }
+                    }
+                }
+                peersError?.let { msg ->
+                    FormRow {
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text("Couldn't refresh paired nodes", color = Theme.ink, style = plain(14, FontWeight.Medium))
+                            Text(msg, color = Theme.secondaryInk, style = plain(12), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        }
+                        Text(
+                            if (classic) "Retry" else "[Retry]",
+                            Modifier
+                                .clickable(enabled = !peersLoading, role = Role.Button) { peersReload++ }
+                                .padding(horizontal = 6.dp, vertical = 4.dp),
+                            color = agentInk,
+                            style = if (classic) plain(14, FontWeight.Medium) else mono(13, FontWeight.SemiBold),
+                        )
+                    }
+                }
+            }
+        } else if (peersLoading || peersError != null) {
+            FormSection("Node") {
+                if (peersLoading) {
+                    FormRow(first = true) {
+                        BrailleSpinner(color = Theme.secondaryInk)
+                        Text("Checking paired nodes…", Modifier.weight(1f), color = Theme.secondaryInk, style = plain(14))
+                    }
+                } else {
+                    FormRow(first = true) {
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text("Couldn't load paired nodes", color = Theme.ink, style = plain(14, FontWeight.Medium))
+                            Text(peersError.orEmpty(), color = Theme.secondaryInk, style = plain(12), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        }
+                        Text(
+                            if (classic) "Retry" else "[Retry]",
+                            Modifier
+                                .clickable(enabled = !peersLoading, role = Role.Button) { peersReload++ }
+                                .padding(horizontal = 6.dp, vertical = 4.dp),
+                            color = agentInk,
+                            style = if (classic) plain(14, FontWeight.Medium) else mono(13, FontWeight.SemiBold),
+                        )
                     }
                 }
             }
