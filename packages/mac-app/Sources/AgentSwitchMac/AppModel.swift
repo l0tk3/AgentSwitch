@@ -110,6 +110,8 @@ final class AppModel {
     let pairingSession = PairingSession()
     /// The nodes this Mac uses (docs/mesh-v0.md).
     let nodes = NodesStore()
+    /// Local-only Edge Capability Layer providers, paired phone switches, active grants, and pending approvals (docs/edge-tools-v0.md).
+    let edgeTools = EdgeToolsStore()
     /// The daemon-side setting of control-v0 §2: the default work dir.
     let control = ControlSettings()
     /// The rooms' settings of the node Settings › Channels shows (lead #2493), kept past the page: a change on its way
@@ -421,6 +423,9 @@ final class AppModel {
     func pollOnce() async {
         guard !isDemo else { return }
         await pollDaemon()
+        if daemonReady {
+            await edgeTools.pollPending(client: client)
+        }
         pollUpdate()
     }
 

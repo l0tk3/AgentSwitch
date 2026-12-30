@@ -1,0 +1,501 @@
+import AgentSwitchMacCore
+import SwiftUI
+
+/// `Settings › Edge Tools` (docs/edge-tools-v0.md, Stage 2):
+/// Local-only management for Edge Capability Providers, paired phone Edge toggles, active grant revocation,
+/// and foreground approval cards for pending local PC jobs.
+struct EdgeToolsSettingsView: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.interfaceLook) private var look
+
+    private var store: EdgeToolsStore { model.edgeTools }
+
+    var body: some View {
+        Form {
+            if store.unsupported {
+                Section {
+                    HStack(spacing: 8) {
+                        StatusDot(level: .off)
+                        Text("The running daemon does not support Edge Tools routes yet.")
+                            .foregroundStyle(look.isClassic ? .secondary : Look.ink2)
+                    }
+                } header: {
+                    SectionLabel("Edge Tools")
+                }
+            } else {
+                if let error = store.errorMessage {
+                    Section {
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            StatusDot(level: .error)
+                            Text(error)
+                                .foregroundStyle(Color.failed)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 8)
+                            Button("Dismiss") { store.errorMessage = nil }
+                                .buttonStyle(.borderless)
+                        }
+                    }
+                }
+                if let status = store.statusMessage {
+                    Section {
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            StatusDot(level: .ok)
+                            Text(status)
+                                .foregroundStyle(look.isClassic ? .secondary : Look.ink2)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 8)
+                            Button("Dismiss") { store.statusMessage = nil }
+                                .buttonStyle(.borderless)
+                        }
+                    }
+                }
+
+                pendingSection
+                providersSection
+                devicesSection
+                grantsSection
+            }
+        }
+        .settingsForm()
+        .pixelSettingsRefresh(help: "Refresh", disabled: store.loading) {
+            Task { await store.refreshAll(client: model.client) }
+        }
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Button {
+                    Task { await store.refreshAll(client: model.client) }
+                } label: {
+                    Label("Refresh", systemImage: "arrow.clockwise")
+                }
+                .disabled(store.loading)
+                .help("Refresh")
+            }
+        }
+        .task {
+            guard !store.isDemo else { return }
+            store.watched += 1
+            defer { store.watched -= 1 }
+            await store.refreshAll(client: model.client)
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(3))
+                guard !Task.isCancelled else { break }
+                await store.pollPending(client: model.client)
+            }
+        }
+    }
+
+    // MARK: - Pending Approvals
+
+    private var pendingSection: some View {
+        Section {
+            if store.pending.isEmpty {
+                HStack(spacing: 8) {
+                    StatusDot(level: .ok)
+                    Text("No pending local PC approvals.")
+                        .foregroundStyle(look.isClassic ? .secondary : Look.ink2)
+                }
+            } else {
+                ForEach(store.pending) { item in
+                    EdgeApprovalCardView(
+                        pending: item,
+                        draft: store.draft(for: item.jobId),
+                        busy: store.busyJobs.contains(item.jobId),
+                        fixedNow: demoNow,
+                        onAllowPrivateChanged: { store.setAllowApprovedPrivate($0, for: item.jobId) },
+                        onGrantTtlChanged: { store.setSelectedGrantTtl($0, for: item.jobId) }
+                    ) { approve, ttl, allowPrivate in
+                        Task {
+                            await store.submitDecision(
+                                for: item,
+                                approve: approve,
+                                grantTtlSec: ttl,
+                                allowApprovedPrivate: allowPrivate,
+                                client: model.client
+                            )
+                        }
+                    }
+                    .id(item.jobId)
+                }
+            }
+        } header: {
+            SectionLabel(store.pending.isEmpty ? "Pending Approvals" : "Pending Approvals (\(store.pending.count))")
+        }
+    }
+
+    // MARK: - Providers
+
+    private var providersSection: some View {
+        Section {
+            LabeledContent("Edge Layer") {
+                HStack(spacing: 6) {
+                    StatusDot(level: store.enabled ? .ok : .off)
+                    Text(store.enabled ? "Enabled" : "Disabled")
+                        .foregroundStyle(look.isClassic ? .secondary : Look.ink2)
+                }
+            }
+            if store.providers.isEmpty {
+                Text(store.loading && !store.hasLoaded ? "Loading providers…" : "No providers registered.")
+                    .foregroundStyle(look.isClassic ? .secondary : Look.ink2)
+            } else {
+                ForEach(store.providers) { provider in
+                    EdgeProviderRowView(provider: provider, fixedNow: demoNow)
+                }
+            }
+        } header: {
+            SectionLabel("Providers")
+        }
+    }
+
+    // MARK: - Paired Phone Switches
+
+    private var devicesSection: some View {
+        Section {
+            if store.pairedPhones.isEmpty && store.legacyUnroledDevices.isEmpty {
+                Text("No paired phones. Pair a phone in Settings › Pairing to enable mobile Edge capabilities.")
+                    .foregroundStyle(look.isClassic ? .secondary : Look.ink2)
+            } else {
+                ForEach(store.pairedPhones) { device in
+                    EdgeDeviceRowView(
+                        device: device,
+                        busy: store.busyDevices.contains(device.deviceId),
+                        syncVersion: store.syncVersion
+                    ) { next in
+                        Task { await store.setDeviceEnabled(device, enabled: next, client: model.client) }
+                    }
+                }
+                ForEach(store.legacyUnroledDevices) { device in
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(device.name)
+                            Text("\(device.platform) · Re-pair required (missing explicit phone role)")
+                                .font(look.isClassic ? .caption : .system(size: 10.5, design: .monospaced))
+                                .foregroundStyle(Color.waiting)
+                        }
+                        Spacer(minLength: 8)
+                        Text("Unavailable")
+                            .font(look.isClassic ? .caption : .system(size: 11, design: .monospaced))
+                            .foregroundStyle(Look.faint)
+                    }
+                }
+            }
+        } header: {
+            SectionLabel("Paired Phones")
+        }
+    }
+
+    // MARK: - Active Grants
+
+    private var grantsSection: some View {
+        Section {
+            if store.grants.isEmpty {
+                Text("No active grants.")
+                    .foregroundStyle(look.isClassic ? .secondary : Look.ink2)
+            } else {
+                ForEach(store.grants) { grant in
+                    EdgeGrantRowView(
+                        grant: grant,
+                        busy: store.busyGrants.contains(grant.id),
+                        fixedNow: demoNow
+                    ) {
+                        Task { await store.revokeGrant(grant, client: model.client) }
+                    }
+                }
+            }
+        } header: {
+            SectionLabel(store.grants.isEmpty ? "Active Grants" : "Active Grants (\(store.grants.count))")
+        }
+    }
+
+    private var demoNow: Date? {
+        #if DEBUG
+        return store.demoNow
+        #else
+        return nil
+        #endif
+    }
+}
+
+// MARK: - Provider Row
+
+private struct EdgeProviderRowView: View {
+    let provider: EdgeProvider
+    var fixedNow: Date? = nil
+    @Environment(\.interfaceLook) private var look
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                StatusDot(level: backhaulLevel)
+                Text(provider.name)
+                    .font(look.isClassic ? .body.weight(.medium) : .system(size: 12, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(look.isClassic ? .primary : Look.ink)
+                Text("\(provider.kind.label) · \(provider.platform.label)")
+                    .font(look.isClassic ? .caption : .system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(look.isClassic ? .secondary : Look.ink2)
+                Spacer(minLength: 8)
+                Text(healthSummary)
+                    .font(look.isClassic ? .caption.monospaced() : .system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(backhaulColor)
+            }
+            if !provider.capabilities.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(provider.capabilities) { cap in
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            StatusDot(level: runtimeLevel(cap.runtimeAvailability.status))
+                            Text(cap.id)
+                                .font(look.isClassic ? .caption.monospaced() : .system(size: 11, design: .monospaced))
+                                .foregroundStyle(look.isClassic ? .primary : Look.ink)
+                            Text(cap.riskFloor.label)
+                                .font(look.isClassic ? .caption2 : .system(size: 10, design: .monospaced))
+                                .foregroundStyle(look.isClassic ? .secondary : Look.faint)
+                            Spacer(minLength: 8)
+                            Text(runtimeSummary(cap.runtimeAvailability))
+                                .font(look.isClassic ? .caption : .system(size: 10.5, design: .monospaced))
+                                .foregroundStyle(runtimeColor(cap.runtimeAvailability.status))
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+                    }
+                }
+                .padding(.leading, 14)
+            }
+            if !sortedOrigins.isEmpty {
+                VStack(alignment: .leading, spacing: 3) {
+                    ForEach(sortedOrigins, id: \.self) { origin in
+                        let status = provider.availability.effectiveReachability(for: origin, now: fixedNow ?? Date())
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            StatusDot(level: reachabilityLevel(status))
+                            Text(origin)
+                                .font(look.isClassic ? .caption.monospaced() : .system(size: 10.5, design: .monospaced))
+                                .foregroundStyle(look.isClassic ? .secondary : Look.ink2)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Spacer(minLength: 8)
+                            Text(status.label)
+                                .font(look.isClassic ? .caption : .system(size: 10.5, design: .monospaced))
+                                .foregroundStyle(reachabilityColor(status))
+                        }
+                    }
+                }
+                .padding(.leading, 14)
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    private var sortedOrigins: [String] {
+        provider.availability.targetReachable.keys.sorted()
+    }
+
+    private func reachabilityLevel(_ status: EdgeTargetReachabilityStatus) -> StatusLevel {
+        switch status {
+        case .reachable: return .ok
+        case .unreachable: return .error
+        case .unverified: return .warning
+        case .notApplicable: return .off
+        }
+    }
+
+    private func reachabilityColor(_ status: EdgeTargetReachabilityStatus) -> Color {
+        switch status {
+        case .reachable: return Color.ok
+        case .unreachable: return Color.failed
+        case .unverified: return Color.waiting
+        case .notApplicable: return Look.faint
+        }
+    }
+
+    private var backhaulLevel: StatusLevel {
+        switch provider.availability.backhaulReady {
+        case .ready: return provider.availability.canAcceptNewJob ? .ok : .warning
+        case .unknown: return .warning
+        case .offline: return .off
+        }
+    }
+
+    private var backhaulColor: Color {
+        switch provider.availability.backhaulReady {
+        case .ready: return provider.availability.canAcceptNewJob ? Color.ok : Color.waiting
+        case .unknown: return Color.waiting
+        case .offline: return Look.faint
+        }
+    }
+
+    private var healthSummary: String {
+        let bh = "backhaul \(provider.availability.backhaulReady.label.lowercased())"
+        let jobs = provider.availability.activeJobs.isEmpty ? "" : " · \(provider.availability.activeJobs.count) active"
+        let accept = provider.availability.canAcceptNewJob ? "" : " · paused"
+        return bh + accept + jobs
+    }
+
+    private func runtimeLevel(_ status: EdgeRuntimeAvailabilityStatus) -> StatusLevel {
+        switch status {
+        case .available: return .ok
+        case .needsUserAction: return .warning
+        case .unavailable: return .off
+        }
+    }
+
+    private func runtimeColor(_ status: EdgeRuntimeAvailabilityStatus) -> Color {
+        switch status {
+        case .available: return Color.ok
+        case .needsUserAction: return Color.waiting
+        case .unavailable: return Look.faint
+        }
+    }
+
+    private func runtimeSummary(_ avail: EdgeCapabilityAvailability) -> String {
+        if let reason = avail.reason, !reason.isEmpty {
+            return "\(avail.status.label) · \(reason)"
+        }
+        return avail.status.label
+    }
+}
+
+// MARK: - Paired Phone Toggle Row (zero Binding(get:set:))
+
+private struct EdgeDeviceRowView: View {
+    let device: EdgeDeviceSetting
+    let busy: Bool
+    let syncVersion: Int
+    let onToggle: @MainActor (Bool) -> Void
+
+    @Environment(\.interfaceLook) private var look
+    @State private var isOn: Bool
+
+    init(device: EdgeDeviceSetting, busy: Bool, syncVersion: Int, onToggle: @escaping @MainActor (Bool) -> Void) {
+        self.device = device
+        self.busy = busy
+        self.syncVersion = syncVersion
+        self.onToggle = onToggle
+        _isOn = State(initialValue: device.edgeEnabled)
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(device.name)
+                    .font(look.isClassic ? .body : .system(size: 12, design: .monospaced))
+                    .foregroundStyle(look.isClassic ? .primary : Look.ink)
+                Text("\(device.platform) · epoch \(device.pairingEpoch.prefix(8))")
+                    .font(look.isClassic ? .caption.monospaced() : .system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(look.isClassic ? .secondary : Look.faint)
+            }
+            Spacer(minLength: 12)
+            if !isOn {
+                Text("Off")
+                    .font(look.isClassic ? .caption : .system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(Look.faint)
+            }
+            if look.isClassic {
+                Toggle(device.name, isOn: $isOn)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .disabled(busy)
+            } else {
+                Toggle("", isOn: $isOn)
+                    .labelsHidden()
+                    .accessibilityLabel(device.name)
+                    .fixedSize()
+                    .disabled(busy)
+            }
+        }
+        .onChange(of: isOn) { _, next in
+            guard next != device.edgeEnabled else { return }
+            onToggle(next)
+        }
+        .onChange(of: device.edgeEnabled) { _, server in
+            if isOn != server { isOn = server }
+        }
+        .onChange(of: syncVersion) { _, _ in
+            if isOn != device.edgeEnabled { isOn = device.edgeEnabled }
+        }
+    }
+}
+
+// MARK: - Active Grant Row
+
+private struct EdgeGrantRowView: View {
+    let grant: EdgeGrant
+    let busy: Bool
+    var fixedNow: Date? = nil
+    let onRevoke: @MainActor () -> Void
+
+    @Environment(\.interfaceLook) private var look
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            StatusDot(level: riskLevel)
+                .padding(.top, 4)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(grant.capabilityId)
+                        .font(look.isClassic ? .body.monospaced() : .system(size: 12, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(look.isClassic ? .primary : Look.ink)
+                    Text("· \(grant.effectiveRisk.label)")
+                        .font(look.isClassic ? .caption : .system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(riskColor)
+                    Text("· \(grant.providerId)")
+                        .font(look.isClassic ? .caption.monospaced() : .system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(look.isClassic ? .secondary : Look.ink2)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                Text(scopeLine)
+                    .font(look.isClassic ? .caption.monospaced() : .system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(look.isClassic ? .secondary : Look.ink2)
+                    .lineLimit(2)
+                    .textSelection(.enabled)
+                Text(expiryLine)
+                    .font(look.isClassic ? .caption.monospacedDigit() : .system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(Look.faint)
+            }
+            Spacer(minLength: 8)
+            if look.isClassic {
+                Button("Revoke", role: .destructive, action: onRevoke)
+                    .disabled(busy)
+            } else {
+                Button("Revoke", action: onRevoke)
+                    .buttonStyle(PixelSettingsButtonStyle(destructive: true))
+                    .disabled(busy)
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    private var scopeLine: String {
+        var parts: [String] = []
+        if let origin = grant.targetOrigin, !origin.isEmpty {
+            parts.append(origin)
+        }
+        if let path = grant.actionPathScope, !path.isEmpty {
+            parts.append(path)
+        }
+        parts.append(grant.requesterScope)
+        return parts.joined(separator: " · ")
+    }
+
+    private var expiryLine: String {
+        let now = fixedNow ?? Date()
+        let remaining = EdgeApprovalPolicy.remainingText(deadlineAtMs: grant.expiresAt, now: now)
+        let date = Date(timeIntervalSince1970: grant.expiresAt / 1000.0)
+        return "Expires \(date.formatted(date: .abbreviated, time: .shortened)) (\(remaining))"
+    }
+
+    private var riskLevel: StatusLevel {
+        switch grant.effectiveRisk {
+        case .observe: return .ok
+        case .scopedRead: return .warning
+        case .mutating: return .error
+        }
+    }
+
+    private var riskColor: Color {
+        switch grant.effectiveRisk {
+        case .observe: return Color.ok
+        case .scopedRead: return Color.waiting
+        case .mutating: return Color.failed
+        }
+    }
+}

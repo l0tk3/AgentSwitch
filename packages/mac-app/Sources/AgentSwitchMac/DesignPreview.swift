@@ -387,6 +387,11 @@ enum DesignPreview {
                     FileHandle.standardError.write(Data("design preview (Dispatch) written to \(directory.path)\n".utf8))
                     exit(0)
                 }
+                if UserDefaults.standard.string(forKey: "designPreviewOnly") == "edge" {
+                    try await renderEdge(model: model, into: directory)
+                    FileHandle.standardError.write(Data("design preview (Edge Tools) written to \(directory.path)\n".utf8))
+                    exit(0)
+                }
                 if UserDefaults.standard.string(forKey: "designPreviewOnly") == "agents" {
                     for (suffix, appearance) in [("", NSAppearance.Name.aqua), ("-dark", .darkAqua)] {
                         try await renderAgents(model: model, appearance: NSAppearance(named: appearance), suffix: suffix, into: directory)
@@ -665,6 +670,113 @@ enum DesignPreview {
         groundScreens(of: view, in: rep)
         guard let png = rep.representation(using: .png, properties: [:]) else { throw PreviewError("no PNG for \(file.lastPathComponent)") }
         try png.write(to: file)
+    }
+
+    private static func renderEdge(model: AppModel, into directory: URL) async throws {
+        let now = Date(timeIntervalSince1970: 1_798_600_000)
+        let nowMs = now.timeIntervalSince1970 * 1000
+        let localProvider = EdgeProvider(
+            providerId: "local",
+            kind: .local,
+            platform: .macos,
+            name: "Alex's MacBook Pro",
+            transport: .inproc,
+            pairingEpoch: "local-epoch-01",
+            availability: EdgeProviderHealth(backhaulReady: .ready, canAcceptNewJob: true),
+            capabilities: [
+                EdgeCapabilityManifest(id: "pc.system.info", version: "1.0.0", title: "System Info", summary: "Host hardware and OS summary", riskFloor: .observe),
+                EdgeCapabilityManifest(id: "pc.net.diag", version: "1.0.0", title: "Network Diag", summary: "DNS, TCP, and TLS reachability check", riskFloor: .scopedRead, targetSpec: EdgeCapabilityTargetSpec(required: true, kind: "origin", schemes: ["https"])),
+                EdgeCapabilityManifest(id: "pc.net.http", version: "1.0.0", title: "Scoped HTTP", summary: "Controlled single-hop HTTPS request", riskFloor: .scopedRead, targetSpec: EdgeCapabilityTargetSpec(required: true, kind: "origin", schemes: ["https", "http"], identityPinning: ["tls_sha256"])),
+            ],
+            manifestHash: "8b7d4e2a19c0f3e17492b3a6c5d8e90123456789abcdef0123456789abcdef01"
+        )
+        let mobileProvider = EdgeProvider(
+            providerId: "device:iphone-demo-01",
+            kind: .mobile,
+            platform: .ios,
+            name: "Alex's iPhone",
+            transport: .reverseSse,
+            pairingEpoch: "pe-7f31a9c0",
+            availability: EdgeProviderHealth(backhaulReady: .ready, canAcceptNewJob: true, networkEpoch: "wifi-home-01"),
+            capabilities: [
+                EdgeCapabilityManifest(id: "mobile.net.path", version: "1.0.0", title: "Network Path", summary: "Current radio and interface summary", riskFloor: .observe),
+                EdgeCapabilityManifest(id: "mobile.net.diag", version: "1.0.0", title: "Mobile Diag", summary: "On-device DNS/TCP/TLS check", riskFloor: .scopedRead, runtimeAvailability: EdgeCapabilityAvailability(status: .needsUserAction, reason: "Local Network permission needed")),
+                EdgeCapabilityManifest(id: "mobile.net.http", version: "1.0.0", title: "Mobile HTTP", summary: "Controlled HTTPS from phone", riskFloor: .scopedRead),
+            ],
+            manifestHash: "a1c2e3f4567890abcdef1234567890abcdef1234567890abcdef1234567890ab"
+        )
+        let devices: [EdgeDeviceSetting] = [
+            EdgeDeviceSetting(deviceId: "iphone-demo-01", name: "Alex's iPhone", platform: "ios", role: "phone", edgeEnabled: true, pairingEpoch: "pe-7f31a9c0", updatedAt: nowMs - 60_000),
+            EdgeDeviceSetting(deviceId: "pixel-demo-02", name: "Pixel 9 Pro", platform: "android", role: "phone", edgeEnabled: false, pairingEpoch: "pe-9b44e2d1", updatedAt: nowMs - 300_000),
+        ]
+        let grants: [EdgeGrant] = [
+            EdgeGrant(
+                id: "grant-demo-01",
+                requesterScope: "local:terminal:term-01:sess-a1",
+                providerId: "local",
+                pairingEpoch: "local-epoch-01",
+                capabilityId: "pc.system.info",
+                manifestHash: localProvider.manifestHash,
+                effectiveRisk: .observe,
+                actionPathScope: "/system/info",
+                createdAt: nowMs - 120_000,
+                expiresAt: nowMs + 1_800_000
+            ),
+            EdgeGrant(
+                id: "grant-demo-02",
+                requesterScope: "local:terminal:term-02:sess-b4",
+                providerId: "device:iphone-demo-01",
+                pairingEpoch: "pe-7f31a9c0",
+                networkEpoch: "wifi-home-01",
+                capabilityId: "mobile.net.diag",
+                manifestHash: mobileProvider.manifestHash,
+                effectiveRisk: .scopedRead,
+                targetOrigin: "https://status.example.com",
+                targetIdentity: "tls_sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+                actionPathScope: "/healthz",
+                createdAt: nowMs - 60_000,
+                expiresAt: nowMs + 480_000
+            ),
+        ]
+        let pending: [EdgePendingApproval] = [
+            EdgePendingApproval(
+                jobId: "job-edge-demo-01",
+                providerId: "local",
+                capabilityId: "pc.net.http",
+                effectiveRisk: .scopedRead,
+                targetOrigin: "https://api.example.com",
+                targetIdentity: "tls_sha256:4e07408562bedb8b60ce05c1decfe3ad16b72230967de01f640b7e4729b49fce",
+                method: "GET",
+                canonicalActionPath: "/v1/deployments/status",
+                impactSummary: "GET https://api.example.com/v1/deployments/status via local PC",
+                credentialRef: "none",
+                credentialVersion: "0",
+                requesterScope: "local:terminal:term-01:sess-a1",
+                requesterHandle: "@claude-code",
+                pairingEpoch: "local-epoch-01",
+                manifestHash: localProvider.manifestHash,
+                paramsDigest: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                createdAt: nowMs - 15_000,
+                deadlineAt: nowMs + 105_000,
+                allowApprovedPrivate: false,
+                readOnlyUnverified: true
+            ),
+        ]
+        model.edgeTools.loadDemo(enabled: true, providers: [localProvider, mobileProvider], devices: devices, grants: grants, pending: pending, now: now)
+        let lookName = InterfaceLook.current.isClassic ? "classic" : "pixel"
+        for (suffix, appearanceName) in [("-light", NSAppearance.Name.aqua), ("-dark", .darkAqua)] {
+            let appearance = NSAppearance(named: appearanceName)
+            try await renderSettings(.edgeTools, model: model, appearance: appearance, height: 1160,
+                                     to: directory.appendingPathComponent("settings-edge-\(lookName)\(suffix).png"))
+            let panel = EdgeApprovalPanelController.makeWindow(model: model, openSettings: {}, closePanel: {},
+                                                               windowClass: PreviewWindow.self, appearance: appearance)
+            panel.setContentSize(NSSize(width: 580, height: 520))
+            try await settle()
+            if let content = panel.contentView {
+                try write(content, to: directory.appendingPathComponent("approval-edge-\(lookName)\(suffix).png"))
+            }
+            panel.close()
+        }
     }
 
     /// The view drawn `pixelsWide` pixels across, whatever the screen's scale (the README's pictures, user #712: drawn

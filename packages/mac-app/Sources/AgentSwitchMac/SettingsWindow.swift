@@ -28,7 +28,7 @@ enum SettingsGroup: String, CaseIterable, Identifiable {
         switch self {
         case .app: return [.general, .appearance]
         case .workspace: return [.agents, .desk, .channels, .terminals]
-        case .connect: return [.pairing, .nodes, .network]
+        case .connect: return [.pairing, .nodes, .edgeTools, .network]
         case .privacyAndSystem: return [.redaction, .storage, .environment]
         }
     }
@@ -41,7 +41,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
     // Workspace
     case agents, desk, channels, terminals
     // Connect
-    case pairing, nodes, network
+    case pairing, nodes, edgeTools = "edge", network
     // Privacy & System
     case redaction, storage, environment
 
@@ -57,6 +57,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
         case .terminals: return "Terminals"
         case .pairing: return "Pairing"
         case .nodes: return "Nodes"
+        case .edgeTools: return "Edge Tools"
         case .network: return "Network"
         case .redaction: return "Redaction"
         case .storage: return "Storage"
@@ -74,6 +75,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
         case .terminals: return "terminal"
         case .pairing: return "qrcode"
         case .nodes: return "point.3.connected.trianglepath.dotted"
+        case .edgeTools: return "cpu"
         case .network: return "network"
         case .redaction: return "eye.slash"
         case .storage: return "internaldrive"
@@ -91,6 +93,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
         case .terminals: return .settingsTerminals
         case .pairing: return .settingsPairing
         case .nodes: return .settingsNodes
+        case .edgeTools: return .sparkle
         case .network: return .settingsNetwork
         case .redaction: return .settingsRedaction
         case .storage: return .settingsStorage
@@ -358,7 +361,7 @@ struct SettingsView: View {
                             // Agents: how many installs have an update (docs/agents-v0.md §4). The tag goes on last: with the
                             // badge outside it the list does not take the row for one it may select (macOS 27; the whole
                             // first group could not be clicked, 2026-10-06).
-                            Label(tab.title, systemImage: tab.symbol).badge(tab == .agents ? model.agentUpdateCount : 0).tag(tab)
+                            Label(tab.title, systemImage: tab.symbol).badge(sidebarBadge(for: tab)).tag(tab)
                         }
                     }
                 }
@@ -391,7 +394,7 @@ struct SettingsView: View {
         HStack(spacing: 0) {
             // The page's refresh is its own to take away as it goes (review #2815): cleared here on every click, a click
             // on the page already shown took it away for good.
-            PixelSettingsSidebar(selected: navigation.tab, agentUpdates: model.agentUpdateCount) { navigation.select($0) }
+            PixelSettingsSidebar(selected: navigation.tab, agentUpdates: model.agentUpdateCount, edgePending: model.edgeTools.pending.count) { navigation.select($0) }
             HairRule(color: Look.line, vertical: true)
             VStack(spacing: 0) {
                 ZStack {
@@ -456,6 +459,14 @@ struct SettingsView: View {
         Binding(get: { navigation.tab }, set: { if let tab = $0 { navigation.select(tab) } })
     }
 
+    private func sidebarBadge(for tab: SettingsTab) -> Int {
+        switch tab {
+        case .agents: return model.agentUpdateCount
+        case .edgeTools: return model.edgeTools.pending.count
+        default: return 0
+        }
+    }
+
     @ViewBuilder
     private func page(_ tab: SettingsTab) -> some View {
         switch tab {
@@ -467,6 +478,7 @@ struct SettingsView: View {
         case .terminals: TerminalsSettingsView()
         case .pairing: PairingView()
         case .nodes: NodesView()
+        case .edgeTools: EdgeToolsSettingsView()
         case .network: NetworkSettingsView()
         case .redaction: RedactionSettingsView()
         case .storage: StorageSettingsView()
@@ -492,6 +504,7 @@ private struct ToolbarKeeper: ToolbarContent {
 private struct PixelSettingsSidebar: View {
     let selected: SettingsTab
     let agentUpdates: Int
+    var edgePending: Int = 0
     let choose: (SettingsTab) -> Void
 
     var body: some View {
@@ -510,7 +523,7 @@ private struct PixelSettingsSidebar: View {
                             PixelSettingsSidebarRow(
                                 tab: tab,
                                 current: tab == selected,
-                                badge: tab == .agents ? agentUpdates : 0
+                                badge: tab == .agents ? agentUpdates : (tab == .edgeTools ? edgePending : 0)
                             ) { choose(tab) }
                         }
                     }

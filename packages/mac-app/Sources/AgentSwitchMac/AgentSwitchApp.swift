@@ -56,6 +56,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let model = AppModel()
     lazy var settings = SettingsWindowController(model: model)
     lazy var passwords = PasswordsWindowController(model: model)
+    lazy var edgeApproval = EdgeApprovalPanelController(model: model, openSettings: { [weak self] in self?.settings.show(.edgeTools) })
     /// The main window, Dispatch and Terminals (docs/dispatch-v0.md §1), and one more for each node opened in a window
     /// of its own (docs/mesh-v0.md §9 B 2).
     lazy var mainWindows = MainWindows(model: model)
@@ -180,6 +181,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         SettingsOpener.show = { [weak self] tab in self?.settings.show(tab) }
         SettingsOpener.showDesk = { [weak self] node in self?.settings.showDesk(node: node) }
         passwords.onVisibilityChange = { [weak self] open in self?.windowVisibility("passwords", open) }
+        edgeApproval.onVisibilityChange = { [weak self] open in self?.windowVisibility("edge-approval", open) }
+        model.edgeTools.onPendingArrived = { [weak self] in
+            guard !Self.previewOnly, !Self.probeOnly else { return }
+            self?.edgeApproval.show()
+        }
         PasswordsOpener.show = { [weak self] node in self?.passwords.show(node: node) }
         PasswordsOpener.showRoom = { [weak self] node, id, name in self?.passwords.show(node: node, room: .init(id: id, name: name)) }
         wireWindows()
