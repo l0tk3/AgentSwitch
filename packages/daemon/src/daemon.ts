@@ -76,6 +76,7 @@ import { CodexHookTrust, codexHookArgs } from "./terminals/codexHooks.js";
 import { ensureGrokHooks, ensureGrokKit, grokHome } from "./terminals/grokHooks.js";
 import { AGY_HOME_VAR, agyGeminiDir, agyHome, ensureAgyHooks, ensureAgyMcp } from "./terminals/agy.js";
 import { agyErrors } from "./sessions/agy.js";
+import { forkAgySession } from "./sessions/agyFork.js";
 import { listAgyKeyModels } from "./models/agyModels.js";
 import { ModelOffers } from "./models/modelOffers.js";
 import { readOpenCodeVariants } from "./models/opencodeVariants.js";
@@ -845,7 +846,8 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
   };
   seatRewind = new SeatRewind({
     rooms, host: () => terminalHost ?? undefined, callLocal: (method, path, body) => (roomAsk ? roomAsk(method, path, body) : Promise.resolve({ status: 503, body: { error: "the service is not ready" } })),
-    locate: (agent, session) => (agent === "claude-code" || agent === "codex" || agent === "pi" ? sessions?.locate(agent, session) ?? null : null),
+    locate: (agent, session) => (agent === "claude-code" || agent === "codex" || agent === "pi" || agent === "agy" ? sessions?.locate(agent, session) ?? null : null),
+    ...(agentBinaries.agy ? { forkAgy: (opts) => forkAgySession({ ...opts, agyBinary: agentBinaries.agy!, geminiDir: agyGeminiDir() }) } : {}),
     noteProfile: (session, profile, agent = "claude-code") => { const a = PROFILE_AGENTS.find((x) => x === agent); if (a) profiles.noteSession(a, session, profile); },
     sessionOf: seatSessionOf, wasOf: seatWasOf, changed: () => roomDelivery.look(),
     // The record taken back from is deleted once the member goes on (user #921): what Rewind Files… needs is kept here.

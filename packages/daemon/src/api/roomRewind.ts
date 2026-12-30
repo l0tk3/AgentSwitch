@@ -17,7 +17,7 @@ import { dirname, join } from "node:path";
 import type { Ask } from "./roomOrg.js";
 import { roomOrg } from "./roomOrg.js";
 import { resumeSeat } from "../rooms/kit.js";
-import { appendPiBranch, claudePoints, codexCutAtPoint, codexPoints, cutAtPoint, opencodePoints, piCutAtPoint, piPoints, codexCutBeforeHanded, cutFrom, codexCutBeforeSent, cutBeforeHanded, cutBeforeRead, cutBeforeRefused, cutBeforeSent, envelope, filesBack, piCutBeforeHanded, piCutBeforeSent, putFilesBack, readRecord, refusedLast, seqsOf, writeCodexCut, writeCut, type Cut, type FileBack, type RewindPoint } from "../rooms/rewind.js";
+import { agyCutAtPoint, agyCutBeforeHanded, agyCutBeforeRead, agyCutBeforeSent, agyPoints, appendPiBranch, claudePoints, codexCutAtPoint, codexPoints, cutAtPoint, opencodePoints, piCutAtPoint, piPoints, codexCutBeforeHanded, cutFrom, codexCutBeforeSent, cutBeforeHanded, cutBeforeRead, cutBeforeRefused, cutBeforeSent, envelope, filesBack, piCutBeforeHanded, piCutBeforeSent, putFilesBack, readRecord, refusedLast, seqsOf, writeCodexCut, writeCut, type Cut, type FileBack, type RewindPoint } from "../rooms/rewind.js";
 import { RoomError, type RoomStore, type Seat, type SeatSession, type SeatWas } from "../rooms/store.js";
 import { YOU } from "../rooms/names.js";
 import type { TerminalHost, TerminalInfo } from "../terminals/host.js";
@@ -47,6 +47,14 @@ export type RewindDeps = {
   readonly siblings?: (agent: string, id: string) => readonly { readonly id: string; readonly path: string }[];
   /** Between asks to delete a record still held (its terminal closing). */
   readonly retryMs?: number;
+  /** Forks an Antigravity (`agy`) conversation via official ACP `session/fork` strictly before `beforeStepIndex`. */
+  readonly forkAgy?: (opts: {
+    readonly sessionId: string;
+    readonly cwd: string;
+    readonly beforeStepIndex: number;
+    readonly prevTurnStepIndex: number;
+    readonly sourceTranscriptPath: string;
+  }) => Promise<{ readonly id: string }>;
 };
 
 export type Recalled = { readonly reached: string[]; readonly withdrawn: string[]; readonly rewound: Rewound[]; readonly told?: number };
@@ -137,7 +145,7 @@ export class SeatRewind {
         return { handle, ok: true, terminal, again, cut, missed };
       };
       const missing = how.kind === "refused" ? "它被拒的回复不是在回群里的消息" : "它的对话记录里没有这条消息";
-      if (points.length && points.every((p) => p.kind === "read") && agent !== "claude-code") return { handle, ok: false, error: "只有 Claude Code 能退回到它自己读群之前" };
+      if (points.length && points.every((p) => p.kind === "read") && agent !== "claude-code" && agent !== "agy") return { handle, ok: false, error: "只有 Claude Code 和 Antigravity 能退回到它自己读群之前" };
 
       if (agent === "opencode") {
         if (how.kind === "refused" || !seat.terminal) return { handle, ok: false, error: missing };
@@ -157,7 +165,7 @@ export class SeatRewind {
         return finish({ line: 0, handed: seqsOf(texts, room.name), at: Number.isFinite(created) ? created : null, first: seqsOf([first], room.name) }, seat.terminal, "");
       }
 
-      if (agent !== "claude-code" && agent !== "codex" && agent !== "pi") return { handle, ok: false, error: `${agent || "这个 agent"} 还不能退回` };
+      if (agent !== "claude-code" && agent !== "codex" && agent !== "pi" && agent !== "agy") return { handle, ok: false, error: `${agent || "这个 agent"} 还不能退回` };
       if (!this.d.callLocal) return { handle, ok: false, error: "这个服务不能重开会话" };
       const { path, session, info } = this.recordOf(seat, agent);
       const org = roomOrg(this.d.callLocal);
@@ -190,6 +198,32 @@ export class SeatRewind {
         if (!cut) return { handle, ok: false, error: missing };
         appendPiBranch(path, cut);
         return finish(cut, await goOn(session.id), path);
+      }
+
+      if (agent === "agy") {
+        if (!this.d.forkAgy) return { handle, ok: false, error: "当前服务不支持退回 Antigravity 会话" };
+        const lines = readRecord(path);
+        const cut = pick((p) =>
+          p.kind === "handed" ? agyCutBeforeHanded(lines, room.name, p.seq) ?? agyCutBeforeRead(lines, room.name, p.seq, room.id)
+          : p.kind === "read" ? agyCutBeforeRead(lines, room.name, p.seq, room.id)
+          : agyCutBeforeSent(lines, room.name, p.seq));
+        if (!cut) return { handle, ok: false, error: missing };
+        if (cut.line === 0 || cut.prevTurnStep === null) return { handle, ok: false, error: "退回去对话就空了" };
+        const made = await this.d.forkAgy({
+          sessionId: session.id,
+          cwd: session.cwd,
+          beforeStepIndex: cut.beforeStep,
+          prevTurnStepIndex: cut.prevTurnStep,
+          sourceTranscriptPath: path,
+        });
+        this.d.noteProfile(made.id, session.profile ?? null, "agy");
+        const was = seat.rewound?.record;
+        await stop();
+        const done = finish(cut, await goOn(made.id), path, cut.line);
+        if (was) this.dropKept(was);
+        if (this.d.keep) this.dropping = this.dropRecord("agy", session.id, made.id);
+        else this.d.reidentified?.("agy", session.id, made.id);
+        return done;
       }
 
       const lines = readRecord(path);
@@ -350,9 +384,9 @@ export class SeatRewind {
       if (r === undefined) throw new RoomError(409, "OpenCode 要在它运行时才能退回。");
       return { agent, points: opencodePoints(got), files: false };
     }
-    if (agent !== "claude-code" && agent !== "codex" && agent !== "pi") throw new RoomError(409, `${agent || "这个 agent"} 还不能退回。`);
+    if (agent !== "claude-code" && agent !== "codex" && agent !== "pi" && agent !== "agy") throw new RoomError(409, `${agent || "这个 agent"} 还不能退回。`);
     const lines = readRecord(this.terminalRecord(info).path);
-    return { agent, points: agent === "codex" ? codexPoints(lines) : agent === "pi" ? piPoints(lines) : claudePoints(lines), files: agent === "claude-code" };
+    return { agent, points: agent === "codex" ? codexPoints(lines) : agent === "pi" ? piPoints(lines) : agent === "agy" ? agyPoints(lines) : claudePoints(lines), files: agent === "claude-code" };
   }
 
   /** Terminal `terminal` taken back to before point `point` (user #395, #397): its conversation goes on from there —
@@ -413,6 +447,32 @@ export class SeatRewind {
         appendPiBranch(path, cut);
         const next = await goOn(session.id, true);
         settle((room) => piCutAtPoint(lines, point, room)?.handed ?? []);
+        return { terminal: next, restored: [] };
+      }
+
+      if (agent === "agy") {
+        if (!this.d.forkAgy) throw new RoomError(503, "当前服务不支持退回 Antigravity 会话");
+        const step = Number(point);
+        const lines = readRecord(path);
+        const cut = Number.isInteger(step) && step > 0 ? agyCutAtPoint(lines, step, "") : null;
+        if (!cut || cut.prevTurnStep === null) throw new RoomError(404, "这个回退点已经不在了。");
+        let made: { readonly id: string };
+        try {
+          made = await this.d.forkAgy({
+            sessionId: session.id,
+            cwd: session.cwd,
+            beforeStepIndex: cut.beforeStep,
+            prevTurnStepIndex: cut.prevTurnStep,
+            sourceTranscriptPath: path,
+          });
+        } catch (err) {
+          throw new RoomError(409, err instanceof Error ? err.message : String(err));
+        }
+        this.d.noteProfile(made.id, session.profile ?? null, "agy");
+        const next = await goOn(made.id);
+        settle((room) => agyCutAtPoint(lines, step, room)?.handed ?? []);
+        if (this.d.keep) this.dropping = this.dropRecord("agy", session.id, made.id);
+        else this.d.reidentified?.("agy", session.id, made.id);
         return { terminal: next, restored: [] };
       }
 

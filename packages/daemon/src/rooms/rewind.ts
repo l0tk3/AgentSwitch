@@ -662,3 +662,229 @@ export function piCutAtPoint(lines: readonly string[], id: string, room: string)
   const i = path.findIndex((e) => str(e.id) === id);
   return i < 0 ? null : piCutAt(path, i, room);
 }
+
+// ---- Antigravity CLI (`agy`): `brain/<id>/.system_generated/logs/transcript[_full].jsonl` beside
+// `conversations/<id>.db`. ACP `session/fork` with `_meta.jetbrains.air.fork.messageId = "step-<prevTurnStep>"` keeps
+// the entire turn containing `<prevTurnStep>` and truncates strictly before the next `USER_INPUT` step (`beforeStep`).
+
+export type AgyCut = Cut & {
+  /** First `USER_INPUT` step index removed by the cut. */
+  readonly beforeStep: number;
+  /** Preceding `USER_INPUT` step index passed to `agy acp` `session/fork`, or null when `beforeStep` is the first turn. */
+  readonly prevTurnStep: number | null;
+};
+
+type AgyEntry = { readonly step: number; readonly e: Json };
+type AgyMcpCall = { readonly tool: "room_post" | "room_read"; readonly input: Json };
+
+const AGY_STOP_HOOK = /Stop hook blocked termination:\s*([\s\S]*?)(?:\s*<\/SYSTEM_MESSAGE>\s*)?$/;
+
+function agyStepIndex(e: Json): number | null {
+  return typeof e.step_index === "number" && Number.isInteger(e.step_index) && e.step_index >= 0 ? e.step_index : null;
+}
+
+function agyCreatedAt(e: Json): number | null {
+  const s = str(e.created_at).trim();
+  if (!s) return null;
+  const t = Date.parse(s.includes("T") ? s : s.replace(" ", "T"));
+  return Number.isFinite(t) && t > 0 ? t : null;
+}
+
+function agyPromptText(content: string): string {
+  const m = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/.exec(content);
+  return (m ? m[1]! : content.replace(/<ADDITIONAL_METADATA>[\s\S]*$/, "")).trim();
+}
+
+function agyStopHookText(content: string): string | null {
+  const m = AGY_STOP_HOOK.exec(content);
+  return m ? m[1]!.trim() || null : null;
+}
+
+/** What an `agy` transcript step hands to the model: a `USER_INPUT` prompt or a `SYSTEM_MESSAGE` Stop-hook room
+ *  delivery. Compaction `CHECKPOINT`, tool outputs (`GENERIC`), and model replies are excluded. */
+function agyHanded(e: Json): string | null {
+  if (e.type === "USER_INPUT") return agyPromptText(str(e.content));
+  if (e.type === "SYSTEM_MESSAGE") return agyStopHookText(str(e.content));
+  return null;
+}
+
+function agyUnwrapArg(v: unknown): unknown {
+  if (typeof v !== "string") return v;
+  try { return JSON.parse(v); } catch { return v; }
+}
+
+function agyRoomToolCalls(e: Json): AgyMcpCall[] {
+  if (e.type !== "PLANNER_RESPONSE" || !Array.isArray(e.tool_calls)) return [];
+  const out: AgyMcpCall[] = [];
+  for (const raw of e.tool_calls) {
+    const c = obj(raw);
+    const name = str(c.name);
+    const args = obj(c.args);
+    if (name === "call_mcp_tool") {
+      const toolName = str(agyUnwrapArg(args.ToolName));
+      if (/(^|__)room_post$/.test(toolName)) out.push({ tool: "room_post", input: obj(agyUnwrapArg(args.Arguments)) });
+      else if (/(^|__)room_read$/.test(toolName)) out.push({ tool: "room_read", input: obj(agyUnwrapArg(args.Arguments)) });
+    } else if (/(^|__)room_post$/.test(name)) {
+      const input: Json = {};
+      for (const [k, v] of Object.entries(args)) input[k] = agyUnwrapArg(v);
+      out.push({ tool: "room_post", input });
+    } else if (/(^|__)room_read$/.test(name)) {
+      const input: Json = {};
+      for (const [k, v] of Object.entries(args)) input[k] = agyUnwrapArg(v);
+      out.push({ tool: "room_read", input });
+    }
+  }
+  return out;
+}
+
+function agyGenericBody(content: string): string {
+  return content.replace(/^(?:Created At: [^\n]*\n)?(?:Completed At: [^\n]*\n)?/, "");
+}
+
+function agyParseEntries(lines: readonly string[]): { readonly entries: AgyEntry[]; readonly userSteps: number[] } {
+  const entries: AgyEntry[] = [];
+  const userSet = new Set<number>();
+  for (const line of lines) {
+    const e = parse(line);
+    if (!e) continue;
+    const step = agyStepIndex(e);
+    if (step === null) continue;
+    entries.push({ step, e });
+    if (e.type === "USER_INPUT") userSet.add(step);
+  }
+  return { entries, userSteps: [...userSet].sort((a, b) => a - b) };
+}
+
+function agyEnclosingTurn(userSteps: readonly number[], step: number): number | null {
+  let found: number | null = null;
+  for (const u of userSteps) {
+    if (u <= step) found = u;
+    else break;
+  }
+  return found;
+}
+
+function agyPrevTurn(userSteps: readonly number[], beforeStep: number): number | null {
+  let prev: number | null = null;
+  for (const u of userSteps) {
+    if (u < beforeStep) prev = u;
+    else break;
+  }
+  return prev;
+}
+
+function agyCutAtEntries(entries: readonly AgyEntry[], userSteps: readonly number[], beforeStep: number, room: string, firstOverride?: readonly number[], read?: true): AgyCut {
+  const prevTurnStep = agyPrevTurn(userSteps, beforeStep);
+  const seqs = new Set<number>();
+  let at: number | null = null;
+  let headSeq: number | null = null;
+  for (const { step, e } of entries) {
+    if (step < beforeStep) continue;
+    if (at === null) {
+      const t = agyCreatedAt(e);
+      if (t !== null) at = t;
+    }
+    const seq = deliveredOf(agyHanded(e), room);
+    if (seq !== null) {
+      seqs.add(seq);
+      if (step === beforeStep && headSeq === null) headSeq = seq;
+    }
+  }
+  const first = firstOverride ? [...firstOverride] : headSeq === null ? [] : [headSeq];
+  return {
+    line: prevTurnStep === null ? 0 : beforeStep,
+    handed: [...seqs].sort((a, b) => a - b),
+    at,
+    first,
+    beforeStep,
+    prevTurnStep,
+    ...(read ? { read: true as const } : {}),
+  };
+}
+
+/** Antigravity's terminal rewind points: every `USER_INPUT` turn boundary except the first (cutting before the first
+ *  turn would empty the conversation, and ACP `session/fork` requires a preceding `USER_INPUT` anchor). */
+export function agyPoints(lines: readonly string[]): RewindPoint[] {
+  const out: RewindPoint[] = [];
+  const seen = new Set<number>();
+  for (const line of lines) {
+    const e = parse(line);
+    if (!e || e.type !== "USER_INPUT") continue;
+    const step = agyStepIndex(e);
+    if (step === null || seen.has(step)) continue;
+    seen.add(step);
+    const p = pointOf(String(step), agyPromptText(str(e.content)), agyCreatedAt(e));
+    if (p) out.push(p);
+  }
+  return out.slice(1);
+}
+
+/** Antigravity's cut at a specific `USER_INPUT` step index; null when that step is not a `USER_INPUT` boundary. */
+export function agyCutAtPoint(lines: readonly string[], beforeStep: number, room: string): AgyCut | null {
+  const { entries, userSteps } = agyParseEntries(lines);
+  if (!userSteps.includes(beforeStep)) return null;
+  return agyCutAtEntries(entries, userSteps, beforeStep, room);
+}
+
+/** Before an `agy` session was handed message `seq` of room `room` (either as a `USER_INPUT` prompt or as a
+ *  `SYSTEM_MESSAGE` Stop-hook delivery). Cuts at the enclosing `USER_INPUT` turn boundary. */
+export function agyCutBeforeHanded(lines: readonly string[], room: string, seq: number): AgyCut | null {
+  const { entries, userSteps } = agyParseEntries(lines);
+  for (const { step, e } of entries) {
+    if (deliveredOf(agyHanded(e), room) !== seq) continue;
+    const beforeStep = agyEnclosingTurn(userSteps, step);
+    if (beforeStep === null) return null;
+    return agyCutAtEntries(entries, userSteps, beforeStep, room, [seq]);
+  }
+  return null;
+}
+
+/** Before an `agy` session sent message `seq` of room `room` via `room_post` (direct or `call_mcp_tool`). */
+export function agyCutBeforeSent(lines: readonly string[], room: string, seq: number): AgyCut | null {
+  const { entries, userSteps } = agyParseEntries(lines);
+  const sentRe = new RegExp(`(?:^|\\n)#${seq} sent in "${escape(room)}"(?:\\.|\\n|$)`);
+  let hasPostCall = false;
+  for (const { step, e } of entries) {
+    if (e.type === "USER_INPUT") { hasPostCall = false; continue; }
+    if (e.type === "PLANNER_RESPONSE") { hasPostCall = agyRoomToolCalls(e).some((c) => c.tool === "room_post"); continue; }
+    if (e.type !== "GENERIC" || !hasPostCall) continue;
+    const body = agyGenericBody(str(e.content));
+    if (!sentRe.test(body)) continue;
+    const beforeStep = agyEnclosingTurn(userSteps, step);
+    if (beforeStep === null) return null;
+    return agyCutAtEntries(entries, userSteps, beforeStep, room, [seq]);
+  }
+  return null;
+}
+
+/** Before an `agy` session read message `seq` of room `room` via `room_read` (direct or `call_mcp_tool`). */
+export function agyCutBeforeRead(lines: readonly string[], room: string, seq: number, id?: string): AgyCut | null {
+  const { entries, userSteps } = agyParseEntries(lines);
+  const roomLower = room.toLowerCase();
+  const idLower = id?.toLowerCase();
+  let readInputs: Json[] = [];
+  for (const { step, e } of entries) {
+    if (e.type === "USER_INPUT") { readInputs = []; continue; }
+    if (e.type === "PLANNER_RESPONSE") { readInputs = agyRoomToolCalls(e).filter((c) => c.tool === "room_read").map((c) => c.input); continue; }
+    if (e.type !== "GENERIC" || !readInputs.length) continue;
+    const body = agyGenericBody(str(e.content));
+    if (!body.includes(`#${seq} `)) continue;
+    const head = /^(?:Room )?"([^"\n]+)"/.exec(body)?.[1] ?? /^Nothing new in "([^"\n]+)"/.exec(body)?.[1];
+    if (head && head !== room) continue;
+    if (!head) {
+      const bySeq = readInputs.filter((input) => Number(input.seq) === seq);
+      const candidates = bySeq.length ? bySeq : readInputs;
+      const matchesRoom = candidates.some((input) => {
+        const named = str(input.room).trim().toLowerCase();
+        return !named || named === roomLower || (idLower !== undefined && named === idLower);
+      });
+      if (!matchesRoom) continue;
+    }
+    const seqs = [...new Set([...body.matchAll(/(?:^|\n)#(\d+) \d/g)].map((m) => Number(m[1])))];
+    if (!seqs.includes(seq)) continue;
+    const beforeStep = agyEnclosingTurn(userSteps, step);
+    if (beforeStep === null) return null;
+    return agyCutAtEntries(entries, userSteps, beforeStep, room, [seq], true);
+  }
+  return null;
+}
