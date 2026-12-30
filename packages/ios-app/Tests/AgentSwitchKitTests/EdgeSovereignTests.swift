@@ -213,6 +213,109 @@ final class EdgeSovereignTests: XCTestCase {
         XCTAssertTrue(files.isEmpty, "No partition files should be written back after forget()")
     }
 
+    func testColdStartRegisterPendingEpochMismatchResetsAllowListAndStops() async throws {
+        // Covers #7248 ①: cold start (`partitionKey == nil`) where `/register` returns P1 and `/pending` returns P2
+        let allowList = EdgeNodeAllowList(store: MemoryEdgeNodeAllowListStore())
+        let fp = fpA
+        allowList.setEnabled(true, fingerprint: fp, deviceId: "dev-a")
+
+        let api = MockEpochBackhaulAPI(registerEpoch: "P1", pendingEpoch: "P2")
+        let rt = EdgeRuntime(
+            nodeFingerprint: fp,
+            deviceId: "dev-a",
+            api: api,
+            store: MemoryEdgePartitionStore(),
+            executor: NoopEdgeExecutor(),
+            gate: EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true),
+            localNetwork: .granted,
+            networkEpoch: "net-1",
+            onVerifyPairingEpoch: { observed in
+                switch allowList.reconcilePairingEpoch(observed, fingerprint: fp, deviceId: "dev-a") {
+                case .bound, .matched: return true
+                case .rotated, .notEnabled: return false
+                }
+            }
+        )
+
+        let first = try? await rt.registerAndReconcile()
+        XCTAssertNil(first)
+        XCTAssertFalse(allowList.isEnabled(fingerprint: fp, deviceId: "dev-a"))
+        XCTAssertNil(allowList.entry(for: fp)?.pairingEpoch)
+        let snap = await rt.currentSnapshot
+        XCTAssertFalse(snap.canAcceptNewJob)
+        XCTAssertEqual(snap.backhaulReady, .offline)
+
+        // Subsequent reconcile must be rejected immediately (zero extra `/pending` calls)
+        let second = try? await rt.registerAndReconcile()
+        XCTAssertNil(second)
+        XCTAssertEqual(api.pendingCalls, 1)
+    }
+
+    func testInvalidateNowBlocksRegisterPendingAndAllowListMutation() async throws {
+        // Covers #7248 ②: synchronous `invalidateNow()` immediately blocks new `registerAndReconcile()` calls
+        let allowList = EdgeNodeAllowList(store: MemoryEdgeNodeAllowListStore())
+        let fp = fpA
+        allowList.setEnabled(true, fingerprint: fp, deviceId: "dev-a")
+
+        let api = MockEpochBackhaulAPI(registerEpoch: "P1", pendingEpoch: "P1")
+        let rt = EdgeRuntime(
+            nodeFingerprint: fp,
+            deviceId: "dev-a",
+            api: api,
+            store: MemoryEdgePartitionStore(),
+            executor: NoopEdgeExecutor(),
+            gate: EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true),
+            localNetwork: .granted,
+            networkEpoch: "net-1",
+            onVerifyPairingEpoch: { observed in
+                switch allowList.reconcilePairingEpoch(observed, fingerprint: fp, deviceId: "dev-a") {
+                case .bound, .matched: return true
+                case .rotated, .notEnabled: return false
+                }
+            }
+        )
+
+        rt.invalidateNow()
+        let out = try? await rt.registerAndReconcile()
+        XCTAssertNil(out)
+        XCTAssertEqual(api.registerCalls, 0)
+        XCTAssertEqual(api.pendingCalls, 0)
+        XCTAssertNil(allowList.entry(for: fp)?.pairingEpoch)
+    }
+
+    func testLegacyUnownedSamePrefixPartitionPreservedOnClearNode() throws {
+        // Covers #7248 ③: legacy file lacking `ownerFingerprint` (or unreadable) sharing 16-char prefix with A is NOT deleted on clearNode(A)
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("edge-legacy-iso-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        let store = FileEdgePartitionStore(directory: dir)
+        let a = String(repeating: "a", count: 64)
+        let b = String(repeating: "a", count: 16) + String(repeating: "b", count: 48)
+        let keyB = EdgePartitionKey(nodeFingerprint: b, deviceId: "dev-b", pairingEpoch: "P1")
+
+        // Write a legacy v1.8.0-format file for B without `ownerFingerprint`
+        var legacyState = EdgePartitionState()
+        legacyState.cursor = 17
+        let legacyURL = dir.appendingPathComponent("\(String(b.prefix(16)))-\(keyB.storageId).json")
+        try JSONEncoder().encode(legacyState).write(to: legacyURL)
+        XCTAssertEqual(try store.load(for: keyB).cursor, 17)
+
+        // Clearing A must NOT delete B's legacy file
+        try store.clearNode(fingerprint: a)
+        XCTAssertEqual(try store.load(for: keyB).cursor, 17)
+
+        // Saving B migrates it to the full-hash filename and removes legacy file cleanly
+        legacyState.cursor = 21
+        try store.save(legacyState, for: keyB)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: legacyURL.path))
+        XCTAssertEqual(try store.load(for: keyB).cursor, 21)
+
+        // Clearing B now removes B cleanly
+        try store.clearNode(fingerprint: b)
+        XCTAssertEqual(try store.load(for: keyB).cursor, 0)
+    }
+
     // MARK: - 2. EdgeRuntime Pairing-Epoch Rotation Gate (Zero Post-Rotation Acceptance)
 
     func testEdgeRuntimeBindsFirstEpochThenStopsImmediatelyOnRotationWithZeroPostRotationCalls() async throws {
@@ -549,34 +652,54 @@ private final class MockEpochBackhaulAPI: EdgeBackhaulAPI, @unchecked Sendable {
     private let lock = OSAllocatedUnfairLock(initialState: State())
 
     private struct State {
-        var epoch: String = "pe-1"
+        var registerEpoch: String = "pe-1"
+        var pendingEpoch: String = "pe-1"
+        var registerCalls = 0
         var pendingCalls = 0
         var noticeAckCalls = 0
         var claimCalls = 0
     }
 
     init(epoch: String) {
-        lock.withLock { $0.epoch = epoch }
+        lock.withLock {
+            $0.registerEpoch = epoch
+            $0.pendingEpoch = epoch
+        }
+    }
+
+    init(registerEpoch: String, pendingEpoch: String) {
+        lock.withLock {
+            $0.registerEpoch = registerEpoch
+            $0.pendingEpoch = pendingEpoch
+        }
     }
 
     func setEpoch(_ epoch: String) {
-        lock.withLock { $0.epoch = epoch }
+        lock.withLock {
+            $0.registerEpoch = epoch
+            $0.pendingEpoch = epoch
+        }
     }
 
     func resetCounts() {
         lock.withLock {
+            $0.registerCalls = 0
             $0.pendingCalls = 0
             $0.noticeAckCalls = 0
             $0.claimCalls = 0
         }
     }
 
+    var registerCalls: Int { lock.withLock { $0.registerCalls } }
     var pendingCalls: Int { lock.withLock { $0.pendingCalls } }
     var noticeAckCalls: Int { lock.withLock { $0.noticeAckCalls } }
     var claimCalls: Int { lock.withLock { $0.claimCalls } }
 
     func edgeRegisterProvider(_ body: EdgeRegisterBody) async throws -> EdgeRegisteredProvider {
-        let ep = lock.withLock { $0.epoch }
+        let ep = lock.withLock { state -> String in
+            state.registerCalls += 1
+            return state.registerEpoch
+        }
         return EdgeRegisteredProvider(providerId: "device:dev-a", pairingEpoch: ep, manifestHash: "mh-1")
     }
 
@@ -587,7 +710,7 @@ private final class MockEpochBackhaulAPI: EdgeBackhaulAPI, @unchecked Sendable {
     func edgePendingJobs() async throws -> EdgePendingResponse {
         let ep = lock.withLock { state -> String in
             state.pendingCalls += 1
-            return state.epoch
+            return state.pendingEpoch
         }
         return EdgePendingResponse(snapshot: true, cursor: 5, pairingEpoch: ep, jobs: [])
     }

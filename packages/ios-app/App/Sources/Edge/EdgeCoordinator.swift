@@ -76,6 +76,11 @@ final class EdgeCoordinator {
     @ObservationIgnored private var remoteLocalPollTask: Task<Void, Never>?
     @ObservationIgnored private var remoteLocalBoundKey: String?
     @ObservationIgnored private var remoteLocalGen = 0
+    @ObservationIgnored private var remoteLocalFetchSeq = 0
+    @ObservationIgnored private var retiringRuntimesByFingerprint: [String: [EdgeRuntime]] = [:]
+    @ObservationIgnored private var nodeForgetGenByFingerprint: [String: Int] = [:]
+
+    var currentRemoteLocalBindingGen: Int { remoteLocalGen }
 
     init(allowList: EdgeNodeAllowList = EdgeNodeAllowList()) {
         self.allowList = allowList
@@ -158,6 +163,9 @@ final class EdgeCoordinator {
         }
         #endif
         allowList.setEnabled(on, fingerprint: norm, deviceId: deviceId)
+        if on {
+            nodeForgetGenByFingerprint[norm, default: 0] += 1
+        }
         reloadNodePermissions()
         if !on, boundFingerprint == norm {
             teardownActiveRuntime()
@@ -303,6 +311,7 @@ final class EdgeCoordinator {
 
         // Switching Mac / re-binding: invalidate old runtime, clear approval UI & cert previews (#6728)
         teardownActiveRuntime()
+        nodeForgetGenByFingerprint[normFp, default: 0] += 1
         boundKey = nextKey
         boundFingerprint = normFp
         boundDeviceId = profile.deviceId
@@ -421,14 +430,15 @@ final class EdgeCoordinator {
         clearPendingNotification()
     }
 
-    /// Removes both the per-node allow-list entry and the node's durable partition storage (called on `AppModel.forget()`, `#7191`, `#7239`).
+    /// Removes both the per-node allow-list entry and the node's durable partition storage (called on `AppModel.forget()`, `#7191`, `#7239`, `#7253 ①`).
     func clearNodeStorage(fingerprint: String) {
         let norm = EdgeNodeAllowList.normalizeFingerprint(fingerprint)
+        guard !norm.isEmpty else { return }
+        let forgetGen = (nodeForgetGenByFingerprint[norm] ?? 0) + 1
+        nodeForgetGenByFingerprint[norm] = forgetGen
         allowList.remove(fingerprint: norm)
         reloadNodePermissions()
-        var retiredRuntime: EdgeRuntime?
         if boundFingerprint == norm {
-            retiredRuntime = runtime
             teardownActiveRuntime()
             boundKey = nil
             boundFingerprint = nil
@@ -438,14 +448,21 @@ final class EdgeCoordinator {
         if remoteLocalNodeFingerprint == norm {
             teardownRemoteLocalApprovals()
         }
+        let toDrain = retiringRuntimesByFingerprint[norm] ?? []
         if let store = try? FileEdgePartitionStore.standard() {
             try? store.clearNode(fingerprint: norm)
-            if let old = retiredRuntime {
-                // After actor-serialized invalidation completes, sweep once more if node wasn't re-added (#7239).
+            if !toDrain.isEmpty {
+                // After actor-serialized invalidation drains any in-flight save, sweep once more unless re-added (#7239, #7253 ①).
                 let allowListRef = allowList
-                Task {
-                    await old.invalidate()
-                    if allowListRef.entry(for: norm) == nil {
+                Task { [weak self] in
+                    for rt in toDrain {
+                        await rt.invalidate()
+                    }
+                    await MainActor.run { [weak self] in
+                        guard let self,
+                              self.nodeForgetGenByFingerprint[norm] == forgetGen,
+                              self.boundFingerprint != norm,
+                              allowListRef.entry(for: norm) == nil else { return }
                         try? store.clearNode(fingerprint: norm)
                     }
                 }
@@ -487,9 +504,11 @@ final class EdgeCoordinator {
         guard isForeground && isAppUnlocked && isDeviceUnlocked,
               let api = remoteLocalAPI else { return }
         let gen = remoteLocalGen
+        remoteLocalFetchSeq += 1
+        let seq = remoteLocalFetchSeq
         do {
             let outcome = try await EdgeRemoteLocalApprovalsService.fetchPending(api: api)
-            guard remoteLocalGen == gen else { return }
+            guard remoteLocalGen == gen, remoteLocalFetchSeq == seq else { return }
             applyRemoteLocalFetchOutcome(outcome)
         } catch is CancellationError {
             // Cancelled cleanly on Mac switch or lifecycle pause
@@ -498,7 +517,12 @@ final class EdgeCoordinator {
         }
     }
 
-    func approveRemoteLocal(item: EdgeLocalPendingApproval, allowApprovedPrivate: Bool) async {
+    func approveRemoteLocal(
+        item: EdgeLocalPendingApproval,
+        allowApprovedPrivate: Bool,
+        expectedGen: Int? = nil,
+        expectedFingerprint: String? = nil
+    ) async {
         #if DEBUG
         if isDemoMode {
             remoteLocalApprovals.removeAll { $0.jobId == item.jobId }
@@ -517,9 +541,23 @@ final class EdgeCoordinator {
             return
         }
         let gen = remoteLocalGen
+        if let expectedGen, expectedGen != gen { return }
+        if let expectedFingerprint, expectedFingerprint != remoteLocalNodeFingerprint { return }
+        // Verify exact frozen item is still live on the current Mac and not already busy (#7249 ①)
+        guard busyRemoteLocalJobId == nil,
+              remoteLocalApprovals.contains(item) else { return }
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        guard nowMs < item.deadlineAt else {
+            remoteLocalError = "该审批请求已过期"
+            return
+        }
         busyRemoteLocalJobId = item.jobId
         remoteLocalError = nil
-        defer { if busyRemoteLocalJobId == item.jobId { busyRemoteLocalJobId = nil } }
+        defer {
+            if remoteLocalGen == gen && busyRemoteLocalJobId == item.jobId {
+                busyRemoteLocalJobId = nil
+            }
+        }
 
         let outcome = await EdgeRemoteLocalApprovalsService.approveOnce(
             api: api,
@@ -530,7 +568,11 @@ final class EdgeCoordinator {
         handleRemoteLocalDecisionOutcome(outcome, jobId: item.jobId)
     }
 
-    func denyRemoteLocal(item: EdgeLocalPendingApproval) async {
+    func denyRemoteLocal(
+        item: EdgeLocalPendingApproval,
+        expectedGen: Int? = nil,
+        expectedFingerprint: String? = nil
+    ) async {
         #if DEBUG
         if isDemoMode {
             remoteLocalApprovals.removeAll { $0.jobId == item.jobId }
@@ -546,9 +588,18 @@ final class EdgeCoordinator {
         }
         guard let api = remoteLocalAPI else { return }
         let gen = remoteLocalGen
+        if let expectedGen, expectedGen != gen { return }
+        if let expectedFingerprint, expectedFingerprint != remoteLocalNodeFingerprint { return }
+        // Verify exact frozen item is still live on the current Mac and not already busy (#7249 ①)
+        guard busyRemoteLocalJobId == nil,
+              remoteLocalApprovals.contains(item) else { return }
         busyRemoteLocalJobId = item.jobId
         remoteLocalError = nil
-        defer { if busyRemoteLocalJobId == item.jobId { busyRemoteLocalJobId = nil } }
+        defer {
+            if remoteLocalGen == gen && busyRemoteLocalJobId == item.jobId {
+                busyRemoteLocalJobId = nil
+            }
+        }
 
         let outcome = await EdgeRemoteLocalApprovalsService.deny(api: api, item: item)
         guard remoteLocalGen == gen else { return }
@@ -558,20 +609,24 @@ final class EdgeCoordinator {
     private func handleRemoteLocalDecisionOutcome(_ outcome: EdgeRemoteLocalDecisionOutcome, jobId: String) {
         switch outcome {
         case .decided:
+            remoteLocalFetchSeq += 1
             remoteLocalApprovals.removeAll { $0.jobId == jobId }
             if presentedRemoteLocalApproval?.jobId == jobId { presentedRemoteLocalApproval = nil }
             remoteLocalError = nil
             Task { await refreshRemoteLocalApprovals() }
         case .stale:
+            remoteLocalFetchSeq += 1
             remoteLocalApprovals.removeAll { $0.jobId == jobId }
             if presentedRemoteLocalApproval?.jobId == jobId { presentedRemoteLocalApproval = nil }
             remoteLocalError = nil
             Task { await refreshRemoteLocalApprovals() }
         case .disabled:
+            remoteLocalFetchSeq += 1
             remoteLocalApprovals = []
             presentedRemoteLocalApproval = nil
             remoteLocalError = nil
         case .unauthorized:
+            remoteLocalFetchSeq += 1
             remoteLocalApprovals = []
             presentedRemoteLocalApproval = nil
             remoteLocalError = nil
@@ -636,6 +691,7 @@ final class EdgeCoordinator {
 
     private func teardownRemoteLocalApprovals() {
         remoteLocalGen += 1
+        remoteLocalFetchSeq += 1
         remoteLocalPollTask?.cancel()
         remoteLocalPollTask = nil
         remoteLocalAPI = nil
@@ -653,6 +709,12 @@ final class EdgeCoordinator {
         remoteLocalPollTask = Task { [weak self] in
             var transientBackoffSec: Double = 8
             while !Task.isCancelled {
+                let seq: Int? = await MainActor.run { [weak self] in
+                    guard let self, self.remoteLocalGen == gen else { return nil }
+                    self.remoteLocalFetchSeq += 1
+                    return self.remoteLocalFetchSeq
+                }
+                guard let seq else { break }
                 let outcome: EdgeRemoteLocalFetchOutcome
                 do {
                     outcome = try await EdgeRemoteLocalApprovalsService.fetchPending(api: api)
@@ -664,7 +726,9 @@ final class EdgeCoordinator {
                 if Task.isCancelled { break }
                 let stillActive = await MainActor.run { [weak self] () -> Bool in
                     guard let self, self.remoteLocalGen == gen else { return false }
-                    self.applyRemoteLocalFetchOutcome(outcome)
+                    if self.remoteLocalFetchSeq == seq {
+                        self.applyRemoteLocalFetchOutcome(outcome)
+                    }
                     return self.isForeground && self.isAppUnlocked && self.isDeviceUnlocked
                 }
                 if !stillActive { break }
@@ -967,10 +1031,23 @@ final class EdgeCoordinator {
         probeGen += 1
         probeTask?.cancel()
         probeTask = nil
+        let fp = boundFingerprint
         if let old = runtime {
             old.invalidateNow()
             runtime = nil
-            Task { await old.invalidate() }
+            if let fp {
+                retiringRuntimesByFingerprint[fp, default: []].append(old)
+            }
+            Task { [weak self] in
+                await old.invalidate()
+                await MainActor.run { [weak self] in
+                    guard let self, let fp else { return }
+                    self.retiringRuntimesByFingerprint[fp]?.removeAll { $0 === old }
+                    if self.retiringRuntimesByFingerprint[fp]?.isEmpty == true {
+                        self.retiringRuntimesByFingerprint.removeValue(forKey: fp)
+                    }
+                }
+            }
         }
         presentedApproval = nil
         probedCertByJob.removeAll()

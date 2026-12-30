@@ -77,7 +77,9 @@ struct RootView: View {
             .sheet(item: $edge.presentedRemoteLocalApproval) { item in
                 EdgeRemoteLocalApprovalSheet(
                     item: item,
-                    nodeName: edge.remoteLocalNodeName ?? model.profile?.name ?? "Mac"
+                    nodeName: edge.remoteLocalNodeName ?? model.profile?.name ?? "Mac",
+                    originBindingGen: edge.currentRemoteLocalBindingGen,
+                    originFingerprint: edge.remoteLocalNodeFingerprint
                 ).followsLook()
             }
             .task(id: EdgeSyncKey(

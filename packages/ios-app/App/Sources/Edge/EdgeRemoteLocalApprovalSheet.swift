@@ -11,6 +11,8 @@ import SwiftUI
 struct EdgeRemoteLocalApprovalSheet: View {
     let item: EdgeLocalPendingApproval
     let nodeName: String
+    let originBindingGen: Int
+    let originFingerprint: String?
 
     @Environment(AppModel.self) private var model
     @Environment(AppLock.self) private var lock
@@ -205,7 +207,13 @@ struct EdgeRemoteLocalApprovalSheet: View {
             }
             HStack(spacing: 12) {
                 Button(role: .destructive) {
-                    Task { await edge.denyRemoteLocal(item: item) }
+                    Task {
+                        await edge.denyRemoteLocal(
+                            item: item,
+                            expectedGen: originBindingGen,
+                            expectedFingerprint: originFingerprint
+                        )
+                    }
                 } label: {
                     Text("Deny")
                         .font(look.isClassic ? .subheadline.weight(.medium) : .system(size: 14, weight: .medium, design: .monospaced))
@@ -224,7 +232,9 @@ struct EdgeRemoteLocalApprovalSheet: View {
                     Task {
                         await edge.approveRemoteLocal(
                             item: item,
-                            allowApprovedPrivate: allowApprovedPrivate
+                            allowApprovedPrivate: allowApprovedPrivate,
+                            expectedGen: originBindingGen,
+                            expectedFingerprint: originFingerprint
                         )
                     }
                 } label: {

@@ -497,18 +497,30 @@ public struct FileEdgePartitionStore: EdgePartitionStoring {
         return FileEdgePartitionStore(directory: base.appendingPathComponent("AgentSwitch/edge", isDirectory: true))
     }
 
+    /// Full-fingerprint SHA-256 prefixed path preventing 16-char prefix collisions across nodes (`#7239`, `#7248 ③`).
     private func fileURL(for key: EdgePartitionKey) -> URL {
+        let fpHash = EdgeCanonical.sha256Hex(key.nodeFingerprint)
+        return directory.appendingPathComponent("\(fpHash)-\(key.storageId).json")
+    }
+
+    /// Legacy v1.8.0/v1.8.1 path (`<fp16>-<storageId>.json`) read seamlessly and migrated on next `save`.
+    private func legacyFileURL(for key: EdgePartitionKey) -> URL {
         let fpPrefix = String(key.nodeFingerprint.prefix(16))
         return directory.appendingPathComponent("\(fpPrefix)-\(key.storageId).json")
     }
 
     public func load(for key: EdgePartitionKey) throws -> EdgePartitionState {
-        let url = fileURL(for: key)
-        guard FileManager.default.fileExists(atPath: url.path) else {
-            return EdgePartitionState()
+        let primary = fileURL(for: key)
+        if FileManager.default.fileExists(atPath: primary.path) {
+            let data = try Data(contentsOf: primary)
+            return try JSONDecoder().decode(EdgePartitionState.self, from: data)
         }
-        let data = try Data(contentsOf: url)
-        return try JSONDecoder().decode(EdgePartitionState.self, from: data)
+        let legacy = legacyFileURL(for: key)
+        if FileManager.default.fileExists(atPath: legacy.path) {
+            let data = try Data(contentsOf: legacy)
+            return try JSONDecoder().decode(EdgePartitionState.self, from: data)
+        }
+        return EdgePartitionState()
     }
 
     public func save(_ state: EdgePartitionState, for key: EdgePartitionKey) throws {
@@ -522,13 +534,22 @@ public struct FileEdgePartitionStore: EdgePartitionStoring {
         #if os(iOS)
         options.insert(.completeFileProtection)
         #endif
-        try data.write(to: fileURL(for: key), options: options)
+        let primary = fileURL(for: key)
+        try data.write(to: primary, options: options)
+        let legacy = legacyFileURL(for: key)
+        if legacy != primary, FileManager.default.fileExists(atPath: legacy.path) {
+            try? FileManager.default.removeItem(at: legacy)
+        }
     }
 
     public func delete(for key: EdgePartitionKey) throws {
-        let url = fileURL(for: key)
-        if FileManager.default.fileExists(atPath: url.path) {
-            try FileManager.default.removeItem(at: url)
+        let primary = fileURL(for: key)
+        if FileManager.default.fileExists(atPath: primary.path) {
+            try FileManager.default.removeItem(at: primary)
+        }
+        let legacy = legacyFileURL(for: key)
+        if legacy != primary, FileManager.default.fileExists(atPath: legacy.path) {
+            try FileManager.default.removeItem(at: legacy)
         }
     }
 
@@ -539,16 +560,21 @@ public struct FileEdgePartitionStore: EdgePartitionStoring {
     public func clearNode(fingerprint: String) throws {
         let targetFp = fingerprint.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !targetFp.isEmpty else { return }
-        let prefix = String(targetFp.prefix(16)) + "-"
+        let fullHashPrefix = EdgeCanonical.sha256Hex(targetFp) + "-"
         guard FileManager.default.fileExists(atPath: directory.path) else { return }
         let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
-        for url in files where url.lastPathComponent.hasPrefix(prefix) {
-            // Check full normalized `ownerFingerprint` when present so two nodes sharing a 16-char prefix never collide (#7239).
-            if let data = try? Data(contentsOf: url),
-               let header = try? JSONDecoder().decode(OwnerHeader.self, from: data),
-               let owner = header.ownerFingerprint?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-               !owner.isEmpty {
-                guard owner == targetFp else { continue }
+        for url in files where url.pathExtension == "json" {
+            // 1. Provable full-fingerprint hash filename match: safe to remove even if contents are corrupted.
+            if url.lastPathComponent.hasPrefix(fullHashPrefix) {
+                try? FileManager.default.removeItem(at: url)
+                continue
+            }
+            // 2. Legacy filename: remove ONLY when decoded `ownerFingerprint` positively matches `targetFp` (#7248 ③).
+            guard let data = try? Data(contentsOf: url),
+                  let header = try? JSONDecoder().decode(OwnerHeader.self, from: data),
+                  let owner = header.ownerFingerprint?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                  owner == targetFp else {
+                continue
             }
             try? FileManager.default.removeItem(at: url)
         }
