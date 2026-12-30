@@ -49,7 +49,9 @@ final class EdgeCoordinator {
     @ObservationIgnored private let portsBox: OSAllocatedUnfairLock<Set<Int>>
     @ObservationIgnored private var boundKey: String?
     @ObservationIgnored private var boundFingerprint: String?
-    @ObservationIgnored private var pendingNotificationJob: (jobId: String, nodeFingerprint: String)?
+    @ObservationIgnored private var pendingNotificationJob: (jobId: String, nodeFingerprint: String, seq: Int)?
+    @ObservationIgnored private var notificationSeq = 0
+    @ObservationIgnored private var flushingNotificationKey: (gen: Int, seq: Int)?
     @ObservationIgnored private var bindingGen = 0
     @ObservationIgnored private var isForeground = true
     @ObservationIgnored private var isAppUnlocked = true
@@ -323,10 +325,19 @@ final class EdgeCoordinator {
         }
     }
 
+    /// Invalidates any queued Edge notification tap (e.g. when a newer notification or Mac switch supersedes it, #6958).
+    func clearPendingNotification() {
+        notificationSeq += 1
+        pendingNotificationJob = nil
+        flushingNotificationKey = nil
+    }
+
     /// Handle an APNs `edge_job` notification tap AFTER `AppModel.openPushed` verified `nodeFingerprint`.
-    /// Never grants execution; queues across Mac switches or AppLock and consumes only after matching-gen refresh succeeds (#6735 P1, #6849).
+    /// Never grants execution; queues across Mac switches or AppLock and consumes only after matching-gen refresh succeeds (#6735 P1, #6849, #6958).
     func openFromNotification(jobId: String, nodeFingerprint: String) async {
-        pendingNotificationJob = (jobId: jobId, nodeFingerprint: nodeFingerprint)
+        notificationSeq += 1
+        let seq = notificationSeq
+        pendingNotificationJob = (jobId: jobId, nodeFingerprint: nodeFingerprint, seq: seq)
         await flushPendingNotificationIfReady()
     }
 
@@ -338,10 +349,29 @@ final class EdgeCoordinator {
         }
         guard boundFingerprint == req.nodeFingerprint, let rt = runtime else { return }
         let genAtStart = bindingGen
+        // Coalesce concurrent/re-entrant refresh attempts for the same `(bindingGen, notificationSeq)` (#6958)
+        if let active = flushingNotificationKey, active.gen == genAtStart, active.seq == req.seq {
+            return
+        }
+        flushingNotificationKey = (gen: genAtStart, seq: req.seq)
+        defer {
+            if flushingNotificationKey?.gen == genAtStart && flushingNotificationKey?.seq == req.seq {
+                flushingNotificationKey = nil
+            }
+        }
         let refreshed = await refreshPending()
-        guard refreshed, bindingGen == genAtStart, currentGate.canAcceptNewJob, pendingNotificationJob?.jobId == req.jobId else { return }
+        guard refreshed,
+              bindingGen == genAtStart,
+              notificationSeq == req.seq,
+              currentGate.canAcceptNewJob,
+              pendingNotificationJob?.seq == req.seq,
+              pendingNotificationJob?.jobId == req.jobId else { return }
         let latestSnap = await rt.currentSnapshot
-        guard bindingGen == genAtStart, currentGate.canAcceptNewJob, pendingNotificationJob?.jobId == req.jobId else { return }
+        guard bindingGen == genAtStart,
+              notificationSeq == req.seq,
+              currentGate.canAcceptNewJob,
+              pendingNotificationJob?.seq == req.seq,
+              pendingNotificationJob?.jobId == req.jobId else { return }
         pendingNotificationJob = nil
         if let job = latestSnap.pendingApprovals.first(where: { $0.jobId == req.jobId }) {
             presentedApproval = job
@@ -583,7 +613,10 @@ final class EdgeCoordinator {
             probeTask = nil
             probingCertJobId = nil
         }
-        if next.backhaulReady == .ready, pendingNotificationJob != nil, currentGate.canAcceptNewJob {
+        if next.backhaulReady == .ready,
+           let req = pendingNotificationJob,
+           currentGate.canAcceptNewJob,
+           !(flushingNotificationKey?.gen == bindingGen && flushingNotificationKey?.seq == req.seq) {
             Task { await flushPendingNotificationIfReady() }
         }
     }

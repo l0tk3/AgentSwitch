@@ -97,17 +97,39 @@ public actor EdgeRuntime {
     private var gapPendingReconcile = false
     private var invalidated = false
     private var sentJobIds: Set<String> = []
-    private var inMemoryCanceledJobIds: Set<String> = []
+    private var inMemoryCanceledJobIdsByPartition: [EdgePartitionKey: Set<String>] = [:]
+    private var inMemoryRejectedIntentsByPartition: [EdgePartitionKey: [String: EdgeLeaseRequestIntent]] = [:]
     private var runningTasks: [String: Task<Void, Never>] = [:]
     private var runningNetworkJobIds: Set<String> = []
     private var inFlightSubmitJobIds: Set<String> = []
 
     private func isCanceled(_ jobId: String) -> Bool {
-        state.canceledJobIds.contains(jobId) || inMemoryCanceledJobIds.contains(jobId)
+        if state.canceledJobIds.contains(jobId) { return true }
+        guard let key = partitionKey else { return false }
+        return inMemoryCanceledJobIdsByPartition[key]?.contains(jobId) ?? false
+    }
+
+    private func recordInMemoryCancel(_ jobId: String, for key: EdgePartitionKey?) {
+        guard let key else { return }
+        inMemoryCanceledJobIdsByPartition[key, default: []].insert(jobId)
+    }
+
+    private func applyDisabledByMac() {
+        disabledByMac = true
+        backhaulReady = .offline
+        lastHeartbeatAckedAtMs = nil
+        connectionEpoch = nil
+        for (id, task) in runningTasks where !sentJobIds.contains(id) {
+            task.cancel()
+        }
+    }
+
+    private static func isValidRawGrantId(_ raw: String) -> Bool {
+        !raw.isEmpty && raw.rangeOfCharacter(from: .whitespacesAndNewlines) == nil
     }
 
     private var canAcceptNow: Bool {
-        !invalidated && !gapPendingReconcile && gate.canAcceptNewJob
+        !invalidated && !disabledByMac && !gapPendingReconcile && gate.canAcceptNewJob
     }
 
     public init(
@@ -232,7 +254,15 @@ public actor EdgeRuntime {
 
     public func updateNetwork(localNetwork: EdgeLocalNetworkAvailability? = nil, networkEpoch: String?) async {
         guard !invalidated else { return }
-        if let localNetwork { self.localNetwork = localNetwork }
+        if let localNetwork {
+            self.localNetwork = localNetwork
+            if localNetwork == .denied {
+                // Cancel unsent network jobs immediately if local network permission becomes denied (#6956)
+                for jobId in runningNetworkJobIds where !sentJobIds.contains(jobId) {
+                    runningTasks[jobId]?.cancel()
+                }
+            }
+        }
         let changed = self.networkEpoch != networkEpoch
         self.networkEpoch = networkEpoch
         if changed {
@@ -297,21 +327,31 @@ public actor EdgeRuntime {
             guard !invalidated, reconcileGen == gen else {
                 throw EdgeFailure(.edgeStaleEpoch, localDetail: "superseded by newer reconcile")
             }
-            disabledByMac = true
-            backhaulReady = .offline
-            lastHeartbeatAckedAtMs = nil
+            applyDisabledByMac()
             emitSnapshot()
             throw EdgeFailure(.edgeDisabled, localDetail: "Edge disabled on Mac")
         }
 
         // On cold start (`partitionKey == nil`), load disk state for `provider.pairingEpoch` BEFORE fetching `/pending`
         // so persisted pre-503 intents are included in `settledIntentsAtRequestStart` and cleaned on round 1 (#6880 ①).
+        // If a prior save failed (e.g. rejected intent write fault, #6943 ①), flush dirty in-memory state first once disk recovers.
         let provisionalKey = EdgePartitionKey(nodeFingerprint: nodeFingerprint, deviceId: deviceId, pairingEpoch: provider.pairingEpoch)
-        let preFetchState: EdgePartitionState
+        if partitionKey == provisionalKey && dirtyStateNeedsPersist {
+            try store.save(state, for: provisionalKey)
+            dirtyStateNeedsPersist = false
+        }
+        var preFetchState: EdgePartitionState
         if partitionKey == provisionalKey {
             preFetchState = state
         } else {
             preFetchState = try store.load(for: provisionalKey)
+        }
+        if let rejectedMap = inMemoryRejectedIntentsByPartition[provisionalKey] {
+            for (jobId, rejIntent) in rejectedMap {
+                if let cur = preFetchState.inflightLeaseRequests[jobId], !cur.rejectedByServer {
+                    preFetchState.inflightLeaseRequests[jobId] = rejIntent
+                }
+            }
         }
         let settledIntentsAtRequestStart: [String: EdgeLeaseRequestIntent] = preFetchState.inflightLeaseRequests.filter { (jobId, _) in
             !inFlightSubmitJobIds.contains(jobId) && runningTasks[jobId] == nil
@@ -356,11 +396,22 @@ public actor EdgeRuntime {
         }
         for job in matchingJobs where job.cancelRequestedAt != nil || job.executionState == .canceled {
             nextState.canceledJobIds.insert(job.jobId)
-            inMemoryCanceledJobIds.insert(job.jobId)
-            runningTasks[job.jobId]?.cancel()
+            recordInMemoryCancel(job.jobId, for: key)
+            if partitionKey == key {
+                runningTasks[job.jobId]?.cancel()
+            }
         }
-        // Preserve any in-memory cancellations that failed to persist during an earlier disk fault (#6796 ①)
-        nextState.canceledJobIds.formUnion(inMemoryCanceledJobIds)
+        // Preserve in-memory cancellations & rejected intents strictly for THIS partition (never leak across pairingEpoch, #6796 ①, #6943 ①, #6944 ①)
+        if let partCancels = inMemoryCanceledJobIdsByPartition[key] {
+            nextState.canceledJobIds.formUnion(partCancels)
+        }
+        if let rejectedMap = inMemoryRejectedIntentsByPartition[key] {
+            for (jobId, rejIntent) in rejectedMap {
+                if let cur = nextState.inflightLeaseRequests[jobId], !cur.rejectedByServer {
+                    nextState.inflightLeaseRequests[jobId] = rejIntent
+                }
+            }
+        }
         // Prune expired local grants AND any stale/revoked local grant when a BRAND-NEW `pending_approval`
         // arrives for that scope (never pruning for pre-existing concurrent `pending_approval` cards, #6889, #6893, #6912).
         let now = nowMs()
@@ -482,6 +533,16 @@ public actor EdgeRuntime {
         // Mandatory atomic disk commit BEFORE updating in-memory state, clearing gap flag, or sending any notice-ack (#6727 ②)
         let switchingPartition = (partitionKey != nil && partitionKey != key)
         try store.save(nextState, for: key)
+        if var rejectedMap = inMemoryRejectedIntentsByPartition[key] {
+            for jobId in Array(rejectedMap.keys) where nextState.inflightLeaseRequests[jobId] == nil {
+                rejectedMap.removeValue(forKey: jobId)
+            }
+            if rejectedMap.isEmpty {
+                inMemoryRejectedIntentsByPartition.removeValue(forKey: key)
+            } else {
+                inMemoryRejectedIntentsByPartition[key] = rejectedMap
+            }
+        }
         if switchingPartition {
             // PairingEpoch rotated (P1 -> P2): cancel all old-partition workers so P1 never leaks into P2 (#6888 ①)
             for t in runningTasks.values { t.cancel() }
@@ -541,9 +602,7 @@ public actor EdgeRuntime {
         do {
             (_, chunks) = try await api.edgeStream(after: cursor)
         } catch let err as APIError where err.edgeErrorCode == .edgeDisabled {
-            disabledByMac = true
-            backhaulReady = .offline
-            lastHeartbeatAckedAtMs = nil
+            applyDisabledByMac()
             emitSnapshot()
             throw EdgeFailure(.edgeDisabled, localDetail: "Edge disabled on Mac")
         }
@@ -628,10 +687,7 @@ public actor EdgeRuntime {
             _ = try? await registerAndReconcile()
 
         case "device_disabled", "provider_disabled", "revoked", "device_revoked":
-            disabledByMac = true
-            backhaulReady = .offline
-            lastHeartbeatAckedAtMs = nil
-            connectionEpoch = nil
+            applyDisabledByMac()
             emitSnapshot()
 
         default:
@@ -665,7 +721,7 @@ public actor EdgeRuntime {
                 }
                 if job.cancelRequestedAt != nil {
                     nextState.canceledJobIds.insert(job.jobId)
-                    inMemoryCanceledJobIds.insert(job.jobId)
+                    recordInMemoryCancel(job.jobId, for: partitionKey)
                 }
                 nextState.cursor = env.seq
                 // Atomic disk write MUST succeed BEFORE advancing cursor or sending notice-ack (#6727 ②, #6732 ②, #6796 ①)
@@ -696,7 +752,7 @@ public actor EdgeRuntime {
                 let isCancelEvent = env.eventType == "job_cancel_requested" || env.eventType == "job_canceled"
                 // Record cancellation in memory & cancel in-flight task BEFORE disk write so disk fault NEVER allows execution (#6796 ①)
                 if isCancelEvent {
-                    inMemoryCanceledJobIds.insert(jobId)
+                    recordInMemoryCancel(jobId, for: partitionKey)
                     runningTasks[jobId]?.cancel()
                 }
                 var nextState = state
@@ -718,10 +774,7 @@ public actor EdgeRuntime {
             var nextState = state
             nextState.cursor = env.seq
             _ = try? commit(nextState)
-            disabledByMac = true
-            backhaulReady = .offline
-            lastHeartbeatAckedAtMs = nil
-            connectionEpoch = nil
+            applyDisabledByMac()
 
         default:
             var nextState = state
@@ -880,12 +933,21 @@ public actor EdgeRuntime {
                 body: EdgeApprovalBody(decision: "approve", grantTtlSec: grantTtlSec, snapshot: snapshot)
             )
         } catch {
+            // If partition rotated while `/approval` was in flight, NEVER touch the new partition's state (#6944 ①)
+            guard !invalidated, partitionKey == key else {
+                throw EdgeFailure(.edgeStaleEpoch, localDetail: "partition switched while approval was in flight")
+            }
             // NEVER wipe `inflightLeaseRequests` blindly on error (even 409); only authoritative `/pending` reconciles it (#6820 ①②, #6833)
             var rollbackState = state
             rollbackState.approvedSnapshots.removeValue(forKey: job.jobId)
             _ = try? commit(rollbackState)
             emitSnapshot()
             throw error
+        }
+
+        // Re-check partition & invalidation immediately after await so P1 reply NEVER mutates or posts via P2 (#6944 ①)
+        guard !invalidated, partitionKey == key else {
+            throw EdgeFailure(.edgeStaleEpoch, localDetail: "partition switched while approval was in flight")
         }
 
         // Strictly validate outer `/approval` envelope BEFORE starting execution or persisting any grant (#6791 ①②, #6820 ②)
@@ -908,7 +970,7 @@ public actor EdgeRuntime {
         try commit(postSubmitState)
         emitSnapshot()
 
-        let started = try startVerifiedExecution(job: job, saved: saved, lease: lease, expectedDispatchEpoch: expectedEpoch)
+        let started = try startVerifiedExecution(job: job, saved: saved, lease: lease, expectedDispatchEpoch: expectedEpoch, expectedKey: key)
 
         // Persist local TTL grant ONLY AFTER valid approval reply, verified lease, execution actually started,
         // AND no newer approval or new `pending_approval` superseded this scope while `/approval` was in flight (#6773 ②, #6789 P0-3, #6791 ②, #6912 ②)
@@ -918,7 +980,7 @@ public actor EdgeRuntime {
            allowsPersistentGrant,
            let mySeq = approvalScopeSeq,
            let requestedTtl = grantTtlSec, requestedTtl > 0,
-           let grantId = reply.grantId, !grantId.isEmpty,
+           let grantId = reply.grantId, Self.isValidRawGrantId(grantId),
            let serverGrantExp = reply.grantExpiresAt, serverGrantExp > now,
            state.latestScopeSeqByKey[scopeKey] == mySeq,
            !state.savedGrants.contains(where: { $0.scopeFamilyKey == scopeKey && $0.grantSeq > mySeq }) {
@@ -960,13 +1022,19 @@ public actor EdgeRuntime {
         guard !invalidated, gate.canAcceptNewJob else {
             throw EdgeFailure(.approvalUnavailable, localDetail: "foreground and unlocked state required for denial")
         }
+        guard let key = partitionKey else {
+            throw EdgeFailure(.edgeStaleEpoch, localDetail: "no active edge partition")
+        }
         let isQueued = state.pendingJobs[jobId]?.executionState == .queued
         if !isQueued {
             _ = try await api.edgeSubmitApproval(jobId: jobId, body: EdgeApprovalBody(decision: "deny"))
+            guard !invalidated, partitionKey == key else {
+                throw EdgeFailure(.edgeStaleEpoch, localDetail: "partition switched while denial was in flight")
+            }
         }
         // Persist local suppression for queued denials so card does not re-pop (#6791 ③)
         if isQueued {
-            inMemoryCanceledJobIds.insert(jobId)
+            recordInMemoryCancel(jobId, for: key)
         }
         var nextState = state
         nextState.pendingJobs.removeValue(forKey: jobId)
@@ -983,6 +1051,9 @@ public actor EdgeRuntime {
     public func claimAndRunQueued(job: EdgePendingJob) async throws -> EdgeClaimReply {
         guard canAcceptNow else {
             throw EdgeFailure(.approvalUnavailable, localDetail: "cannot claim new job while locked, backgrounded, or reconciling gap")
+        }
+        guard let key = partitionKey else {
+            throw EdgeFailure(.edgeStaleEpoch, localDetail: "no active edge partition")
         }
         guard job.cancelRequestedAt == nil, !isCanceled(job.jobId) else {
             throw EdgeFailure(.edgeExpired, localDetail: "queued job already canceled")
@@ -1038,20 +1109,36 @@ public actor EdgeRuntime {
         do {
             claim = try await api.edgeClaimJob(jobId: job.jobId, dispatchEpoch: job.dispatchEpoch, networkEpoch: claimNetworkEpoch)
         } catch {
+            // If partition rotated while `/claim` was in flight, NEVER touch the new partition's state (#6944 ①)
+            guard !invalidated, partitionKey == key else {
+                throw EdgeFailure(.edgeStaleEpoch, localDetail: "partition switched while claim was in flight")
+            }
             // Preserve `inflightLeaseRequests` until authoritative `/pending` confirms unissued (#6820, #6833).
             // Record explicit non-transient rejection (e.g. 409 `edge_expired`/`edge_denied`/`edge_conflict`, 403, 410)
             // while preserving normal retry recovery for temporary `edge_stale_epoch` or 5xx (#6918, #6919).
+            // If disk save fails transiently, retain rejection evidence in memory for this partition & mark dirty so
+            // reconcile flushes to disk before reconciling and NEVER reverts to unrejected intent (#6943 ①).
             if let apiErr = error as? APIError, case .http(let status, _) = apiErr,
                (status == 409 || status == 403 || status == 410),
                apiErr.edgeErrorCode != .edgeStaleEpoch,
                var existingIntent = state.inflightLeaseRequests[job.jobId] {
                 existingIntent.rejectedByServer = true
+                inMemoryRejectedIntentsByPartition[key, default: [:]][job.jobId] = existingIntent
                 var markRejected = state
                 markRejected.inflightLeaseRequests[job.jobId] = existingIntent
-                _ = try? commit(markRejected)
+                do {
+                    try commit(markRejected)
+                } catch {
+                    state.inflightLeaseRequests[job.jobId] = existingIntent
+                    dirtyStateNeedsPersist = true
+                }
             }
             emitSnapshot()
             throw error
+        }
+        // Re-check partition & invalidation immediately after await so P1 reply NEVER mutates or posts via P2 (#6944 ①)
+        guard !invalidated, partitionKey == key else {
+            throw EdgeFailure(.edgeStaleEpoch, localDetail: "partition switched while claim was in flight")
         }
         // Strictly validate outer `/claim` reply envelope (#6791 ①, #6820 ②, #6898/#6900); preserve intent on untrusted reply until reconcile!
         guard claim.ok,
@@ -1061,19 +1148,21 @@ public actor EdgeRuntime {
             emitSnapshot()
             throw EdgeFailure(.edgeConflict, localDetail: "invalid or non-accepted claim reply envelope")
         }
-        let expectedJobGrantId = job.grantId?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let replyGrantId = claim.grantId?.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let expectedJobGrantId, !expectedJobGrantId.isEmpty {
-            // When `job.grantId` was known before `/claim`, reply MUST echo the exact same `grantId`;
-            // missing or mismatched `grantId` refuses execution and keeps `inflightLeaseRequests` for reconcile (#6920).
-            guard let replyGrantId, replyGrantId == expectedJobGrantId, saved.grantId == expectedJobGrantId else {
+        // Strict raw `grantId` equality (NEVER trim whitespace or fall back on blank strings, #6920, #6943 ②)
+        if let rawJobGrant = job.grantId {
+            guard Self.isValidRawGrantId(rawJobGrant),
+                  let rawReplyGrant = claim.grantId,
+                  Self.isValidRawGrantId(rawReplyGrant),
+                  rawReplyGrant == rawJobGrant,
+                  saved.grantId == rawJobGrant else {
                 emitSnapshot()
-                throw EdgeFailure(.edgeConflict, localDetail: "claim reply missing or mismatched grantId")
+                throw EdgeFailure(.edgeConflict, localDetail: "claim reply missing, invalid, or mismatched grantId")
             }
-        } else if let replyGrantId, !replyGrantId.isEmpty {
-            guard saved.grantId == replyGrantId else {
+        } else if let rawReplyGrant = claim.grantId {
+            guard Self.isValidRawGrantId(rawReplyGrant),
+                  saved.grantId == rawReplyGrant else {
                 emitSnapshot()
-                throw EdgeFailure(.edgeConflict, localDetail: "claim reply grantId mismatch")
+                throw EdgeFailure(.edgeConflict, localDetail: "claim reply invalid or mismatched grantId")
             }
         }
         // Remove claimed queued job from `pendingJobs` immediately so it never lingers (#6790)
@@ -1081,7 +1170,7 @@ public actor EdgeRuntime {
         postClaim.pendingJobs.removeValue(forKey: job.jobId)
         try commit(postClaim)
         emitSnapshot()
-        _ = try startVerifiedExecution(job: job, saved: saved, lease: claim.lease, expectedDispatchEpoch: job.dispatchEpoch)
+        _ = try startVerifiedExecution(job: job, saved: saved, lease: claim.lease, expectedDispatchEpoch: job.dispatchEpoch, expectedKey: key)
         return claim
     }
 
@@ -1104,9 +1193,10 @@ public actor EdgeRuntime {
         let now = nowMs()
         let matched = state.savedGrants.filter { $0.matches(job, currentNetworkEpoch: networkEpoch, nowMs: now) }
         guard !matched.isEmpty else { return nil }
-        // Exact `grantId` binding when server surfaces `job.grantId` — NEVER fall back to scope-only matching (#6898, #6900)
-        if let requiredGrantId = job.grantId?.trimmingCharacters(in: .whitespacesAndNewlines), !requiredGrantId.isEmpty {
-            let exact = matched.filter { $0.grantId == requiredGrantId }
+        // Exact raw `grantId` binding when server surfaces `job.grantId` — NEVER trim or fall back to scope-only matching (#6898, #6900, #6943 ②)
+        if let rawJobGrant = job.grantId {
+            guard Self.isValidRawGrantId(rawJobGrant) else { return nil }
+            let exact = matched.filter { $0.grantId == rawJobGrant }
             return exact.count == 1 ? exact[0] : nil
         }
         // Historical conflicting grants (disagreeing on `allowApprovedPrivate`, `effectiveRisk`, or `targetIdentity`) fail closed (#6889, #6903)
@@ -1117,11 +1207,11 @@ public actor EdgeRuntime {
         return matched.last
     }
 
-    /// Strictly verifies EVERY frozen field of a locally saved approval snapshot against `job` & active partition (#6848, #6898).
+    /// Strictly verifies EVERY frozen field of a locally saved approval snapshot against `job` & active partition (#6848, #6898, #6943 ②).
     private func savedApprovalMatches(_ saved: EdgeSavedApproval, job: EdgePendingJob, nowMs now: Int64) -> Bool {
         guard saved.jobId == job.jobId else { return false }
-        if let requiredGrantId = job.grantId?.trimmingCharacters(in: .whitespacesAndNewlines), !requiredGrantId.isEmpty {
-            guard saved.grantId == requiredGrantId else { return false }
+        if let rawJobGrant = job.grantId {
+            guard Self.isValidRawGrantId(rawJobGrant), saved.grantId == rawJobGrant else { return false }
         }
         guard now < min(saved.snapshot.expiresAt, job.deadlineAt) else { return false }
         if let regProvider = registeredProviderId, saved.snapshot.providerId != regProvider { return false }
@@ -1185,10 +1275,13 @@ public actor EdgeRuntime {
         return materialized
     }
 
-    /// Re-verifies ALL runtime execution preconditions right after any `await` boundary (#6727 ①, #6732 ③, #6796 ①②, #6848).
+    /// Re-verifies ALL runtime execution preconditions right after any `await` boundary (#6727 ①, #6732 ③, #6796 ①②, #6848, #6944 ②).
     private func verifyRuntimePreconditions(job: EdgePendingJob, saved: EdgeSavedApproval, lease: EdgeExecLease) throws {
         guard !invalidated else {
             throw EdgeFailure(.edgeStaleEpoch, localDetail: "runtime invalidated")
+        }
+        guard !disabledByMac else {
+            throw EdgeFailure(.edgeDisabled, localDetail: "edge disabled by Mac")
         }
         guard !gapPendingReconcile else {
             throw EdgeFailure(.edgeStaleEpoch, localDetail: "gap reconcile pending")
@@ -1232,9 +1325,9 @@ public actor EdgeRuntime {
     /// Single-source verification (`SHA-256(UTF8(lease.canonicalParamsJson)) == saved.paramsDigest`) and isolated execution.
     /// Returns `true` ONLY when verification succeeded and the execution task actually launched (#6791 ②).
     @discardableResult
-    private func startVerifiedExecution(job: EdgePendingJob, saved: EdgeSavedApproval, lease: EdgeExecLease, expectedDispatchEpoch: Int) throws -> Bool {
-        guard let key = partitionKey else {
-            throw EdgeFailure(.edgeStaleEpoch, localDetail: "no active partition")
+    private func startVerifiedExecution(job: EdgePendingJob, saved: EdgeSavedApproval, lease: EdgeExecLease, expectedDispatchEpoch: Int, expectedKey: EdgePartitionKey) throws -> Bool {
+        guard !invalidated, let key = partitionKey, key == expectedKey else {
+            throw EdgeFailure(.edgeStaleEpoch, localDetail: "partition switched or no active partition")
         }
         guard !state.completedJobIds.contains(job.jobId), runningTasks[job.jobId] == nil else {
             return false
@@ -1410,7 +1503,7 @@ public actor EdgeRuntime {
             },
             onBeforeSend: { [weak self] in
                 guard let self else { throw EdgeFailure(.edgeStaleEpoch, localDetail: "runtime released") }
-                try await self.markRequestSentSynchronously(jobId: job.jobId, dispatchEpoch: dispatchEpoch, expectedKey: expectedKey)
+                try await self.markRequestSentSynchronously(job: job, saved: saved, lease: lease, expectedKey: expectedKey)
             }
         )
 
@@ -1487,11 +1580,30 @@ public actor EdgeRuntime {
         }
     }
 
-    /// Synchronously persists `lastStep = .requestSent` to disk BEFORE the first HTTP byte is written (#6789 P0-2, #6888 ①).
-    private func markRequestSentSynchronously(jobId: String, dispatchEpoch: Int, expectedKey: EdgePartitionKey) async throws {
+    /// Synchronously persists `lastStep = .requestSent` to disk IMMEDIATELY before the first HTTP byte is written,
+    /// re-verifying all runtime preconditions (disable/permission/network/cancel/partition/deadline) AFTER the progress await
+    /// so zero bytes are ever written if state changed while reporting `.requestSent` (#6789 P0-2, #6888 ①, #6956).
+    private func markRequestSentSynchronously(
+        job: EdgePendingJob,
+        saved: EdgeSavedApproval,
+        lease: EdgeExecLease,
+        expectedKey: EdgePartitionKey
+    ) async throws {
+        let jobId = job.jobId
+        let dispatchEpoch = lease.dispatchEpoch
         guard !invalidated, partitionKey == expectedKey else {
             throw EdgeFailure(.edgeStaleEpoch, localDetail: "partition switched before send")
         }
+        try verifyRuntimePreconditions(job: job, saved: saved, lease: lease)
+        guard let initialRec = state.activeJobs[jobId], initialRec.dispatchEpoch == dispatchEpoch else {
+            throw EdgeFailure(.edgeStaleEpoch, localDetail: "active job missing before send")
+        }
+        _ = try? await api.edgeReportProgress(jobId: jobId, dispatchEpoch: dispatchEpoch, step: .requestSent)
+        try Task.checkCancellation()
+        guard !invalidated, partitionKey == expectedKey else {
+            throw EdgeFailure(.edgeStaleEpoch, localDetail: "partition switched before send")
+        }
+        try verifyRuntimePreconditions(job: job, saved: saved, lease: lease)
         guard var rec = state.activeJobs[jobId], rec.dispatchEpoch == dispatchEpoch else {
             throw EdgeFailure(.edgeStaleEpoch, localDetail: "active job missing before send")
         }
@@ -1500,7 +1612,6 @@ public actor EdgeRuntime {
         nextState.activeJobs[jobId] = rec
         try commit(nextState)
         sentJobIds.insert(jobId)
-        _ = try? await api.edgeReportProgress(jobId: jobId, dispatchEpoch: dispatchEpoch, step: .requestSent)
     }
 
     private func reportStep(jobId: String, dispatchEpoch: Int, expectedKey: EdgePartitionKey, step: EdgeProgressStep) async {

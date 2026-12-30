@@ -369,11 +369,12 @@ final class AppModel {
         syncLive()
     }
 
-    /// The terminal and the room asked to be opened, not yet opened, let go of.
+    /// The terminal, room, and pending Edge notification asked to be opened, not yet opened, let go of (#6958).
     private func dropOpenRequests() {
         openTerminalRequest = nil
         openRoomRequest = nil
         openRoomAt = nil
+        edge.clearPendingNotification()
     }
 
     // MARK: - connection

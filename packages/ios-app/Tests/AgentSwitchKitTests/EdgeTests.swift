@@ -1481,9 +1481,9 @@ final class EdgeTests: XCTestCase {
             XCTAssertTrue(afterDisk.savedGrants.isEmpty)
         }
 
-        // 5) `/claim` reply missing or mismatched `grantId` when `job.grantId` was known (#6920):
+        // 5) `/claim` reply missing, whitespace-padded, blank, or mismatched `grantId` when `job.grantId` was known (#6920, #6943 ②):
         //    refuses execution (0 calls) and retains `inflightLeaseRequests` for reconcile.
-        for badReplyGrant in [nil, "G-WRONG"] as [String?] {
+        for badReplyGrant in [nil, "", "   ", " G1 ", "G-WRONG"] as [String?] {
             let store = MemoryEdgePartitionStore()
             var pre = EdgePartitionState()
             pre.savedGrants = [
@@ -1522,6 +1522,55 @@ final class EdgeTests: XCTestCase {
             XCTAssertEqual(exec.callCount, 0, "Missing or mismatched claim reply grantId must refuse execution")
             let afterDisk = try store.load(for: partKey)
             XCTAssertNotNil(afterDisk.inflightLeaseRequests["q-bad-claim"], "Intent must be retained for reconcile")
+        }
+
+        // 6) Disk save fault specifically when persisting `rejectedByServer=true` (#6943 ①):
+        //    retains in-memory rejection evidence for this partition, flushes on recovery, and NEVER sends a 2nd `/claim`!
+        do {
+            let store = FailablePartitionStore()
+            var pre = EdgePartitionState()
+            pre.savedGrants = [
+                EdgeSavedGrant(
+                    grantId: "G-FAULT", requesterScope: "local:terminal:t1:s1", providerId: "device:dev-1",
+                    pairingEpoch: "pe-1", networkEpoch: "net-A", capabilityId: EdgeMobileCapabilities.httpId,
+                    manifestHash: "mh1", effectiveRisk: .mutating, targetOrigin: "https://192.168.1.50:8443",
+                    targetIdentity: "tls_sha256:aaaa", allowedMethod: "GET", actionPathScope: "GET /status",
+                    paramsScopeDigest: digest, credentialRef: "none", credentialVersion: "none",
+                    allowApprovedPrivate: false, expiresAtMs: 120_000, grantSeq: 1
+                )
+            ]
+            try store.save(pre, for: partKey)
+            let qFault = EdgePendingJob(
+                jobId: "q-fault", providerId: "device:dev-1", pairingEpoch: "pe-1", dispatchEpoch: 1,
+                execLeaseIssued: false, capabilityId: EdgeMobileCapabilities.httpId, manifestHash: "mh1",
+                requesterScope: "local:terminal:t1:s1", targetOrigin: "https://192.168.1.50:8443",
+                executionState: .queued, deliveryState: .delivered, createdAt: 4_000, deadlineAt: 60_000,
+                effectiveRisk: .mutating, method: "GET", targetIdentity: "tls_sha256:aaaa",
+                canonicalActionPath: "GET /status", impactSummary: "Check status", credentialRef: "none",
+                credentialVersion: "none", paramsDigest: digest, grantId: "G-FAULT"
+            )
+            let exec = StubExecutor { _ in EdgeExecutionOutput(result: ["ok": .bool(true)]) }
+            let api = MockEdgeBackhaulAPI(
+                pairingEpoch: "pe-1", manifestHash: "mh1", pendingCursor: 1, pendingJobs: [qFault],
+                leaseToReturn: EdgeExecLease(jobId: "q-fault", approvalDigest: "a", pairingEpoch: "pe-1", networkEpoch: "net-A", dispatchEpoch: 1, leaseExpiresAt: 60_000, canonicalParamsJson: canon)
+            )
+            api.failClaimWithStatus = 409
+            api.onBeforeClaimThrow = { store.failSave = true }
+            let rt = EdgeRuntime(
+                nodeFingerprint: "fp-order", deviceId: "dev-1", api: api, store: store, executor: exec,
+                gate: EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true),
+                localNetwork: .granted, networkEpoch: "net-A", nowMs: { 5_000 }
+            )
+            _ = try await rt.registerAndReconcile()
+            XCTAssertEqual(api.claimedJobs.count, 1)
+            // Disk recovers before next reconcile: MUST flush dirty rejection, prune G-FAULT, and send 0 extra `/claim`!
+            store.failSave = false
+            _ = try await rt.registerAndReconcile()
+            _ = try await rt.registerAndReconcile()
+            XCTAssertEqual(api.claimedJobs.count, 1, "Single disk fault on rejectedByServer must not cause a second /claim")
+            let afterDisk = try store.load(for: partKey)
+            XCTAssertTrue(afterDisk.savedGrants.isEmpty)
+            XCTAssertTrue(afterDisk.inflightLeaseRequests.isEmpty)
         }
     }
 
@@ -1775,6 +1824,7 @@ private final class MockEdgeBackhaulAPI: EdgeBackhaulAPI, @unchecked Sendable {
     var grantExpiresAtToReturn: Int64?
     var claimLeaseToReturn: EdgeExecLease?
     var failClaimWithStatus: Int?
+    var onBeforeClaimThrow: (@Sendable () -> Void)?
     var overrideClaimGrantId: String?? = nil
     var approvalResponder: (@Sendable (String, EdgeApprovalBody) async throws -> EdgeApprovalReply)?
 
@@ -1856,7 +1906,9 @@ private final class MockEdgeBackhaulAPI: EdgeBackhaulAPI, @unchecked Sendable {
             return (failClaimWithStatus, claimLeaseToReturn ?? leaseToReturn, echoedGrant)
         }
         if let failStatus {
-            throw APIError.http(status: failStatus, message: "edge_conflict")
+            let hook = lock.withLock { onBeforeClaimThrow }
+            hook?()
+            throw APIError.http(status: failStatus, message: "edge_expired")
         }
         return EdgeClaimReply(ok: true, jobId: jobId, executionState: .accepted, lease: lease, grantId: replyGrantId)
     }
