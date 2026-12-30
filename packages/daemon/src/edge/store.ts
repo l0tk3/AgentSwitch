@@ -369,15 +369,24 @@ export class EdgeStore {
   // ---------------------------------------------------------------------------
 
   getSettings(): EdgeSettings {
-    const r = this.db.prepare("SELECT value FROM edge_settings WHERE key = 'remotePhoneApprovals'").get() as RawRow | undefined;
+    const rRemote = this.db.prepare("SELECT value FROM edge_settings WHERE key = 'remotePhoneApprovals'").get() as RawRow | undefined;
     // Strict separate opt-in (#7198 ②): missing or unexpected values fail closed (`false`).
-    const remotePhoneApprovals = r !== undefined && String(r.value) === "1";
-    return { remotePhoneApprovals };
+    const remotePhoneApprovals = rRemote !== undefined && String(rRemote.value) === "1";
+    const rLocal = this.db.prepare("SELECT value FROM edge_settings WHERE key = 'localAutoApprove'").get() as RawRow | undefined;
+    // Pre-authorized local PC execution (#7393): default `true` when unset; explicit `"1"` is true, `"0"` or unexpected values fail closed (`false`).
+    const localAutoApprove = rLocal === undefined ? true : String(rLocal.value) === "1";
+    return { localAutoApprove, remotePhoneApprovals };
   }
 
   updateSettings(patch: Partial<EdgeSettings>): EdgeSettings {
     return this.tx(() => {
       const now = this.now();
+      if (patch.localAutoApprove !== undefined) {
+        this.db.prepare(`
+          INSERT INTO edge_settings (key, value, updated_at) VALUES ('localAutoApprove', ?, ?)
+          ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+        `).run(patch.localAutoApprove ? "1" : "0", now);
+      }
       if (patch.remotePhoneApprovals !== undefined) {
         this.db.prepare(`
           INSERT INTO edge_settings (key, value, updated_at) VALUES ('remotePhoneApprovals', ?, ?)

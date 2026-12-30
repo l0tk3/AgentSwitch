@@ -48,6 +48,7 @@ describe("Edge PC Provider Transport Deadline & Withheld Side-Effect Regressions
     const e = new EdgeEngine({ home, now: () => now });
     cleanup.push(() => { e.stop(); rmSync(home, { recursive: true, force: true }); });
     e.start();
+    e.updateSettings({ localAutoApprove: false });
     const { job } = await e.invoke(request);
     expect(job.executionState).toBe("pending_approval");
     return {

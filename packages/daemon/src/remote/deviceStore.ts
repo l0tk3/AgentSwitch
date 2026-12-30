@@ -26,6 +26,7 @@ export type Devices = {
   deviceTokenHashes(): { readonly id: string; readonly tokenHash: string }[];
   revokeDevice(id: string): Device | undefined;
   touchDevice(id: string, ts?: number): void;
+  setDeviceRoleIfUnset?(id: string, role: DeviceRole): Device | undefined;
 };
 
 const SCHEMA = `
@@ -80,7 +81,38 @@ export class DeviceStore implements Devices {
     this.db.prepare("UPDATE devices SET last_seen_at = ? WHERE id = ?").run(ts, id);
   }
 
+  /** Assigns an explicit role ONLY to an active (non-revoked) legacy device whose `role` is currently NULL (#7397). */
+  setDeviceRoleIfUnset(id: string, role: DeviceRole): Device | undefined {
+    this.db.prepare("UPDATE devices SET role = ? WHERE id = ? AND role IS NULL AND revoked_at IS NULL").run(role, id);
+    return this.getDevice(id);
+  }
+
   close(): void { this.db.close(); }
+}
+
+/** Safely backfills explicit `role` for active legacy paired devices (`role IS NULL`) without forcing re-pairing (#7397):
+ *  - Devices present in local `nodeBook.byInbound(id)` are provably paired peer PC nodes (`"node"`).
+ *  - Active `ios` / `android` devices NOT in `nodeBook` are paired phones (`"phone"`).
+ *  - Revoked devices, already-roled devices, and unrecognized non-mobile devices NOT in `nodeBook` are left untouched. */
+export function backfillLegacyDeviceRoles(
+  devices: Devices,
+  hasInboundNode: (deviceId: string) => boolean,
+): { readonly phones: number; readonly nodes: number } {
+  let phones = 0;
+  let nodes = 0;
+  if (!devices.setDeviceRoleIfUnset) return { phones, nodes };
+  for (const d of devices.listDevices()) {
+    if (d.revokedAt !== null || d.role !== undefined) continue;
+    const platform = d.platform.trim().toLowerCase();
+    if (hasInboundNode(d.id)) {
+      const updated = devices.setDeviceRoleIfUnset(d.id, "node");
+      if (updated?.role === "node") nodes += 1;
+    } else if (platform === "ios" || platform === "ipados" || platform === "android") {
+      const updated = devices.setDeviceRoleIfUnset(d.id, "phone");
+      if (updated?.role === "phone") phones += 1;
+    }
+  }
+  return { phones, nodes };
 }
 
 function toDevice(r: Row): Device {

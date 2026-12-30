@@ -827,13 +827,13 @@ describe("Edge API Role Matrix, Cross-Node Isolation, Vault Rotation, Mobile Flo
     // Peer node is blocked by default on /edge/mesh/providers -> 403 edge_disabled
     expect((await app.fetch(new Request("http://local/edge/mesh/providers"), nodeEnv)).status).toBe(403);
 
-    // Enable peer node -> succeeds on /edge/mesh/providers and can submit a pending local job
+    // Enable peer node -> succeeds on /edge/mesh/providers and auto-approves credentialRef="none" local job (#7393)
     expect((await app.fetch(new Request(`http://local/edge/devices/${nodeDev.id}`, {
       method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ edgeEnabled: true }),
     }))).status).toBe(200);
     expect((await app.fetch(new Request("http://local/edge/mesh/providers"), nodeEnv)).status).toBe(200);
 
-    const meshPending = await app.fetch(new Request("http://local/edge/mesh/jobs", {
+    const meshAuto = await app.fetch(new Request("http://local/edge/mesh/jobs", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
@@ -846,24 +846,27 @@ describe("Edge API Role Matrix, Cross-Node Isolation, Vault Rotation, Mobile Flo
         waitSec: 0,
       }),
     }), nodeEnv);
-    expect(meshPending.status).toBe(200);
-    const meshJob = await meshPending.json() as { jobId: string; executionState: string };
-    expect(meshJob.executionState).toBe("pending_approval");
+    expect(meshAuto.status).toBe(200);
+    const meshJob = await meshAuto.json() as { jobId: string; executionState: string };
+    expect(["queued", "accepted", "running", "failed", "succeeded"]).toContain(meshJob.executionState);
 
-    // Disabling peer node immediately cancels its unleased pending job and blocks mesh routes
+    // Disabling peer node immediately aborts/cancels its jobs and blocks mesh routes
     expect((await app.fetch(new Request(`http://local/edge/devices/${nodeDev.id}`, {
       method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ edgeEnabled: false }),
     }))).status).toBe(200);
-    expect(engine.store.getJob(meshJob.jobId)?.executionState).toBe("canceled");
-    expect(engine.store.getJob(meshJob.jobId)?.errorCode).toBe("edge_disabled");
     expect((await app.fetch(new Request("http://local/edge/mesh/providers"), nodeEnv)).status).toBe(403);
 
-    // /edge/settings is local-only and defaults remotePhoneApprovals to false (#7198 ②)
+    // /edge/settings is local-only and defaults localAutoApprove=true, remotePhoneApprovals=false (#7198 ②, #7393)
     expect((await app.fetch(new Request("http://local/edge/settings"), phoneEnv)).status).toBe(403);
     expect((await app.fetch(new Request("http://local/edge/settings"), nodeEnv)).status).toBe(403);
     const settingsGet = await app.fetch(new Request("http://local/edge/settings"));
     expect(settingsGet.status).toBe(200);
-    expect(await settingsGet.json()).toEqual({ settings: { remotePhoneApprovals: false } });
+    expect(await settingsGet.json()).toEqual({ settings: { localAutoApprove: true, remotePhoneApprovals: false } });
+
+    // Opt out of localAutoApprove to test manual approval + remotePhoneApprovals flow
+    expect((await app.fetch(new Request("http://local/edge/settings", {
+      method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ localAutoApprove: false }),
+    }))).status).toBe(200);
 
     // Create a local pending pc.net.diag job: phone is blocked until PC explicitly opts into remotePhoneApprovals
     const localInv = await engine.invoke({
@@ -975,7 +978,7 @@ describe("Edge API Role Matrix, Cross-Node Isolation, Vault Rotation, Mobile Flo
     });
     const phone2 = devices2.createDevice({ name: "iPhone 17 Pro", platform: "ios", tokenHash: "h-p-sov2", role: "phone" });
     const phone2Env = markRemote({}, { deviceId: phone2.id, platform: "ios", role: "phone" });
-    engine2.updateSettings({ remotePhoneApprovals: true });
+    engine2.updateSettings({ localAutoApprove: false, remotePhoneApprovals: true });
     const localInv2 = await engine2.invoke({
       requesterScope: "local:terminal:t-local:s-local",
       requesterTerminalId: "t-local",

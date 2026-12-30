@@ -219,6 +219,7 @@ export type EdgeDeviceSettingRow = {
 };
 
 export type EdgeSettings = {
+  readonly localAutoApprove: boolean;
   readonly remotePhoneApprovals: boolean;
 };
 

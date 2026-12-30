@@ -81,7 +81,7 @@ import { forkAgySession } from "./sessions/agyFork.js";
 import { listAgyKeyModels } from "./models/agyModels.js";
 import { ModelOffers } from "./models/modelOffers.js";
 import { readOpenCodeVariants } from "./models/opencodeVariants.js";
-import { DeviceStore } from "./remote/deviceStore.js";
+import { backfillLegacyDeviceRoles, DeviceStore } from "./remote/deviceStore.js";
 import { PushTargets } from "./push/targets.js";
 import { PushSettings } from "./push/settings.js";
 import { Pusher } from "./push/pusher.js";
@@ -897,6 +897,8 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
   });
   nodesMade = nodes;
   edgeNodesRef = nodes;
+  // Backfill explicit roles for legacy pre-v1.8 paired phones & peer nodes so users never need to re-pair (#7397).
+  backfillLegacyDeviceRoles(devices, (id) => Boolean(nodes.book.byInbound(id)));
   const fedTransport = dialerTransport(nodes.dialer);
   const fedHost = new FederationHost({
     store: rooms,

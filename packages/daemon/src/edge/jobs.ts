@@ -151,6 +151,7 @@ export class EdgeEngine {
   private readonly runningAborts = new Map<string, AbortController>();
   private readonly streams = new Set<StreamListener>();
   private sweepTimer: ReturnType<typeof setInterval> | null = null;
+  private stopped = false;
   private _enabled: boolean;
 
   constructor(private readonly deps: EdgeEngineDeps) {
@@ -188,6 +189,7 @@ export class EdgeEngine {
   }
 
   start(): { readonly expiredCount: number; readonly reconcilingCount: number } {
+    this.stopped = false;
     const recovered = this.store.startupRecover(this.now());
     this.registry.register({
       providerId: "local",
@@ -210,6 +212,7 @@ export class EdgeEngine {
   }
 
   stop(): void {
+    this.stopped = true;
     if (this.sweepTimer) { clearInterval(this.sweepTimer); this.sweepTimer = null; }
     for (const ac of this.runningAborts.values()) ac.abort();
     this.runningAborts.clear();
@@ -272,6 +275,12 @@ export class EdgeEngine {
       for (const [jobId, ctx] of [...this.pendingContexts.entries()]) {
         const j = this.store.getJob(jobId);
         if (ctx.providerId === `device:${deviceId}` || j?.originDeviceId === deviceId) {
+          if (j?.originDeviceId === deviceId) {
+            if (!TERMINAL_STATES.has(j.executionState)) {
+              this.store.requestCancel(jobId, { actor: "local-admin", now: this.now() });
+            }
+            this.runningAborts.get(jobId)?.abort();
+          }
           if (!j || TERMINAL_STATES.has(j.executionState)) {
             this.pendingContexts.delete(jobId);
             this.notifyJob(jobId);
@@ -292,9 +301,15 @@ export class EdgeEngine {
         this.streams.delete(s);
       }
     }
-    // Prune pendingContexts whose underlying SQLite job was expired by revocation
+    // Prune pendingContexts whose underlying SQLite job was expired by revocation, and abort running local jobs from revoked peer
     for (const jobId of [...this.pendingContexts.keys()]) {
       const j = this.store.getJob(jobId);
+      if (j?.originDeviceId === deviceId) {
+        if (!TERMINAL_STATES.has(j.executionState)) {
+          this.store.requestCancel(jobId, { actor: "system", now: this.now() });
+        }
+        this.runningAborts.get(jobId)?.abort();
+      }
       if (!j || TERMINAL_STATES.has(j.executionState)) {
         this.pendingContexts.delete(jobId);
         this.notifyJob(jobId);
@@ -374,8 +389,25 @@ export class EdgeEngine {
     const targetIdentity = typeof req.params.expectedTlsIdentity === "string" && req.params.expectedTlsIdentity.trim()
       ? req.params.expectedTlsIdentity.trim()
       : null;
-    // Private/LAN access is NEVER granted by request params: starts false until local owner explicitly consents (#6646 ①)
-    const allowApprovedPrivate = false;
+
+    // Pre-authorized node switch = auto-approve without per-request approval popup (#7393):
+    // - Local PC agents (`originDeviceId == null`) when `localAutoApprove === true` (default ON) and `credentialRef === "none"`.
+    // - Paired peer PC nodes (`originDeviceId != null`, explicitly enabled on this PC) when `credentialRef === "none"`.
+    // - Vault-credentialed calls (`credentialRef !== "none"`) ALWAYS require explicit approval.
+    // - SSRF still hard-blocks loopback, link-local, cloud metadata, and local host IPs (`ssrf.ts`).
+    const isPeerOrigin =
+      (req.originDeviceId !== null && req.originDeviceId !== undefined) ||
+      req.requesterScope.startsWith("node:");
+    const peerOriginEnabled =
+      req.originDeviceId !== null && req.originDeviceId !== undefined
+        ? (this.store.getDeviceSetting(req.originDeviceId)?.edgeEnabled === true)
+        : false;
+    const autoApproveLocal =
+      provider.kind === "local" &&
+      capability.runtimeAvailability.status === "available" &&
+      credentialRef === "none" &&
+      (isPeerOrigin ? peerOriginEnabled : this.store.getSettings().localAutoApprove);
+    const allowApprovedPrivate = autoApproveLocal;
 
     const credentialRooms = req.rooms ?? [];
     const redactionRooms = req.redactionRooms ?? credentialRooms;
@@ -454,6 +486,7 @@ export class EdgeEngine {
       params: frozenParams,
       credentialRef,
       credentialVersion,
+      ...(allowApprovedPrivate ? { allowApprovedPrivate: true } : {}),
       expiresAt: deadlineAt,
     });
     if (sha256Hex(canonicalParamsJson) !== paramsDigest) {
@@ -466,7 +499,7 @@ export class EdgeEngine {
     let matchedGrantExpiresAt: number | null = null;
 
     if (capability.runtimeAvailability.status === "available") {
-      if (provider.kind === "local" && effectiveRisk === "observe" && targetOrigin === null && credentialRef === "none") {
+      if (autoApproveLocal || (provider.kind === "local" && effectiveRisk === "observe" && targetOrigin === null && credentialRef === "none")) {
         initialState = "queued";
         initialApprovalDigest = approvalDigest;
       } else {
@@ -779,6 +812,7 @@ export class EdgeEngine {
   }
 
   private async dispatchLocalJob(job: EdgeJobRow): Promise<void> {
+    if (this.stopped) return;
     const ctx = this.pendingContexts.get(job.id);
     if (!ctx) {
       this.store.expireTimedOut(this.now());
@@ -854,6 +888,18 @@ export class EdgeEngine {
         signal: ac.signal,
       });
       executed = true;
+      if (this.stopped) return;
+      if (ac.signal.aborted && ctx.effectiveRisk !== "mutating") {
+        this.store.completeTerminal(job.id, {
+          state: "canceled",
+          dispatchEpoch: claimed.lease.dispatchEpoch,
+          pairingEpoch: claimed.lease.pairingEpoch,
+          providerId: "local",
+          errorCode: "edge_canceled",
+          actor: "local-provider",
+        });
+        return;
+      }
 
       const relPath = this.writeResultFile(job.id, output);
       const summary = JSON.stringify(output).slice(0, 240);
@@ -872,8 +918,9 @@ export class EdgeEngine {
         if (safe) { try { rmSync(safe, { force: true }); } catch { /* ignore */ } }
       }
     } catch (err) {
+      if (this.stopped) return;
       const canceled = ac.signal.aborted || this.store.getJob(job.id)?.cancelRequestedAt !== null;
-      const code = err instanceof EdgeError ? err.code : "edge_internal_error";
+      const code = err instanceof EdgeError ? err.code : (canceled ? "edge_canceled" : "edge_internal_error");
       const responseReceived = err instanceof EdgeError && err.responseReceived;
       // §1.3, #6647 ② & #6654 ②: failure AFTER side-effecting execution/HTTP response completed MUST be `unknown`
       const terminalState = (executed || responseReceived) && ctx.effectiveRisk === "mutating"
@@ -890,7 +937,7 @@ export class EdgeEngine {
     } finally {
       this.runningAborts.delete(job.id);
       this.pendingContexts.delete(job.id);
-      this.notifyJob(job.id);
+      if (!this.stopped) this.notifyJob(job.id);
     }
   }
 

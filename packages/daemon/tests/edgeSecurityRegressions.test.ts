@@ -80,6 +80,7 @@ describe("Edge Phase 1 Security & Protocol Regressions (#6635–#6639, A1–A5)"
     cleanup.push(() => { e.stop(); rmSync(home, { recursive: true, force: true }); });
     vi.spyOn(PcProvider.prototype, "execute").mockResolvedValue({ status: 200 });
     e.start();
+    e.updateSettings({ localAutoApprove: false });
     e.setDeviceEnabled("d", true);
     const register = (networkEpoch: string, capability = cap) => e.registerMobileProvider({
       deviceId: "d", deviceName: "mock", platform: "ios", capabilities: [capability], networkEpoch, canAcceptNewJob: true,
@@ -750,6 +751,7 @@ describe("Edge Phase 1 Security & Protocol Regressions (#6635–#6639, A1–A5)"
       const e4 = new EdgeEngine({ home: home4, ssrf: { testAllowLoopbackHosts: new Set(["127.0.0.1:19091"]) } });
       cleanup.push(() => e4.stop());
       e4.start();
+      e4.updateSettings({ localAutoApprove: false });
       vi.spyOn(net, "connect").mockImplementation((() => {
         const sock = Object.assign(new EventEmitter(), { remoteAddress: "127.0.0.1", remotePort: 19091, destroy: vi.fn(), setTimeout: vi.fn() });
         queueMicrotask(() => sock.emit("connect"));

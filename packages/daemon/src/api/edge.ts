@@ -149,8 +149,11 @@ const DevicePatchSchema = z.object({
 });
 
 const SettingsPatchSchema = z.object({
-  remotePhoneApprovals: z.boolean(),
-}).strict();
+  localAutoApprove: z.boolean().optional(),
+  remotePhoneApprovals: z.boolean().optional(),
+}).strict().refine((v) => v.localAutoApprove !== undefined || v.remotePhoneApprovals !== undefined, {
+  message: "at least one setting must be provided",
+});
 
 const RemoteLocalDecisionSchema = z.object({
   decision: z.enum(["approve", "deny"]),
@@ -267,7 +270,11 @@ export function mountEdge(app: Hono, deps: EdgeApiDeps): void {
     const raw = await c.req.json().catch(() => null);
     const parsed = SettingsPatchSchema.safeParse(raw);
     if (!parsed.success) return c.json({ error: "edge_bad_request" }, 400);
-    return c.json({ settings: engine.updateSettings(parsed.data) });
+    const patch: Partial<import("../edge/types.js").EdgeSettings> = {
+      ...(parsed.data.localAutoApprove !== undefined ? { localAutoApprove: parsed.data.localAutoApprove } : {}),
+      ...(parsed.data.remotePhoneApprovals !== undefined ? { remotePhoneApprovals: parsed.data.remotePhoneApprovals } : {}),
+    };
+    return c.json({ settings: engine.updateSettings(patch) });
   });
 
   app.get("/edge/providers", (c) => {
