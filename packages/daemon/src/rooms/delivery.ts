@@ -245,14 +245,14 @@ export class RoomDelivery {
    *  `"delivered"` only once the new turn actually begins so any older turn's late `AcpTurnEnd` cannot leak or clear
    *  this delivery (#7069, #7070). Idempotent on retry (`#7078`), and verifies EVERY seat & message in the batch is
    *  still active, unmuted, unpaused, undeleted, and uncleared (including on idempotent retry after lost ACK; #7084, #7086). */
-  beginHandoff(terminal: string, handoff: string): { readonly handoff: string; readonly accepted: boolean } {
-    const validEntry = (w: { room: Room; seat: Seat; message: Message }, requirePendingReceipt: boolean): boolean => {
+  beginHandoff(terminal: string, handoff: string): { readonly handoff: string; readonly accepted: boolean; readonly settled?: true } {
+    const validEntry = (w: { room: Room; seat: Seat; message: Message }, requirePendingReceipt: boolean, allowHeld = false): boolean => {
       try {
         const room = this.o.store.get(w.room.id);
-        if (room.paused) return false;
+        if (!allowHeld && room.paused) return false;
         if (w.message.seq <= (room.cleared?.seq ?? 0)) return false;
         const seat = room.seats.find((s) => s.member === w.seat.member && s.handle === w.seat.handle && s.left === undefined && s.terminal === terminal);
-        if (!seat || seat.muted) return false;
+        if (!seat || (!allowHeld && seat.muted)) return false;
         const msg = this.o.store.messages(w.room.id, { after: w.message.seq - 1, limit: 1 })[0];
         if (!msg || msg.seq !== w.message.seq || msg.deleted) return false;
         const receipt = room.receipts[w.message.seq]?.[w.seat.handle];
@@ -267,10 +267,14 @@ export class RoomDelivery {
       this.activeHandoff.delete(terminal);
       this.lastGiven.delete(terminal);
       for (const w of active.waiting) {
-        if (validEntry(w, false)) this.o.store.setReceipt(w.room.id, w.message.seq, w.seat.handle, "sent");
+        if (validEntry(w, false, true)) {
+          const room = this.o.store.get(w.room.id);
+          const seat = room.seats.find((s) => s.member === w.seat.member && s.handle === w.seat.handle && s.left === undefined && s.terminal === terminal);
+          this.o.store.setReceipt(w.room.id, w.message.seq, w.seat.handle, room.paused || seat?.muted ? "queued" : "sent");
+        }
       }
       queueMicrotask(() => this.look());
-      return { handoff, accepted: false };
+      return { handoff, accepted: false, settled: true };
     }
     const staged = this.pendingHandoffs.get(handoff);
     if (!staged || staged.terminal !== terminal) return { handoff, accepted: false };
@@ -284,6 +288,12 @@ export class RoomDelivery {
     for (const w of staged.waiting) this.o.store.setReceipt(w.room.id, w.message.seq, w.seat.handle, "delivered");
     this.counted(terminal, staged.waiting, staged.text);
     return { handoff, accepted: true };
+  }
+
+  /** True when an ACP `AcpTurnEnd` carries a handoff ID that does not match the terminal's currently active handoff
+   *  (e.g., a replayed or out-of-order end callback), so `TerminalHost` ignores it without disturbing the live turn (#7092). */
+  isStaleHandoffEnd(terminal: string, handoff: string): boolean {
+    return this.activeHandoff.get(terminal)?.id !== handoff;
   }
 
   /** Drops staged ACP handoffs discarded by user Esc (`stopTurn`), making those messages eligible again (#7069). */

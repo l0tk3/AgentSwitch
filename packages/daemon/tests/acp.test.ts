@@ -902,6 +902,86 @@ describe("a terminal over ACP, through the service", () => {
       expect(texts.some((t) => t.includes("only-B"))).toBe(false);
       expect(relayedA).toContain("only-A");
       expect(snapA.receipts[1]?.[handleA]).toBeUndefined();
+      if (mode === "ackMute") {
+        // Unmuting B later must deliver B cleanly because its receipt was reverted to queued (#7093)
+        expect(snapB.receipts[1]?.[handleB]).toBe("queued");
+        expect((await call("PATCH", `/rooms/${roomB.room.id}/seats/${handleB}`, { muted: false })).status).toBe(200);
+        await until(async () => {
+          const after = (await call("GET", `/rooms/${roomB.room.id}`)).json;
+          return (after.messages as { relayed?: boolean; text: string }[]).some((m) => m.relayed && m.text.includes("only-B"))
+            && after.receipts[1]?.[handleB] === undefined;
+        });
+      }
     }
+  }, 15_000);
+
+  it.each(["replayStart", "replayEnd"] as const)("ignores replayed stale ACP Start/End hooks without disturbing the active turn (%s) (#7092, #7093)", async (mode) => {
+    const home = mkdtempSync(join(tmpdir(), `agentswitch-acp-7092-${mode}-`));
+    const cwd = mkdtempSync(join(tmpdir(), `agentswitch-acp-7092-cwd-${mode}-`));
+    let base = "", via = "", localKit = "";
+    const spec: AcpSpec = { command: [process.execPath, FAKE], auth: "key", quirks: { errorText: "^\\s*⚠\\s*agent executor error", emptyIsError: true } };
+    const launcher: Launcher = (req) => ({
+      file: process.execPath,
+      args: [ACP_DRIVER],
+      hooks: true,
+      acp: true,
+      env: { ...(process.env as Record<string, string>), TERM: "xterm-256color", AGENTSWITCH_TERMINAL_ID: req.id, AGENTSWITCH_TERMINAL_URL: via, AGENTSWITCH_TERMINAL_HOOK_TOKEN: (localKit = req.hookToken), AGENTSWITCH_ACP_SPEC: JSON.stringify(spec) },
+    });
+    const daemon = buildDaemon({ home, targetsPath: TARGETS_PATH, port: 0, opencodeBinary: "" }, { terminalLauncher: launcher });
+    const token = ensureLocalToken(home);
+    const port = await new Promise<number>((done) => {
+      const server = listenLocal(daemon, 0, (info: AddressInfo) => done(info.port), new LocalAuth(token));
+      closers.push(() => { daemon.terminals?.closeAll(); server.close(); daemon.close(); });
+    });
+    daemon.setLocalPort(port);
+    base = `http://127.0.0.1:${port}`;
+    const call = async (method: string, path: string, body?: unknown) => {
+      const res = await fetch(base + path, { method, headers: { authorization: `Bearer ${token}`, ...(body ? { "content-type": "application/json" } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}) });
+      return { status: res.status, json: (await res.json().catch(() => ({}))) as Record<string, any> };
+    };
+    const first: Record<string, string> = {};
+    let endCount = 0, release = () => {};
+    const gate = new Promise<void>((r) => { release = r; });
+    const proxy = createServer((req, res) => {
+      const fwd = httpRequest(base + req.url!, { method: "POST", headers: { ...req.headers, host: new URL(base).host } }, (rr) => { res.writeHead(rr.statusCode!, rr.headers); rr.pipe(res); });
+      fwd.on("error", () => { res.destroy(); });
+      if (req.url === "/terminals/room") { req.pipe(fwd); return; }
+      let raw = "";
+      req.on("data", (b: Buffer) => { raw += b.toString(); });
+      req.on("end", async () => {
+        const ev = JSON.parse(raw || "{}") as { event?: string };
+        if (ev.event === "AcpTurnStart" || ev.event === "AcpTurnEnd") first[ev.event] ??= raw;
+        if (ev.event === "AcpTurnEnd" && ++endCount === 2) await gate;
+        fwd.end(raw);
+      });
+    });
+    await new Promise<void>((done) => { proxy.listen(0, "127.0.0.1", done); });
+    via = `http://127.0.0.1:${(proxy.address() as AddressInfo).port}`;
+    closers.push(() => { proxy.closeAllConnections(); proxy.close(); });
+    const started = await call("POST", "/terminals", { harness: "pi", cwd });
+    const id = started.json.terminal.id as string;
+    const host = daemon.terminals!;
+    await until(() => host.get(id)?.agentSessionId === "acp-session-1");
+    const tools = await fetch(`${base}/terminals/room`, { method: "POST", headers: { "x-agentswitch-terminal": id, authorization: `Bearer ${localKit}`, "content-type": "application/json" }, body: JSON.stringify({ op: "tools" }) });
+    expect(tools.status).toBe(200);
+    await tools.json();
+    const created = (await call("POST", "/rooms", { name: "r", terminals: [id] })).json;
+    const roomUrl = `/rooms/${created.room.id}`;
+    const handle = created.seats[1].handle as string;
+    const hasAnswer = async (seq: number) => ((await call("GET", roomUrl)).json.messages as { relayed?: boolean; replyTo?: number }[]).some((m) => m.relayed && m.replyTo === seq);
+    const a = await call("POST", `${roomUrl}/messages`, { text: `@${handle} first` });
+    await until(() => hasAnswer(a.json.message.seq as number));
+    const b = await call("POST", `${roomUrl}/messages`, { text: `@${handle} second` });
+    const bSeq = b.json.message.seq as number;
+    await until(() => endCount === 2);
+    try {
+      expect(host.get(id)?.status).toBe("working");
+      expect((await call("GET", roomUrl)).json.receipts[bSeq]?.[handle]).toBe("delivered");
+      const replay = await fetch(`${base}/terminals/hook`, { method: "POST", headers: { "x-agentswitch-terminal": id, authorization: `Bearer ${localKit}`, "content-type": "application/json" }, body: first[mode === "replayStart" ? "AcpTurnStart" : "AcpTurnEnd"]! });
+      expect(replay.status).toBe(200);
+      expect(host.get(id)?.status).toBe("working");
+      expect((await call("GET", roomUrl)).json.receipts[bSeq]?.[handle]).toBe("delivered");
+    } finally { release(); }
+    await until(() => hasAnswer(bSeq));
   }, 15_000);
 });

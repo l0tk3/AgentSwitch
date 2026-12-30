@@ -693,6 +693,7 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
       mailNow: (id) => (roomKit.has(id) ? roomDelivery.duringTurn(id) : null),
       prompted: (id, prompt) => roomDelivery.userTyped(id, prompt),
       confirmHandoff: (id, handoff) => roomDelivery.beginHandoff(id, handoff),
+      isStaleHandoffEnd: (id, handoff) => roomDelivery.isStaleHandoffEnd(id, handoff),
       turnSaid: (id, said, handoff) => { if (roomKit.has(id)) roomDelivery.turnSaid(id, said, handoff); },
       finishHandoff: (id, handoff) => roomDelivery.finishHandoff(id, handoff),
       droppedHandoffs: (id, ids) => roomDelivery.dropHandoffs(id, ids),

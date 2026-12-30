@@ -477,9 +477,11 @@ export type TerminalHostOptions = {
   /** A terminal's turn ended with these words of its agent's last (Claude Code's and Codex's end of turn say them):
    *  told before `mail`, which may give it more (a room posts them for it when it posted nothing; user #586). */
   readonly turnSaid?: (id: string, said: unknown, handoff?: string) => void;
-  /** Confirms an ACP room handoff on `AcpTurnStart`; returns `{ handoff, accepted }` so `acpDriver` only runs
-   *  `session/prompt` when explicitly accepted (#7084). */
-  readonly confirmHandoff?: (id: string, handoff: string) => { readonly handoff: string; readonly accepted: boolean };
+  /** Confirms an ACP room handoff on `AcpTurnStart`; returns `{ handoff, accepted, settled? }` so `acpDriver` only runs
+   *  `session/prompt` when explicitly accepted, and `TerminalHost` only resets `idle` when revoking an active handoff (#7084, #7092, #7093). */
+  readonly confirmHandoff?: (id: string, handoff: string) => { readonly handoff: string; readonly accepted: boolean; readonly settled?: true };
+  /** True when an ACP `AcpTurnEnd` carries a stale/non-active handoff ID that must be ignored (#7092). */
+  readonly isStaleHandoffEnd?: (id: string, handoff: string) => boolean;
   /** Called when an ACP turn ends without relaying text, or after relaying, to clear matching handoff state (#7069). */
   readonly finishHandoff?: (id: string, handoff?: string) => void;
   /** Called when an ACP terminal discards queued room handoffs on user Esc (`stopTurn`), re-opening those receipts (#7069). */
@@ -1350,7 +1352,7 @@ export class TerminalHost {
   private readonly workListeners = new Set<(cwd: string) => void>();
   /** Each program's own commands, by its kind and path, as read off a terminal running it. */
   private readonly learned = new Map<string, readonly ListedCommand[]>();
-  private readonly o: Required<Omit<TerminalHostOptions, "launcher" | "now" | "floor" | "mail" | "turnOver" | "turnSaid" | "confirmHandoff" | "finishHandoff" | "droppedHandoffs" | "turnByRoom" | "mailNow" | "prompted" | "onExit" | "onRemove" | "onLeft" | "onSession" | "onTitle" | "modelNamed" | "onRename" | "customTitle" | "saidTitle" | "deviceOf" | "hold" | "failed" | "fellBack" | "agyError" | "modelGate" | "relayProbe" | "currentProgram" | "programPrint" | "holdForDraft" | "allowAsked" | "activeSubagents">> & { now: () => number };
+  private readonly o: Required<Omit<TerminalHostOptions, "launcher" | "now" | "floor" | "mail" | "turnOver" | "turnSaid" | "confirmHandoff" | "isStaleHandoffEnd" | "finishHandoff" | "droppedHandoffs" | "turnByRoom" | "mailNow" | "prompted" | "onExit" | "onRemove" | "onLeft" | "onSession" | "onTitle" | "modelNamed" | "onRename" | "customTitle" | "saidTitle" | "deviceOf" | "hold" | "failed" | "fellBack" | "agyError" | "modelGate" | "relayProbe" | "currentProgram" | "programPrint" | "holdForDraft" | "allowAsked" | "activeSubagents">> & { now: () => number };
   private helperChecked = false;
   /** Which build a program's path stands for, asked again at most every few seconds. */
   private readonly print: { get(file: string): string | null; fresh(file: string): string | null };
@@ -2400,8 +2402,9 @@ export class TerminalHost {
           const handoff = typeof p.handoff === "string" && p.handoff ? p.handoff : undefined;
           if (handoff) {
             const res = this.opts.confirmHandoff?.(s.id, handoff) ?? { handoff, accepted: false };
-            this.setMainStatus(s, res.accepted ? "working" : "idle");
-            return res;
+            if (res.accepted) this.setMainStatus(s, "working");
+            else if (res.settled) this.setMainStatus(s, "idle");
+            return { handoff: res.handoff, accepted: res.accepted };
           }
           this.setMainStatus(s, "working");
           const claimed = !!s.retryTicket?.claimPrompt && (prompt.trim() === "" || prompt.trim() === AUTO_RETRY_TEXT);
@@ -2414,10 +2417,11 @@ export class TerminalHost {
       }
       // A run that ended on the API's error says what pi wrote of it (piExtension.ts `runError`): a failed turn.
       case "PiAgentEnd": {
+        const handoff = typeof p.handoff === "string" && p.handoff ? p.handoff : undefined;
+        if (s.acp && handoff && this.opts.isStaleHandoffEnd?.(s.id, handoff)) return null;
         const raw = typeof p.error === "string" ? p.error.trim() : "";
         const error = raw ? errorNote(raw) : null;
         const wasBusy = s.mainStatus === "working" || this.hasMainWait(s);
-        const handoff = typeof p.handoff === "string" && p.handoff ? p.handoff : undefined;
         const dropped = Array.isArray(p.droppedHandoffs) ? p.droppedHandoffs.filter((x): x is string => typeof x === "string" && !!x) : [];
         if (s.acp && dropped.length) this.opts.droppedHandoffs?.(s.id, dropped);
         this.turnEnded(s, !error, error);
