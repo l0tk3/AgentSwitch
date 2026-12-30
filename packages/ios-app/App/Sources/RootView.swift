@@ -224,11 +224,11 @@ enum TabIcons {
         return image
     }
 
-    /// Flat 1–2 tone Pixel Design System v2 tab icon rendered on exact physical pixels (`tier: .nav`).
+    /// Flat 1–2 tone Pixel Design System v3 tab icon rendered on exact physical pixels (`tier: .nav`).
     @MainActor static func pixel(_ icon: PixelIcon, on: Bool, dark: Bool, signature: String = "") -> UIImage {
         let palette = ResolvedPalette.current(dark: dark, look: .pixel)
         let rgb = on ? palette.ink.hex : palette.ink2.hex
-        let key = "v2|\(icon.rawValue)|\(on)|\(dark)|\(rgb)"
+        let key = "v3|\(icon.rawValue)|\(on)|\(dark)|\(rgb)"
         if let made = shadedMade[key] { return made }
         let scale = UITraitCollection.current.displayScale
         let image = icon.uiImage(tier: .nav, color: UIColor(rgb: rgb), scale: scale)

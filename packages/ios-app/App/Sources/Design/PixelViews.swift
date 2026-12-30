@@ -73,7 +73,7 @@ struct ShadedSpriteView: View {
     var body: some View {
         if let icon = PixelIcon.forShaded(sprite) {
             let tint: Color = onDark == true ? Color(white: 0.93) : Theme.secondaryInk
-            PixelIconView(icon: icon, cell: cell, color: tint)
+            PixelIconView(icon: icon, cell: cell / 2, color: tint)
                 .opacity(strength)
                 .accessibilityHidden(true)
         } else {

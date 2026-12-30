@@ -4,7 +4,7 @@ import SwiftUI
 import UIKit
 #endif
 
-/// Crisp flat 1–2 tone Pixel Design System v2 icon view shared by iOS App, Dynamic Island, Live Activity, and Widgets.
+/// Crisp flat 1–2 tone Pixel Design System v3 icon view shared by iOS App, Dynamic Island, Live Activity, and Widgets.
 ///
 /// Snaps every pixel cell to an exact integer number of physical screen pixels (`displayScale`) so edges never blur.
 /// - `#` cells draw at 100% of `color` (or current `.foregroundStyle` when `color == nil`).

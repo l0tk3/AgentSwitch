@@ -59,7 +59,7 @@ struct RoomFaceView: View {
                         .offset(x: side * 0.16, y: -side * 0.16)
                         .accessibilityLabel("已退回")
                 } else {
-                    PixelIconView(icon: .rewind, cell: 1, color: .black)
+                    PixelIconView(icon: .rewind, cell: 0.5, color: .black)
                         .frame(width: max(side * 0.48, 13), height: max(side * 0.48, 13))
                         .background(Rectangle().fill(Theme.waiting))
                         .offset(x: side * 0.16, y: -side * 0.16)
