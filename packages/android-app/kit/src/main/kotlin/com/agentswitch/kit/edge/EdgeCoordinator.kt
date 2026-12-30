@@ -8,6 +8,7 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -287,6 +288,16 @@ class EdgeCoordinator(
                 networkEpoch = netEpoch,
             ),
         )
+        // Snapshot ONLY already-finished (non-inFlight) intents BEFORE `/pending` so any in-flight or brand-new intent
+        // that finishes during `/pending` is NEVER pruned by an older snapshot (#6852/#6853).
+        val (prePendingPartition, prePendingFinishedIntents) = mutex.withLock {
+            val cur = activePartition
+            if (cur != null && cur.nodeFingerprint == nodeFingerprint && cur.deviceId == deviceId) {
+                cur to store.load(cur).pendingLeaseRequests.filterKeys { (cur to it) !in inFlightLeaseRequests }
+            } else {
+                null to emptyMap()
+            }
+        }
         val pendingSnap = api.edgePendingJobs()
         val regEpoch = registerReply.pairingEpoch?.takeIf { it.isNotBlank() }
         val snapEpoch = pendingSnap.pairingEpoch.takeIf { it.isNotBlank() }
@@ -421,9 +432,11 @@ class EdgeCoordinator(
                             !item.reconcileNeeded || (item.jobId to item.request.dispatchEpoch) in serverActive
                         }
                         val droppedIds = newlyPendingResults.keys - reconciledResults.keys
-                        // Prune pendingLeaseRequests that are neither in-flight nor still leased on server; matched lost requests were atomically moved into `pendingResults` (#6802/#6820).
-                        val keptLeaseRequests = prev.pendingLeaseRequests.filterKeys { id ->
-                            id !in matchedLostIds && (key to id) in inFlightLeaseRequests
+                        // Prune ONLY intents that were ALREADY finished BEFORE `/pending` and unchanged (#6802/#6820/#6852/#6853).
+                        val keptLeaseRequests = prev.pendingLeaseRequests.filter { (id, req) ->
+                            if (id in matchedLostIds) false
+                            else if ((key to id) in inFlightLeaseRequests) true
+                            else prePendingPartition == key && prePendingFinishedIntents[id] != req
                         }
                         prev.copy(
                             cursor = pendingSnap.cursor,
@@ -544,8 +557,11 @@ class EdgeCoordinator(
                 }
                 val mySyncGen = syncGeneration.get()
                 val mySessionGen = sessionGeneration.get()
-                // Full reconciliation on gap: buffer incoming events and NEVER start old jobs before reconcile finishes (§1.1 #1).
-                mutex.withLock { reconciling = true }
+                // Freeze ONLY already-finished (non-inFlight) intents BEFORE `/pending` (#6852/#6853).
+                val preGapFinishedIntents = mutex.withLock {
+                    reconciling = true
+                    store.load(key).pendingLeaseRequests.filterKeys { (key to it) !in inFlightLeaseRequests }
+                }
                 try {
                     val snap = api.edgePendingJobs()
                     if (snap.pairingEpoch != key.pairingEpoch) return false
@@ -644,8 +660,10 @@ class EdgeCoordinator(
                                     !item.reconcileNeeded || (item.jobId to item.request.dispatchEpoch) in serverActive
                                 }
                                 val droppedIds = newlyPendingResults.keys - reconciledResults.keys
-                                val keptLeaseRequests = prev.pendingLeaseRequests.filterKeys { id ->
-                                    id !in matchedLostIds && (key to id) in inFlightLeaseRequests
+                                val keptLeaseRequests = prev.pendingLeaseRequests.filter { (id, req) ->
+                                    if (id in matchedLostIds) false
+                                    else if ((key to id) in inFlightLeaseRequests) true
+                                    else preGapFinishedIntents[id] != req
                                 }
                                 prev.copy(
                                     cursor = snap.cursor,
@@ -1084,55 +1102,61 @@ class EdgeCoordinator(
         }
         publish()
 
+        // Keep `(key to jobId)` in `inFlightLeaseRequests` until AFTER atomic handoff to `activeLeases`/`pendingResults` or failure exit (#6850).
         val reply = try {
-            api.edgeSubmitApproval(
-                jobId,
-                EdgeApprovalRequest(
-                    decision = "approve",
-                    grantTtlSec = grantTtlSec?.takeIf { it > 0 },
-                    snapshot = snapshot,
-                ),
-            )
-        } catch (e: Exception) {
-            val definiteClientRejection = e is APIError.Http && e.status in 400..499
-            // Roll back unsent/rejected savedApproval; keep pendingLeaseRequests on 5xx/IO so lost-reply reconciliation closes it (#6742/#6802/#6818).
-            mutex.withLock {
-                inFlightLeaseRequests.remove(key to jobId)
-                store.update(key) { prev ->
-                    val shouldClearIntent = definiteClientRejection && prev.pendingLeaseRequests[jobId] == leaseIntent
-                    prev.copy(
-                        savedApprovals = prev.savedApprovals - jobId,
-                        pendingLeaseRequests = if (shouldClearIntent) prev.pendingLeaseRequests - jobId else prev.pendingLeaseRequests,
-                    )
+            val res = try {
+                api.edgeSubmitApproval(
+                    jobId,
+                    EdgeApprovalRequest(
+                        decision = "approve",
+                        grantTtlSec = grantTtlSec?.takeIf { it > 0 },
+                        snapshot = snapshot,
+                    ),
+                )
+            } catch (e: Exception) {
+                val definiteClientRejection = e is APIError.Http && e.status in 400..499
+                // Roll back unsent/rejected savedApproval; keep pendingLeaseRequests on 5xx/IO so lost-reply reconciliation closes it (#6742/#6802/#6818).
+                withContext(NonCancellable) {
+                    mutex.withLock {
+                        store.update(key) { prev ->
+                            val shouldClearIntent = definiteClientRejection && prev.pendingLeaseRequests[jobId] == leaseIntent
+                            prev.copy(
+                                savedApprovals = prev.savedApprovals - jobId,
+                                pendingLeaseRequests = if (shouldClearIntent) prev.pendingLeaseRequests - jobId else prev.pendingLeaseRequests,
+                            )
+                        }
+                    }
+                    publish()
                 }
+                throw e
             }
-            publish()
-            throw e
-        }
-        // Keep `pendingLeaseRequests[jobId]` on disk until atomic handoff to `activeLeases`/`pendingResults` or authoritative reconcile (#6820).
-        mutex.withLock { inFlightLeaseRequests.remove(key to jobId) }
-        // Verify outer `/approval` envelope (`ok`, `jobId`, `executionState == "accepted"`) BEFORE trusting lease (#6798/#6801/#6811/#6820).
-        if (!reply.ok || reply.jobId != jobId || reply.executionState != EdgeExecutionState.ACCEPTED.wire) {
-            mutex.withLock {
-                store.update(key) { prev -> prev.copy(savedApprovals = prev.savedApprovals - jobId) }
+            // Verify outer `/approval` envelope (`ok`, `jobId`, `executionState == "accepted"`) BEFORE trusting lease (#6798/#6801/#6811/#6820).
+            if (!res.ok || res.jobId != jobId || res.executionState != EdgeExecutionState.ACCEPTED.wire) {
+                mutex.withLock {
+                    store.update(key) { prev -> prev.copy(savedApprovals = prev.savedApprovals - jobId) }
+                }
+                throw EdgeException(EdgeErrorCode.EDGE_CONFLICT, "approval reply not accepted for job")
             }
-            throw EdgeException(EdgeErrorCode.EDGE_CONFLICT, "approval reply not accepted for job")
-        }
-        val lease = reply.lease ?: run {
-            mutex.withLock {
-                store.update(key) { prev -> prev.copy(savedApprovals = prev.savedApprovals - jobId) }
+            val lease = res.lease ?: run {
+                mutex.withLock {
+                    store.update(key) { prev -> prev.copy(savedApprovals = prev.savedApprovals - jobId) }
+                }
+                throw EdgeException(EdgeErrorCode.EDGE_CONFLICT, "daemon approved without issuing ExecLease")
             }
-            throw EdgeException(EdgeErrorCode.EDGE_CONFLICT, "daemon approved without issuing ExecLease")
-        }
-        // `/approval` advances dispatchEpoch by +1 and must match both reply.dispatchEpoch and lease.dispatchEpoch (#6673).
-        if (reply.dispatchEpoch != expectedDispatchEpoch) {
-            mutex.withLock {
-                store.update(key) { prev -> prev.copy(savedApprovals = prev.savedApprovals - jobId) }
+            // `/approval` advances dispatchEpoch by +1 and must match both reply.dispatchEpoch and lease.dispatchEpoch (#6673).
+            if (res.dispatchEpoch != expectedDispatchEpoch) {
+                mutex.withLock {
+                    store.update(key) { prev -> prev.copy(savedApprovals = prev.savedApprovals - jobId) }
+                }
+                throw EdgeException(EdgeErrorCode.EDGE_STALE_EPOCH, "approval reply dispatchEpoch mismatch")
             }
-            throw EdgeException(EdgeErrorCode.EDGE_STALE_EPOCH, "approval reply dispatchEpoch mismatch")
+            launchVerifiedLease(pinned, job, saved, lease, expectedDispatchEpoch, isAutoClaim = false, hasLocalAuthorization = true, scope = scope)
+            res
+        } finally {
+            withContext(NonCancellable) {
+                mutex.withLock { inFlightLeaseRequests.remove(key to jobId) }
+            }
         }
-
-        launchVerifiedLease(pinned, job, saved, lease, expectedDispatchEpoch, isAutoClaim = false, hasLocalAuthorization = true, scope = scope)
 
         // Persist scoped local grant ONLY AFTER lease verification succeeds AND ONLY when server confirmed BOTH grantId & grantExpiresAt (#6771/#6773).
         val requestedGrantTtl = grantTtlSec?.takeIf { it > 0 }
@@ -1247,94 +1271,99 @@ class EdgeCoordinator(
         }
         if (!entered) return
 
-        val reply = try {
-            api.edgeClaimJob(job.jobId, job.dispatchEpoch, pinnedNetworkEpoch)
-        } catch (e: CancellationException) {
-            mutex.withLock { inFlightLeaseRequests.remove(key to job.jobId) }
-            throw e
-        } catch (e: Exception) {
-            val definiteClientRejection = e is APIError.Http && e.status in 400..499
-            mutex.withLock {
-                inFlightLeaseRequests.remove(key to job.jobId)
+        // Keep `(key to job.jobId)` in `inFlightLeaseRequests` until AFTER atomic handoff to `activeLeases`/`pendingResults` or exit (#6850).
+        try {
+            val reply = try {
+                api.edgeClaimJob(job.jobId, job.dispatchEpoch, pinnedNetworkEpoch)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val definiteClientRejection = e is APIError.Http && e.status in 400..499
                 if (definiteClientRejection) {
-                    store.update(key) { prev ->
-                        val shouldClear = prev.pendingLeaseRequests[job.jobId] == claimIntent
-                        if (shouldClear) prev.copy(pendingLeaseRequests = prev.pendingLeaseRequests - job.jobId) else prev
+                    withContext(NonCancellable) {
+                        mutex.withLock {
+                            store.update(key) { prev ->
+                                val shouldClear = prev.pendingLeaseRequests[job.jobId] == claimIntent
+                                if (shouldClear) prev.copy(pendingLeaseRequests = prev.pendingLeaseRequests - job.jobId) else prev
+                            }
+                        }
                     }
                 }
+                return
             }
-            return
-        }
-        // Keep `pendingLeaseRequests[job.jobId]` on disk until atomic handoff to `activeLeases`/`pendingResults` or authoritative reconcile (#6820).
-        mutex.withLock { inFlightLeaseRequests.remove(key to job.jobId) }
-        // Verify outer `/claim` envelope (`ok`, `jobId`, `executionState == "accepted"`) BEFORE trusting lease (#6798/#6801/#6811/#6820).
-        if (!reply.ok || reply.jobId != job.jobId || reply.executionState != EdgeExecutionState.ACCEPTED.wire) {
-            return
-        }
+            // Verify outer `/claim` envelope (`ok`, `jobId`, `executionState == "accepted"`) BEFORE trusting lease (#6798/#6801/#6811/#6820).
+            if (!reply.ok || reply.jobId != job.jobId || reply.executionState != EdgeExecutionState.ACCEPTED.wire) {
+                return
+            }
 
-        // Re-verify local authorization AFTER `/claim` suspension against current partition state & time (#6801).
-        val state = store.load(key)
-        val now = nowMs()
-        val savedApproval = state.savedApprovals[job.jobId]?.takeIf {
-            savedApprovalMatchesJob(it, key, job, pinnedNetworkEpoch, requireNetwork, now)
-        }
-        val matchingGrant = if (savedApproval == null) {
-            findMatchingLocalGrant(state.localGrants.values, key, job, pinnedNetworkEpoch, requireNetwork, now)
-        } else {
-            null
-        }
-        val saved = savedApproval ?: matchingGrant?.let { g ->
-            EdgeSavedApproval(
+            // Re-verify local authorization AFTER `/claim` suspension against current partition state & time (#6801).
+            val state = store.load(key)
+            val now = nowMs()
+            val savedApproval = state.savedApprovals[job.jobId]?.takeIf {
+                savedApprovalMatchesJob(it, key, job, pinnedNetworkEpoch, requireNetwork, now)
+            }
+            val matchingGrant = if (savedApproval == null) {
+                findMatchingLocalGrant(state.localGrants.values, key, job, pinnedNetworkEpoch, requireNetwork, now)
+            } else {
+                null
+            }
+            val saved = savedApproval ?: matchingGrant?.let { g ->
+                EdgeSavedApproval(
+                    jobId = job.jobId,
+                    paramsDigest = job.paramsDigest,
+                    snapshot = EdgeApprovalSnapshot(
+                        requesterScope = g.requesterScope,
+                        providerId = g.providerId.ifBlank { job.providerId.ifBlank { activeProviderId ?: "device:${key.deviceId}" } },
+                        pairingEpoch = key.pairingEpoch,
+                        capabilityId = g.capabilityId,
+                        manifestHash = g.manifestHash,
+                        targetOrigin = g.targetOrigin,
+                        targetIdentity = g.targetIdentity,
+                        networkEpoch = g.networkEpoch,
+                        paramsDigest = g.paramsDigest.ifBlank { job.paramsDigest },
+                        credentialRef = g.credentialRef,
+                        credentialVersion = g.credentialVersion,
+                        allowApprovedPrivate = if (g.allowApprovedPrivate) true else null,
+                        expiresAt = minOf(g.expiresAt, if (job.deadlineAt > 0L) job.deadlineAt else g.expiresAt),
+                    ),
+                    approvedAt = now,
+                )
+            } ?: EdgeSavedApproval(
                 jobId = job.jobId,
                 paramsDigest = job.paramsDigest,
                 snapshot = EdgeApprovalSnapshot(
-                    requesterScope = g.requesterScope,
-                    providerId = g.providerId.ifBlank { job.providerId.ifBlank { activeProviderId ?: "device:${key.deviceId}" } },
+                    requesterScope = job.requesterScope,
+                    providerId = job.providerId.ifBlank { activeProviderId ?: "device:${key.deviceId}" },
                     pairingEpoch = key.pairingEpoch,
-                    capabilityId = g.capabilityId,
-                    manifestHash = g.manifestHash,
-                    targetOrigin = g.targetOrigin,
-                    targetIdentity = g.targetIdentity,
-                    networkEpoch = g.networkEpoch,
-                    paramsDigest = g.paramsDigest.ifBlank { job.paramsDigest },
-                    credentialRef = g.credentialRef,
-                    credentialVersion = g.credentialVersion,
-                    allowApprovedPrivate = if (g.allowApprovedPrivate) true else null,
-                    expiresAt = minOf(g.expiresAt, if (job.deadlineAt > 0L) job.deadlineAt else g.expiresAt),
+                    capabilityId = job.capabilityId,
+                    manifestHash = job.manifestHash,
+                    targetOrigin = job.targetOrigin,
+                    targetIdentity = null,
+                    networkEpoch = pinnedNetworkEpoch,
+                    paramsDigest = job.paramsDigest,
+                    credentialRef = job.credentialRef.ifBlank { "none" },
+                    credentialVersion = job.credentialVersion.ifBlank { "none" },
+                    expiresAt = job.deadlineAt,
                 ),
                 approvedAt = now,
             )
-        } ?: EdgeSavedApproval(
-            jobId = job.jobId,
-            paramsDigest = job.paramsDigest,
-            snapshot = EdgeApprovalSnapshot(
-                requesterScope = job.requesterScope,
-                providerId = job.providerId.ifBlank { activeProviderId ?: "device:${key.deviceId}" },
-                pairingEpoch = key.pairingEpoch,
-                capabilityId = job.capabilityId,
-                manifestHash = job.manifestHash,
-                targetOrigin = job.targetOrigin,
-                targetIdentity = null,
-                networkEpoch = pinnedNetworkEpoch,
-                paramsDigest = job.paramsDigest,
-                credentialRef = job.credentialRef.ifBlank { "none" },
-                credentialVersion = job.credentialVersion.ifBlank { "none" },
-                expiresAt = job.deadlineAt,
-            ),
-            approvedAt = now,
-        )
-        // `/claim` keeps the queued job's exact dispatchEpoch (#6673/#6737/#6742/#6771).
-        runCatching {
-            launchVerifiedLease(
-                pinned = pinned,
-                job = job,
-                saved = saved,
-                lease = reply.lease,
-                expectedDispatchEpoch = job.dispatchEpoch,
-                isAutoClaim = true,
-                hasLocalAuthorization = savedApproval != null || matchingGrant != null,
-                scope = scope,
-            )
+            // `/claim` keeps the queued job's exact dispatchEpoch (#6673/#6737/#6742/#6771).
+            runCatching {
+                launchVerifiedLease(
+                    pinned = pinned,
+                    job = job,
+                    saved = saved,
+                    lease = reply.lease,
+                    expectedDispatchEpoch = job.dispatchEpoch,
+                    isAutoClaim = true,
+                    hasLocalAuthorization = savedApproval != null || matchingGrant != null,
+                    scope = scope,
+                )
+            }
+        } finally {
+            withContext(NonCancellable) {
+                mutex.withLock { inFlightLeaseRequests.remove(key to job.jobId) }
+            }
         }
     }
 
@@ -1982,18 +2011,37 @@ class EdgeCoordinator(
 
     /**
      * Rate-limited live-stream reconciliation for finished `/approval`/`/claim` requests whose replies were lost (503/IO)
-     * while SSE remained continuously connected (#6827). Shares the exact atomic `pendingLeaseRequests` -> `pendingResults`
-     * handoff used by reconnect/Gap reconciliation.
+     * while SSE remained continuously connected (#6827/#6846).
+     *
+     * Strictly scoped to the pre-fetch [targetIntentIds]: NEVER advances `prev.cursor`, NEVER drops or modifies unrelated
+     * jobs in `prev.pendingJobs`, and NEVER clears any newer `pendingLeaseRequests` created while `/pending` was in flight,
+     * so concurrent SSE events for new jobs are delivered, ACKed, and claimed normally (#6846).
      */
     private suspend fun reconcileUnresolvedLeaseIntents(api: AgentSwitchAPI, key: EdgePartitionKey) {
         val mySyncGen = syncGeneration.get()
         val mySessionGen = sessionGeneration.get()
         val now = nowMs()
-        mutex.withLock { lastLeaseReconcileAtByPartition[key.storageId] = now }
+        val targetIntents: Map<String, EdgePendingLeaseRequest> = mutex.withLock {
+            lastLeaseReconcileAtByPartition[key.storageId] = now
+            val loaded = store.load(key)
+            if (loaded.corrupted) emptyMap()
+            else loaded.pendingLeaseRequests.filterValues { intent ->
+                (key to intent.jobId) !in inFlightLeaseRequests && (now - intent.createdAt >= 2_000L)
+            }
+        }
+        if (targetIntents.isEmpty()) return
+
         val snap = runCatching { api.edgePendingJobs() }.getOrNull() ?: return
         if (snap.pairingEpoch != key.pairingEpoch) return
 
         val expectedProviderId = activeProviderId ?: "device:${key.deviceId}"
+        val snapJobsById = LinkedHashMap<String, EdgePendingJob>()
+        for (j in snap.jobs) {
+            if (j.pairingEpoch.isNotBlank() && j.pairingEpoch != key.pairingEpoch) continue
+            if (j.providerId.isNotBlank() && j.providerId != expectedProviderId && j.providerId != "device:${key.deviceId}") continue
+            snapJobsById[j.jobId] = j
+        }
+
         val queuedToRetry = ArrayList<EdgePendingJob>()
         val scope = sessionScope
         val committed = mutex.withLock {
@@ -2010,55 +2058,50 @@ class EdgeCoordinator(
                 val nextResults = LinkedHashMap(prev.pendingResults)
                 val nextCompleted = LinkedHashSet(prev.completedJobIds)
                 val nextPending = LinkedHashMap(prev.pendingJobs)
-                val matchedLostIds = HashSet<String>()
-                val serverJobIds = HashSet<String>()
-                for (j in snap.jobs) {
-                    if (j.pairingEpoch.isNotBlank() && j.pairingEpoch != key.pairingEpoch) continue
-                    if (j.providerId.isNotBlank() && j.providerId != expectedProviderId && j.providerId != "device:${key.deviceId}") continue
-                    serverJobIds.add(j.jobId)
-                    if (j.state == EdgeExecutionState.RECONCILING || j.state == EdgeExecutionState.ACCEPTED || j.state == EdgeExecutionState.RUNNING) {
-                        if (j.execLeaseIssued && j.jobId !in prev.activeLeases) {
-                            val lostReq = prev.pendingLeaseRequests[j.jobId]
-                            if (lostReq != null &&
-                                (key to j.jobId) !in inFlightLeaseRequests &&
-                                (key to j.jobId) !in runningJobs &&
-                                j.jobId !in nextResults &&
-                                lostReq.pairingEpoch == key.pairingEpoch &&
-                                lostReq.expectedDispatchEpoch == j.dispatchEpoch &&
-                                (lostReq.providerId.isBlank() || j.providerId.isBlank() || lostReq.providerId == j.providerId)
-                            ) {
-                                val req = EdgeResultRequest(
-                                    dispatchEpoch = lostReq.expectedDispatchEpoch,
-                                    state = "interrupted",
-                                    errorCode = EdgeErrorCode.EDGE_INTERNAL_ERROR.wire,
-                                )
-                                nextResults[lostReq.jobId] = EdgePendingResult(lostReq.jobId, req, now)
-                                matchedLostIds.add(lostReq.jobId)
-                                nextCompleted.add(lostReq.jobId)
-                                nextPending.remove(lostReq.jobId)
-                            }
+                val nextIntents = LinkedHashMap(prev.pendingLeaseRequests)
+                for ((id, frozenIntent) in targetIntents) {
+                    if ((key to id) in inFlightLeaseRequests) continue
+                    val lostReq = prev.pendingLeaseRequests[id]
+                    if (lostReq == null || lostReq != frozenIntent) continue
+                    val j = snapJobsById[id]
+                    if (j != null && (j.state == EdgeExecutionState.RECONCILING || j.state == EdgeExecutionState.ACCEPTED || j.state == EdgeExecutionState.RUNNING)) {
+                        if (j.execLeaseIssued &&
+                            id !in prev.activeLeases &&
+                            (key to id) !in runningJobs &&
+                            id !in nextResults &&
+                            lostReq.pairingEpoch == key.pairingEpoch &&
+                            lostReq.expectedDispatchEpoch == j.dispatchEpoch &&
+                            (lostReq.providerId.isBlank() || j.providerId.isBlank() || lostReq.providerId == j.providerId)
+                        ) {
+                            val req = EdgeResultRequest(
+                                dispatchEpoch = lostReq.expectedDispatchEpoch,
+                                state = "interrupted",
+                                errorCode = EdgeErrorCode.EDGE_INTERNAL_ERROR.wire,
+                            )
+                            nextResults[id] = EdgePendingResult(id, req, now)
+                            nextCompleted.add(id)
+                            nextPending.remove(id)
+                            nextIntents.remove(id)
                         }
-                    } else if (j.state == EdgeExecutionState.PENDING_APPROVAL && j.cancelRequestedAt == null) {
-                        nextPending[j.jobId] = j
-                    } else if (j.state == EdgeExecutionState.QUEUED && j.cancelRequestedAt == null &&
-                        j.jobId in prev.pendingLeaseRequests && (key to j.jobId) !in inFlightLeaseRequests &&
-                        j.jobId !in nextCompleted && j.jobId !in prev.activeLeases && j.jobId !in prev.canceledJobIds
+                    } else if (j != null && j.state == EdgeExecutionState.PENDING_APPROVAL && j.cancelRequestedAt == null) {
+                        nextPending[id] = j
+                        nextIntents.remove(id)
+                    } else if (j != null && j.state == EdgeExecutionState.QUEUED && j.cancelRequestedAt == null &&
+                        id !in nextCompleted && id !in prev.activeLeases && id !in prev.canceledJobIds
                     ) {
-                        nextPending[j.jobId] = j
+                        nextPending[id] = j
+                        nextIntents.remove(id)
                         queuedToRetry.add(j)
+                    } else {
+                        nextPending.remove(id)
+                        nextIntents.remove(id)
                     }
                 }
-                // Drop stale finished intents now that authoritative `/pending` resolved them; keep only currently in-flight ones.
-                val keptIntents = prev.pendingLeaseRequests.filterKeys { id ->
-                    id !in matchedLostIds && (key to id) in inFlightLeaseRequests
-                }
-                // Also remove pending cards that server no longer holds as pending/queued.
-                val cleanedPending = nextPending.filterKeys { id -> id in serverJobIds && id !in nextCompleted }
+                // Preserve `prev.cursor`, unrelated `pendingJobs`, and any newly created `pendingLeaseRequests` (#6846).
                 prev.copy(
-                    cursor = snap.cursor,
-                    pendingJobs = cleanedPending,
+                    pendingJobs = nextPending,
                     completedJobIds = nextCompleted,
-                    pendingLeaseRequests = keptIntents,
+                    pendingLeaseRequests = nextIntents,
                     pendingResults = nextResults,
                 )
             }

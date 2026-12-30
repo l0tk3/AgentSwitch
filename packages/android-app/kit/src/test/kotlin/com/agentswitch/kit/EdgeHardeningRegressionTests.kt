@@ -984,14 +984,15 @@ class EdgeHardeningRegressionTests {
         assertEquals("interrupted", lostResults.single().jsonBody!!["state"]?.jsonPrimitive?.content)
         assertTrue(lostStore.load(lKey).pendingLeaseRequests.isEmpty())
 
-        // 7. #6827: Continuously live stream (no reconnect) reconciles finished uncertain intent on a healthy heartbeat!
+        // 7. #6827/#6846: Continuously live stream (no reconnect) reconciles finished uncertain intent on a healthy heartbeat WITHOUT advancing cursor!
         var liveClock = 100_000L
+        var liveCursor = 6L
         var livePending = """[{"jobId":"j-live","providerId":"device:d","pairingEpoch":"p","dispatchEpoch":0,"execLeaseIssued":false,"capabilityId":"mobile.net.path","manifestHash":"${f3.hash}","requesterScope":"local:terminal:t:se1","executionState":"pending_approval","deliveryState":"pending","paramsDigest":"${f3.digest}","deadlineAt":200000}]"""
         val liveTransport = FakeTransport({ req, _ ->
             val code = if (req.path.endsWith("/approval")) 503 else 200
             val body = when {
                 req.path.endsWith("/register") -> """{"provider":{"providerId":"device:d","pairingEpoch":"p","manifestHash":"${f3.hash}"}}"""
-                req.path.endsWith("/pending") -> """{"snapshot":true,"cursor":6,"pairingEpoch":"p","jobs":$livePending}"""
+                req.path.endsWith("/pending") -> """{"snapshot":true,"cursor":$liveCursor,"pairingEpoch":"p","jobs":$livePending}"""
                 req.path.endsWith("/approval") -> """{"error":"edge_internal_error"}"""
                 req.path.endsWith("/result") -> """{"ok":true,"jobId":"j-live","executionState":"interrupted","deliveryAcked":true}"""
                 else -> """{"ok":true}"""
@@ -1018,12 +1019,24 @@ class EdgeHardeningRegressionTests {
         liveCo.updateGate(f3.gate)
         val (liveKey, _) = liveCo.syncAndReconcile(liveApi, "fp", "d", this)
         assertFailsWith<APIError> { liveCo.approveJob("j-live", this) }
-        livePending = """[{"jobId":"j-live","providerId":"device:d","pairingEpoch":"p","dispatchEpoch":1,"execLeaseIssued":true,"capabilityId":"mobile.net.path","manifestHash":"${f3.hash}","requesterScope":"local:terminal:t:se1","executionState":"accepted"}]"""
+        // Even if `/pending` returns a higher cursor=9 with another brand-new job, live intent reconcile MUST NOT advance cursor so SSE seq=7 still delivers & ACKs the new job (#6846)!
+        liveCursor = 9L
+        livePending = """[
+            {"jobId":"j-live","providerId":"device:d","pairingEpoch":"p","dispatchEpoch":1,"execLeaseIssued":true,"capabilityId":"mobile.net.path","manifestHash":"${f3.hash}","requesterScope":"local:terminal:t:se1","executionState":"accepted"},
+            {"jobId":"j-new","providerId":"device:d","pairingEpoch":"p","dispatchEpoch":0,"execLeaseIssued":false,"capabilityId":"mobile.net.path","manifestHash":"${f3.hash}","requesterScope":"local:terminal:t:se1","executionState":"pending_approval","deliveryState":"pending","paramsDigest":"${f3.digest}","deadlineAt":200000}
+        ]"""
         liveClock += 3_000L
         liveCo.handleStreamEvent(liveApi, liveKey, EdgeStreamEvent.Heartbeat(EdgeHeartbeatChallenge("d", "p", "conn", liveClock)), this)
         val liveResults = liveTransport.requests.filter { it.path.endsWith("/result") }
         assertEquals(1, liveResults.size)
         assertEquals("interrupted", liveResults.single().jsonBody!!["state"]?.jsonPrimitive?.content)
         assertTrue(liveStore.load(liveKey).pendingLeaseRequests.isEmpty())
+        assertEquals(6L, liveStore.load(liveKey).cursor)
+        // Subsequent SSE event seq=7 for `j-new` is NOT dropped as duplicate and IS ACKed!
+        val newJob = f3.job.copy(jobId = "j-new", capabilityId = EdgeCapabilities.MOBILE_NET_PATH, targetOrigin = null)
+        liveCo.handleStreamEvent(liveApi, liveKey, EdgeStreamEvent.JobPendingApproval(7L, newJob, "d", "p"), this)
+        assertEquals(7L, liveStore.load(liveKey).cursor)
+        assertTrue("j-new" in liveStore.load(liveKey).pendingJobs)
+        assertTrue(liveTransport.paths.any { it.endsWith("/j-new/notice-ack") })
     }
 }
