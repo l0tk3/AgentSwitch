@@ -3,8 +3,6 @@
 import { randomBytes } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
-import type { Dialer } from "../nodes/dial.js";
-import type { Peer } from "../nodes/book.js";
 import type { PasswordBook } from "../vault/passwords.js";
 import type { RedactionStore } from "../vault/words.js";
 import {
@@ -109,12 +107,40 @@ export type EdgeInvokeRequest = {
   readonly waitSec?: number;
 };
 
+/** Structural peer record & dialer contracts (keeps `edge/` decoupled from `nodes/` per `tests/layers.test.ts`). */
+export type EdgePeerRecord = {
+  readonly id: string;
+  readonly name: string;
+  readonly fingerprint: string;
+  readonly port: number;
+  readonly last: string | null;
+  readonly lan: readonly string[];
+  readonly tailnet: readonly string[];
+  readonly deviceId: string;
+  readonly token: string;
+  readonly pairedAt: number;
+};
+
 export type EdgePeerMesh = {
   readonly book: {
-    list(): readonly Peer[];
-    getById(id: string): Peer | undefined;
+    list(): readonly EdgePeerRecord[];
+    getById(id: string): EdgePeerRecord | undefined;
   };
-  readonly dialer: Pick<Dialer, "reach" | "json">;
+  readonly dialer: {
+    reach(node: {
+      readonly fingerprint: string;
+      readonly port: number;
+      readonly last: string | null;
+      readonly lan: readonly string[];
+      readonly tailnet: readonly string[];
+    }): Promise<string | null>;
+    json(
+      target: { readonly host: string; readonly port: number; readonly fingerprint: string },
+      method: string,
+      path: string,
+      opts?: { readonly token?: string; readonly json?: unknown; readonly timeoutMs?: number },
+    ): Promise<{ readonly status: number; readonly body: Record<string, unknown> }>;
+  };
 };
 
 export type EdgeEngineDeps = {
@@ -150,7 +176,7 @@ function utf8SafeEnd(buf: Buffer, start: number, maxBytes: number): number {
 }
 
 /** Stable pairing identity for a peer node (full cert fingerprint + outbound deviceId + pairedAt + token; never mutable display `name`; #7445). */
-function peerPairingKeyOf(peer: Peer): string {
+function peerPairingKeyOf(peer: EdgePeerRecord): string {
   return sha256Hex(`${peer.fingerprint}\0${peer.deviceId}\0${peer.pairedAt}\0${peer.token}`);
 }
 
@@ -1638,7 +1664,7 @@ export class EdgeEngine {
   // 1-Hop Peer Node Consumer Mesh (#7393, #7407)
   // ---------------------------------------------------------------------------
 
-  private requirePeer(providerOrPeerId: string): { readonly mesh: EdgePeerMesh; readonly peer: Peer } {
+  private requirePeer(providerOrPeerId: string): { readonly mesh: EdgePeerMesh; readonly peer: EdgePeerRecord } {
     const mesh = this.deps.peerMesh?.();
     if (!mesh) throw new EdgeError(404, "edge_not_found", `unknown node provider: node:${providerOrPeerId}`);
     const peer = mesh.book.getById(providerOrPeerId);
@@ -1658,7 +1684,7 @@ export class EdgeEngine {
 
   private async dialPeerJson(
     mesh: EdgePeerMesh,
-    peer: Peer,
+    peer: EdgePeerRecord,
     method: string,
     path: string,
     opts: { readonly json?: unknown; readonly timeoutMs?: number; readonly beforeSend?: () => void } = {},
@@ -1714,7 +1740,7 @@ export class EdgeEngine {
     throw new EdgeError(safeStatus, code);
   }
 
-  private parsePeerLocalProvider(peer: Peer, body: Record<string, unknown>): EdgeProvider | null {
+  private parsePeerLocalProvider(peer: EdgePeerRecord, body: Record<string, unknown>): EdgeProvider | null {
     const list = Array.isArray(body.providers) ? body.providers : [];
     // Strictly 1-hop: accept ONLY the peer's own `kind === "local"` provider (never re-expose mobile/nested nodes).
     const raw = list.find(
@@ -1933,7 +1959,7 @@ export class EdgeEngine {
 
   private async fetchAndRedactPeerResult(
     mesh: EdgePeerMesh,
-    peer: Peer,
+    peer: EdgePeerRecord,
     remoteJobId: string,
     requesterTerminalId: string,
     peerSessionEpoch: string,
