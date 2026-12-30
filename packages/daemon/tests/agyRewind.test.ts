@@ -3,7 +3,7 @@
 
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { Hono } from "hono";
 import { describe, expect, it } from "vitest";
@@ -894,6 +894,71 @@ describe("SeatRewind end-to-end for agy", () => {
         expect(after.session?.id).toBe(OLD_ID);
         expect(s.events).not.toContain(`DELETE /sessions/agy/${OLD_ID}`);
       }
+    }
+  });
+
+  it("RoomStore.save does not pollute memory cache on putRoom failure so retry persists third-room session to SQLite (#6933/#6935)", async () => {
+    for (const via of ["terminal", "recall"] as const) {
+      let thirdRoomId = "";
+      let thirdMember = "";
+      let failOnce = true;
+      const s = setupSeat(async () => {
+        if (!thirdRoomId) {
+          thirdRoomId = s.store.create({ name: "disk-fail-third" }).id;
+          const st = s.store.seat(thirdRoomId, { terminal: "t-agy-1", was: s.was });
+          thirdMember = st.member!;
+        }
+        return { id: NEW_ID };
+      });
+      const db = (s.store as unknown as { db: { putRoom: (id: string, body: string) => void } }).db;
+      const origPut = db.putRoom.bind(db);
+      db.putRoom = (id, body) => {
+        if (id === thirdRoomId && body.includes(OLD_ID) && failOnce) {
+          failOnce = false;
+          throw new Error("simulated disk write failure");
+        }
+        return origPut(id, body);
+      };
+
+      // First attempt fails during note(thirdRoomId) -> aborts before stopping t-agy-1 AND leaves cache clean
+      if (via === "terminal") {
+        await expect(s.rewind.rewindTerminal("t-agy-1", (await s.rewind.pointsOf("t-agy-1")).points[0]!.id)).rejects.toThrow();
+      } else {
+        const first = await s.rewind.recall(s.room.id, 4);
+        expect(first.rewound[0]).toMatchObject({ ok: false });
+      }
+      expect(s.store.get(thirdRoomId).seats.find((row) => row.member === thirdMember)?.session).toBeUndefined();
+
+      // Second attempt: disk recovers, org.stop succeeds, then resume fails -> third-room OLD_ID must be persisted in SQLite
+      const d = (s.rewind as unknown as { d: { callLocal: (m: string, p: string, b?: unknown) => Promise<{ status: number; body: unknown }> } }).d;
+      const origCall = d.callLocal;
+      d.callLocal = async (m, p, b) => {
+        if (m === "DELETE" && p.split("?")[0] === "/terminals/t-agy-1") s.infos.delete("t-agy-1");
+        if (m === "POST" && p === "/terminals/resume") return { status: 500, body: { error: "resume failed" } };
+        return origCall(m, p, b);
+      };
+      if (via === "terminal") {
+        await expect(s.rewind.rewindTerminal("t-agy-1", (await s.rewind.pointsOf("t-agy-1")).points[0]!.id)).rejects.toThrow();
+      } else {
+        const second = await s.rewind.rewind(s.room.id, s.dev, { kind: "recall", points: [{ kind: "handed", seq: 4 }] }, "recall");
+        expect(second.ok).toBe(false);
+      }
+      await s.rewind.dropping;
+
+      // Reopen RoomStore from disk to prove third-room session was persisted in SQLite, not just memory
+      const reopened = new RoomStore(dirname(dirname(s.transcriptPath)));
+      follow(reopened, [{
+        id: "unrelated",
+        session: "another-session",
+        cwd: "/work",
+        exited: false,
+        resumedFrom: null,
+        forked: false,
+        was: s.was,
+      }]);
+      const reloadedSeat = reopened.get(thirdRoomId).seats.find((row) => row.member === thirdMember)!;
+      expect(reloadedSeat.session?.id).toBe(OLD_ID);
+      expect(reloadedSeat.terminal).not.toBe("unrelated");
     }
   });
 });

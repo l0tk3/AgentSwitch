@@ -2522,8 +2522,8 @@ export class RoomStore {
 
   private save(given: Room): Room {
     const room = this.merged(given);
-    this.all().set(room.id, room);
     this.db.putRoom(room.id, JSON.stringify(room));
+    this.all().set(room.id, room);
     if (this.inTx) this.pendingRecords.push({ room });
     else this.writeRecord(room);
     return room;
