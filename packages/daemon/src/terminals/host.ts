@@ -2835,9 +2835,11 @@ export class TerminalHost {
       const now = (): string => s.status;
       while (this.sessions.get(id) === s && now() !== "idle" && now() !== "exited" && this.o.now() < until) {
         await new Promise((r) => setTimeout(r, step));
-        if (!retriedEsc && waitMs >= 2000 && this.o.now() - started >= 1500 && this.sessions.get(id) === s && now() === "working" && !this.stillWaiting(s) && !this.choicesNow(s)) {
+        if (this.sessions.get(id) !== s || now() === "idle" || now() === "exited") break;
+        if (held(true)) break;
+        if (!retriedEsc && waitMs >= 2000 && this.o.now() - started >= 1500 && now() === "working" && s.proc) {
           retriedEsc = true;
-          s.proc!.write("\x1b");
+          s.proc.write("\x1b");
         }
       }
       // Interrupted, it may still be drawing: a moment for its input to come back.

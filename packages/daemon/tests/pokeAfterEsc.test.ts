@@ -104,4 +104,37 @@ describe("poke", () => {
     expect(await host.poke(id, "poke-words", { stepMs: 20, waitMs: 100 })).toEqual({ given: false, why: "屏幕上没看到它的输入框" });
     expect(sent).toEqual([]);
   }, 15_000);
+
+  it("does not send follow-up Esc when screen becomes draft, /clear, ! shell, or setup after first Esc, but retries when still working with hidden input (#7053)", async () => {
+    for (const [label, screen, expectEscCount] of [
+      ["draft", "❯ user draft", 1],
+      ["slash", "❯ /clear", 1],
+      ["shell", "› example\r\n! ls", 1],
+      ["setup", "Paste code here if prompted\r\n❯ ", 1],
+      ["still-working-hidden", "Building target...\r\nstep 2/4", 2],
+    ] as const) {
+      let nowMs = 1_000_000;
+      const host = new TerminalHost({ launcher, now: () => nowMs });
+      hosts.push(host);
+      const { id } = await host.spawn({ harness: "claude-code", cwd: tmpdir() });
+      await until(() => host.get(id)!.title === "fake agent");
+      const s = (host as unknown as { sessions: Map<string, { term: { write: (d: string, cb: () => void) => void }; proc: { write: (d: string) => void }; hookToken: string }> }).sessions.get(id)!;
+      await new Promise<void>((r) => s.term.write("\x1b[2J\x1b[H❯ ", r));
+      await host.hook(id, s.hookToken, { event: "UserPromptSubmit", payload: {} });
+      await until(() => host.get(id)!.status === "working");
+      const writes: string[] = [];
+      s.proc.write = (d: string) => { writes.push(d); };
+      const poked = host.poke(id, "poke-msg", { stepMs: 10, waitMs: 2500 });
+      await new Promise<void>((r) => s.term.write(`\x1b[2J\x1b[H${screen}`, r));
+      // Advance fake clock past 1500ms retry threshold and then past 2500ms timeout
+      await sleep(25);
+      nowMs += 1600;
+      await sleep(30);
+      nowMs += 1200;
+      const res = await poked;
+      expect(res.given, label).toBe(false);
+      expect(writes.filter((w) => w === "\x1b").length, label).toBe(expectEscCount);
+      expect(writes.join(""), label).not.toContain("poke-msg");
+    }
+  }, 15_000);
 });
