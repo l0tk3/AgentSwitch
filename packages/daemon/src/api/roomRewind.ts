@@ -143,6 +143,22 @@ export class SeatRewind {
     }
   }
 
+  /** Ensure a verified local seat has `session` persisted on RoomStore before `org.stop` removes its live terminal
+   *  from `TerminalHost` (#6909: `host.remove` drops `host.get(oldTerminal)` before post-stop `seatStillMatches`). */
+  private ensureSeatNoted(
+    roomId: string,
+    handle: string,
+    expectedTerminal: string | undefined,
+    session: SeatSession,
+    expectedMember: string | undefined,
+  ): boolean {
+    if (!this.seatStillMatches(roomId, handle, expectedTerminal, session.id, expectedMember)) return false;
+    const cur = this.d.rooms.get(roomId).seats.find((s) => s.handle === handle);
+    if (!cur || cur.remote) return false;
+    if (!cur.session) this.d.rooms.note(roomId, handle, session);
+    return this.seatStillMatches(roomId, handle, expectedTerminal, session.id, expectedMember);
+  }
+
   /** Whether any active room seat or live terminal still references `sessionId` or `oldTerminal`. */
   private sourceStillReferenced(sessionId: string, oldTerminal: string | undefined): boolean {
     for (const r of this.d.rooms.list()) {
@@ -168,7 +184,10 @@ export class SeatRewind {
   /** Best-effort cleanup of an unused forked session when a rewind aborts after `forkAgy` already created `id`. */
   private async cleanupOrphanFork(agent: string, id: string): Promise<void> {
     if (!this.d.callLocal) return;
-    try { await this.d.callLocal("DELETE", `/sessions/${agent}/${encodeURIComponent(id)}`); } catch { /* best effort */ }
+    if (agent === "agy" && this.sourceStillReferenced(id, undefined)) return;
+    try {
+      await this.d.callLocal("DELETE", `/sessions/${agent}/${encodeURIComponent(id)}`, agent === "agy" ? { auto: true } : undefined);
+    } catch { /* best effort */ }
   }
 
   /** Takes one seat back. `skip`: messages not given to it again. Claude Code and Codex: the record cut as a new
@@ -287,9 +306,30 @@ export class SeatRewind {
           await this.cleanupOrphanFork("agy", made.id);
           return { handle, ok: false, error: "终端会话已变更，已取消退回" };
         }
+        // Persist verified session onto any un-noted local seats before `org.stop` removes the terminal from `host` (#6909).
+        try {
+          if (!this.ensureSeatNoted(roomId, handle, seat.terminal, session, seat.member)) {
+            await this.cleanupOrphanFork("agy", made.id);
+            return { handle, ok: false, error: "成员会话已变更，已取消退回" };
+          }
+          for (const o of elsewhere) {
+            if (!this.seatStillMatches(o.room, o.handle, o.terminal, session.id, o.member)) continue;
+            this.ensureSeatNoted(o.room, o.handle, o.terminal, o.session, o.member);
+          }
+        } catch {
+          await this.cleanupOrphanFork("agy", made.id);
+          return { handle, ok: false, error: "写入成员会话失败，已取消退回" };
+        }
         this.d.noteProfile(made.id, session.profile ?? null, "agy");
         const was = seat.rewound?.record;
-        await stop();
+        if (seat.terminal && info && info.status !== "exited") {
+          const stopped = await org.stop(seat.terminal);
+          const afterStop = this.d.host()?.get(seat.terminal);
+          if (!stopped && afterStop?.status !== "exited") {
+            await this.cleanupOrphanFork("agy", made.id);
+            return { handle, ok: false, error: "原终端未能停止，已取消退回" };
+          }
+        }
         if (!this.seatStillMatches(roomId, handle, seat.terminal, session.id, seat.member)) {
           await this.cleanupOrphanFork("agy", made.id);
           return { handle, ok: false, error: "成员会话已变更，已取消退回" };
@@ -315,7 +355,7 @@ export class SeatRewind {
             if (siblingHanded.length) this.d.rooms.redeliver(o.room, o.handle, siblingHanded, []);
             this.d.changed?.(o.room);
           } catch {
-            if (this.seatStillMatches(o.room, o.handle, o.terminal, session.id, o.member)) allRebound = false;
+            allRebound = false;
           }
         }
         const done = finish(cut, started.id, path, cut.line);
@@ -325,6 +365,7 @@ export class SeatRewind {
           if (this.d.keep) this.dropping = this.dropRecord("agy", session.id, made.id, seat.terminal);
           else this.d.reidentified?.("agy", session.id, made.id);
         }
+        if (!allRebound) return { ...done, ok: false, error: "部分跨群席位同步失败，已保留原会话记录" };
         return done;
       }
 
@@ -598,8 +639,28 @@ export class SeatRewind {
           await this.cleanupOrphanFork("agy", made.id);
           throw new RoomError(409, "终端会话已变更，已取消退回");
         }
+        // Persist verified session onto un-noted local seats before `org.stop` removes `terminal` from `host` (#6909).
+        for (const { room, seat } of sits) {
+          if (!this.seatStillMatches(room.id, seat.handle, terminal, session.id, seat.member)) continue;
+          try {
+            if (!this.ensureSeatNoted(room.id, seat.handle, terminal, seat.session ?? session, seat.member)) {
+              await this.cleanupOrphanFork("agy", made.id);
+              throw new RoomError(409, "成员会话已变更，已取消退回");
+            }
+          } catch (err) {
+            await this.cleanupOrphanFork("agy", made.id);
+            throw err instanceof RoomError ? err : new RoomError(409, "写入成员会话失败，已取消退回");
+          }
+        }
         this.d.noteProfile(made.id, session.profile ?? null, "agy");
-        if (info.status !== "exited") await org.stop(terminal);
+        if (info.status !== "exited") {
+          const stopped = await org.stop(terminal);
+          const afterStop = this.d.host()?.get(terminal);
+          if (!stopped && afterStop?.status !== "exited") {
+            await this.cleanupOrphanFork("agy", made.id);
+            throw new RoomError(409, "原终端未能停止，已取消退回");
+          }
+        }
         const started = await org.resume({ agent, cwd: session.cwd, session: made.id, ...(session.profile ? { profile: session.profile } : {}), ...(session.model ? { model: session.model } : {}), ...(session.effort ? { effort: session.effort } : {}), ...(session.mode ? { mode: session.mode } : {}) });
         const now = this.d.host()?.get(started.id);
         let allRebound = true;
@@ -613,7 +674,7 @@ export class SeatRewind {
             this.d.rooms.redeliver(room.id, seat.handle, handed.filter((n) => !left.includes(n)), left);
             this.d.changed?.(room.id);
           } catch {
-            if (this.seatStillMatches(room.id, seat.handle, terminal, session.id, seat.member)) allRebound = false;
+            allRebound = false;
           }
         }
         const canDropSource = allRebound && !this.sourceStillReferenced(session.id, terminal);
@@ -621,6 +682,7 @@ export class SeatRewind {
           if (this.d.keep) this.dropping = this.dropRecord("agy", session.id, made.id, terminal);
           else this.d.reidentified?.("agy", session.id, made.id);
         }
+        if (!allRebound) throw new RoomError(409, "部分群席位同步失败，已保留原会话记录");
         return { terminal: started.id, restored: [] };
       }
 

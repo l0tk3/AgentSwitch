@@ -5,8 +5,10 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { Hono } from "hono";
 import { describe, expect, it } from "vitest";
 import { SeatRewind, type RewindDeps } from "../src/api/roomRewind.js";
+import { mountSessions } from "../src/api/sessions.js";
 import {
   agyCutAtPoint,
   agyCutBeforeHanded,
@@ -406,7 +408,7 @@ describe("forkAgySession (ACP session/fork helper)", () => {
 });
 
 describe("SeatRewind end-to-end for agy", () => {
-  function setupSeat(forkImpl?: NonNullable<RewindDeps["forkAgy"]>) {
+  function setupSeat(forkImpl?: NonNullable<RewindDeps["forkAgy"]>, skipNote = false) {
     const home = mkdtempSync(join(tmpdir(), "as-agy-seat-"));
     let now = Date.UTC(2026, 11, 30, 10, 0, 0);
     const store = new RoomStore(home, () => now);
@@ -415,8 +417,10 @@ describe("SeatRewind end-to-end for agy", () => {
     const was = { agent: "agy", name: "dev", cwd: "/work", model: "gemini-4-neon-high", profile: "work-key" };
     const dev = store.seat(room.id, { terminal: "t-agy-1", was }).handle;
     const otherHandle = store.seat(otherRoom.id, { terminal: "t-agy-1", was }).handle;
+    if (!skipNote) {
     store.note(room.id, dev, { id: OLD_ID, cwd: "/work", profile: "work-key" });
     store.note(otherRoom.id, otherHandle, { id: OLD_ID, cwd: "/work", profile: "work-key" });
+    }
 
     const post = (text: string, from: string, to: string[]) => {
       now += 60_000;
@@ -723,6 +727,129 @@ describe("SeatRewind end-to-end for agy", () => {
       await s.rewind.rewindTerminal("t-agy-1", (await s.rewind.pointsOf("t-agy-1")).points[0]!.id);
       await s.rewind.dropping;
       expect(s.events.filter((x) => x === `DELETE /sessions/agy/${OLD_ID}`)).toHaveLength(boundDuring409 ? 1 : 2);
+    }
+  });
+
+  it("refuses replacement on stop failure, retains source on partial sibling failure, and protects orphan cleanup with auto (#6906)", async () => {
+    for (const how of ["terminal", "recall"] as const) {
+      // 1) DELETE /terminals/:id fails (503) while old terminal is still live -> never resume replacement
+      const sStop = setupSeat();
+      const dStop = (sStop.rewind as unknown as { d: { callLocal: (m: string, p: string, b?: unknown) => Promise<{ status: number; body: unknown }> } }).d;
+      const origStopCall = dStop.callLocal;
+      dStop.callLocal = async (m, p, b) => {
+        if (m === "DELETE" && p === "/terminals/t-agy-1") {
+          sStop.events.push(`${m} ${p}`);
+          return { status: 503, body: { error: "not stopped" } };
+        }
+        return origStopCall(m, p, b);
+      };
+      if (how === "terminal") {
+        await expect(sStop.rewind.rewindTerminal("t-agy-1", (await sStop.rewind.pointsOf("t-agy-1")).points[0]!.id)).rejects.toThrow(/原终端未能停止/);
+      } else {
+        const res = await sStop.rewind.recall(sStop.room.id, 4);
+        expect(res.rewound[0]).toMatchObject({ ok: false, error: "原终端未能停止，已取消退回" });
+      }
+      await sStop.rewind.dropping;
+      expect(sStop.events).toContain("DELETE /terminals/t-agy-1");
+      expect(sStop.events).not.toContain(`POST /terminals/resume ${NEW_ID}`);
+      expect(sStop.reidentified).toEqual([]);
+
+      // 2) Sibling rebind+note succeed, then redeliver throws -> report failure and retain OLD_ID
+      const sPart = setupSeat();
+      const seq = sPart.store.post(sPart.otherRoom.id, { from: "you", text: "design", to: [sPart.otherHandle] }).seq;
+      sPart.store.setReceipt(sPart.otherRoom.id, seq, sPart.otherHandle, null);
+      const lines = sampleTranscript();
+      lines[12] = JSON.stringify({ ...JSON.parse(lines[12]!), content: `<USER_REQUEST>\n${roomEnv("design", seq, "design")}\n</USER_REQUEST>` });
+      writeFileSync(sPart.transcriptPath, `${lines.join("\n")}\n`);
+      const origRedeliver = sPart.store.redeliver.bind(sPart.store);
+      sPart.store.redeliver = (...args) => {
+        if (args[0] === sPart.otherRoom.id) throw new Error("simulated redeliver failure");
+        return origRedeliver(...args);
+      };
+      if (how === "terminal") {
+        await expect(sPart.rewind.rewindTerminal("t-agy-1", (await sPart.rewind.pointsOf("t-agy-1")).points[0]!.id)).rejects.toThrow(/部分群席位同步失败/);
+      } else {
+        const res = await sPart.rewind.recall(sPart.room.id, 4);
+        expect(res.rewound[0]).toMatchObject({ ok: false, error: "部分跨群席位同步失败，已保留原会话记录" });
+      }
+      await sPart.rewind.dropping;
+      expect(sPart.events).not.toContain(`DELETE /sessions/agy/${OLD_ID}`);
+      expect(sPart.reidentified).toEqual([]);
+    }
+
+    // 3) Orphan fork cleanup passes { auto: true } so a room referencing NEW_ID inside elsewhere blocks removal
+    const sOrphan = setupSeat();
+    const removed: string[] = [];
+    let duringHit = false;
+    const api = new Hono();
+    mountSessions(api, {
+      rooms: sOrphan.store,
+      sessions: {
+        find: () => ({ active: false }),
+        remove: async (_a: string, id: string) => { removed.push(id); return { removed: [id], failed: [] }; },
+      },
+      terminals: {
+        host: { list: () => [] },
+        elsewhere: async () => {
+          if (!duringHit) {
+            duringHit = true;
+            const other = sOrphan.store.create({ name: "another" });
+            const x = sOrphan.store.seat(other.id, { terminal: "different", was: sOrphan.was });
+            sOrphan.store.note(other.id, x.handle, { id: NEW_ID, cwd: "/work" });
+          }
+          return null;
+        },
+      },
+    } as never);
+    const dOrphan = (sOrphan.rewind as unknown as { d: { callLocal: (m: string, p: string, b?: unknown) => Promise<{ status: number; body: unknown }> } }).d;
+    const origOrphanCall = dOrphan.callLocal;
+    dOrphan.callLocal = async (m, p, b) => {
+      if (m === "POST" && p === "/terminals/resume") {
+        sOrphan.store.rebind(sOrphan.room.id, sOrphan.dev, "replacement", sOrphan.was, { fresh: true });
+      }
+      if (m === "DELETE" && p.startsWith("/sessions/agy/")) {
+        const res = await api.request(p, {
+          method: m,
+          ...(b === undefined ? {} : { headers: { "content-type": "application/json" }, body: JSON.stringify(b) }),
+        });
+        return { status: res.status, body: await res.json() };
+      }
+      return origOrphanCall(m, p, b);
+    };
+    const res = await sOrphan.rewind.recall(sOrphan.room.id, 4);
+    await sOrphan.rewind.dropping;
+    expect(res.rewound[0]).toMatchObject({ ok: false });
+    expect(duringHit).toBe(true);
+    expect(removed).not.toContain(NEW_ID);
+  });
+
+  it("persists verified session on un-noted local seats before org.stop removes terminal from host (#6909)", async () => {
+    for (const how of ["terminal", "recall"] as const) {
+      const s = setupSeat(undefined, true);
+      expect(s.store.get(s.room.id).seats.find((x) => x.handle === s.dev)?.session).toBeUndefined();
+      expect(s.store.get(s.otherRoom.id).seats.find((x) => x.handle === s.otherHandle)?.session).toBeUndefined();
+      const d = (s.rewind as unknown as { d: { callLocal: (m: string, p: string, b?: unknown) => Promise<{ status: number; body: unknown }> } }).d;
+      const origCall = d.callLocal;
+      d.callLocal = async (m, p, b) => {
+        if (m === "DELETE" && p.split("?")[0] === "/terminals/t-agy-1") s.infos.delete("t-agy-1");
+        return origCall(m, p, b);
+      };
+      if (how === "terminal") {
+        await s.rewind.rewindTerminal("t-agy-1", (await s.rewind.pointsOf("t-agy-1")).points[0]!.id);
+      } else {
+        const res = await s.rewind.recall(s.room.id, 4);
+        expect(res.rewound.find((r) => r.handle === s.dev)).toMatchObject({ ok: true, terminal: "t-agy-2" });
+      }
+      await s.rewind.dropping;
+      expect(s.infos.has("t-agy-1")).toBe(false);
+      expect(s.store.get(s.room.id).seats.find((x) => x.handle === s.dev)).toMatchObject({
+        terminal: "t-agy-2",
+        session: { id: NEW_ID },
+      });
+      expect(s.store.get(s.otherRoom.id).seats.find((x) => x.handle === s.otherHandle)).toMatchObject({
+        terminal: "t-agy-2",
+        session: { id: NEW_ID },
+      });
     }
   });
 });
