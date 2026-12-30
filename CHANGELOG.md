@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.8.0
+
+- **Edge Capability Layer Phase 1 (Daemon, Mac, iOS & Android)**: Lets paired phones securely execute authorized LAN capabilities (`http.fetch`) on behalf of agents over reverse SSE with strict TLS certificate pinning and probing, per-network and per-scope authorization grants, network-epoch-bound `/claim` & `ExecLease` verification, crash-safe reconciliation across disconnects/revocations/pairing changes, and full approval & device management UI on Mac, iOS, and Android.
+- **Antigravity (`agy`) Rewind & Chat Room Recall (Daemon, Mac, iOS & Android)**: Adds fork-based checkpoint rewind for local `agy` sessions and Chat Room message recall across Daemon, Mac, iOS, and Android, with prefix-verified fork safety, atomic multi-room seat rebinding, and strict exclusion of remote seats and unsupported harnesses.
+- **Record Visual Layering & Structured Tasks (Mac, iOS & Android)**: Introduces a distinct `Worked` summary pill, a guided expanded steps container, indented `thinking` and streaming hierarchy, and structured `Tasks` JSON parsing (with graceful plain-text fallback) across Classic Light/Dark and Pixel Dark themes.
+- **Antigravity Provider Isolation, ACP Poke Reliability & Codex Resume Compatibility (Daemon)**: Isolates default `agy` Google OAuth `modelProvider` from Gemini API key profiles; hardens Chat Room `poke` and ACP waiter delivery with per-delivery handoff IDs, atomic batch confirmation, and zero PTY fallback; and registers a CAS-guarded least-privilege fallback `[permissions.agentswitch]` (`:read-only`) in `$CODEX_HOME/config.toml` when explicit `default_permissions` is already configured so sessions started in AgentSwitch can resume cleanly in ChatGPT / Codex Desktop App without altering legacy `trust_level` / `sandbox_mode` defaults (users without explicit `default_permissions` can select a permission profile when resuming in ChatGPT Desktop or opt into `default_permissions` in `config.toml`).
+
 ## v1.7.8
 
 - **Pixel Design System v3 Icons (Mac, iOS & Android)**: Upgrades the entire monochrome pixel icon set across Mac (79 icons), iOS (92 icons), and Android (92 icons) from a single unified 95-icon master sheet to 2× even-centered 1px wireframes (`26×26` Tier A, `22×22` Tier B / Settings / 6 Agent marks / mobile actions, `14×14` & `18×18` micro glyphs) that auto-adapt to every Light/Dark and custom palette while preserving exact physical proportions (`0.5pt`/cell on Mac Retina; calibrated integer pixel snapping across 2×/2.625×/3× on iOS and Android).
