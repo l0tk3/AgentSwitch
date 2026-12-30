@@ -28,18 +28,28 @@ struct ReleaseUpdateSection: View {
 
     var body: some View {
         Section {
-            ViewThatFits(in: .horizontal) {
-                HStack(alignment: .center, spacing: 10) {
-                    versionColumn.fixedSize(horizontal: true, vertical: false)
-                    Spacer(minLength: 12)
-                    actionControls
-                }
-                VStack(alignment: .leading, spacing: 8) {
-                    versionColumn
-                    HStack(spacing: 10) {
-                        Spacer(minLength: 0)
+            VStack(alignment: .leading, spacing: 6) {
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .center, spacing: 10) {
+                        versionTitle.fixedSize(horizontal: true, vertical: false)
+                        Spacer(minLength: 12)
                         actionControls
                     }
+                    VStack(alignment: .leading, spacing: 8) {
+                        versionTitle
+                        HStack(spacing: 10) {
+                            Spacer(minLength: 0)
+                            actionControls
+                        }
+                    }
+                }
+                if let subtitle {
+                    Text(subtitle.text)
+                        .font(.caption)
+                        .monospacedDigit()
+                        .foregroundStyle(subtitle.bad ? Color.red : Color.secondary)
+                        .lineLimit(2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
             .padding(.vertical, 2)
@@ -74,16 +84,8 @@ struct ReleaseUpdateSection: View {
         .task { await releases.refresh() }
     }
 
-    private var versionColumn: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text("AgentSwitch \(current)").lineLimit(1)
-            if let subtitle {
-                Text(subtitle.text)
-                    .font(.caption)
-                    .foregroundStyle(subtitle.bad ? Color.red : Color.secondary)
-                    .lineLimit(2)
-            }
-        }
+    private var versionTitle: some View {
+        Text("AgentSwitch \(current)").lineLimit(1)
     }
 
     @ViewBuilder

@@ -159,18 +159,26 @@ struct MenuContentView: View {
     /// the line when both do not fit in one), under them the two ways to be left alone.
     private func release(_ line: ReleaseOffer.Line) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 8) {
-                    releaseText(line).fixedSize()
+            if line.busy {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    releaseText(line).lineLimit(2).fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 8)
                     releaseButton(line)
                 }
-                VStack(alignment: .leading, spacing: 8) {
+            } else {
+                ViewThatFits(in: .horizontal) {
                     HStack(spacing: 8) {
-                        releaseText(line).lineLimit(3).fixedSize(horizontal: false, vertical: true)
-                        Spacer(minLength: 0)
+                        releaseText(line).fixedSize()
+                        Spacer(minLength: 8)
+                        releaseButton(line)
                     }
-                    releaseButton(line).padding(.leading, look.isClassic ? 18 : 0)
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 8) {
+                            releaseText(line).lineLimit(3).fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 0)
+                        }
+                        releaseButton(line).padding(.leading, look.isClassic ? 18 : 0)
+                    }
                 }
             }
             if line.busy, model.releases.state?.phase == "downloading" {
@@ -194,7 +202,7 @@ struct MenuContentView: View {
     private func releaseText(_ line: ReleaseOffer.Line) -> some View {
         HStack(spacing: 8) {
             if look.isClassic { Color.clear.frame(width: 10, height: 1) }
-            Text(line.text).mono(11).foregroundStyle(line.bad ? Color.failed : .secondary)
+            Text(line.text).mono(11).monospacedDigit().foregroundStyle(line.bad ? Color.failed : .secondary)
         }
     }
 

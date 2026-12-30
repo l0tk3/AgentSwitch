@@ -20,6 +20,7 @@ struct UpdateStrip: View {
                     PixelSprite(rows: PixelArt.square, pixel: 2, color: line.bad ? .failed : .signal)
                 }
                 Text(line.text)
+                    .monospacedDigit()
                     .foregroundStyle(line.bad ? Color.failed : Look.ink2)
                     .truncationMode(.middle)
                     .help(line.text)

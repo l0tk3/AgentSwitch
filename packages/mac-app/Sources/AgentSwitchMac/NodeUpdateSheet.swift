@@ -40,6 +40,9 @@ struct NodeUpdateSheet: View {
                             Text(progress.isVerifying
                                  ? "正在节点上校验安装包…"
                                  : summary.isEmpty ? "正在节点上下载安装包…" : "正在节点上下载安装包 · \(summary)")
+                                .monospacedDigit()
+                                .lineLimit(1)
+                                .truncationMode(.tail)
                         } else {
                             Text("正在节点上下载并校验安装包…")
                         }
