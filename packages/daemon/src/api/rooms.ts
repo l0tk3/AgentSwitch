@@ -257,7 +257,7 @@ const Asked = z.discriminatedUnion("op", [
   z.object({ op: z.literal("tools") }),
   z.object({ op: z.literal("watch"), version: z.string().max(2000) }),
   z.object({ op: z.literal("call"), name: z.string().min(1).max(100), args: z.record(z.string(), z.unknown()).optional() }),
-  z.object({ op: z.literal("wait") }),
+  z.object({ op: z.literal("wait"), handoffs: z.array(z.string().max(100)).max(100).optional() }),
   z.object({ op: z.literal("browser") }),
 ]);
 /** How long a `watch` is held, and how often it looks. */
@@ -1653,7 +1653,7 @@ export function mountRooms(app: Hono, deps: ApiDeps): void {
     if (!token || !body.ok || !kit || !delivery || !terminals) return c.json({ error: "bad room call" }, 400);
     try { terminals.profileOf(id, token); } catch { return c.json({ error: "unknown terminal or hook token" }, 403); }
     const asked = body.data;
-    if (asked.op === "wait") return c.json(await delivery.wait(id, c.req.raw.signal));
+    if (asked.op === "wait") return c.json(await delivery.wait(id, c.req.raw.signal, asked.handoffs));
     // The Kit's server of an agent that takes no MCP server for one start (agy, Grok): the browser session its
     // terminal was given, which it then carries beside the room's tools. None for the others: theirs is their own.
     if (asked.op === "browser") {

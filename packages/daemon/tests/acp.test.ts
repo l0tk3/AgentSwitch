@@ -523,4 +523,99 @@ describe("a terminal over ACP, through the service", () => {
     expect(replies).toContain("poke-text");
     expect(replies).not.toMatch(/piece0|private-terminal-text/);
   }, 15_000);
+
+  it.each(["lostWait", "lostStart", "rejoinBefore", "rejoinDuring"] as const)("recovers lost ACP wait/start handoffs and rejects relays after seat leave+rejoin (%s) (#7078)", async (mode) => {
+    const home = mkdtempSync(join(tmpdir(), `agentswitch-acp-7078-${mode}-`));
+    const cwd = mkdtempSync(join(tmpdir(), `agentswitch-acp-7078-cwd-${mode}-`));
+    let base = "", via = "", localKit = "";
+    const spec: AcpSpec = { command: [process.execPath, FAKE], auth: "key", quirks: { errorText: "^\\s*⚠\\s*agent executor error", emptyIsError: true } };
+    const launcher: Launcher = (req) => ({
+      file: process.execPath,
+      args: [ACP_DRIVER],
+      hooks: true,
+      acp: true,
+      env: { ...(process.env as Record<string, string>), TERM: "xterm-256color", AGENTSWITCH_TERMINAL_ID: req.id, AGENTSWITCH_TERMINAL_URL: via, AGENTSWITCH_TERMINAL_HOOK_TOKEN: (localKit = req.hookToken), AGENTSWITCH_ACP_SPEC: JSON.stringify(spec) },
+    });
+    const daemon = buildDaemon({ home, targetsPath: TARGETS_PATH, port: 0, opencodeBinary: "" }, { terminalLauncher: launcher });
+    const token = ensureLocalToken(home);
+    const port = await new Promise<number>((done) => {
+      const server = listenLocal(daemon, 0, (info: AddressInfo) => done(info.port), new LocalAuth(token));
+      closers.push(() => { daemon.terminals?.closeAll(); server.close(); daemon.close(); });
+    });
+    daemon.setLocalPort(port);
+    base = `http://127.0.0.1:${port}`;
+    const call = async (method: string, path: string, body?: unknown) => {
+      const res = await fetch(base + path, { method, headers: { authorization: `Bearer ${token}`, ...(body ? { "content-type": "application/json" } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}) });
+      return { status: res.status, json: (await res.json().catch(() => ({}))) as Record<string, any> };
+    };
+    let waits = 0, ends = 0, held = false, release = () => {};
+    const gate = new Promise<void>((r) => { release = r; });
+    const proxy = createServer((req, res) => {
+      const fwd = httpRequest(base + req.url!, { method: "POST", headers: { ...req.headers, host: new URL(base).host } }, (rr) => {
+        if (req.url === "/terminals/room" && mode === "lostWait" && waits === 1) {
+          rr.resume();
+          rr.on("end", () => { held = true; res.writeHead(503); res.end("{}"); });
+          return;
+        }
+        res.writeHead(rr.statusCode!, rr.headers);
+        rr.pipe(res);
+      });
+      fwd.on("error", () => { res.destroy(); });
+      if (req.url === "/terminals/room") { waits++; req.pipe(fwd); return; }
+      let raw = "";
+      req.on("data", (b: Buffer) => { raw += b.toString(); });
+      req.on("end", async () => {
+        const ev = JSON.parse(raw || "{}") as { event?: string };
+        if (ev.event === "AcpTurnEnd") ends++;
+        if (!held && ev.event === "AcpTurnStart" && mode === "lostStart") {
+          held = true;
+          res.writeHead(503);
+          res.end("{}");
+          fwd.destroy();
+          return;
+        }
+        if (!held && ((mode === "rejoinBefore" && ev.event === "AcpTurnStart") || (mode === "rejoinDuring" && ev.event === "AcpTurnEnd"))) {
+          held = true;
+          await gate;
+        }
+        fwd.end(raw);
+      });
+    });
+    await new Promise<void>((done) => { proxy.listen(0, "127.0.0.1", done); });
+    via = `http://127.0.0.1:${(proxy.address() as AddressInfo).port}`;
+    closers.push(() => { proxy.closeAllConnections(); proxy.close(); });
+    const started = await call("POST", "/terminals", { harness: "pi", cwd });
+    const id = started.json.terminal.id as string;
+    const host = daemon.terminals!;
+    await until(() => host.get(id)?.agentSessionId === "acp-session-1");
+    const tools = await fetch(`${base}/terminals/room`, { method: "POST", headers: { "x-agentswitch-terminal": id, authorization: `Bearer ${localKit}`, "content-type": "application/json" }, body: JSON.stringify({ op: "tools" }) });
+    expect(tools.status).toBe(200);
+    await tools.json();
+    const created = (await call("POST", "/rooms", { name: "r", terminals: [id] })).json;
+    const roomUrl = `/rooms/${created.room.id}`;
+    const handle = created.seats[1].handle as string;
+    await until(() => waits > 0);
+    const sent = await call("POST", `${roomUrl}/messages`, { text: `@${handle} handoff-7078` });
+    const msgSeq = sent.json.message.seq as number;
+    await until(() => held);
+    if (mode.startsWith("rejoin")) {
+      try {
+        expect((await call("DELETE", `${roomUrl}/seats/${handle}`)).status).toBe(200);
+        expect((await call("POST", `${roomUrl}/seats`, { terminal: id })).status).toBeLessThan(300);
+      } finally { release(); }
+      await until(() => ends >= 1);
+      await new Promise((r) => setTimeout(r, 150));
+      const snap = (await call("GET", roomUrl)).json;
+      const answers = (snap.messages as { from: string; replyTo?: number }[]).filter((m) => m.from === handle && m.replyTo === msgSeq);
+      expect(answers).toHaveLength(0);
+    } else {
+      await until(async () => {
+        const snap = (await call("GET", roomUrl)).json;
+        return ends === 1
+          && (snap.messages as { from: string; replyTo?: number }[]).some((m) => m.from === handle && m.replyTo === msgSeq)
+          && snap.receipts[msgSeq]?.[handle] === undefined;
+      });
+      expect(ends).toBe(1);
+    }
+  }, 15_000);
 });

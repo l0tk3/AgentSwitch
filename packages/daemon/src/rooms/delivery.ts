@@ -98,7 +98,7 @@ export class RoomDelivery {
   private readonly startedBy = new Map<string, "room" | "user">();
   /** What each terminal was last given, while its turn runs: the message it answers, and how far each of its rooms
    *  had gone then — what it posts after that is its answer (user #586: 默认全在群里回复). */
-  private readonly lastGiven = new Map<string, { readonly room: string; readonly seat: string; readonly message: Message; readonly upTo: ReadonlyMap<string, number> }>();
+  private readonly lastGiven = new Map<string, { readonly room: string; readonly seat: string; readonly member: string; readonly message: Message; readonly upTo: ReadonlyMap<string, number> }>();
   /** ACP room handoffs staged to `acpDriver` but not yet confirmed by `AcpTurnStart` (#7069, #7070). */
   private nextHandoff = 0;
   private readonly pendingHandoffs = new Map<string, { readonly terminal: string; readonly waiting: readonly { room: Room; seat: Seat; message: Message }[]; readonly text: string }>();
@@ -243,14 +243,25 @@ export class RoomDelivery {
 
   /** Confirms an ACP room handoff when its `AcpTurnStart` arrives, switching turn attribution and marking receipts
    *  `"delivered"` only once the new turn actually begins so any older turn's late `AcpTurnEnd` cannot leak or clear
-   *  this delivery (#7069, #7070). */
+   *  this delivery (#7069, #7070). Idempotent on retry (`#7078`), and verifies the original seat `(room, member,
+   *  terminal)` is still active so a leave+rejoin cannot inherit an old turn's attribution (`#7078`). */
   beginHandoff(terminal: string, handoff: string): null {
+    if (this.activeHandoff.get(terminal) === handoff) return null;
     const staged = this.pendingHandoffs.get(handoff);
     if (!staged || staged.terminal !== terminal) return null;
     this.pendingHandoffs.delete(handoff);
+    const valid = staged.waiting.filter((w) => {
+      try {
+        const room = this.o.store.get(w.room.id);
+        return room.seats.some((s) => s.member === w.seat.member && s.handle === w.seat.handle && s.left === undefined && s.terminal === terminal);
+      } catch {
+        return false;
+      }
+    });
+    if (!valid.length) return null;
     this.activeHandoff.set(terminal, handoff);
-    for (const w of staged.waiting) this.o.store.setReceipt(w.room.id, w.message.seq, w.seat.handle, "delivered");
-    this.counted(terminal, staged.waiting, staged.text);
+    for (const w of valid) this.o.store.setReceipt(w.room.id, w.message.seq, w.seat.handle, "delivered");
+    this.counted(terminal, valid, staged.text);
     return null;
   }
 
@@ -333,8 +344,16 @@ export class RoomDelivery {
     return `Do not stop current work. The user asked in channel "${room.name}" (queued for your main turn). Reply beside the turn in 2–3 sentences with progress and what remains. Do not act or call tools. User: "${said}"`;
   }
 
-  /** The agent's waiting program asks. One per terminal: a later one takes the place of the one before. */
-  wait(terminal: string, signal?: AbortSignal): Promise<Waited> {
+  /** The agent's waiting program asks. One per terminal: a later one takes the place of the one before.
+   *  When `heldHandoffs` is provided by `acpDriver`, any staged handoff not held by the driver (e.g. a dropped wait
+   *  response) is definitively released before `look()` runs so the message is redelivered cleanly (#7078). */
+  wait(terminal: string, signal?: AbortSignal, heldHandoffs?: readonly string[]): Promise<Waited> {
+    if (heldHandoffs !== undefined) {
+      const held = new Set(heldHandoffs);
+      for (const [id, staged] of this.pendingHandoffs) {
+        if (staged.terminal === terminal && !held.has(id)) this.pendingHandoffs.delete(id);
+      }
+    }
     this.waiters.get(terminal)?.({ stop: true });
     this.wakes.add(terminal);
     return new Promise<Waited>((resolve) => {
@@ -498,7 +517,7 @@ export class RoomDelivery {
     }
     try {
       const room = this.o.store.get(given.room);
-      const seat = room.seats.find((s) => s.handle === given.seat && s.left === undefined);
+      const seat = room.seats.find((s) => s.member === given.member && s.handle === given.seat && s.left === undefined && s.terminal === terminal);
       if (!seat || seat.muted) return null;
       // The user cleared the messages while it was at work: what it answers is gone, the answer is not (user #4555).
       const gone = m.seq <= (room.cleared?.seq ?? 0);
@@ -547,7 +566,7 @@ export class RoomDelivery {
     this.startedBy.set(terminal, "room");
     const last = waiting[waiting.length - 1]!;
     this.turnRoom.set(terminal, last.room.id);
-    this.lastGiven.set(terminal, { room: last.room.id, seat: last.seat.handle, message: last.message, upTo: new Map(this.o.store.roomsOf(terminal).map(({ room }) => [room.id, room.lastSeq])) });
+    this.lastGiven.set(terminal, { room: last.room.id, seat: last.seat.handle, member: last.seat.member, message: last.message, upTo: new Map(this.o.store.roomsOf(terminal).map(({ room }) => [room.id, room.lastSeq])) });
     this.told.add(terminal);
     this.o.store.noteQuiet(last.room.id, last.seat.handle, this.isQuiet(last.room));
     this.o.store.count(last.room.id, last.seat.handle, { wakes: 1, chars: text.length, ...(text.includes(TIP) ? { tips: 1 } : {}) }, last.message.task);

@@ -320,6 +320,7 @@ async function main(): Promise<void> {
   let said = "", thought = "", tools = 0;
   const queue: { readonly text: string; readonly handoff?: string }[] = [];
   const dropped: string[] = [];
+  let activeHandoffId: string | null = null;
   const asks = new Set<() => void>();   // permission requests open now: each ended when the turn is stopped
 
   // What is being written, to the service: its text so far, at most so often.
@@ -503,8 +504,29 @@ async function main(): Promise<void> {
   prompt = () => { if (!running && !exiting) out(`${column ? "\n" : ""}${BOLD}›${OFF} `); };
 
   const turn = async (text: string, handoff?: string): Promise<void> => {
-    running = true; prompting = false; stopping = false; said = ""; thought = ""; tools = 0; section = "";
-    await tell("AcpTurnStart", { prompt: text.slice(0, 4000), ...(handoff ? { handoff } : {}) });
+    running = true; prompting = false; stopping = false; activeHandoffId = handoff ?? null; said = ""; thought = ""; tools = 0; section = "";
+    if (handoff) {
+      // Idempotently confirm handoff start with daemon before invoking session/prompt so a transient 503 cannot
+      // execute the model without switching room attribution/receipts (#7078).
+      let confirmed = false;
+      while (!stopping && !exiting) {
+        try {
+          const r = await post("/terminals/hook", { event: "AcpTurnStart", payload: { ...(sessionId ? { session_id: sessionId } : {}), prompt: text.slice(0, 4000), handoff } }, TELL_MS);
+          if (r.status === 200) { confirmed = true; break; }
+          if (r.status === 403) break;
+        } catch { /* retry until daemon confirms or turn is stopped */ }
+        await new Promise<void>((r) => { setTimeout(r, 150).unref?.(); });
+      }
+      if (!confirmed) {
+        activeHandoffId = null;
+        running = false;
+        const more = queue.shift();
+        if (more !== undefined && !exiting) { line(`${BOLD}›${OFF} ${plain(more.text, 2000)}`); void turn(more.text, more.handoff); } else prompt();
+        return;
+      }
+    } else {
+      await tell("AcpTurnStart", { prompt: text.slice(0, 4000) });
+    }
     let error: string | null = null, stop = "";
     if (stopping || exiting) {
       stop = "cancelled";
@@ -528,6 +550,7 @@ async function main(): Promise<void> {
     const inputClear = !typed && queue.length === 0 && early.length === 0;
     const droppedHandoffs = dropped.splice(0);
     await tell("AcpTurnEnd", { ...(error ? { error } : {}), ...(stop === "cancelled" ? { cancelled: true } : {}), ...(handoff ? { handoff } : {}), ...(droppedHandoffs.length ? { droppedHandoffs } : {}), inputClear, text: said.slice(-4000) });
+    activeHandoffId = null;
     running = false;
     const more = queue.shift();
     if (more !== undefined && !exiting) { line(`${BOLD}›${OFF} ${plain(more.text, 2000)}`); void turn(more.text, more.handoff); } else prompt();
@@ -576,9 +599,10 @@ async function main(): Promise<void> {
     const sleep = (ms: number) => new Promise<void>((r) => { setTimeout(r, ms).unref?.(); });
     while (!exiting) {
       try {
-        const res = await post("/terminals/room", { op: "wait" }, 4 * 60_000);
+        const handoffs = [...(activeHandoffId ? [activeHandoffId] : []), ...queue.flatMap((q) => (q.handoff ? [q.handoff] : []))];
+        const res = await post("/terminals/room", { op: "wait", handoffs }, 4 * 60_000);
         if (res.status === 403) return;
-        if (res.status !== 200) { await sleep(4000); continue; }
+        if (res.status !== 200) { await sleep(1000); continue; }
         if (typeof res.body.text === "string" && res.body.text) {
           const handoff = typeof res.body.handoff === "string" && res.body.handoff ? res.body.handoff : undefined;
           if (res.body.poke === true && !exiting && res.body.text.trim() && running && asks.size === 0) {
