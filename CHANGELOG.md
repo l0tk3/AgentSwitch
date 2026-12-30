@@ -1,5 +1,17 @@
 # Changelog
 
+## v1.8.2
+
+- **Provider-Sovereign Per-Node Edge Permissions & Remote Phone Approvals (Daemon, Mac, iOS & Android)**:
+  - Every device now independently controls which paired nodes may invoke its outgoing Edge Tools (default **OFF** per node): iOS and Android replace the global Edge Tools switch with a durable per-node allow-list keyed by full node fingerprint, device ID, and pairing epoch (default OFF on upgrade, auto-reset on re-pair/rotation, complete storage cleanup on Forget); Mac adds per-peer-node toggles (`role === "node"`, default OFF) under **This Mac's Edge Tools** while keeping paired phones allowed by default on the consumer side with an instant Mac pause/kill-switch and fail-closed degradation on older Daemons.
+  - Adds an optional local Mac setting **Allow Paired Phones to Approve Local Requests** (`GET/PATCH /edge/settings`, default **OFF**) and phone-only remote approval routes (`GET /edge/local-approvals/pending`, `POST /edge/local-approvals/:id/decision`) with strict 11-field frozen-snapshot verification, isolated from mobile execution leases and TLS probing, so you can approve or deny your Mac's `pc.*` Edge requests from iOS or Android while away from your desk.
+- **Per-Session Codex Read-Only Handoff to ChatGPT (Daemon & Mac)**:
+  - Enhances Mac's **Hand off to ChatGPT** for both live default-profile Codex terminals and closed session history records via a local-only Daemon route (`POST /sessions/codex/:id/handoff-chatgpt`) that safely converts only threads bound to AgentSwitch's transient `agentswitch` profile into Codex's built-in `:read-only` + `on-request` profile across two clean `codex app-server` processes (independent verification, zero global `~/.codex/config.toml` edits, zero model requests, pinned default `CODEX_HOME`, shared per-session lock across handoff/resume/delete, and atomic `expectedSessionId` check on `DELETE /terminals/:id`).
+  - Rebinds resumed threads explicitly to `agentswitch` + `on-request` in `AGENTSWITCH_CODEX_TERMINAL=server` mode (falling back safely to CLI TUI if verification fails).
+- **Mac App Updates Progress Layout & CI Reliability (Mac & Daemon)**:
+  - Moves the dynamic download progress subtitle out of `ViewThatFits(in: .horizontal)` and applies `.monospacedDigit()` across all Mac update surfaces (`ReleaseUpdateSection`, `UpdateStrip`, `NodeUpdateSheet`, `MenuContentView`), eliminating layout jitter during downloads.
+  - Replaces brittle sleep-based assertions in `browserEngine.test.ts` with deterministic polling for clean CI runs.
+
 ## v1.8.1
 
 - **ACP Idle Seat Truth & CI Release Fix (Daemon)**: Reports idle ACP seats without a live room waiter as `WAITER_RECONNECTING` instead of falsely reporting them as immediately deliverable in `room_info` / `room_post`, preserving strict zero-PTY-fallback delivery and updating `roomSeatTruth.test.ts` accordingly.
