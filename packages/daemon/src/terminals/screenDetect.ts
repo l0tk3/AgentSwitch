@@ -192,6 +192,25 @@ function firstTyped(row: ScreenRow, from: number, boxed: boolean): string | null
   return null;
 }
 
+/** Whether an active non-dim `!` shell input mark is visible on screen (so even while working, poke must not send Esc). */
+export function shellOnScreen(rows: readonly ScreenRow[]): boolean {
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const row = rows[i]!;
+    const shell = SHELL_MARK.exec(row.text);
+    if (shell && !row.dim[shell[0].length - 1]) return true;
+    const from = inputMarkEnd(row.text, row.dim);
+    if (from < 0) continue;
+    for (let j = i - 1; j >= 0; j--) {
+      const above = rows[j]!;
+      if (INPUT_RULE.test(above.text)) break;
+      const sh = SHELL_MARK.exec(above.text);
+      if (sh && !above.dim[sh[0].length - 1]) return true;
+    }
+    return false;
+  }
+  return false;
+}
+
 /** Whether the agent's input line (`›` / `❯` / `»`, `inputMarkEnd`) is on screen and empty, has non-dim text typed in
  *  it, or is not visible. Codex's earlier messages above it, with their dim `›`, are not taken for it. */
 export function inputState(rows: readonly ScreenRow[]): InputState {

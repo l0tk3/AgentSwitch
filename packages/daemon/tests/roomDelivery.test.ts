@@ -53,6 +53,32 @@ describe("戳一下: a message given now (user #236)", () => {
     const res = await app.request(`/rooms/${room.id}/poke`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
     expect(await res.json()).toEqual({ results: [{ handle: "ui", given: false, why: "它在等你回答或批准，先处理那个" }] });
   });
+
+  it("sends poke: true to a busy ACP waiter and refuses a waiting waiter without waking it (#6883)", async () => {
+    const store = new RoomStore(mkdtempSync(join(tmpdir(), "as-poke-waiter-")));
+    const states = new Map<string, SeatState>([["t1", "busy"], ["t2", "waiting"]]);
+    const seat = (terminal: string): SeatLive | null => (states.has(terminal) ? { state: states.get(terminal)!, card: { agent: "agy", name: terminal === "t1" ? "dev" : "ops", cwd: "/w", model: null, profile: null, mode: "default", node: null } } : null);
+    const delivery = new RoomDelivery({ store, seat });
+    const room = store.create({ name: "r" });
+    for (const t of ["t1", "t2"]) store.seat(room.id, { terminal: t, was: seat(t)!.card });
+    const ac = new AbortController();
+    const wait1 = delivery.wait("t1", ac.signal);
+    const wait2 = delivery.wait("t2", ac.signal);
+    let wait2Resolved = false;
+    void wait2.then(() => { wait2Resolved = true; });
+    store.post(room.id, { from: "you", text: "@dev @ops 立刻看下" });
+    delivery.look();
+    // Waiting seat must be refused BEFORE waking its waiter
+    expect(await delivery.poke(room.id, "ops")).toEqual({ given: false, why: "它在等你回答或批准，先处理那个" });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(wait2Resolved).toBe(false);
+    // Busy ACP seat receives poke: true so acpDriver cancels the running turn before submitting
+    expect(await delivery.poke(room.id, "dev")).toEqual({ given: true });
+    const ans1 = await wait1;
+    expect(ans1).toMatchObject({ poke: true });
+    expect("text" in ans1 && ans1.text).toContain("立刻看下");
+    ac.abort();
+  });
 });
 
 describe("giving a room's messages to sessions", () => {

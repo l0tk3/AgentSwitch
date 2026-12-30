@@ -571,7 +571,18 @@ async function main(): Promise<void> {
         const res = await post("/terminals/room", { op: "wait" }, 4 * 60_000);
         if (res.status === 403) return;
         if (res.status !== 200) { await sleep(4000); continue; }
-        if (typeof res.body.text === "string" && res.body.text) { if (!running) line(`${DIM}${plain(res.body.text, 300)}${OFF}`); submit(res.body.text); }
+        if (typeof res.body.text === "string" && res.body.text) {
+          if (res.body.poke === true && running && asks.size === 0) {
+            if (!stopping) {
+              stopping = true;
+              agent.notify("session/cancel", { sessionId });
+            }
+            queue.unshift(res.body.text);
+          } else {
+            if (!running) line(`${DIM}${plain(res.body.text, 300)}${OFF}`);
+            submit(res.body.text);
+          }
+        }
         else if (res.body.again !== true) await sleep(2000);
       } catch { await sleep(4000); }
     }

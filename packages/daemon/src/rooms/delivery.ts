@@ -44,7 +44,7 @@ export type DeliveryOptions = {
 
 /** What the program an agent left waiting is told: a text to wake up with; `again`: nothing yet, ask again; `stop`:
  *  another one waits for this terminal now, or the terminal is gone. */
-export type Waited = { readonly text: string } | { readonly again: true } | { readonly stop: true };
+export type Waited = { readonly text: string; readonly poke?: true } | { readonly again: true } | { readonly stop: true };
 
 /** How long one wait is held before the program is told to ask again (well under any proxy's or client's patience). */
 const WAIT_MS = 3 * 60_000;
@@ -182,10 +182,12 @@ export class RoomDelivery {
     const terminal = seat.terminal;
     const waiting = this.waitingFor(terminal).filter((w) => w.room.id === roomId);
     if (!waiting.length) return { given: false, why: "没有要送给它的消息" };
+    const live = this.o.seat(terminal);
+    if (live?.state === "waiting") return { given: false, why: "它在等你回答或批准，先处理那个" };
     const waiter = this.waiters.get(terminal);
     if (waiter) {
       for (const w of waiting) this.o.store.setReceipt(w.room.id, w.message.seq, w.seat.handle, "delivered");
-      waiter({ text: this.given(terminal, waiting) });
+      waiter({ text: this.given(terminal, waiting), ...(live?.state === "busy" ? { poke: true as const } : {}) });
       return { given: true };
     }
     if (!this.o.poke) return { given: false, why: "这台机器上不能戳" };

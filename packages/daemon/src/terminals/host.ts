@@ -44,6 +44,7 @@ import {
   screenAllRows,
   screenRows,
   setupOnScreen,
+  shellOnScreen,
   suggestionOnScreen,
   workingOnScreen,
   agyLoadingOnScreen,
@@ -2801,12 +2802,16 @@ export class TerminalHost {
     // (review #2640).
     const learned = !!s.learning;
     // Why it may not be typed in, in the words of 戳一下; a list or a question first, whatever else is on the screen.
-    const held = (): string | null => {
+    // While actively working (`s.status === "working"`), CLIs often hide or scroll off their input box; allow sending
+    // Esc when the only pre-Esc block is `noInput` (and NOT `!` shell mode), then enforce strict `held(false)` after Esc (#6883).
+    const held = (allowWorkingNoInput = false): string | null => {
       if (s.status === "waiting" || this.stillWaiting(s) || this.choicesNow(s)) return "它在等你回答或批准，先处理那个";
       switch (this.screenBlockReason(s, learned)) {
         case null: return null;
         case SAY_BLOCK_REASONS.setup: return "它正在做首次设置";
-        case SAY_BLOCK_REASONS.noInput: return "屏幕上没看到它的输入框";
+        case SAY_BLOCK_REASONS.noInput:
+          if (allowWorkingNoInput && s.status === "working" && !learned && !shellOnScreen(screenRows(s.term, s.rows))) return null;
+          return "屏幕上没看到它的输入框";
         case SAY_BLOCK_REASONS.draftCommand: return "它的输入框里有没发出的命令";
         default: return "它的输入框里有没发出的字";
       }
@@ -2819,15 +2824,22 @@ export class TerminalHost {
     }
     // Not over what the user has typed in its input (user #3972, after #3903 took it out), not where there is no input
     // to type in, nor on a first-run screen — looked at before the Esc too, which such a screen would take (review #3916).
-    const before = held();
+    const before = held(true);
     if (before) return { given: false, why: before };
     if (s.status !== "idle") {
       this.learnCut(s);
       s.ptyInput.onInterrupt();
       s.proc!.write("\x1b");
-      const step = o.stepMs ?? 200, until = this.o.now() + (o.waitMs ?? 5000);
+      const step = o.stepMs ?? 200, waitMs = o.waitMs ?? 5000, started = this.o.now(), until = started + waitMs;
+      let retriedEsc = false;
       const now = (): string => s.status;
-      while (this.sessions.get(id) === s && now() !== "idle" && now() !== "exited" && this.o.now() < until) await new Promise((r) => setTimeout(r, step));
+      while (this.sessions.get(id) === s && now() !== "idle" && now() !== "exited" && this.o.now() < until) {
+        await new Promise((r) => setTimeout(r, step));
+        if (!retriedEsc && waitMs >= 2000 && this.o.now() - started >= 1500 && this.sessions.get(id) === s && now() === "working" && !this.stillWaiting(s) && !this.choicesNow(s)) {
+          retriedEsc = true;
+          s.proc!.write("\x1b");
+        }
+      }
       // Interrupted, it may still be drawing: a moment for its input to come back.
       await new Promise((r) => setTimeout(r, step));
     }
@@ -2835,9 +2847,11 @@ export class TerminalHost {
     // Looked at again after the Esc: interrupted, it may have gone to its shell (`!`) or a first-run screen, where the
     // words would be run or chosen (review #3907); and what is in its input then was typed by the user meanwhile, or
     // put back by the agent (review #3975). Then only the Esc was sent.
-    const after = held();
+    const after = held(false);
     if (after) return { given: false, why: after };
-    this.write(id, replyBytes(text, this.bracketedPaste(id), true));
+    this.ownEnds(s);
+    s.ptyInput.onSystemSubmit();
+    this.write(id, replyBytes(text, s.acp ? true : this.bracketedPaste(id), true));
     return { given: true };
   }
 

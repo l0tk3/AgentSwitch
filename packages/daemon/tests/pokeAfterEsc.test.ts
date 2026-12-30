@@ -76,4 +76,32 @@ describe("poke", () => {
     Object.assign((host as unknown as { sessions: Map<string, object> }).sessions.get(id)!, { learning: true, learnCut: true });
     expect(await host.poke(id, "poke-words", { stepMs: 5, waitMs: 20 })).toEqual({ given: false, why: "屏幕上没看到它的输入框" });
   }, 15_000);
+
+  it("sends Esc when working terminal temporarily hides its input box, then delivers once input returns (#6883)", async () => {
+    const { host, id, sent } = await atWork();
+    const s = (host as unknown as { sessions: Map<string, { term: { write: (d: string, cb: () => void) => void }; hookToken: string; ptyInput: { dirty: boolean; onTurnStarted: () => void; onTurnEnded: (ok: boolean) => void } }> }).sessions.get(id)!;
+    // Simulate a busy tool run whose output scrolled/hid the input prompt
+    await new Promise<void>((r) => s.term.write("\x1b[2J\x1b[HRunning long build...\r\nstep 1/4", r));
+    sent.length = 0;
+    const poked = host.poke(id, "poke-after-hidden", { stepMs: 20, waitMs: 400 });
+    await sleep(30);
+    // Input prompt returns once Esc interrupts the turn
+    await new Promise<void>((r) => s.term.write("\x1b[2J\x1b[H❯ ", r));
+    await host.hook(id, s.hookToken, { event: "Stop", payload: {} });
+    expect(await poked).toEqual({ given: true });
+    expect(sent.at(-1)).toContain("poke-after-hidden");
+    // Successful poke clears pendingDraft/interruptedInTurn via onSystemSubmit so next clean turn clears dirty
+    s.ptyInput.onTurnStarted();
+    s.ptyInput.onTurnEnded(true);
+    expect(s.ptyInput.dirty).toBe(false);
+  }, 15_000);
+
+  it("still refuses even Esc when working terminal is in ! shell mode (#6883)", async () => {
+    const { host, id, sent } = await atWork();
+    const s = (host as unknown as { sessions: Map<string, { term: { write: (d: string, cb: () => void) => void } }> }).sessions.get(id)!;
+    await new Promise<void>((r) => s.term.write("\x1b[2J\x1b[H› example\r\n! ls", r));
+    sent.length = 0;
+    expect(await host.poke(id, "poke-words", { stepMs: 20, waitMs: 100 })).toEqual({ given: false, why: "屏幕上没看到它的输入框" });
+    expect(sent).toEqual([]);
+  }, 15_000);
 });
