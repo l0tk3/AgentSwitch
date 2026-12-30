@@ -894,7 +894,7 @@ enum DesignPreview {
         let lookName = InterfaceLook.current.isClassic ? "classic" : "pixel"
         for (suffix, appearanceName) in [("-light", NSAppearance.Name.aqua), ("-dark", .darkAqua)] {
             let appearance = NSAppearance(named: appearanceName)
-            try await renderSettings(.edgeTools, model: model, appearance: appearance, height: 1520,
+            try await renderSettings(.edgeTools, model: model, appearance: appearance, height: 1620,
                                      to: directory.appendingPathComponent("settings-edge-\(lookName)\(suffix).png"))
             let panel = EdgeApprovalPanelController.makeWindow(model: model, openSettings: {}, closePanel: {},
                                                                windowClass: PreviewWindow.self, appearance: appearance)

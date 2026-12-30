@@ -357,10 +357,41 @@ public struct EdgeProvidersResponse: Decodable, Sendable, Equatable {
 }
 
 public struct EdgeSettings: Codable, Sendable, Equatable {
-    public let remotePhoneApprovals: Bool
+    public var localAutoApprove: Bool
+    public var remotePhoneApprovals: Bool
+    /// True only when the decoded daemon payload explicitly included `localAutoApprove` (`v1.8.3+`).
+    /// Older `v1.8.2` daemons return only `remotePhoneApprovals` and reject unknown keys on `PATCH /edge/settings`.
+    public var localAutoApproveSupported: Bool
 
-    public init(remotePhoneApprovals: Bool = false) {
+    public init(
+        localAutoApprove: Bool = true,
+        remotePhoneApprovals: Bool = false,
+        localAutoApproveSupported: Bool = true
+    ) {
+        self.localAutoApprove = localAutoApprove
         self.remotePhoneApprovals = remotePhoneApprovals
+        self.localAutoApproveSupported = localAutoApproveSupported
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case localAutoApprove
+        case remotePhoneApprovals
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedAuto = try c.decodeIfPresent(Bool.self, forKey: .localAutoApprove)
+        self.localAutoApprove = decodedAuto ?? true
+        self.localAutoApproveSupported = decodedAuto != nil
+        self.remotePhoneApprovals = try c.decode(Bool.self, forKey: .remotePhoneApprovals)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        if localAutoApproveSupported {
+            try c.encode(localAutoApprove, forKey: .localAutoApprove)
+        }
+        try c.encode(remotePhoneApprovals, forKey: .remotePhoneApprovals)
     }
 }
 

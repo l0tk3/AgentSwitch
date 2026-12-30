@@ -26,10 +26,12 @@ final class EdgeToolsStore {
     }
 
     private(set) var enabled = true
-    private(set) var settings = EdgeSettings(remotePhoneApprovals: false)
+    private(set) var settings = EdgeSettings(localAutoApprove: true, remotePhoneApprovals: false, localAutoApproveSupported: false)
     private(set) var settingsSupport: SettingsSupport = .unknown
     /// True ONLY after `GET /edge/settings` returns `200` on the current daemon generation (`#7235`, `#7236`, `#7238`).
     var settingsSupported: Bool { settingsSupport == .supported }
+    /// True ONLY after `GET /edge/settings` explicitly includes `localAutoApprove` (`v1.8.3+`, `#7393`).
+    private(set) var localAutoApproveSupported = false
     private(set) var providers: [EdgeProvider] = []
     private(set) var devices: [EdgeDeviceSetting] = []
     private(set) var grants: [EdgeGrant] = []
@@ -129,7 +131,8 @@ final class EdgeToolsStore {
         unsupported = false
         unsupportedAt = nil
         settingsSupport = .unknown
-        settings = EdgeSettings(remotePhoneApprovals: false)
+        localAutoApproveSupported = false
+        settings = EdgeSettings(localAutoApprove: true, remotePhoneApprovals: false, localAutoApproveSupported: false)
         busySettings = false
         busyDevices.removeAll()
         busyGrants.removeAll()
@@ -191,6 +194,7 @@ final class EdgeToolsStore {
             if sGen == settingsGen {
                 settings = nextSettings
                 settingsSupport = .supported
+                localAutoApproveSupported = nextSettings.localAutoApproveSupported
                 syncVersion &+= 1
             }
         case .failure(let err):
@@ -198,8 +202,9 @@ final class EdgeToolsStore {
                 // Older daemon (< 07b11db8): mark `.unsupported` so remote phone approval & peer-node controls
                 // degrade cleanly without claiming nodes are blocked (`#7191`, `#7235`). Do not show an error banner.
                 if sGen == settingsGen {
-                    settings = EdgeSettings(remotePhoneApprovals: false)
+                    settings = EdgeSettings(localAutoApprove: true, remotePhoneApprovals: false, localAutoApproveSupported: false)
                     settingsSupport = .unsupported
+                    localAutoApproveSupported = false
                     syncVersion &+= 1
                 }
             } else {
@@ -290,8 +295,9 @@ final class EdgeToolsStore {
                 unsupported = true
                 unsupportedAt = clock()
                 hasLoaded = true
-                settings = EdgeSettings(remotePhoneApprovals: false)
+                settings = EdgeSettings(localAutoApprove: true, remotePhoneApprovals: false, localAutoApproveSupported: false)
                 settingsSupport = .unsupported
+                localAutoApproveSupported = false
                 providers = []
                 devices = []
                 grants = []
@@ -352,6 +358,50 @@ final class EdgeToolsStore {
         return abs(clock().timeIntervalSince(at)) >= Self.unsupportedRecheckInterval
     }
 
+    func setLocalAutoApprove(_ next: Bool, client: DaemonClient) async {
+        guard !isDemo, settingsSupported, localAutoApproveSupported else {
+            syncVersion &+= 1
+            return
+        }
+        guard !busySettings else {
+            syncVersion &+= 1
+            return
+        }
+        let myDaemonGen = daemonGeneration
+        busySettings = true
+        defer {
+            if myDaemonGen == daemonGeneration { busySettings = false }
+        }
+        errorMessage = nil
+        statusMessage = nil
+        // Invalidate any in-flight `/edge/settings` reads so stale snapshots cannot undo this toggle (`#7393`).
+        settingsGen += 1
+        do {
+            let updated = try await client.setEdgeSettings(localAutoApprove: next)
+            guard myDaemonGen == daemonGeneration else { return }
+            settingsGen += 1
+            settings = updated
+            settingsSupport = .supported
+            localAutoApproveSupported = updated.localAutoApproveSupported
+            statusMessage = updated.localAutoApprove
+                ? "Local Edge requests on this Mac now run automatically (Vault requests still ask)."
+                : "Local Edge requests on this Mac now ask for approval before running."
+            syncVersion &+= 1
+        } catch {
+            guard myDaemonGen == daemonGeneration else { return }
+            if Self.isNotFoundOrUnsupported(error) {
+                settingsGen += 1
+                settings = EdgeSettings(localAutoApprove: true, remotePhoneApprovals: false, localAutoApproveSupported: false)
+                settingsSupport = .unsupported
+                localAutoApproveSupported = false
+                errorMessage = "The running daemon does not support local auto-approve settings yet."
+            } else {
+                errorMessage = EdgeApprovalPolicy.explainError(error)
+            }
+            syncVersion &+= 1
+        }
+    }
+
     func setRemotePhoneApprovals(_ next: Bool, client: DaemonClient) async {
         guard !isDemo, settingsSupported else {
             syncVersion &+= 1
@@ -377,6 +427,7 @@ final class EdgeToolsStore {
             settingsGen += 1
             settings = updated
             settingsSupport = .supported
+            localAutoApproveSupported = updated.localAutoApproveSupported
             statusMessage = updated.remotePhoneApprovals
                 ? "Paired phones can now approve this Mac's local Edge requests."
                 : "Disabled remote phone approvals for this Mac's local Edge requests."
@@ -385,8 +436,9 @@ final class EdgeToolsStore {
             guard myDaemonGen == daemonGeneration else { return }
             if Self.isNotFoundOrUnsupported(error) {
                 settingsGen += 1
-                settings = EdgeSettings(remotePhoneApprovals: false)
+                settings = EdgeSettings(localAutoApprove: true, remotePhoneApprovals: false, localAutoApproveSupported: false)
                 settingsSupport = .unsupported
+                localAutoApproveSupported = false
                 errorMessage = "The running daemon does not support remote phone approval settings yet."
             } else {
                 errorMessage = EdgeApprovalPolicy.explainError(error)
@@ -650,8 +702,9 @@ final class EdgeToolsStore {
     #if DEBUG
     func loadDemo(
         enabled: Bool = true,
-        settings: EdgeSettings = EdgeSettings(remotePhoneApprovals: false),
+        settings: EdgeSettings = EdgeSettings(localAutoApprove: true, remotePhoneApprovals: false),
         settingsSupported: Bool = true,
+        localAutoApproveSupported: Bool? = nil,
         providers: [EdgeProvider],
         devices: [EdgeDeviceSetting],
         grants: [EdgeGrant],
@@ -666,6 +719,7 @@ final class EdgeToolsStore {
         self.enabled = enabled
         self.settings = settings
         self.settingsSupport = settingsSupported ? .supported : .unsupported
+        self.localAutoApproveSupported = localAutoApproveSupported ?? (settingsSupported && settings.localAutoApproveSupported)
         self.providers = providers
         self.devices = devices
         self.grants = grants

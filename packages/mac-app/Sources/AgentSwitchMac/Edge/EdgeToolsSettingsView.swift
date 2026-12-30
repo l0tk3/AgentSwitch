@@ -123,20 +123,21 @@ struct EdgeToolsSettingsView: View {
         }
     }
 
-    // MARK: - This Mac's Edge Tools (#7191)
+    // MARK: - This Mac's Edge Tools (#7191, #7393)
 
     private var thisMacSection: some View {
         let support = store.settingsSupport
         let checking = !store.hasLoaded && store.loading
         return Section {
-            EdgeRemotePhoneApprovalRowView(
-                remotePhoneApprovals: store.settings.remotePhoneApprovals,
+            EdgeLocalAutoApproveRowView(
+                localAutoApprove: store.settings.localAutoApprove,
                 support: support,
+                localAutoApproveSupported: store.localAutoApproveSupported,
                 checking: checking,
                 busy: store.busySettings,
                 syncVersion: store.syncVersion
             ) { next in
-                Task { await store.setRemotePhoneApprovals(next, client: model.client) }
+                Task { await store.setLocalAutoApprove(next, client: model.client) }
             }
 
             VStack(alignment: .leading, spacing: 2) {
@@ -145,9 +146,10 @@ struct EdgeToolsSettingsView: View {
                     .foregroundStyle(look.isClassic ? .primary : Look.ink)
                 switch support {
                 case .supported:
-                    Text("Paired PCs stay off by default until enabled here. Turning off revokes peer grants immediately.")
+                    Text("Paired PCs stay off by default. Turning a node on allows its requests on this Mac without approval prompts (Vault passwords still ask). Turning off stops active peer requests immediately.")
                         .font(look.isClassic ? .caption : .system(size: 10.5, design: .monospaced))
                         .foregroundStyle(look.isClassic ? .secondary : Look.ink2)
+                        .fixedSize(horizontal: false, vertical: true)
                 case .unknown:
                     Text(checking
                          ? "Checking daemon support for per-node Edge access…"
@@ -185,6 +187,16 @@ struct EdgeToolsSettingsView: View {
                     EdgeUnavailablePeerNodeRowView(device: node, support: support, checking: checking)
                 }
             }
+
+            EdgeRemotePhoneApprovalRowView(
+                remotePhoneApprovals: store.settings.remotePhoneApprovals,
+                support: support,
+                checking: checking,
+                busy: store.busySettings,
+                syncVersion: store.syncVersion
+            ) { next in
+                Task { await store.setRemotePhoneApprovals(next, client: model.client) }
+            }
         } header: {
             SectionLabel("This Mac's Edge Tools")
         }
@@ -218,7 +230,7 @@ struct EdgeToolsSettingsView: View {
 
     private var devicesSection: some View {
         Section {
-            Text("Paired phones are allowed by default on this Mac once enabled on the phone itself. Turn off to pause or block a phone from this Mac.")
+            Text("Paired phones are allowed by default on this Mac. Enable this Mac on each phone to run mobile tools automatically while the app is open.")
                 .font(look.isClassic ? .caption : .system(size: 10.5, design: .monospaced))
                 .foregroundStyle(look.isClassic ? .secondary : Look.ink2)
                 .fixedSize(horizontal: false, vertical: true)
@@ -435,6 +447,117 @@ private struct EdgeProviderRowView: View {
     }
 }
 
+// MARK: - Local Auto-Approve Toggle Row (zero Binding(get:set:); #7393)
+
+private struct EdgeLocalAutoApproveRowView: View {
+    let localAutoApprove: Bool
+    let support: EdgeToolsStore.SettingsSupport
+    let localAutoApproveSupported: Bool
+    let checking: Bool
+    let busy: Bool
+    let syncVersion: Int
+    let onToggle: @MainActor (Bool) -> Void
+
+    @Environment(\.interfaceLook) private var look
+    @State private var isOn: Bool
+
+    init(
+        localAutoApprove: Bool,
+        support: EdgeToolsStore.SettingsSupport,
+        localAutoApproveSupported: Bool,
+        checking: Bool = false,
+        busy: Bool,
+        syncVersion: Int,
+        onToggle: @escaping @MainActor (Bool) -> Void
+    ) {
+        self.localAutoApprove = localAutoApprove
+        self.support = support
+        self.localAutoApproveSupported = localAutoApproveSupported
+        self.checking = checking
+        self.busy = busy
+        self.syncVersion = syncVersion
+        self.onToggle = onToggle
+        _isOn = State(initialValue: localAutoApprove)
+    }
+
+    private var canToggle: Bool {
+        support == .supported && localAutoApproveSupported
+    }
+
+    private var helperText: String {
+        if canToggle {
+            return "Run local agent requests on this Mac without approval popups. Requests using Vault passwords still ask before running."
+        }
+        switch support {
+        case .unknown:
+            return checking
+                ? "Checking daemon support…"
+                : "Daemon support for local auto-approve is not confirmed yet. Refresh to retry."
+        case .supported, .unsupported:
+            return "Update the local daemon to configure local auto-approve."
+        }
+    }
+
+    private var unavailableBadge: String {
+        support == .unknown ? (checking ? "Checking…" : "Unconfirmed") : "Unavailable"
+    }
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Auto-Approve Local Requests")
+                    .font(look.isClassic ? .body : .system(size: 12, design: .monospaced))
+                    .foregroundStyle(look.isClassic ? .primary : Look.ink)
+                Text(helperText)
+                    .font(look.isClassic ? .caption : .system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(look.isClassic ? .secondary : Look.ink2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 12)
+            if canToggle {
+                if !isOn {
+                    Text("Off")
+                        .font(look.isClassic ? .caption : .system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(Look.faint)
+                        .padding(.top, 2)
+                }
+                if look.isClassic {
+                    Toggle("Auto-Approve Local Requests", isOn: $isOn)
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                        .disabled(busy)
+                } else {
+                    Toggle("", isOn: $isOn)
+                        .labelsHidden()
+                        .accessibilityLabel("Auto-Approve Local Requests")
+                        .fixedSize()
+                        .disabled(busy)
+                }
+            } else {
+                Text(unavailableBadge)
+                    .font(look.isClassic ? .caption : .system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(Look.faint)
+                    .padding(.top, 2)
+            }
+        }
+        .padding(.vertical, 2)
+        .onChange(of: isOn) { _, next in
+            guard canToggle, next != localAutoApprove else { return }
+            onToggle(next)
+        }
+        .onChange(of: localAutoApprove) { _, server in
+            if isOn != server { isOn = server }
+        }
+        .onChange(of: localAutoApproveSupported) { _, supported in
+            if supported, isOn != localAutoApprove { isOn = localAutoApprove }
+        }
+        .onChange(of: syncVersion) { _, _ in
+            if isOn != localAutoApprove { isOn = localAutoApprove }
+        }
+    }
+}
+
 // MARK: - Remote Phone Approval Toggle Row (zero Binding(get:set:))
 
 private struct EdgeRemotePhoneApprovalRowView: View {
@@ -468,7 +591,7 @@ private struct EdgeRemotePhoneApprovalRowView: View {
     private var helperText: String {
         switch support {
         case .supported:
-            return "When enabled, paired phones can approve or deny this Mac's pc.* requests remotely. Off by default."
+            return "Optional: let paired phones approve Vault requests or manual requests when local auto-approve is off."
         case .unknown:
             return checking
                 ? "Checking daemon support…"

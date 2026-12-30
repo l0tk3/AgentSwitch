@@ -10,13 +10,21 @@ extension DaemonClient {
         }
     }
 
-    /// `GET /edge/settings` — local PC Edge Tools settings (`remotePhoneApprovals`, fail-closed default `false`).
+    /// `GET /edge/settings` — local PC Edge Tools settings (`localAutoApprove`, `remotePhoneApprovals`).
     public func getEdgeSettings() async throws -> EdgeSettings {
         try requireLocalEdgeAdmin()
         return try decode(EdgeSettingsResponse.self, try await dispatchCall("GET", "/edge/settings")).settings
     }
 
-    /// `PATCH /edge/settings` (`{ remotePhoneApprovals: Bool }`) — updates local PC Edge Tools settings.
+    /// `PATCH /edge/settings` (`{ localAutoApprove: Bool }`) — sends ONLY `localAutoApprove` (`#7393`).
+    public func setEdgeSettings(localAutoApprove: Bool) async throws -> EdgeSettings {
+        try requireLocalEdgeAdmin()
+        struct Body: Encodable { let localAutoApprove: Bool }
+        let data = try await dispatchCall("PATCH", "/edge/settings", json: Body(localAutoApprove: localAutoApprove))
+        return try decode(EdgeSettingsResponse.self, data).settings
+    }
+
+    /// `PATCH /edge/settings` (`{ remotePhoneApprovals: Bool }`) — sends ONLY `remotePhoneApprovals` (`v1.8.2` compat).
     public func setEdgeSettings(remotePhoneApprovals: Bool) async throws -> EdgeSettings {
         try requireLocalEdgeAdmin()
         struct Body: Encodable { let remotePhoneApprovals: Bool }

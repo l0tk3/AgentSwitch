@@ -251,6 +251,15 @@ final class EdgeToolsTests: XCTestCase {
         }
 
         do {
+            _ = try await remoteClient.setEdgeSettings(localAutoApprove: false)
+            XCTFail("Expected 403 edge_forbidden")
+        } catch DaemonError.http(status: 403, message: "edge_forbidden") {
+            // expected
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+
+        do {
             _ = try await remoteClient.setEdgeSettings(remotePhoneApprovals: true)
             XCTFail("Expected 403 edge_forbidden")
         } catch DaemonError.http(status: 403, message: "edge_forbidden") {
@@ -275,13 +284,18 @@ final class EdgeToolsTests: XCTestCase {
             let path = req.url?.path ?? ""
             switch (req.httpMethod, path) {
             case ("GET", "/edge/settings"):
-                return (Data(#"{"settings":{"remotePhoneApprovals":false}}"#.utf8), 200)
+                return (Data(#"{"settings":{"localAutoApprove":true,"remotePhoneApprovals":false}}"#.utf8), 200)
             case ("PATCH", "/edge/settings"):
                 let body = try XCTUnwrap(req.httpBody)
                 let obj = try XCTUnwrap(try JSONSerialization.jsonObject(with: body) as? [String: Any])
+                if let auto = obj["localAutoApprove"] as? Bool {
+                    XCTAssertEqual(Set(obj.keys), ["localAutoApprove"])
+                    XCTAssertEqual(auto, false)
+                    return (Data(#"{"settings":{"localAutoApprove":false,"remotePhoneApprovals":false}}"#.utf8), 200)
+                }
                 XCTAssertEqual(Set(obj.keys), ["remotePhoneApprovals"])
                 XCTAssertEqual(obj["remotePhoneApprovals"] as? Bool, true)
-                return (Data(#"{"settings":{"remotePhoneApprovals":true}}"#.utf8), 200)
+                return (Data(#"{"settings":{"localAutoApprove":false,"remotePhoneApprovals":true}}"#.utf8), 200)
             case ("GET", "/edge/devices"):
                 return (Data(#"""
                 {"devices":[
@@ -310,9 +324,24 @@ final class EdgeToolsTests: XCTestCase {
         }
         let client = DaemonClient(port: 4711, transport: transport)
         let initialSettings = try await client.getEdgeSettings()
+        XCTAssertTrue(initialSettings.localAutoApprove)
+        XCTAssertTrue(initialSettings.localAutoApproveSupported)
         XCTAssertFalse(initialSettings.remotePhoneApprovals)
+        let updatedAuto = try await client.setEdgeSettings(localAutoApprove: false)
+        XCTAssertFalse(updatedAuto.localAutoApprove)
+        XCTAssertTrue(updatedAuto.localAutoApproveSupported)
         let updatedSettings = try await client.setEdgeSettings(remotePhoneApprovals: true)
+        XCTAssertFalse(updatedSettings.localAutoApprove)
         XCTAssertTrue(updatedSettings.remotePhoneApprovals)
+
+        // Legacy v1.8.2 daemon omits `localAutoApprove`: defaults `localAutoApprove = true` and marks `localAutoApproveSupported = false`.
+        let legacyDecoded = try JSONDecoder().decode(
+            EdgeSettings.self,
+            from: Data(#"{"remotePhoneApprovals":false}"#.utf8)
+        )
+        XCTAssertTrue(legacyDecoded.localAutoApprove)
+        XCTAssertFalse(legacyDecoded.localAutoApproveSupported)
+        XCTAssertFalse(legacyDecoded.remotePhoneApprovals)
 
         let devices = try await client.edgeDevices()
         XCTAssertEqual(devices.count, 3)
@@ -338,7 +367,7 @@ final class EdgeToolsTests: XCTestCase {
             decision: EdgeDecisionRequest(decision: .approve, allowApprovedPrivate: true)
         )
         XCTAssertEqual(outcome.job.executionState, "succeeded")
-        XCTAssertEqual(transport.requests.count, 6)
+        XCTAssertEqual(transport.requests.count, 7)
     }
 
     func testTargetReachabilityDowngradesMismatchedNullAndExpiredEpochsToUnverified() {

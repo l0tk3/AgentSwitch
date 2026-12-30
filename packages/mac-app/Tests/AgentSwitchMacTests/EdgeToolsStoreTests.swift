@@ -946,4 +946,181 @@ final class EdgeToolsStoreTests: XCTestCase {
             XCTAssertEqual(arrived, 1, "Unrelated new pending job seen during post-disable poll must still notify")
         }
     }
+
+    func testLocalAutoApproveCompatToggleRacesAndDaemonGeneration() async throws {
+        actor AutoApproveTransport: HTTPTransport {
+            var includeLocalAutoApprove = false
+            var localAutoApprove = true
+            var remotePhoneApprovals = false
+            var settings404 = false
+            var failPatch = false
+            var patchBodies: [[String: Bool]] = []
+            var heldPath: String?
+            var holdMethod: String?
+            var holdContinuation: CheckedContinuation<Void, Never>?
+            var readPaths = Set<String>()
+
+            func setIncludeLocalAutoApprove(_ value: Bool) { includeLocalAutoApprove = value }
+            func setSettings404(_ value: Bool) { settings404 = value }
+            func setFailPatch(_ value: Bool) { failPatch = value }
+            func clearPatchBodies() { patchBodies.removeAll() }
+            func recordedPatchBodies() -> [[String: Bool]] { patchBodies }
+            func hold(_ path: String, method: String? = nil) { heldPath = path; holdMethod = method; readPaths.removeAll() }
+            func waitHeld() async throws {
+                for _ in 0..<500 {
+                    if holdContinuation != nil { return }
+                    try await Task.sleep(for: .milliseconds(2))
+                }
+                throw URLError(.timedOut)
+            }
+            func waitAllReads() async throws {
+                for _ in 0..<500 {
+                    if readPaths.count >= 5 { return }
+                    try await Task.sleep(for: .milliseconds(2))
+                }
+                throw URLError(.timedOut)
+            }
+            func release() { holdContinuation?.resume(); holdContinuation = nil }
+
+            private func settingsResponseJSON() -> String {
+                if includeLocalAutoApprove {
+                    return #"{"settings":{"localAutoApprove":\#(localAutoApprove),"remotePhoneApprovals":\#(remotePhoneApprovals)}}"#
+                }
+                return #"{"settings":{"remotePhoneApprovals":\#(remotePhoneApprovals)}}"#
+            }
+
+            func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+                let path = request.url!.path
+                let verb = request.httpMethod ?? "GET"
+                let body: String
+                var status = 200
+                switch (verb, path) {
+                case ("GET", "/edge/settings"):
+                    if settings404 {
+                        status = 404
+                        body = "404 Not Found"
+                    } else {
+                        body = settingsResponseJSON()
+                    }
+                case ("PATCH", "/edge/settings"):
+                    let parsed = request.httpBody.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Bool] } ?? [:]
+                    patchBodies.append(parsed)
+                    if settings404 {
+                        status = 404
+                        body = "404 Not Found"
+                    } else if failPatch {
+                        status = 500
+                        body = #"{"error":"internal_error"}"#
+                    } else if !includeLocalAutoApprove, parsed.keys.contains("localAutoApprove") {
+                        status = 400
+                        body = #"{"error":"invalid_settings_patch"}"#
+                    } else {
+                        if let nextAuto = parsed["localAutoApprove"] { localAutoApprove = nextAuto }
+                        if let nextRemote = parsed["remotePhoneApprovals"] { remotePhoneApprovals = nextRemote }
+                        body = settingsResponseJSON()
+                    }
+                case ("GET", "/edge/providers"):
+                    body = #"{"enabled":true,"providers":[]}"#
+                case ("GET", "/edge/devices"):
+                    body = #"{"devices":[]}"#
+                case ("GET", "/edge/grants"):
+                    body = #"{"grants":[]}"#
+                case ("GET", "/edge/admin/pending"):
+                    body = #"{"pending":[]}"#
+                default:
+                    status = 404
+                    body = "404 Not Found"
+                }
+                if verb == "GET" { readPaths.insert(path) }
+                if path == heldPath, holdMethod == nil || holdMethod == verb {
+                    heldPath = nil
+                    holdMethod = nil
+                    await withCheckedContinuation { holdContinuation = $0 }
+                }
+                let headers = status == 404 && body == "404 Not Found"
+                    ? ["Content-Type": "text/plain"]
+                    : ["Content-Type": "application/json"]
+                return (Data(body.utf8), HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: headers)!)
+            }
+        }
+
+        let transport = AutoApproveTransport()
+        let client = DaemonClient(port: 4711, transport: transport)
+        let store = EdgeToolsStore()
+
+        // 1) Before first load (`.unknown`), `localAutoApproveSupported` is false and PATCH is blocked locally.
+        XCTAssertFalse(store.localAutoApproveSupported)
+        let sync0 = store.syncVersion
+        await store.setLocalAutoApprove(false, client: client)
+        XCTAssertGreaterThan(store.syncVersion, sync0)
+        let bodiesBeforeLoad = await transport.recordedPatchBodies()
+        XCTAssertTrue(bodiesBeforeLoad.isEmpty)
+
+        // 2) v1.8.2 daemon: `GET /edge/settings` omits `localAutoApprove`.
+        //    `setLocalAutoApprove` must NOT send PATCH, while `setRemotePhoneApprovals` sends ONLY `remotePhoneApprovals`.
+        await store.refreshAll(client: client)
+        XCTAssertEqual(store.settingsSupport, .supported)
+        XCTAssertFalse(store.localAutoApproveSupported)
+        XCTAssertTrue(store.settings.localAutoApprove)
+
+        let syncV182 = store.syncVersion
+        await store.setLocalAutoApprove(false, client: client)
+        XCTAssertGreaterThan(store.syncVersion, syncV182)
+        let bodiesAfterBlockedAuto = await transport.recordedPatchBodies()
+        XCTAssertTrue(bodiesAfterBlockedAuto.isEmpty, "v1.8.2 daemon must not receive PATCH with localAutoApprove")
+
+        await store.setRemotePhoneApprovals(true, client: client)
+        XCTAssertTrue(store.settings.remotePhoneApprovals)
+        XCTAssertFalse(store.localAutoApproveSupported)
+        let bodiesAfterRemote = await transport.recordedPatchBodies()
+        XCTAssertEqual(bodiesAfterRemote, [["remotePhoneApprovals": true]])
+
+        // 3) v1.8.3 daemon: `GET /edge/settings` includes `localAutoApprove`.
+        await transport.setIncludeLocalAutoApprove(true)
+        await transport.clearPatchBodies()
+        await store.refreshAll(client: client)
+        XCTAssertTrue(store.localAutoApproveSupported)
+        XCTAssertTrue(store.settings.localAutoApprove)
+
+        // Stale in-flight refreshAll holding `localAutoApprove: true` must not overwrite newer `setLocalAutoApprove(false)`.
+        await transport.hold("/edge/admin/pending")
+        let staleRefresh = Task { await store.refreshAll(client: client) }
+        try await transport.waitHeld()
+        try await transport.waitAllReads()
+
+        await store.setLocalAutoApprove(false, client: client)
+        XCTAssertFalse(store.settings.localAutoApprove)
+        let bodiesAfterAuto = await transport.recordedPatchBodies()
+        XCTAssertEqual(bodiesAfterAuto, [["localAutoApprove": false]])
+
+        await transport.release()
+        await staleRefresh.value
+        XCTAssertFalse(store.settings.localAutoApprove)
+
+        // 4) Failed PATCH rolls back switch via syncVersion bump and surfaces error without mutating server value.
+        await transport.setFailPatch(true)
+        let syncBeforeFail = store.syncVersion
+        await store.setLocalAutoApprove(true, client: client)
+        XCTAssertFalse(store.settings.localAutoApprove)
+        XCTAssertNotNil(store.errorMessage)
+        XCTAssertGreaterThan(store.syncVersion, syncBeforeFail)
+        await transport.setFailPatch(false)
+
+        // 5) Late pre-restart PATCH response after `resetUnsupported()` is dropped by `daemonGeneration`.
+        await transport.hold("/edge/settings", method: "PATCH")
+        let latePatch = Task { await store.setLocalAutoApprove(true, client: client) }
+        try await transport.waitHeld()
+        store.resetUnsupported()
+        XCTAssertEqual(store.settingsSupport, .unknown)
+        XCTAssertFalse(store.localAutoApproveSupported)
+        await transport.setSettings404(true)
+        await store.refreshAll(client: client)
+        XCTAssertEqual(store.settingsSupport, .unsupported)
+        XCTAssertFalse(store.localAutoApproveSupported)
+        await transport.release()
+        await latePatch.value
+        XCTAssertEqual(store.settingsSupport, .unsupported)
+        XCTAssertFalse(store.localAutoApproveSupported)
+        XCTAssertNil(store.statusMessage)
+    }
 }
