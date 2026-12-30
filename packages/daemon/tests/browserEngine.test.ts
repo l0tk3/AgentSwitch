@@ -349,8 +349,7 @@ describe("updating the engine (docs/browser-v0.md §7.2 第 6 条)", () => {
       }),
     });
     u.start([a]);
-    await new Promise((r) => setTimeout(r, 10));
-    expect(u.state()).toMatchObject({ running: true, phase: "download", part: "camoufox" });
+    await expect.poll(() => u.state(), { timeout: 3000 }).toMatchObject({ running: true, phase: "download", part: "camoufox" });
     u.cancel();
     const end = await u.done();
     expect(end).toMatchObject({ running: false, ok: false, cancelled: true });
@@ -611,8 +610,7 @@ describe("the engine as the service has it (GET /browser/engine, POST /browser/e
     expect((await post("/browser/engine/update", { camoufox: 5 })).status).toBe(400);
     const accepted = await post("/browser/engine/update", { camoufox: "latest" });
     expect(accepted.status).toBe(202);
-    await new Promise((r) => setTimeout(r, 20));
-    expect((await json(app.request("/browser/engine"))).update).toMatchObject({ running: true, phase: "check" });
+    await expect.poll(async () => (await json(app.request("/browser/engine"))).update, { timeout: 3000 }).toMatchObject({ running: true, phase: "check" });
     expect((await post("/browser/engine/update", { camoufox: "latest" })).status).toBe(409);
     expect((await post("/browser/engine/cancel", {})).status).toBe(200);
     hold({ ok: true });
