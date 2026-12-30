@@ -2,7 +2,10 @@
  *  service — a session, turns and their errors, a permission's card, stopping, another model and level — and the
  *  switch per agent with its adapters. */
 
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { createServer, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -336,9 +339,88 @@ describe("a terminal over ACP, through the service", () => {
     await until(() => screen().includes("Hello: hello line one"));
     expect(screen()).toContain("line two");
 
+    // TerminalHost.poke never writes Esc/text into an ACP terminal's PTY stdin (#7055);
+    // live room waiter poke cancels the running turn without wiping queued user prompts.
+    const createdRoom = await call("POST", "/rooms", { name: "acp-poke-room" });
+    expect(createdRoom.status).toBe(201);
+    const roomId = createdRoom.json.room.id as string;
+    const seated = await call("POST", `/rooms/${roomId}/seats`, { terminal: id });
+    expect(seated.status).toBe(201);
+    const seatHandle = seated.json.seat.handle as string;
+    await say("slow");
+    await until(() => info().status === "working" && screen().includes("piece2"));
+    await say("next-user");
+    const hostPoke = await host.poke(id, "poke-via-pty", { stepMs: 40, waitMs: 300 });
+    expect(hostPoke.given).toBe(false);
+    expect(info().status).toBe("working");
+    expect(screen()).not.toContain("poke-via-pty");
+    // Now poke through the room's live ACP waiter: interrupts `slow`, runs poke, then preserves `next-user`!
+    expect((await call("POST", `/rooms/${roomId}/messages`, { text: `@${seatHandle} urgent-poke` })).status).toBe(201);
+    const roomPoke = await call("POST", `/rooms/${roomId}/poke`, { handle: seatHandle });
+    expect(roomPoke.status).toBe(200);
+    expect(roomPoke.json.results).toEqual([{ handle: seatHandle, given: true }]);
+    await until(() => screen().includes("Hello: next-user") && info().status === "idle");
+    expect(screen()).toContain("urgent-poke");
+    expect(screen()).not.toContain("poke-via-pty");
+
     // Removed: the driver and the agent it started are gone.
     const pid = info().pid!;
     expect((await call("DELETE", `/terminals/${id}`)).status).toBe(200);
     await until(() => { try { process.kill(pid, 0); return false; } catch { return true; } });
   }, 40_000);
+
+  it("cancels before session/prompt when poke arrives during AcpTurnStart and preserves queued user prompts (#7055)", async () => {
+    const starts: string[] = [];
+    const ends: boolean[] = [];
+    const waits: ServerResponse[] = [];
+    let holdStart: ServerResponse | null = null;
+    const srv = createServer(async (req, res) => {
+      let raw = "";
+      for await (const chunk of req) raw += chunk;
+      const body = JSON.parse(raw) as { event?: string; payload?: { prompt?: string; cancelled?: boolean } };
+      if (req.url === "/terminals/room") { waits.push(res); return; }
+      if (body.event === "AcpTurnStart") {
+        starts.push(body.payload?.prompt ?? "");
+        if (starts.length === 1) { holdStart = res; return; }
+      }
+      if (body.event === "AcpTurnEnd") ends.push(body.payload?.cancelled ?? false);
+      res.end("{}");
+    });
+    srv.listen(0, "127.0.0.1");
+    await once(srv, "listening");
+    const port = (srv.address() as AddressInfo).port;
+    const spec: AcpSpec = { command: [process.execPath, FAKE], auth: "key" };
+    const child = spawn(process.execPath, [ACP_DRIVER], {
+      env: {
+        ...process.env,
+        AGENTSWITCH_TERMINAL_URL: `http://127.0.0.1:${port}`,
+        AGENTSWITCH_TERMINAL_ID: "t-acp-start-poke",
+        AGENTSWITCH_TERMINAL_HOOK_TOKEN: "tok",
+        AGENTSWITCH_ACP_SPEC: JSON.stringify(spec),
+      },
+    });
+    let out = "";
+    child.stdout.on("data", (d: Buffer) => { out += d.toString(); });
+    child.stderr.on("data", (d: Buffer) => { out += d.toString(); });
+    const exited = once(child, "exit");
+    try {
+      await until(() => waits.length >= 1);
+      child.stdin.write("slow test\r");
+      await until(() => holdStart !== null);
+      child.stdin.write("queued user\r");
+      await new Promise((r) => setTimeout(r, 40));
+      waits[0]!.end(JSON.stringify({ text: "poke", poke: true }));
+      await until(() => waits.length >= 2);
+      holdStart!.end("{}");
+      await until(() => starts.length >= 3 && ends.length >= 3, 6000);
+      expect(starts).toEqual(["slow test", "poke", "queued user"]);
+      expect(ends[0]).toBe(true);
+      expect(out).not.toContain("piece6");
+    } finally {
+      child.stdin.end();
+      await exited;
+      srv.closeAllConnections();
+      srv.close();
+    }
+  }, 15_000);
 });

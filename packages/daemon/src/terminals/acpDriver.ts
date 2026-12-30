@@ -316,7 +316,7 @@ async function main(): Promise<void> {
   const agent = new Agent(spec);
   let options: Json[] = [];          // the session's config options, as last told
   let hasSetModel = false;           // `session/set_model`, where the model is no config option
-  let running = false, stopping = false, exiting = false;
+  let running = false, prompting = false, stopping = false, exiting = false;
   let said = "", thought = "", tools = 0;
   const queue: string[] = [];
   const asks = new Set<() => void>();   // permission requests open now: each ended when the turn is stopped
@@ -502,17 +502,23 @@ async function main(): Promise<void> {
   prompt = () => { if (!running && !exiting) out(`${column ? "\n" : ""}${BOLD}›${OFF} `); };
 
   const turn = async (text: string): Promise<void> => {
-    running = true; stopping = false; said = ""; thought = ""; tools = 0; section = "";
+    running = true; prompting = false; stopping = false; said = ""; thought = ""; tools = 0; section = "";
     await tell("AcpTurnStart", { prompt: text.slice(0, 4000) });
     let error: string | null = null, stop = "";
-    try {
-      const r = await agent.call("session/prompt", { sessionId, prompt: [{ type: "text", text }] });
-      stop = typeof r.stopReason === "string" ? r.stopReason : "";
-      if (stop === "refusal") error = "the model refused";
-      // (What marks it as an error is the agent's own lead-in, not the error: said without it.)
-      else if (stop === "end_turn" && errorText && errorText.test(said)) error = (said.replace(errorText, "").replace(/^[\s:：]+/, "").trim() || said.trim()).slice(0, 2000);
-      else if (stop === "end_turn" && quirks.emptyIsError && !said.trim() && !tools) error = "the turn ended without an answer";
-    } catch (e) { error = plain(e instanceof Error ? e.message : e, 2000); }
+    if (stopping || exiting) {
+      stop = "cancelled";
+    } else {
+      prompting = true;
+      try {
+        const r = await agent.call("session/prompt", { sessionId, prompt: [{ type: "text", text }] });
+        stop = typeof r.stopReason === "string" ? r.stopReason : "";
+        if (stop === "refusal") error = "the model refused";
+        // (What marks it as an error is the agent's own lead-in, not the error: said without it.)
+        else if (stop === "end_turn" && errorText && errorText.test(said)) error = (said.replace(errorText, "").replace(/^[\s:：]+/, "").trim() || said.trim()).slice(0, 2000);
+        else if (stop === "end_turn" && quirks.emptyIsError && !said.trim() && !tools) error = "the turn ended without an answer";
+      } catch (e) { error = plain(e instanceof Error ? e.message : e, 2000); }
+      finally { prompting = false; }
+    }
     for (const s of [...asks]) s();
     writing(null);
     if (error && !said.includes(error)) line(`${RED}${plain(error, 600)}${OFF}`);
@@ -530,7 +536,7 @@ async function main(): Promise<void> {
     stopping = true;
     queue.length = 0;
     for (const s of [...asks]) s();
-    agent.notify("session/cancel", { sessionId });
+    if (prompting) agent.notify("session/cancel", { sessionId });
   };
 
   control = async (body: string): Promise<void> => {
@@ -572,10 +578,10 @@ async function main(): Promise<void> {
         if (res.status === 403) return;
         if (res.status !== 200) { await sleep(4000); continue; }
         if (typeof res.body.text === "string" && res.body.text) {
-          if (res.body.poke === true && running && asks.size === 0) {
+          if (res.body.poke === true && !exiting && res.body.text.trim() && running && asks.size === 0) {
             if (!stopping) {
               stopping = true;
-              agent.notify("session/cancel", { sessionId });
+              if (prompting) agent.notify("session/cancel", { sessionId });
             }
             queue.unshift(res.body.text);
           } else {

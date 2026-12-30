@@ -50,6 +50,8 @@ export type SeatLive = {
   readonly lastOutputAt?: number;
   /** True while the terminal has active background subagents or a running Claude background session (#5560). */
   readonly activeBackground?: true;
+  /** True when the terminal is driven over ACP (never poked over PTY stdin; #7055). */
+  readonly acp?: true;
 };
 
 /** The session behind a terminal now; null: there is no such terminal any more. */

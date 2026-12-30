@@ -166,6 +166,7 @@ export function seatLive(info: TerminalInfo | null, waiter: WaiterState = "none"
     ...(info.attachedBg ? { attachedBg: true as const } : {}),
     ...(info.lastOutputAt ? { lastOutputAt: info.lastOutputAt } : {}),
     ...((info.activity || info.progress || info.subagents?.length || info.retry || info.permissions?.length || info.choices || info.restartPending || info.startingRecover) ? { activeBackground: true as const } : {}),
+    ...(info.acp ? { acp: true as const } : {}),
   };
 }
 

@@ -190,6 +190,7 @@ export class RoomDelivery {
       waiter({ text: this.given(terminal, waiting), ...(live?.state === "busy" ? { poke: true as const } : {}) });
       return { given: true };
     }
+    if (live?.acp) return { given: false, why: "它的投递通道暂时断开，请稍后再试" };
     if (!this.o.poke) return { given: false, why: "这台机器上不能戳" };
     if (this.pushing.has(terminal)) return { given: false, why: "正在送" };
     this.pushing.add(terminal);
@@ -202,6 +203,18 @@ export class RoomDelivery {
       for (const w of waiting) this.o.store.setReceipt(w.room.id, w.message.seq, w.seat.handle, "delivered");
       return done;
     } finally { this.pushing.delete(terminal); }
+  }
+
+  /** Delivers a pre-formatted message directly to a terminal's live room waiter (used by cross-node
+   *  federation handoff for ACP terminals so remote pokes never fall back to PTY stdin; #7058).
+   *  Returns `false` when no live waiter is attached or when the terminal is unavailable/waiting. */
+  pokeWaiter(terminal: string, text: string): boolean {
+    const live = this.o.seat(terminal);
+    if (!live || live.state === "waiting" || live.state === "exited" || live.state === "signed_out") return false;
+    const waiter = this.waiters.get(terminal);
+    if (!waiter) return false;
+    waiter({ text, ...(live.state === "busy" ? { poke: true as const } : {}) });
+    return true;
   }
 
   /** 旁答 (user #529, #538; §13): the user's message names a member that is at work, and waits for an answer. Besides

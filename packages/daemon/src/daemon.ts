@@ -942,7 +942,10 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
     terminalBrowser: (id) => (apiDepsRef ? terminalBrowserTabs(apiDepsRef, id) : null),
     handoffToTerminal: async (id, text, mode) => {
       if (!terminalHost) return false;
-      if (mode === "poke") return (await terminalHost.poke(id, text)).given;
+      if (mode === "poke") {
+        if (terminalHost.get(id)?.acp) return roomDelivery.pokeWaiter(id, text);
+        return (await terminalHost.poke(id, text)).given;
+      }
       return terminalHost.say(id, text);
     },
   });

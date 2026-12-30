@@ -79,6 +79,32 @@ describe("戳一下: a message given now (user #236)", () => {
     expect("text" in ans1 && ans1.text).toContain("立刻看下");
     ac.abort();
   });
+
+  it("refuses ACP poke without falling back to PTY host.poke when waiter is absent (#7055)", async () => {
+    const store = new RoomStore(mkdtempSync(join(tmpdir(), "as-poke-acp-nowaiter-")));
+    const seat = (terminal: string): SeatLive | null => (terminal === "t1"
+      ? { state: "busy", acp: true, card: { agent: "agy", name: "dev", cwd: "/w", model: null, profile: null, mode: "default", node: null } }
+      : null);
+    let hostPokeCalls = 0;
+    const delivery = new RoomDelivery({ store, seat, poke: async () => { hostPokeCalls++; return { given: true }; } });
+    const room = store.create({ name: "r" });
+    store.seat(room.id, { terminal: "t1", was: seat("t1")!.card });
+    store.post(room.id, { from: "you", text: "@dev 请看下" });
+    delivery.look();
+    // No active waiter registered (e.g. between long-poll rounds or disconnected): must refuse and keep message pending
+    const res = await delivery.poke(room.id, "dev");
+    expect(res.given).toBe(false);
+    expect(hostPokeCalls).toBe(0);
+    expect(store.get(room.id).receipts[1]?.dev).toBe("queued");
+
+    // Cross-node pokeWaiter also refuses when waiter is absent, and delivers with poke: true once waiter returns (#7058)
+    expect(delivery.pokeWaiter("t1", "[Remote] urgent")).toBe(false);
+    const ac = new AbortController();
+    const wait = delivery.wait("t1", ac.signal);
+    expect(delivery.pokeWaiter("t1", "[Remote] urgent")).toBe(true);
+    expect(await wait).toEqual({ text: "[Remote] urgent", poke: true });
+    ac.abort();
+  });
 });
 
 describe("giving a room's messages to sessions", () => {

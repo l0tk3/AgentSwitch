@@ -2797,6 +2797,9 @@ export class TerminalHost {
   async poke(id: string, text: string, o: { stepMs?: number; waitMs?: number } = {}): Promise<{ readonly given: boolean; readonly why?: string }> {
     const s = this.sessions.get(id);
     if (!s || s.status === "exited") return { given: false, why: "它的终端已经结束" };
+    // ACP sessions are driven via acpDriver's room waiter; poking over PTY stdin would trigger stopTurn() (wiping
+    // queued user messages) or append onto an unseen in-driver `typed` draft (#7055).
+    if (s.acp) return { given: false, why: "它的投递通道暂时断开，请稍后再试" };
     // Its commands being learned: the `/` in its input, and the list it opened, are the service's, not something the
     // user left there. The learning stops and takes the `/` out; its input is looked at once it is drawn again
     // (review #2640).
