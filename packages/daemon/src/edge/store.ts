@@ -279,7 +279,7 @@ export class EdgeStore {
       try { this.db.exec("PRAGMA journal_mode = WAL"); } catch { /* ignore */ }
     }
     this.db.exec(SCHEMA);
-    this.migrateColumns();
+    this.tx(() => this.migrateColumns());
     this.now = opts.now ?? Date.now;
   }
 
