@@ -437,7 +437,7 @@ public final class DefaultEdgeCapabilityExecutor: EdgeCapabilityExecuting {
         )
         let plan: EdgeVerifiedDialPlan
         do {
-            plan = try await EdgeSSRF.resolveAndVerifyTarget(origin: origin, relativePath: path, policy: policy)
+            plan = try await EdgeSSRF.resolveAndVerifyTarget(origin: origin, relativePath: path, policy: policy, deadline: overallDeadline)
         } catch let err as EdgeFailure where err.targetUnreachable {
             let online = pathProvider().status == "satisfied"
             throw EdgeFailure(err.code, localDetail: err.localDetail, responseReceived: err.responseReceived, targetUnreachable: online)

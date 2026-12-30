@@ -294,7 +294,18 @@ struct EdgeApprovalSheet: View {
         }
     }
 
-    /// Pinned bottom action bar so Approve/Deny are always visible above the fold (#6735 P1).
+    private var approveDisabledHint: String? {
+        if busy || lock.locked { return nil }
+        if isExpired { return "Request expired" }
+        if localNetDenied { return "Enable Local Network in iOS Settings to approve" }
+        if missingLocalCredential { return "Enroll local credential \"\(job.resolvedCredentialRef)\" in Edge Tools first" }
+        if isPrivateIpLiteral && !allowApprovedPrivate { return "Scroll down to enable Allow Private / LAN Target" }
+        if needsCertProbe { return "Scroll down to verify TLS certificate (tls_sha256)" }
+        if !edge.currentGate.canAcceptNewJob { return "Foreground unlocked state required" }
+        return nil
+    }
+
+    /// Pinned bottom action bar so Approve/Deny are always visible above the fold (#6735 P1, #6819 hint).
     private var pinnedActionBar: some View {
         VStack(spacing: 8) {
             Divider().overlay(Theme.line)
@@ -302,6 +313,12 @@ struct EdgeApprovalSheet: View {
                 Text("Unlock AgentSwitch before approving or denying Edge requests.")
                     .font(.footnote)
                     .foregroundStyle(Theme.waiting)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 16)
+            } else if let hint = approveDisabledHint {
+                Text(hint)
+                    .font(.caption)
+                    .foregroundStyle(Theme.secondaryInk)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 16)
             }

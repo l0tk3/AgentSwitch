@@ -43,6 +43,7 @@ final class EdgeCoordinator {
     @ObservationIgnored private var runtime: EdgeRuntime?
     @ObservationIgnored private var streamTask: Task<Void, Never>?
     @ObservationIgnored private var probeTask: Task<Void, Never>?
+    @ObservationIgnored private var probeGen = 0
     @ObservationIgnored private var monitor: NWPathMonitor?
     @ObservationIgnored private let pathBox: OSAllocatedUnfairLock<EdgeNetworkPathSnapshot>
     @ObservationIgnored private let portsBox: OSAllocatedUnfairLock<Set<Int>>
@@ -120,11 +121,16 @@ final class EdgeCoordinator {
     }
 
     func deleteLocalCredential(ref: String) {
-        try? KeychainEdgeCredentialVault().delete(ref: ref)
-        var refs = UserDefaults.standard.stringArray(forKey: Self.credRefsKey) ?? []
-        refs.removeAll { $0 == ref }
-        UserDefaults.standard.set(refs, forKey: Self.credRefsKey)
-        reloadEnrolledCredentials()
+        do {
+            try KeychainEdgeCredentialVault().delete(ref: ref)
+            var refs = UserDefaults.standard.stringArray(forKey: Self.credRefsKey) ?? []
+            refs.removeAll { $0 == ref }
+            UserDefaults.standard.set(refs, forKey: Self.credRefsKey)
+            reloadEnrolledCredentials()
+        } catch {
+            // Keep ref visible and surface error if Keychain delete failed (#6849)
+            lastError = "删除本地凭据失败：\(error.localizedDescription)"
+        }
     }
 
     var currentGate: EdgeExecutionGate {
@@ -274,6 +280,7 @@ final class EdgeCoordinator {
         }
         syncGate()
         if !currentGate.canAcceptNewJob {
+            probeGen += 1
             probeTask?.cancel()
             probeTask = nil
             probingCertJobId = nil
@@ -300,26 +307,24 @@ final class EdgeCoordinator {
         }
     }
 
-    func refreshPending() async {
-        guard let rt = runtime else { return }
+    @discardableResult
+    func refreshPending() async -> Bool {
+        guard let rt = runtime else { return false }
         do {
             _ = try await rt.registerAndReconcile()
             lastError = nil
+            return true
         } catch let err as EdgeFailure where err.code == .edgeDisabled {
             lastError = "Mac 端未开启此手机的 Edge Tools"
-        } catch let err as EdgeFailure where err.localNetworkPolicyDenied {
-            localNetwork.markPolicyDenied()
-            if let rt = runtime {
-                await rt.updateNetwork(localNetwork: .denied, networkEpoch: pathSnapshot.networkEpoch)
-            }
-            lastError = "系统已拒绝本地网络权限，请在 iOS 设置 › AgentSwitch › 本地网络中开启"
+            return false
         } catch {
             lastError = error.localizedDescription
+            return false
         }
     }
 
     /// Handle an APNs `edge_job` notification tap AFTER `AppModel.openPushed` verified `nodeFingerprint`.
-    /// Never grants execution; queues across Mac switches or AppLock and opens once matching Mac binds unlocked (#6735 P1).
+    /// Never grants execution; queues across Mac switches or AppLock and consumes only after matching-gen refresh succeeds (#6735 P1, #6849).
     func openFromNotification(jobId: String, nodeFingerprint: String) async {
         pendingNotificationJob = (jobId: jobId, nodeFingerprint: nodeFingerprint)
         await flushPendingNotificationIfReady()
@@ -332,8 +337,10 @@ final class EdgeCoordinator {
             return
         }
         guard boundFingerprint == req.nodeFingerprint, runtime != nil else { return }
+        let genAtStart = bindingGen
+        let refreshed = await refreshPending()
+        guard refreshed, bindingGen == genAtStart, pendingNotificationJob?.jobId == req.jobId else { return }
         pendingNotificationJob = nil
-        await refreshPending()
         if let job = snapshot.pendingApprovals.first(where: { $0.jobId == req.jobId }) {
             presentedApproval = job
         }
@@ -366,6 +373,8 @@ final class EdgeCoordinator {
         }
         let genAtStart = bindingGen
         let remSec = min(10.0, Double(job.deadlineAt - nowMs) / 1000.0)
+        probeGen += 1
+        let myProbeGen = probeGen
         probeTask?.cancel()
         probingCertJobId = job.jobId
         lastError = nil
@@ -374,8 +383,10 @@ final class EdgeCoordinator {
         let task = Task { [weak self] in
             guard let self else { return }
             defer {
-                if self.probingCertJobId == job.jobId { self.probingCertJobId = nil }
-                self.probeTask = nil
+                if self.probeGen == myProbeGen {
+                    if self.probingCertJobId == job.jobId { self.probingCertJobId = nil }
+                    self.probeTask = nil
+                }
             }
             do {
                 let policy = EdgeSSRFPolicy(
@@ -386,13 +397,16 @@ final class EdgeCoordinator {
                 let diag = try await EdgeFieldClient().diagnose(origin: origin, policy: policy, timeoutSec: remSec)
                 let nowAfter = Int64(Date().timeIntervalSince1970 * 1000)
                 guard !Task.isCancelled,
+                      self.probeGen == myProbeGen,
                       self.currentGate.canAcceptNewJob,
                       self.localNetwork.state != .denied,
                       nowAfter < job.deadlineAt,
                       self.snapshot.pendingApprovals.contains(where: { $0.jobId == job.jobId }),
                       self.bindingGen == genAtStart,
                       self.pathSnapshot.networkEpoch == epochAtStart else {
-                    self.lastError = "状态、网络或请求已变化，请重新核验 TLS 证书"
+                    if self.probeGen == myProbeGen {
+                        self.lastError = "状态、网络或请求已变化，请重新核验 TLS 证书"
+                    }
                     return
                 }
                 if let identity = diag.tlsIdentity {
@@ -401,14 +415,16 @@ final class EdgeCoordinator {
                     self.lastError = "未能读取服务器 TLS 证书指纹"
                 }
             } catch is CancellationError {
-                // Cancelled cleanly on lock/background/switch
+                // Cancelled cleanly on lock/background/switch/network change
             } catch let err as EdgeFailure where err.localNetworkPolicyDenied {
+                guard self.probeGen == myProbeGen else { return }
                 self.localNetwork.markPolicyDenied()
                 if let rt = self.runtime {
                     await rt.updateNetwork(localNetwork: .denied, networkEpoch: self.pathSnapshot.networkEpoch)
                 }
                 self.lastError = "系统已拒绝本地网络权限，请在 iOS 设置 › AgentSwitch › 本地网络中开启"
             } catch {
+                guard self.probeGen == myProbeGen else { return }
                 self.lastError = error.localizedDescription
             }
         }
@@ -517,6 +533,7 @@ final class EdgeCoordinator {
         bindingGen += 1
         streamTask?.cancel()
         streamTask = nil
+        probeGen += 1
         probeTask?.cancel()
         probeTask = nil
         if let old = runtime {
@@ -549,6 +566,12 @@ final class EdgeCoordinator {
 
         if let shown = presentedApproval, !next.pendingApprovals.contains(where: { $0.jobId == shown.jobId }) {
             presentedApproval = nil
+            if probingCertJobId == shown.jobId {
+                probeGen += 1
+                probeTask?.cancel()
+                probeTask = nil
+                probingCertJobId = nil
+            }
         }
     }
 
@@ -647,8 +670,12 @@ final class EdgeCoordinator {
                 #if DEBUG
                 if self.isDemoMode { return }
                 #endif
-                // Invalidate any cached certificate previews whenever network path updates (#6725 ③)
+                // Invalidate any cached certificate previews & cancel in-flight cert probe whenever network path updates (#6725 ③, #6849)
                 self.probedCertByJob.removeAll()
+                self.probeGen += 1
+                self.probeTask?.cancel()
+                self.probeTask = nil
+                self.probingCertJobId = nil
                 let updated = EdgeNetworkPathSnapshot(
                     status: snap.status,
                     interfaceTypes: snap.interfaceTypes,

@@ -1069,6 +1069,61 @@ final class EdgeTests: XCTestCase {
         XCTAssertEqual(apiReboot.submittedJobIds.last, "j-lost-lease")
         XCTAssertEqual(apiReboot.submittedResults.last?.state, .interrupted)
         XCTAssertEqual(apiReboot.submittedResults.last?.dispatchEpoch, 1)
+
+        // 7) Continuously-online SSE after 503 lost-lease: re-press is refused, intent stays intact,
+        //    and the very next healthy heartbeat reconciles & reports `.interrupted` without duplicate claim/approval (#6833, #6820)
+        let onlineStore = MemoryEdgePartitionStore()
+        let onlineJob = EdgePendingJob(
+            jobId: "j-online-drop", providerId: "device:dev-1", pairingEpoch: "pe-1", dispatchEpoch: 0,
+            execLeaseIssued: false, capabilityId: EdgeMobileCapabilities.pathId, manifestHash: "mh1",
+            requesterScope: "local:terminal:t1:s1", targetOrigin: nil,
+            executionState: .pendingApproval, deliveryState: .delivered, createdAt: 7_000, deadlineAt: 90_000,
+            effectiveRisk: .observe, canonicalActionPath: "mobile.net.path", impactSummary: "Path",
+            credentialRef: "none", credentialVersion: "none",
+            paramsDigest: EdgeCanonical.sha256Hex("{}")
+        )
+        let apiOnline = MockEdgeBackhaulAPI(
+            pairingEpoch: "pe-1", manifestHash: "mh1", pendingCursor: 1, pendingJobs: [onlineJob],
+            leaseToReturn: EdgeExecLease(jobId: "j-online-drop", approvalDigest: "a", pairingEpoch: "pe-1", dispatchEpoch: 1, leaseExpiresAt: 90_000, canonicalParamsJson: "{}")
+        )
+        apiOnline.failNextApproval = true
+        let execOnline = StubExecutor { _ in EdgeExecutionOutput(result: [:]) }
+        let rtOnline = EdgeRuntime(
+            nodeFingerprint: "fp-online", deviceId: "dev-1", api: apiOnline, store: onlineStore,
+            executor: execOnline,
+            gate: EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true),
+            localNetwork: .granted, networkEpoch: "net-A", nowMs: { 7_500 }
+        )
+        _ = try await rtOnline.registerAndReconcile()
+        do { _ = try await rtOnline.approve(jobId: "j-online-drop") } catch {}
+
+        // Card is hidden from `pendingApprovals` and manual re-press is refused without touching intent
+        let snapPendingIntent = await rtOnline.currentSnapshot
+        XCTAssertTrue(snapPendingIntent.pendingApprovals.isEmpty)
+        do {
+            _ = try await rtOnline.approve(jobId: "j-online-drop")
+            XCTFail("Re-approving while lease intent is unresolved must be refused")
+        } catch let err as EdgeFailure {
+            XCTAssertEqual(err.code, .edgeConflict)
+        }
+        let persistedIntent = try onlineStore.load(for: EdgePartitionKey(nodeFingerprint: "fp-online", deviceId: "dev-1", pairingEpoch: "pe-1"))
+        XCTAssertEqual(persistedIntent.inflightLeaseRequests.count, 1)
+
+        // Server actually issued lease before returning 503; next healthy heartbeat reconciles it into `.interrupted`
+        apiOnline.pendingJobs = [
+            EdgePendingJob(
+                jobId: "j-online-drop", providerId: "device:dev-1", pairingEpoch: "pe-1", dispatchEpoch: 1,
+                execLeaseIssued: true, capabilityId: EdgeMobileCapabilities.pathId, manifestHash: "mh1",
+                requesterScope: "local:terminal:t1:s1", targetOrigin: nil,
+                executionState: .accepted, deliveryState: .delivered, createdAt: 7_000, deadlineAt: 90_000
+            )
+        ]
+        await rtOnline.handleSSEMessage(SSEMessage(id: nil, event: "heartbeat", data: #"{"deviceId":"dev-1","pairingEpoch":"pe-1","connectionEpoch":"c-online","ts":8000}"#))
+        XCTAssertEqual(execOnline.callCount, 0)
+        XCTAssertEqual(apiOnline.submittedJobIds.last, "j-online-drop")
+        XCTAssertEqual(apiOnline.submittedResults.last?.state, .interrupted)
+        let afterOnlineHB = try onlineStore.load(for: EdgePartitionKey(nodeFingerprint: "fp-online", deviceId: "dev-1", pairingEpoch: "pe-1"))
+        XCTAssertTrue(afterOnlineHB.inflightLeaseRequests.isEmpty)
     }
 
     func testHardeningHeartbeatExpirySeqIsolationDiskFailureAndRestartUnknown() async throws {

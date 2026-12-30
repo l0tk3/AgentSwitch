@@ -85,12 +85,15 @@ public actor EdgeRuntime {
     private var networkEpoch: String?
 
     private var partitionKey: EdgePartitionKey?
+    private var registeredProviderId: String?
     private var state = EdgePartitionState()
     private var connectionEpoch: String?
     private var backhaulReady: EdgeBackhaulState = .offline
     private var lastHeartbeatAckedAtMs: Int64?
     private var disabledByMac = false
     private var reconciling = false
+    private var reconcileGen = 0
+    private var dirtyStateNeedsPersist = false
     private var gapPendingReconcile = false
     private var invalidated = false
     private var sentJobIds: Set<String> = []
@@ -159,7 +162,9 @@ public actor EdgeRuntime {
                 guard job.cancelRequestedAt == nil,
                       !isCanceled(job.jobId),
                       !state.completedJobIds.contains(job.jobId),
-                      state.pendingResults[job.jobId] == nil else { return false }
+                      state.pendingResults[job.jobId] == nil,
+                      state.inflightLeaseRequests[job.jobId] == nil,
+                      !inFlightSubmitJobIds.contains(job.jobId) else { return false }
                 if job.executionState == .pendingApproval { return true }
                 // Queued jobs without a matching local grant/approval must surface for explicit re-approval (#6728)
                 if job.executionState == .queued,
@@ -258,8 +263,10 @@ public actor EdgeRuntime {
     @discardableResult
     public func registerAndReconcile() async throws -> Int {
         guard !invalidated else { throw EdgeFailure(.edgeStaleEpoch, localDetail: "runtime invalidated") }
+        reconcileGen += 1
+        let gen = reconcileGen
         reconciling = true
-        defer { reconciling = false }
+        defer { if reconcileGen == gen { reconciling = false } }
 
         let caps = EdgeMobileCapabilities.manifests(localNetwork: localNetwork)
         let regBody = EdgeRegisterBody(
@@ -272,8 +279,14 @@ public actor EdgeRuntime {
         let provider: EdgeRegisteredProvider
         do {
             provider = try await api.edgeRegisterProvider(regBody)
+            guard !invalidated, reconcileGen == gen else {
+                throw EdgeFailure(.edgeStaleEpoch, localDetail: "superseded by newer reconcile")
+            }
             disabledByMac = false
         } catch let err as APIError where err.edgeErrorCode == .edgeDisabled || err == .http(status: 403, message: "edge_disabled") {
+            guard !invalidated, reconcileGen == gen else {
+                throw EdgeFailure(.edgeStaleEpoch, localDetail: "superseded by newer reconcile")
+            }
             disabledByMac = true
             backhaulReady = .offline
             lastHeartbeatAckedAtMs = nil
@@ -281,10 +294,17 @@ public actor EdgeRuntime {
             throw EdgeFailure(.edgeDisabled, localDetail: "Edge disabled on Mac")
         }
 
+        // Freeze already-settled (not currently in-flight) intents BEFORE fetching `/pending` so any approval/claim
+        // started during `/pending` or in-flight when `/pending` began is NEVER cleared by an earlier snapshot (#6853).
+        let settledIntentsAtRequestStart: [String: EdgeLeaseRequestIntent] = state.inflightLeaseRequests.filter { (jobId, _) in
+            !inFlightSubmitJobIds.contains(jobId) && runningTasks[jobId] == nil
+        }
+
         let pending = try await api.edgePendingJobs()
-        // Re-check invalidation AFTER awaits so a retired runtime NEVER overwrites the shared partition (#6793 ②)
-        guard !invalidated else {
-            throw EdgeFailure(.edgeStaleEpoch, localDetail: "runtime invalidated during reconcile")
+        // Re-check invalidation & generation AFTER awaits so a retired runtime or older concurrent reconcile
+        // NEVER overwrites a newer pairingEpoch or newer partition state (#6793 ②, #6837 ①)
+        guard !invalidated, reconcileGen == gen else {
+            throw EdgeFailure(.edgeStaleEpoch, localDetail: "runtime invalidated or superseded during reconcile")
         }
         // Register pairingEpoch and pending snapshot pairingEpoch MUST match (#6793 ②)
         guard pending.pairingEpoch == provider.pairingEpoch else {
@@ -328,7 +348,8 @@ public actor EdgeRuntime {
         let now = nowMs()
         nextState.savedGrants.removeAll { $0.expiresAtMs <= now }
 
-        // Detect orphaned post-restart active jobs with no live worker (#6728 ③, #6735 B4, #6789 P0-2)
+        // Detect orphaned post-restart active jobs with no live worker (#6728 ③, #6735 B4, #6789 P0-2, #6837 ①)
+        let isAuthoritativeSnapshot = pending.cursor >= baseState.cursor
         var orphanedUnknowns: [EdgeActiveJobRecord] = []
         var orphanedInterrupted: [EdgeActiveJobRecord] = []
         for (jobId, activeRec) in nextState.activeJobs where runningTasks[jobId] == nil {
@@ -343,15 +364,16 @@ public actor EdgeRuntime {
                     }
                     nextState.activeJobs.removeValue(forKey: jobId)
                 }
-            } else {
+            } else if isAuthoritativeSnapshot {
                 nextState.activeJobs.removeValue(forKey: jobId)
             }
         }
 
         // Reconcile persisted pre-submit `/approval` & `/claim` intents where lease was issued on server
-        // but reply was lost or local active save failed before execution started (#6793 ③, #6802, #6803).
+        // but reply was lost or local active save failed before execution started (#6793 ③, #6802, #6803, #6820, #6833).
         // Uses ONLY fixed server fields (`providerId`, `pairingEpoch`, `jobId`, `dispatchEpoch`, `execLeaseIssued`, `executionState`)
         // so Daemon restarts dropping optional `paramsDigest`/`risk`/`method` still reconcile cleanly!
+        // Atomically transitions intent -> `pendingResults` in the SAME `store.save`; NEVER deletes an unissued intent on a stale snapshot!
         for (jobId, intent) in nextState.inflightLeaseRequests {
             if inFlightSubmitJobIds.contains(jobId) || runningTasks[jobId] != nil || nextState.activeJobs[jobId] != nil {
                 continue
@@ -361,7 +383,9 @@ public actor EdgeRuntime {
                 continue
             }
             guard let serverJob = liveById[jobId] else {
-                nextState.inflightLeaseRequests.removeValue(forKey: jobId)
+                if isAuthoritativeSnapshot, settledIntentsAtRequestStart[jobId] == intent {
+                    nextState.inflightLeaseRequests.removeValue(forKey: jobId)
+                }
                 continue
             }
             if serverJob.executionState.isTerminal {
@@ -374,7 +398,7 @@ public actor EdgeRuntime {
                 && serverJob.execLeaseIssued
                 && (serverJob.executionState == .accepted || serverJob.executionState == .running || serverJob.executionState == .reconciling)
             if leaseWasIssued {
-                // Lease was issued on Daemon before client crashed/lost reply, and execution never started -> report `.interrupted` (never re-execute!)
+                // Lease was issued on Daemon before client crashed/lost reply, and execution never started -> atomically buffer `.interrupted` (never re-execute!)
                 nextState.pendingResults[jobId] = EdgePendingResultRecord(
                     jobId: jobId,
                     dispatchEpoch: intent.expectedDispatchEpoch,
@@ -387,8 +411,8 @@ public actor EdgeRuntime {
                 nextState.pendingJobs.removeValue(forKey: jobId)
                 nextState.approvedSnapshots.removeValue(forKey: jobId)
                 nextState.inflightLeaseRequests.removeValue(forKey: jobId)
-            } else {
-                // Request failed BEFORE Daemon committed lease (still pending_approval or queued with execLeaseIssued == false): clear intent
+            } else if isAuthoritativeSnapshot && !serverJob.execLeaseIssued && settledIntentsAtRequestStart[jobId] == intent {
+                // Authoritative snapshot started AFTER this intent had settled confirms Daemon did NOT issue a lease: safe to clear and allow retry (#6853)
                 nextState.inflightLeaseRequests.removeValue(forKey: jobId)
             }
         }
@@ -419,15 +443,17 @@ public actor EdgeRuntime {
             nextState.pendingJobs.removeValue(forKey: rec.jobId)
         }
 
-        // Re-check invalidation immediately before touching disk (#6793 ②)
-        guard !invalidated else {
-            throw EdgeFailure(.edgeStaleEpoch, localDetail: "runtime invalidated before save")
+        // Re-check invalidation & generation immediately before touching disk (#6793 ②, #6837 ①)
+        guard !invalidated, reconcileGen == gen else {
+            throw EdgeFailure(.edgeStaleEpoch, localDetail: "runtime invalidated or superseded before save")
         }
 
         // Mandatory atomic disk commit BEFORE updating in-memory state, clearing gap flag, or sending any notice-ack (#6727 ②)
         try store.save(nextState, for: key)
         partitionKey = key
+        registeredProviderId = provider.providerId
         state = nextState
+        dirtyStateNeedsPersist = false
         gapPendingReconcile = false
 
         // Notice-ack ONLY AFTER disk commit succeeded and ONLY for jobs matching snapshot pairingEpoch (receipt only, never grants execution)
@@ -457,7 +483,9 @@ public actor EdgeRuntime {
             if runningTasks[job.jobId] == nil
                 && !state.completedJobIds.contains(job.jobId)
                 && !isCanceled(job.jobId)
-                && state.pendingResults[job.jobId] == nil {
+                && state.pendingResults[job.jobId] == nil
+                && state.inflightLeaseRequests[job.jobId] == nil
+                && !inFlightSubmitJobIds.contains(job.jobId) {
                 if (try? ensureLocalApprovalForQueued(job: job)) != nil {
                     _ = try? await claimAndRunQueued(job: job)
                 }
@@ -519,8 +547,9 @@ public actor EdgeRuntime {
                     networkEpoch: networkEpoch
                 ))
                 if reply.ok {
-                    if gapPendingReconcile {
-                        // Attempt gap repair before advertising ready (#6793 ②)
+                    let hasUnresolvedIntents = state.inflightLeaseRequests.keys.contains { !inFlightSubmitJobIds.contains($0) }
+                    if gapPendingReconcile || (hasUnresolvedIntents && !reconciling) {
+                        // Repair gap OR reconcile lost-lease intents BEFORE advertising ready / claiming queued jobs (#6793 ②, #6833)
                         _ = try? await registerAndReconcile()
                     }
                     if !gapPendingReconcile {
@@ -674,6 +703,10 @@ public actor EdgeRuntime {
         guard let job = state.pendingJobs[jobId] else {
             throw EdgeFailure(.edgeNotFound, localDetail: "pending job not found")
         }
+        // Refuse re-entry while an unresolved `/approval` or `/claim` intent exists for this job (#6833, #6820 ①)
+        guard state.inflightLeaseRequests[jobId] == nil && !inFlightSubmitJobIds.contains(jobId) else {
+            throw EdgeFailure(.edgeConflict, localDetail: "lease request already pending reconciliation")
+        }
         guard job.pairingEpoch == key.pairingEpoch else {
             throw EdgeFailure(.edgeStaleEpoch, localDetail: "job pairingEpoch mismatch")
         }
@@ -735,13 +768,12 @@ public actor EdgeRuntime {
             kind: isQueuedManual ? "claim" : "approval",
             recordedAtMs: nowMs()
         )
-        var preSubmitState = state
-        preSubmitState.approvedSnapshots[job.jobId] = saved
-        preSubmitState.inflightLeaseRequests[job.jobId] = intent
-        try commit(preSubmitState)
-
         // Manual foreground confirmation of a `queued` job (no matching local grant) MUST go via `/claim`, NEVER `/approval` (#6789 P0-3)
         if isQueuedManual {
+            // Note: `claimAndRunQueued` persists & manages its own `inflightLeaseRequests[job.jobId]`
+            var preClaimApproval = state
+            preClaimApproval.approvedSnapshots[job.jobId] = saved
+            try commit(preClaimApproval)
             do {
                 let claim = try await claimAndRunQueued(job: job)
                 return EdgeApprovalReply(
@@ -752,15 +784,17 @@ public actor EdgeRuntime {
                     lease: claim.lease
                 )
             } catch {
-                if case let apiErr as APIError = error, case .http(let status, _) = apiErr, (400..<500).contains(status) {
-                    var rollbackState = state
-                    rollbackState.approvedSnapshots.removeValue(forKey: job.jobId)
-                    rollbackState.inflightLeaseRequests.removeValue(forKey: job.jobId)
-                    _ = try? commit(rollbackState)
-                }
+                // Keep `inflightLeaseRequests` intact until authoritative `/pending` confirms unissued (#6833, #6820)
                 throw error
             }
         }
+
+        // Mandatory atomic disk write of approval snapshot + pre-submit lease intent BEFORE `/approval` (#6727 ②, #6732 ②, #6802, #6803)
+        var preSubmitState = state
+        preSubmitState.approvedSnapshots[job.jobId] = saved
+        preSubmitState.inflightLeaseRequests[job.jobId] = intent
+        try commit(preSubmitState)
+        emitSnapshot()
 
         inFlightSubmitJobIds.insert(job.jobId)
         defer { inFlightSubmitJobIds.remove(job.jobId) }
@@ -772,19 +806,16 @@ public actor EdgeRuntime {
                 body: EdgeApprovalBody(decision: "approve", grantTtlSec: grantTtlSec, snapshot: snapshot)
             )
         } catch {
-            // Keep `inflightLeaseRequests` on 5xx/transport ambiguity so restart/reconcile accounts for any issued lease (#6802/#6803);
-            // roll back on definite client/4xx rejection!
-            let definiteClientError: Bool = if case let apiErr as APIError = error, case .http(let s, _) = apiErr, (400..<500).contains(s) { true } else { false }
+            // NEVER wipe `inflightLeaseRequests` blindly on error (even 409); only authoritative `/pending` reconciles it (#6820 ①②, #6833)
             var rollbackState = state
             rollbackState.approvedSnapshots.removeValue(forKey: job.jobId)
-            if definiteClientError {
-                rollbackState.inflightLeaseRequests.removeValue(forKey: job.jobId)
-            }
             _ = try? commit(rollbackState)
+            emitSnapshot()
             throw error
         }
 
-        // Strictly validate outer `/approval` envelope BEFORE starting execution or persisting any grant (#6791 ①②)
+        // Strictly validate outer `/approval` envelope BEFORE starting execution or persisting any grant (#6791 ①②, #6820 ②)
+        // On untrusted outer reply, do NOT execute and preserve `inflightLeaseRequests` until authoritative `/pending` reconciles!
         let expectedEpoch = job.dispatchEpoch + 1
         guard reply.ok,
               reply.jobId == job.jobId,
@@ -793,8 +824,8 @@ public actor EdgeRuntime {
               let lease = reply.lease else {
             var rollbackState = state
             rollbackState.approvedSnapshots.removeValue(forKey: job.jobId)
-            rollbackState.inflightLeaseRequests.removeValue(forKey: job.jobId)
             _ = try? commit(rollbackState)
+            emitSnapshot()
             throw EdgeFailure(.edgeConflict, localDetail: "invalid or non-accepted approval reply envelope")
         }
 
@@ -877,6 +908,10 @@ public actor EdgeRuntime {
         guard job.cancelRequestedAt == nil, !isCanceled(job.jobId) else {
             throw EdgeFailure(.edgeExpired, localDetail: "queued job already canceled")
         }
+        // Refuse duplicate `/claim` while an unresolved lease intent exists for this job (#6833, #6820 ①)
+        guard state.inflightLeaseRequests[job.jobId] == nil && !inFlightSubmitJobIds.contains(job.jobId) else {
+            throw EdgeFailure(.edgeConflict, localDetail: "claim already pending reconciliation")
+        }
         guard let saved = try ensureLocalApprovalForQueued(job: job) else {
             throw EdgeFailure(.edgeDenied, localDetail: "missing locally saved approval or matching grant")
         }
@@ -914,6 +949,7 @@ public actor EdgeRuntime {
         var preClaimState = state
         preClaimState.inflightLeaseRequests[job.jobId] = claimIntent
         try commit(preClaimState)
+        emitSnapshot()
 
         inFlightSubmitJobIds.insert(job.jobId)
         defer { inFlightSubmitJobIds.remove(job.jobId) }
@@ -922,21 +958,16 @@ public actor EdgeRuntime {
         do {
             claim = try await api.edgeClaimJob(jobId: job.jobId, dispatchEpoch: job.dispatchEpoch, networkEpoch: claimNetworkEpoch)
         } catch {
-            if case let apiErr as APIError = error, case .http(let status, _) = apiErr, (400..<500).contains(status) {
-                var cleanState = state
-                cleanState.inflightLeaseRequests.removeValue(forKey: job.jobId)
-                _ = try? commit(cleanState)
-            }
+            // Preserve `inflightLeaseRequests` until authoritative `/pending` confirms unissued (#6820, #6833)
+            emitSnapshot()
             throw error
         }
-        // Strictly validate outer `/claim` reply envelope (#6791 ①)
+        // Strictly validate outer `/claim` reply envelope (#6791 ①, #6820 ②); preserve intent on untrusted reply until reconcile!
         guard claim.ok,
               claim.jobId == job.jobId,
               claim.executionState == .accepted,
               claim.lease.dispatchEpoch == job.dispatchEpoch else {
-            var cleanState = state
-            cleanState.inflightLeaseRequests.removeValue(forKey: job.jobId)
-            _ = try? commit(cleanState)
+            emitSnapshot()
             throw EdgeFailure(.edgeConflict, localDetail: "invalid or non-accepted claim reply envelope")
         }
         // Remove claimed queued job from `pendingJobs` immediately so it never lingers (#6790)
@@ -955,21 +986,63 @@ public actor EdgeRuntime {
         return state.savedGrants.first { $0.matches(job, currentNetworkEpoch: networkEpoch, nowMs: now) }
     }
 
+    /// Strictly verifies EVERY frozen field of a locally saved approval snapshot against `job` & active partition (#6848).
+    private func savedApprovalMatches(_ saved: EdgeSavedApproval, job: EdgePendingJob, nowMs now: Int64) -> Bool {
+        guard saved.jobId == job.jobId else { return false }
+        guard now < min(saved.snapshot.expiresAt, job.deadlineAt) else { return false }
+        if let regProvider = registeredProviderId, saved.snapshot.providerId != regProvider { return false }
+        if let key = partitionKey, saved.snapshot.pairingEpoch != key.pairingEpoch { return false }
+        guard saved.snapshot.providerId == job.providerId,
+              saved.snapshot.pairingEpoch == job.pairingEpoch,
+              saved.snapshot.requesterScope == job.requesterScope,
+              saved.snapshot.capabilityId == job.capabilityId,
+              saved.snapshot.manifestHash == job.manifestHash,
+              saved.snapshot.targetOrigin == job.targetOrigin,
+              saved.snapshot.credentialRef == job.resolvedCredentialRef else {
+            return false
+        }
+        let credVerMatches = saved.snapshot.credentialVersion == job.resolvedCredentialVersion
+            || (job.resolvedCredentialVersion == "pending_device"
+                && !saved.snapshot.credentialVersion.isEmpty
+                && saved.snapshot.credentialVersion != "pending_device")
+        guard credVerMatches else { return false }
+        guard let digest = job.paramsDigest, !digest.isEmpty,
+              saved.paramsDigest == digest,
+              saved.snapshot.paramsDigest == digest else {
+            return false
+        }
+        if let origin = saved.snapshot.targetOrigin, !origin.isEmpty {
+            guard let expectedNet = saved.snapshot.networkEpoch,
+                  !expectedNet.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  expectedNet == networkEpoch else {
+                return false
+            }
+            if origin.lowercased().hasPrefix("https://") {
+                guard let pin = saved.snapshot.targetIdentity, pin.lowercased().hasPrefix("tls_sha256:") else {
+                    return false
+                }
+            }
+            if let jobPin = job.targetIdentity, !jobPin.isEmpty, saved.snapshot.targetIdentity != jobPin {
+                return false
+            }
+        }
+        return true
+    }
+
     private func ensureLocalApprovalForQueued(job: EdgePendingJob) throws -> EdgeSavedApproval? {
         let now = nowMs()
         if let existing = state.approvedSnapshots[job.jobId] {
-            let netOk = existing.snapshot.targetOrigin == nil
-                || (existing.snapshot.networkEpoch != nil && existing.snapshot.networkEpoch == networkEpoch)
-            if now < min(existing.snapshot.expiresAt, job.deadlineAt), netOk {
+            if savedApprovalMatches(existing, job: job, nowMs: now) {
                 return existing
             }
-            // Purge expired/stale materialized approval so it cannot trigger a second claim after grant expiry (#6796 ②)
+            // Purge expired or field-mismatched materialized approval so it can NEVER trigger `/claim` or execution (#6796 ②, #6848)
             var purge = state
             purge.approvedSnapshots.removeValue(forKey: job.jobId)
             try commit(purge)
         }
         guard let grant = matchingGrant(for: job),
-              let materialized = grant.materializeApproval(for: job, nowMs: now) else {
+              let materialized = grant.materializeApproval(for: job, nowMs: now),
+              savedApprovalMatches(materialized, job: job, nowMs: now) else {
             return nil
         }
         var nextState = state
@@ -978,7 +1051,7 @@ public actor EdgeRuntime {
         return materialized
     }
 
-    /// Re-verifies ALL runtime execution preconditions right after any `await` boundary (#6727 ①, #6732 ③, #6796 ①②).
+    /// Re-verifies ALL runtime execution preconditions right after any `await` boundary (#6727 ①, #6732 ③, #6796 ①②, #6848).
     private func verifyRuntimePreconditions(job: EdgePendingJob, saved: EdgeSavedApproval, lease: EdgeExecLease) throws {
         guard !invalidated else {
             throw EdgeFailure(.edgeStaleEpoch, localDetail: "runtime invalidated")
@@ -991,6 +1064,9 @@ public actor EdgeRuntime {
         }
         guard let key = partitionKey, key.pairingEpoch == lease.pairingEpoch else {
             throw EdgeFailure(.edgeStaleEpoch, localDetail: "partition pairingEpoch diverged")
+        }
+        guard savedApprovalMatches(saved, job: job, nowMs: nowMs()) else {
+            throw EdgeFailure(.edgeConflict, localDetail: "saved approval snapshot no longer matches job")
         }
         let effectiveDeadline = min(saved.snapshot.expiresAt, job.deadlineAt, lease.leaseExpiresAt)
         guard nowMs() < effectiveDeadline else {
@@ -1322,9 +1398,10 @@ public actor EdgeRuntime {
         nextState.pendingJobs.removeValue(forKey: jobId)
         nextState.inflightLeaseRequests.removeValue(forKey: jobId)
         nextState.pendingResults[jobId] = record
-        // Persist buffered result before attempting upload; if disk fails, keep in-memory state cleanly updated
+        // Persist buffered result before attempting upload; if disk fails, mark dirty so next retry persists it once storage recovers (#6837 ②)
         if (try? commit(nextState)) == nil {
             state = nextState
+            dirtyStateNeedsPersist = true
         }
         emitSnapshot()
         await flushPendingResults()
@@ -1333,6 +1410,10 @@ public actor EdgeRuntime {
     /// Idempotently flushes locally buffered terminal results until Daemon replies `ok && deliveryAcked && jobId == rec.jobId` (#6727 ③).
     public func flushPendingResults() async {
         guard !invalidated, let expectedKey = partitionKey else { return }
+        // If an earlier outbox write failed when storage was transiently unavailable, persist it BEFORE retrying upload (#6837 ②)
+        if dirtyStateNeedsPersist {
+            _ = try? commit(state)
+        }
         let buffered = Array(state.pendingResults.values)
         for rec in buffered {
             guard !invalidated, partitionKey == expectedKey else { return }
@@ -1418,6 +1499,7 @@ public actor EdgeRuntime {
         }
         try store.save(next, for: key)
         state = next
+        dirtyStateNeedsPersist = false
     }
 
     private func emitSnapshot() {
