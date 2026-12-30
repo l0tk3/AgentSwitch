@@ -440,6 +440,8 @@ public struct EdgePartitionState: Codable, Sendable, Equatable {
     public var seenPendingApprovalJobIds: Set<String> = []
     /// Queued `(jobId|dispatchEpoch|grantId)` tuples whose `/claim` was explicitly rejected by server (e.g. 409 `edge_expired`) with no lease issued: never auto-claim in a loop (#6918, #6919).
     public var claimRejectedJobIds: Set<String> = []
+    /// Highest unfulfilled gap cursor required for this partition before auto-approve/sync can unfreeze (#7504 ②, #7506, #7507).
+    public var requiredGapCursor: Int = 0
 
     public static func claimRejectedKey(jobId: String, dispatchEpoch: Int, grantId: String?) -> String {
         "\(jobId)|\(dispatchEpoch)|\(grantId ?? "")"
@@ -449,7 +451,7 @@ public struct EdgePartitionState: Codable, Sendable, Equatable {
 
     private enum CodingKeys: String, CodingKey {
         case ownerFingerprint, cursor, pendingJobs, approvedSnapshots, inflightLeaseRequests, savedGrants, activeJobs, pendingResults, completedJobIds, canceledJobIds
-        case nextScopeSeq, latestScopeSeqByKey, seenPendingApprovalJobIds, claimRejectedJobIds
+        case nextScopeSeq, latestScopeSeqByKey, seenPendingApprovalJobIds, claimRejectedJobIds, requiredGapCursor
     }
 
     public init(from decoder: Decoder) throws {
@@ -471,6 +473,7 @@ public struct EdgePartitionState: Codable, Sendable, Equatable {
         latestScopeSeqByKey = try c.decodeIfPresent([String: Int].self, forKey: .latestScopeSeqByKey) ?? [:]
         seenPendingApprovalJobIds = try c.decodeIfPresent(Set<String>.self, forKey: .seenPendingApprovalJobIds) ?? []
         claimRejectedJobIds = try c.decodeIfPresent(Set<String>.self, forKey: .claimRejectedJobIds) ?? []
+        requiredGapCursor = try c.decodeIfPresent(Int.self, forKey: .requiredGapCursor) ?? 0
     }
 }
 

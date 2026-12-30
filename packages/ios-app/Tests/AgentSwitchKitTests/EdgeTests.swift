@@ -486,9 +486,9 @@ final class EdgeTests: XCTestCase {
         XCTAssertEqual(snapAfterHB.connectionEpoch, "conn-99")
         XCTAssertEqual(mockAPI.heartbeats.last?.connectionEpoch, "conn-99")
 
-        // SSE `event: gap` triggers full pending reconcile
+        // SSE `event: gap` triggers full pending reconcile (cursor catches up to gap notice)
         let regBeforeGap = mockAPI.pendingCalls
-        await runtime.handleSSEMessage(SSEMessage(id: nil, event: "gap", data: #"{"cursor":15,"pairingEpoch":"pe-1","requireFullReconcile":true}"#))
+        await runtime.handleSSEMessage(SSEMessage(id: nil, event: "gap", data: #"{"cursor":10,"pairingEpoch":"pe-1","requireFullReconcile":true}"#))
         XCTAssertGreaterThan(mockAPI.pendingCalls, regBeforeGap)
 
         // Unlock AppLock -> foreground approve -> verifies ExecLease -> executes mobile.net.path -> reports fixed steps & result

@@ -98,8 +98,10 @@ public actor EdgeRuntime {
     private var disabledByMac = false
     private var reconciling = false
     private var reconcileGen = 0
+    private var committedReconcileGen = 0
     private var dirtyStateNeedsPersist = false
     private var gapPendingReconcile = false
+    private var inMemoryGapRequiredCursorByPartition: [EdgePartitionKey: Int] = [:]
     private let syncInvalidated = OSAllocatedUnfairLock<Bool>(initialState: false)
     private var invalidated: Bool {
         get { syncInvalidated.withLock { $0 } }
@@ -201,11 +203,26 @@ public actor EdgeRuntime {
         inMemoryCanceledJobIdsByPartition[key, default: []].insert(jobId)
     }
 
+    private func recordRequiredGapCursor(_ cursor: Int, for key: EdgePartitionKey?) {
+        guard let key, cursor > 0 else { return }
+        let highest = max(state.requiredGapCursor, inMemoryGapRequiredCursorByPartition[key] ?? 0, cursor)
+        inMemoryGapRequiredCursorByPartition[key] = highest
+        if partitionKey == key && state.requiredGapCursor < highest {
+            var nextState = state
+            nextState.requiredGapCursor = highest
+            if (try? commit(nextState)) == nil {
+                state = nextState
+                dirtyStateNeedsPersist = true
+            }
+        }
+    }
+
     private func retireObsoletePartition(invalidateInFlightReconcile: Bool = false) {
         if invalidateInFlightReconcile {
             reconcileGen += 1
             reconciling = false
         }
+        committedReconcileGen = 0
         partitionKey = nil
         connectionEpoch = nil
         backhaulReady = .offline
@@ -255,6 +272,12 @@ public actor EdgeRuntime {
 
     private var canAcceptNow: Bool {
         !invalidated && !disabledByMac && !gapPendingReconcile && gate.canAcceptNewJob
+    }
+
+    /// True ONLY when no reconcile is in flight, the latest reconcile generation committed an authoritative
+    /// snapshot meeting both local cursor and any partition gap cursor, and no gap is pending (#7504 ①②, #7506, #7507).
+    private var isReconcileSynced: Bool {
+        !reconciling && committedReconcileGen == reconcileGen && reconcileGen > 0 && !gapPendingReconcile
     }
 
     public init(
@@ -418,7 +441,7 @@ public actor EdgeRuntime {
             }
         }
         // When returning to foreground/unlocked, claim any queued jobs and auto-approve eligible pending jobs (#6793 ①, #7393)
-        if !wasAccepting && canAcceptNow && !reconciling {
+        if !wasAccepting && canAcceptNow && isReconcileSynced {
             await claimEligibleQueuedJobs()
             autoApproveEligiblePendingJobs()
         }
@@ -486,10 +509,12 @@ public actor EdgeRuntime {
                     }
                 }
             }
-            if canAcceptNow && !reconciling && previousEpoch == nil && networkEpoch != nil {
+            if canAcceptNow && isReconcileSynced && self.localNetwork != .denied,
+               let liveNet = self.networkEpoch,
+               !liveNet.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 autoApproveEligiblePendingJobs()
             }
-        } else if recoveredLocalNet && canAcceptNow && !reconciling {
+        } else if recoveredLocalNet && canAcceptNow && isReconcileSynced {
             autoApproveEligiblePendingJobs()
         }
         emitSnapshot()
@@ -616,15 +641,19 @@ public actor EdgeRuntime {
 
         // Ignore any job whose pairingEpoch does not match the authoritative snapshot (#6793 ②)
         let matchingJobs = pending.jobs.filter { $0.pairingEpoch == pending.pairingEpoch }
+        let effectiveRequiredGapCursor = max(baseState.requiredGapCursor, inMemoryGapRequiredCursorByPartition[key] ?? 0)
+        let isAuthoritativeSnapshot = pending.cursor >= baseState.cursor
+        let snapshotSatisfiesSync = isAuthoritativeSnapshot && pending.cursor >= effectiveRequiredGapCursor
 
         var nextState = baseState
+        nextState.requiredGapCursor = snapshotSatisfiesSync ? 0 : effectiveRequiredGapCursor
         let liveById = Dictionary(uniqueKeysWithValues: matchingJobs.map { ($0.jobId, $0) })
-        // Only replace `pendingJobs` when `/pending` snapshot cursor is >= durable cursor;
-        // a stale snapshot MUST NOT wipe higher-cursor SSE jobs (#6789 P0-3, #6793 ②).
-        if pending.cursor >= baseState.cursor {
+        // Only replace `pendingJobs` when `/pending` snapshot satisfies BOTH durable cursor AND any partition gap cursor;
+        // a stale or behind-gap snapshot MUST NOT wipe local state or unfreeze auto-approve (#6789 P0-3, #6793 ②, #7504 ②, #7506, #7507).
+        if snapshotSatisfiesSync {
             nextState.pendingJobs = liveById
             nextState.cursor = pending.cursor
-        } else {
+        } else if effectiveRequiredGapCursor == 0 && !gapPendingReconcile {
             for (jobId, job) in liveById {
                 if nextState.pendingJobs[jobId] == nil && !nextState.completedJobIds.contains(jobId) {
                     nextState.pendingJobs[jobId] = job
@@ -659,7 +688,6 @@ public actor EdgeRuntime {
         }
 
         // Detect orphaned post-restart active jobs with no live worker (#6728 ③, #6735 B4, #6789 P0-2, #6837 ①)
-        let isAuthoritativeSnapshot = pending.cursor >= baseState.cursor
         var orphanedUnknowns: [EdgeActiveJobRecord] = []
         var orphanedInterrupted: [EdgeActiveJobRecord] = []
         for (jobId, activeRec) in nextState.activeJobs where runningTasks[jobId] == nil {
@@ -795,7 +823,19 @@ public actor EdgeRuntime {
         state = nextState
         disabledByMac = false
         dirtyStateNeedsPersist = false
+
+        // Stale or behind-gap snapshot: preserve pending state and partition gap cursor, keep sync frozen, do NOT auto-approve (#7504 ②, #7506, #7507).
+        guard snapshotSatisfiesSync else {
+            if effectiveRequiredGapCursor > 0 {
+                gapPendingReconcile = true
+            }
+            emitSnapshot()
+            return state.cursor
+        }
+
+        inMemoryGapRequiredCursorByPartition.removeValue(forKey: key)
         gapPendingReconcile = false
+        committedReconcileGen = gen
 
         // Notice-ack ONLY AFTER disk commit succeeded and ONLY for jobs matching snapshot pairingEpoch (receipt only, never grants execution)
         for job in matchingJobs where job.executionState == .pendingApproval && job.deliveryState == .pending && job.cancelRequestedAt == nil && !isCanceled(job.jobId) {
@@ -827,7 +867,7 @@ public actor EdgeRuntime {
         if reconcileGen == gen {
             reconciling = false
         }
-        if canAcceptNow {
+        if canAcceptNow && isReconcileSynced {
             autoApproveEligiblePendingJobs()
         }
 
@@ -836,7 +876,7 @@ public actor EdgeRuntime {
     }
 
     private func isAutoApproveEligible(_ job: EdgePendingJob, key: EdgePartitionKey) -> Bool {
-        guard autoApproveNoCredential, canAcceptNow, !reconciling else { return false }
+        guard autoApproveNoCredential, canAcceptNow, isReconcileSynced else { return false }
         guard job.executionState == .pendingApproval,
               job.cancelRequestedAt == nil,
               job.pairingEpoch == key.pairingEpoch,
@@ -871,12 +911,12 @@ public actor EdgeRuntime {
     }
 
     private func autoApproveEligiblePendingJobs() {
-        guard autoApproveNoCredential, canAcceptNow, !reconciling, let key = partitionKey else { return }
+        guard autoApproveNoCredential, canAcceptNow, isReconcileSynced, let key = partitionKey else { return }
         let candidates = state.pendingJobs.values
             .filter { isAutoApproveEligible($0, key: key) }
             .sorted { $0.createdAt < $1.createdAt }
         for job in candidates {
-            guard canAcceptNow, !reconciling, partitionKey == key else { return }
+            guard canAcceptNow, isReconcileSynced, partitionKey == key else { return }
             let attemptKey = Self.autoApproveKey(pairingEpoch: key.pairingEpoch, jobId: job.jobId, dispatchEpoch: job.dispatchEpoch)
             let token = UUID()
             let expectedNet = networkEpoch
@@ -916,8 +956,8 @@ public actor EdgeRuntime {
         autoApproveTasks.removeValue(forKey: jobId)
         autoApprovingJobIds.remove(jobId)
         autoApproveNetworkJobIds.remove(jobId)
-        // If this uncommitted probe was superseded by a newer reconcile that ALREADY finished, resweep once (#7474 ②, #7476).
-        if resweepAfterReconcile && canAcceptNow && !reconciling {
+        // If this uncommitted probe was superseded by a newer committed reconcile that ALREADY finished, resweep once (#7474 ②, #7476, #7504 ①).
+        if resweepAfterReconcile && canAcceptNow && isReconcileSynced {
             autoApproveEligiblePendingJobs()
         }
     }
@@ -958,17 +998,17 @@ public actor EdgeRuntime {
         }
 
         // Pre-probe entry guard: if preempted before starting (lock/background/network switch/reconcile/cancel),
-        // release owned reservation so unlocking/reconnecting does not orphan the job (#7435, #7436).
+        // release owned reservation so unlocking/reconnecting does not orphan the job (#7435, #7436, #7504 ①).
         guard !Task.isCancelled,
               canAcceptNow,
-              !reconciling,
+              isReconcileSynced,
               reconcileGen == expectedReconcileGen,
               gateEpoch == expectedGateEpoch,
               autoApproveTokens[job.jobId] == token,
               partitionKey == expectedKey,
               !isCanceled(job.jobId),
               (job.targetOrigin == nil || networkEpoch == expectedNetworkEpoch) else {
-            let needsResweep = !Task.isCancelled && canAcceptNow && !reconciling
+            let needsResweep = !Task.isCancelled && canAcceptNow && isReconcileSynced
                 && reconcileGen != expectedReconcileGen
                 && gateEpoch == expectedGateEpoch
                 && autoApproveTokens[job.jobId] == token
@@ -1042,8 +1082,8 @@ public actor EdgeRuntime {
                     // otherwise commit failure to prevent retry storms on SSRF/unreachable/TLS errors (#7436).
                     if Task.isCancelled || !canAcceptNow || gateEpoch != expectedGateEpoch
                         || autoApproveTokens[job.jobId] != token || networkEpoch != expectedNetworkEpoch
-                        || reconciling || reconcileGen != expectedReconcileGen {
-                        let needsResweep = !Task.isCancelled && canAcceptNow && !reconciling
+                        || !isReconcileSynced || reconcileGen != expectedReconcileGen {
+                        let needsResweep = !Task.isCancelled && canAcceptNow && isReconcileSynced
                             && reconcileGen != expectedReconcileGen
                             && gateEpoch == expectedGateEpoch
                             && autoApproveTokens[job.jobId] == token
@@ -1079,11 +1119,11 @@ public actor EdgeRuntime {
                 }
             }
 
-            // If preempted before `/approval` (reconcile/lock/background/network switch/cancel), release owned reservation (#7422 ②, #7423 ②, #7435, #7436, #7474 ②).
-            if Task.isCancelled || !canAcceptNow || reconciling || reconcileGen != expectedReconcileGen
+            // If preempted before `/approval` (reconcile/lock/background/network switch/cancel), release owned reservation (#7422 ②, #7423 ②, #7435, #7436, #7474 ②, #7504 ①).
+            if Task.isCancelled || !canAcceptNow || !isReconcileSynced || reconcileGen != expectedReconcileGen
                 || gateEpoch != expectedGateEpoch || autoApproveTokens[job.jobId] != token
                 || networkEpoch != expectedNetworkEpoch {
-                let needsResweep = !Task.isCancelled && canAcceptNow && !reconciling
+                let needsResweep = !Task.isCancelled && canAcceptNow && isReconcileSynced
                     && reconcileGen != expectedReconcileGen
                     && gateEpoch == expectedGateEpoch
                     && autoApproveTokens[job.jobId] == token
@@ -1114,10 +1154,10 @@ public actor EdgeRuntime {
             }
         }
 
-        if Task.isCancelled || !canAcceptNow || reconciling || reconcileGen != expectedReconcileGen
+        if Task.isCancelled || !canAcceptNow || !isReconcileSynced || reconcileGen != expectedReconcileGen
             || gateEpoch != expectedGateEpoch || autoApproveTokens[job.jobId] != token
             || (job.targetOrigin != nil && networkEpoch != expectedNetworkEpoch) {
-            let needsResweep = !Task.isCancelled && canAcceptNow && !reconciling
+            let needsResweep = !Task.isCancelled && canAcceptNow && isReconcileSynced
                 && reconcileGen != expectedReconcileGen
                 && gateEpoch == expectedGateEpoch
                 && autoApproveTokens[job.jobId] == token
@@ -1248,8 +1288,8 @@ public actor EdgeRuntime {
                 guard !invalidated, partitionKey == key, connectionEpoch == expectedConn, !disabledByMac else { return }
                 if reply.ok {
                     let hasUnresolvedIntents = state.inflightLeaseRequests.keys.contains { !inFlightSubmitJobIds.contains($0) }
-                    if gapPendingReconcile || (hasUnresolvedIntents && !reconciling) {
-                        // Repair gap OR reconcile lost-lease intents BEFORE advertising ready / claiming queued jobs (#6793 ②, #6833)
+                    if gapPendingReconcile || (!isReconcileSynced && !reconciling) || (hasUnresolvedIntents && !reconciling) {
+                        // Repair gap, retry failed/stale sync, OR reconcile lost-lease intents BEFORE advertising ready (#6793 ②, #6833, #7504)
                         _ = try? await registerAndReconcile()
                     }
                     guard !invalidated, partitionKey == key, connectionEpoch == expectedConn, !disabledByMac else { return }
@@ -1260,7 +1300,7 @@ public actor EdgeRuntime {
                         if !state.pendingResults.isEmpty {
                             await flushPendingResults()
                         }
-                        if canAcceptNow && !reconciling {
+                        if canAcceptNow && isReconcileSynced {
                             await claimEligibleQueuedJobs()
                             autoApproveEligiblePendingJobs()
                         }
@@ -1288,8 +1328,9 @@ public actor EdgeRuntime {
             guard let key = partitionKey, gap.pairingEpoch == key.pairingEpoch else { return }
             backhaulReady = .unknown
             lastHeartbeatAckedAtMs = nil
-            // Stop consuming sequenced SSE events until full reconcile succeeds (#6728 ②, #6732 ②)
+            // Stop consuming sequenced SSE events and persist highest required gap cursor for this partition (#6728 ②, #6732 ②, #7504 ②, #7506, #7507)
             gapPendingReconcile = true
+            recordRequiredGapCursor(gap.cursor, for: key)
             emitSnapshot()
             _ = try? await registerAndReconcile()
 
@@ -1334,6 +1375,7 @@ public actor EdgeRuntime {
                     try commit(nextState)
                 } catch {
                     gapPendingReconcile = true
+                    recordRequiredGapCursor(env.seq, for: partitionKey)
                     return
                 }
                 if job.executionState == .pendingApproval && job.cancelRequestedAt == nil && !isCanceled(job.jobId) {
@@ -1345,10 +1387,10 @@ public actor EdgeRuntime {
                             handleExplicitDisabled(expectedKey: ackKey)
                         }
                     }
-                    if canAcceptNow && !reconciling && partitionKey == ackKey {
+                    if canAcceptNow && isReconcileSynced && partitionKey == ackKey {
                         autoApproveEligiblePendingJobs()
                     }
-                } else if job.executionState == .queued, canAcceptNow, !reconciling,
+                } else if job.executionState == .queued, canAcceptNow, isReconcileSynced,
                           runningTasks[job.jobId] == nil,
                           !state.completedJobIds.contains(job.jobId),
                           !state.claimRejectedJobIds.contains(EdgePartitionState.claimRejectedKey(jobId: job.jobId, dispatchEpoch: job.dispatchEpoch, grantId: job.grantId)),
@@ -1359,6 +1401,7 @@ public actor EdgeRuntime {
                 }
             } else {
                 gapPendingReconcile = true
+                recordRequiredGapCursor(env.seq, for: partitionKey)
                 _ = try? await registerAndReconcile()
             }
 
@@ -1382,6 +1425,7 @@ public actor EdgeRuntime {
                 } catch {
                     // Freeze sequenced stream until full reconcile succeeds so later seq cannot skip past this event (#6796 ①)
                     gapPendingReconcile = true
+                    recordRequiredGapCursor(env.seq, for: partitionKey)
                     return
                 }
             }

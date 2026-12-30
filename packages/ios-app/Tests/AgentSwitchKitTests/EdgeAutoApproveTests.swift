@@ -549,24 +549,31 @@ final class EdgeAutoApproveTests: XCTestCase {
     }
 
     func testRetiredProbeDoesNotPoisonNewNetworkAndPreemptedOrDeniedJobRecoversWithoutOrphaning() async throws {
-        // 1) Stale net-A localNetworkPolicyDenied does NOT poison net-B (#7423 ①)
+        // 1) Stale net-A localNetworkPolicyDenied does NOT poison net-B (#7423 ①), AND single net-A -> net-B switch
+        //    cancels obsolete net-A probe and immediately re-probes & approves on net-B (#7504 ③).
         do {
             let job = makeHttpsDiagJob(jobId: "stale-net-deny")
             let api = AutoApproveMockAPI(epoch: "pe-1", pendingJobs: [job], canonicalParams: canonDiag, networkEpoch: "net-B")
+            let exec = AutoApproveMockExecutor()
             let gate = ProbeSuspendGate()
             let deniedCount = OSAllocatedUnfairLock<Int>(initialState: 0)
+            let attemptCount = OSAllocatedUnfairLock<Int>(initialState: 0)
             let rt = EdgeRuntime(
                 nodeFingerprint: fp,
                 deviceId: "dev-1",
                 api: api,
                 store: MemoryEdgePartitionStore(),
-                executor: AutoApproveMockExecutor(),
+                executor: exec,
                 gate: EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true),
                 localNetwork: .granted,
                 networkEpoch: "net-A",
                 targetIdentityProber: { _, _, _ in
-                    try? await gate.suspend()
-                    throw EdgeFailure(.edgeCapabilityUnavailable, localNetworkPolicyDenied: true)
+                    let attempt = attemptCount.withLock { c -> Int in c += 1; return c }
+                    if attempt == 1 {
+                        try? await gate.suspend()
+                        throw EdgeFailure(.edgeCapabilityUnavailable, localNetworkPolicyDenied: true)
+                    }
+                    return "tls_sha256:abababababababababababababababababababababababababababababababab"
                 },
                 nowMs: { 2_000 },
                 onLocalNetworkPolicyDenied: { deniedCount.withLock { $0 += 1 } }
@@ -577,6 +584,9 @@ final class EdgeAutoApproveTests: XCTestCase {
             gate.resume()
             await rt.waitForAllRunningJobs()
             XCTAssertEqual(deniedCount.withLock { $0 }, 0, "Retired net-A probe must not poison net-B")
+            XCTAssertEqual(api.approvals.count, 1, "net-A -> net-B switch must immediately re-probe and approve on net-B")
+            XCTAssertEqual(api.approvals.first?.body.snapshot?.networkEpoch, "net-B")
+            XCTAssertEqual(exec.records.count, 1)
         }
 
         // 2) Preempted probe before `/approval` (lock->unlock) AND TN3179 denial->grant recover cleanly (no permanent orphan, #7435)
@@ -817,6 +827,116 @@ final class EdgeAutoApproveTests: XCTestCase {
         XCTAssertEqual(api.approvals.last?.body.snapshot?.targetIdentity, "tls_sha256:2222222222222222222222222222222222222222222222222222222222222222")
         XCTAssertEqual(exec.records.count, 2)
     }
+
+    func testFailedReconcileStaleCursorAndPartitionGapCursorFreezeAutoApproveUntilCaughtUp() async throws {
+        // #7504 ①②, #7506, #7507:
+        // 1) Failed /pending 503 during slow probe keeps auto-approve frozen until healthy reconcile commits.
+        do {
+            let job = makeHttpsDiagJob(jobId: "fail-503")
+            let api = AutoApproveMockAPI(epoch: "pe-1", pendingJobs: [job], canonicalParams: canonDiag, networkEpoch: "net-A")
+            let exec = AutoApproveMockExecutor()
+            let probeGate = ProbeSuspendGate()
+            let probeCount = OSAllocatedUnfairLock<Int>(initialState: 0)
+            let rt = EdgeRuntime(
+                nodeFingerprint: fp,
+                deviceId: "dev-1",
+                api: api,
+                store: MemoryEdgePartitionStore(),
+                executor: exec,
+                gate: EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true),
+                localNetwork: .granted,
+                networkEpoch: "net-A",
+                targetIdentityProber: { _, _, _ in
+                    let n = probeCount.withLock { c -> Int in c += 1; return c }
+                    if n == 1 { try? await probeGate.suspend() }
+                    return "tls_sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+                },
+                nowMs: { 2_000 }
+            )
+            _ = try await rt.registerAndReconcile()
+            await probeGate.waitUntilEntered()
+
+            api.setPendingError(APIError.http(status: 503, message: "unavailable"))
+            _ = try? await rt.registerAndReconcile()
+            probeGate.resume()
+            await rt.waitForAllRunningJobs()
+            XCTAssertEqual(api.approvals.count, 0, "Failed reconcile must NOT allow superseded probe to resweep")
+
+            api.setPendingError(nil)
+            api.setPendingCursor(11)
+            _ = try await rt.registerAndReconcile()
+            await rt.waitForAllRunningJobs()
+            XCTAssertEqual(api.approvals.count, 1)
+            XCTAssertEqual(exec.records.count, 1)
+        }
+
+        // 2) Gap cursor persists per partition across behind-gap reconnects, lower follow-up gap, and runtime restart,
+        //    and does NOT bleed into a rotated pairingEpoch (pe-2).
+        do {
+            let store = MemoryEdgePartitionStore()
+            let job1 = makePathJob(jobId: "gap-p1")
+            let api = AutoApproveMockAPI(epoch: "pe-1", pendingJobs: [job1], canonicalParams: canonPath)
+            api.setPendingCursor(2)
+            let exec = AutoApproveMockExecutor()
+            let locked = EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: false, edgeEnabled: true)
+            let open = EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true)
+
+            let rt = EdgeRuntime(
+                nodeFingerprint: fp,
+                deviceId: "dev-1",
+                api: api,
+                store: store,
+                executor: exec,
+                gate: locked,
+                localNetwork: .granted,
+                networkEpoch: "net-A",
+                nowMs: { 2_000 }
+            )
+            let c1 = try await rt.registerAndReconcile()
+            XCTAssertEqual(c1, 2)
+
+            // Gap demands cursor=3; /pending still returns cursor=2 -> stays frozen even after a lower gap=2 and reconnect!
+            await rt.handleSSEMessage(SSEMessage(id: nil, event: "gap", data: #"{"cursor":3,"pairingEpoch":"pe-1","requireFullReconcile":true}"#))
+            await rt.handleSSEMessage(SSEMessage(id: nil, event: "gap", data: #"{"cursor":2,"pairingEpoch":"pe-1","requireFullReconcile":true}"#))
+            _ = try await rt.registerAndReconcile()
+            await rt.updateGate(open)
+            await rt.waitForAllRunningJobs()
+            XCTAssertEqual(api.approvals.count, 0, "Behind-gap snapshot must keep auto-approve frozen across reconnects & unlock")
+
+            // Even a brand-new EdgeRuntime reloading the same partition from disk respects persisted requiredGapCursor=3!
+            await rt.invalidate()
+            let rtRestarted = EdgeRuntime(
+                nodeFingerprint: fp,
+                deviceId: "dev-1",
+                api: api,
+                store: store,
+                executor: exec,
+                gate: open,
+                localNetwork: .granted,
+                networkEpoch: "net-A",
+                nowMs: { 2_000 }
+            )
+            _ = try await rtRestarted.registerAndReconcile()
+            await rtRestarted.waitForAllRunningJobs()
+            XCTAssertEqual(api.approvals.count, 0, "Restarted runtime on same partition must still wait for cursor >= 3")
+
+            // Catching up to cursor=3 unfreezes and approves retained job once
+            api.setPendingCursor(3)
+            _ = try await rtRestarted.registerAndReconcile()
+            await rtRestarted.waitForAllRunningJobs()
+            XCTAssertEqual(api.approvals.map(\.jobId), ["gap-p1"])
+            XCTAssertEqual(exec.records.count, 1)
+
+            // New gap on pe-1 does NOT bleed into pe-2 starting at cursor=1
+            await rtRestarted.handleSSEMessage(SSEMessage(id: nil, event: "gap", data: #"{"cursor":9,"pairingEpoch":"pe-1","requireFullReconcile":true}"#))
+            api.setEpoch("pe-2")
+            api.setPendingCursor(1)
+            api.setPendingJobs([makePathJob(jobId: "gap-p2", pairingEpoch: "pe-2")])
+            _ = try await rtRestarted.registerAndReconcile()
+            await rtRestarted.waitForAllRunningJobs()
+            XCTAssertEqual(api.approvals.map(\.jobId), ["gap-p1", "gap-p2"])
+        }
+    }
 }
 
 private final class IntentSaveFaultStore: EdgePartitionStoring, @unchecked Sendable {
@@ -945,6 +1065,8 @@ private final class AutoApproveMockAPI: EdgeBackhaulAPI, @unchecked Sendable {
     private struct State {
         var epoch: String
         var pendingJobs: [EdgePendingJob]
+        var pendingCursor: Int = 10
+        var pendingError: Error? = nil
         var canonicalParams: String
         var networkEpoch: String?
         var approvalError: Error?
@@ -966,6 +1088,8 @@ private final class AutoApproveMockAPI: EdgeBackhaulAPI, @unchecked Sendable {
 
     func setEpoch(_ epoch: String) { lock.withLock { $0.epoch = epoch } }
     func setPendingJobs(_ jobs: [EdgePendingJob]) { lock.withLock { $0.pendingJobs = jobs } }
+    func setPendingCursor(_ cursor: Int) { lock.withLock { $0.pendingCursor = cursor } }
+    func setPendingError(_ err: Error?) { lock.withLock { $0.pendingError = err } }
     func setApprovalError(_ err: Error?) { lock.withLock { $0.approvalError = err } }
     func setApprovalPause(_ pause: ProbeSuspendGate?) { lock.withLock { $0.approvalPause = pause } }
     var approvals: [ApprovalRecord] { lock.withLock { $0.approvals } }
@@ -981,8 +1105,9 @@ private final class AutoApproveMockAPI: EdgeBackhaulAPI, @unchecked Sendable {
     }
 
     func edgePendingJobs() async throws -> EdgePendingResponse {
-        let (ep, jobs) = lock.withLock { ($0.epoch, $0.pendingJobs) }
-        return EdgePendingResponse(snapshot: true, cursor: 10, pairingEpoch: ep, jobs: jobs)
+        let (ep, jobs, cursor, err) = lock.withLock { ($0.epoch, $0.pendingJobs, $0.pendingCursor, $0.pendingError) }
+        if let err { throw err }
+        return EdgePendingResponse(snapshot: true, cursor: cursor, pairingEpoch: ep, jobs: jobs)
     }
 
     func edgeStream(after cursor: Int) async throws -> (HTTPURLResponse, AsyncThrowingStream<Data, Error>) {
