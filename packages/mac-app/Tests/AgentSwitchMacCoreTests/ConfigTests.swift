@@ -233,16 +233,31 @@ final class ChildEnvironmentTests: XCTestCase {
         defer { busy.stop() }
         let ports = PortSettings(local: TestSupport.freePort(), remote: busy.port, opencode: TestSupport.freePort())
         let on = RuntimeConfig(paths: paths, ports: ports, options: .standard, path: "/usr/bin", baseEnvironment: [:])
-        guard case .fail(let why) = await RuntimePreflight.daemon(on) else { return XCTFail("remote port is busy") }
+        guard case .fail(let why) = await RuntimePreflight.daemon(on, vaultKey: {
+            XCTFail("A failed preflight must not read the vault key")
+            return nil
+        }) else { return XCTFail("remote port is busy") }
         XCTAssertTrue(why.contains("远程接口 \(busy.port)"), why)
         let off = RuntimeConfig(paths: paths, ports: ports, options: .standard, path: "/usr/bin", baseEnvironment: [:], remoteEnabled: false)
-        guard case .launch(let spec) = await RuntimePreflight.daemon(off) else { return XCTFail("remote off ignores the remote port") }
+        let fixture = String(repeating: "a", count: 64)
+        guard case .launch(let spec) = await RuntimePreflight.daemon(off, vaultKey: { fixture }) else {
+            return XCTFail("remote off ignores the remote port")
+        }
         XCTAssertEqual(spec.environment["AGENTSWITCH_REMOTE"], "0")
+        XCTAssertEqual(spec.stdinLine, fixture)
+        XCTAssertEqual(spec.environment["AGENTSWITCH_VAULT_STDIN"], "1")
+        XCTAssertFalse(spec.environment.values.contains { $0.contains(fixture) })
+        XCTAssertFalse(spec.arguments.contains { $0.contains(fixture) })
+        guard case .launch(let next) = await RuntimePreflight.daemon(off) else { return XCTFail("second launch") }
+        XCTAssertNil(next.stdinLine)
+        XCTAssertNil(next.environment["AGENTSWITCH_VAULT_STDIN"])
     }
 
     func testLaunchSpec() {
         let config = RuntimeConfig(paths: paths, ports: .defaults, options: .standard, path: "/usr/bin", baseEnvironment: ["HOME": "/Users/u"])
         let daemon = RuntimePlan.daemonSpec(config)
+        XCTAssertNil(daemon.stdinLine)
+        XCTAssertNil(daemon.environment["AGENTSWITCH_VAULT_STDIN"])
         XCTAssertEqual(daemon.executable, paths.runtime.node)
         XCTAssertEqual(daemon.arguments, ["--no-warnings=ExperimentalWarning", paths.runtime.daemonCLI.path, "serve"])
         XCTAssertEqual(daemon.stopSignal, SIGINT)

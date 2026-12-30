@@ -69,18 +69,14 @@ public struct RuntimeConfig: Sendable, Equatable {
 public enum RuntimePlan {
     public static let daemonStopTimeout: TimeInterval = 10
 
-    /// The daemon's vault key (VaultKey.swift: the Keychain's), handed over on its stdin; nil: the daemon keeps a key
-    /// file of its own. Set by the app at its start; tests leave it nil.
-    nonisolated(unsafe) public static var vaultKey: @Sendable () -> String? = { nil }
-
-    public static func daemonSpec(_ c: RuntimeConfig) -> LaunchSpec {
+    /// A supplied key goes to the daemon on stdin. Without it the daemon manages its own key file.
+    public static func daemonSpec(_ c: RuntimeConfig, vaultKey: String? = nil) -> LaunchSpec {
         var env = ChildEnvironment.daemon(base: c.baseEnvironment, paths: c.paths, ports: c.ports, options: c.options, path: c.path,
                                           remote: c.remoteEnabled, remoteName: c.remoteName, holdTerminals: c.holdTerminals,
                                           ptySpawner: c.ptySpawner,
                                           opencodeBinary: c.opencodeBinary,
                                           claudeBinary: c.claudeBinary, codexBinary: c.codexBinary, piBinary: c.piBinary)
-        let key = vaultKey()
-        if key != nil { env["AGENTSWITCH_VAULT_STDIN"] = "1" }
+        if vaultKey != nil { env["AGENTSWITCH_VAULT_STDIN"] = "1" }
         // `npm start` of packages/daemon, with absolute paths.
         let args = ["--no-warnings=ExperimentalWarning", c.paths.runtime.daemonCLI.path, "serve"]
         return LaunchSpec(executable: c.paths.runtime.node, arguments: args,
@@ -88,7 +84,7 @@ public enum RuntimePlan {
                           // child's cwd inside a privacy-protected folder (Claude Code scans parents for CLAUDE.md).
                           environment: env, workingDirectory: c.paths.agentswitchHome,
                           logFile: c.paths.daemonLog, pidFile: c.paths.daemonPidFile, stopSignal: SIGINT, stopTimeout: daemonStopTimeout,
-                          stdinLine: key)
+                          stdinLine: vaultKey)
     }
 
     /// Ports the daemon will bind, checked before launch: the remote one only while remote access is on.
@@ -110,7 +106,7 @@ public enum RuntimePlan {
 
 /// The effectful preflight check the supervisor runs before every launch.
 public enum RuntimePreflight {
-    public static func daemon(_ c: RuntimeConfig) async -> Preflight {
+    public static func daemon(_ c: RuntimeConfig, vaultKey: @Sendable () -> String? = { nil }) async -> Preflight {
         if let problem = RuntimePlan.missingRuntime(c.paths.runtime.missing().filter { !$0.hasSuffix("secret-gate") }) {
             return .fail(problem)
         }
@@ -124,6 +120,6 @@ public enum RuntimePreflight {
         } catch {
             return .fail("无法创建数据目录 \(c.paths.agentswitchHome.path)：\(error.localizedDescription)")
         }
-        return .launch(RuntimePlan.daemonSpec(c))
+        return .launch(RuntimePlan.daemonSpec(c, vaultKey: vaultKey()))
     }
 }

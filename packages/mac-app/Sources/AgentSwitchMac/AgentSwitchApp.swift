@@ -53,7 +53,8 @@ enum SoftType {
 /// Owns the model, stops the children before the app quits, and turns SIGTERM/SIGINT into a normal quit.
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    let model = AppModel()
+    // Only the app supplies the real Keychain reader. Each daemon launch reads it after preflight.
+    let model = AppModel(vaultKey: { VaultKey.hex() })
     lazy var settings = SettingsWindowController(model: model)
     lazy var passwords = PasswordsWindowController(model: model)
     lazy var edgeApproval = EdgeApprovalPanelController(model: model, openSettings: { [weak self] in self?.settings.show(.edgeTools) })

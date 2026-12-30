@@ -162,9 +162,7 @@ final class AppModel {
     static let allowsRuntimeOverride = false
     #endif
 
-    init() {
-        // The daemon's vault key from the Keychain, on its stdin (VaultKey.swift); read when the daemon starts.
-        RuntimePlan.vaultKey = { VaultKey.hex() }
+    init(vaultKey: @escaping @Sendable () -> String? = { nil }) {
         let defaults = UserDefaults.standard
         let env = ProcessInfo.processInfo.environment
         let home = URL(fileURLWithPath: NSHomeDirectory())
@@ -200,7 +198,7 @@ final class AppModel {
                 await PtySpawnerService.stopAndRemove(paths: c.paths)
             }
             launched.set(c)
-            return await RuntimePreflight.daemon(c)
+            return await RuntimePreflight.daemon(c, vaultKey: vaultKey)
         }, observer: { [weak self] s in Task { @MainActor in self?.daemonChanged(s) } })
         bonjour.onStatus = { [weak self] line in self?.bonjourStatus = line }
         releases.client = { [weak self] in self?.client }
