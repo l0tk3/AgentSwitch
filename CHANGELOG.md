@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.7.8
+
+- **Pixel Design System v3 Icons (Mac, iOS & Android)**: Upgrades the entire monochrome pixel icon set across Mac (79 icons), iOS (92 icons), and Android (92 icons) from a single unified 95-icon master sheet to 2× even-centered 1px wireframes (`26×26` Tier A, `22×22` Tier B / Settings / 6 Agent marks / mobile actions, `14×14` & `18×18` micro glyphs) that auto-adapt to every Light/Dark and custom palette while preserving exact physical proportions (`0.5pt`/cell on Mac Retina; calibrated integer pixel snapping across 2×/2.625×/3× on iOS and Android).
+- **Mobile Cross-Node Room Peer Loading (iOS & Android)**: Fixes an iOS `RoomSessionsSheet` race where `call` was initialized in `.onAppear` instead of `.task` (causing `loadPeers()` to silently skip fetching paired peer nodes), parallelizes `refreshTerminals()` and `GET /rooms/peers` on both iOS and Android, reloads peers on reconnect, keeps older-daemon HTTP 403/404 quiet, and surfaces loading and transient failure `Retry` states in the `Node` section.
+- **Camoufox Release Cache & GitHub 403 Fallback (Daemon)**: Adds conditional `If-None-Match` (`304 Not Modified`) polling and atomic disk caching (`browser/camoufox-releases.json`) for Camoufox GitHub releases, surfaces rate-limit reset ETAs clearly, and falls back to cached release metadata or synthesized locally installed/cached builds (preserving Playwright `1.65+` compatibility checks) when GitHub API returns HTTP 403.
+
 ## v1.7.7
 
 - **Chat Room Fenced Code Previews & Context Menu (Mac, iOS & Android)**: Strips CommonMark ` ``` ` / `~~~` fence delimiter lines before flattening single-line previews across channel lists, Mentions, topic lists & conclusions, reply quotes, Live Chat banners, and widgets (preserving code content and inline `` `code` `` / `` ```ls``` `` spans across Mac, iOS, and Android), fixes Android multi-backtick inline spans, and fixes Mac right-click context menu detection inside nested horizontal-scrolling `CodeBlockView`s on macOS 26.
