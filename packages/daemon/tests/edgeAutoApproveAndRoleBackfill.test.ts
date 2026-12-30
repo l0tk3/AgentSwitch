@@ -596,4 +596,94 @@ describe("Edge Auto-Approve (#7393) & Legacy Device Role Backfill (#7397)", () =
     finishAdm();
     await expect(admPromise).rejects.toMatchObject({ code: "edge_disabled" });
   });
+
+  it("#7432 ①–③: 1-hop peer jobs enforce global redaction, full-body redaction across page boundaries, and immutable room/member scope isolation", async () => {
+    const freePort = (): Promise<number> => new Promise((resolve, reject) => {
+      const s = createServer();
+      s.once("error", reject);
+      s.listen(0, "127.0.0.1", () => { const { port } = s.address() as AddressInfo; s.close(() => resolve(port)); });
+    });
+    const makeNode = async (name: string) => {
+      const home = mkdtempSync(join(tmpdir(), `as-mesh-red-${name}-`));
+      const runtime = remoteRuntime({
+        home, port: await freePort(), name, gate: () => null, tls: ensureTls(join(home, "remote")),
+        addresses: async () => ({ lan: ["127.0.0.1"], tailnet: [] }),
+        gateKey: async () => ({ publicKey: Buffer.alloc(32, 9).toString("base64url"), keypair: "default" }),
+      });
+      const d = buildDaemon({ home, targetsPath: TARGETS_PATH, port: 0, opencodeBinary: "" }, { remote: runtime });
+      const listener = await startRemote(d, runtime, "127.0.0.1");
+      const key = readFileSync(join(home, "nodes", "key"), "utf8").trim();
+      cleanups.push(async () => { await listener.close(); d.close(); rmSync(home, { recursive: true, force: true }); });
+      const local = async (method: string, path: string, json?: unknown) => {
+        const res = await d.app.request(path, {
+          method,
+          headers: { [NODES_KEY_HEADER]: key, ...(json !== undefined ? { "content-type": "application/json" } : {}) },
+          ...(json !== undefined ? { body: JSON.stringify(json) } : {}),
+        });
+        return { status: res.status, body: await res.json().catch(() => ({})) as Record<string, unknown> };
+      };
+      return { d, local };
+    };
+
+    const a = await makeNode("A");
+    const b = await makeNode("B");
+    const shown = await b.local("POST", "/pairing");
+    expect((await a.local("POST", "/nodes", { link: shown.body.link })).status).toBe(200);
+    const peer = a.d.nodes.book.list()[0]!;
+    expect((await b.local("PATCH", `/edge/devices/${peer.deviceId}`, { edgeEnabled: true })).status).toBe(200);
+
+    const canary = "CANARY-7432-SECRET";
+    const seat1 = { host: "local", roomId: "r1", member: "m1", handle: "alice", leaseEpoch: "e1" };
+    let activeRooms: typeof seat1[] = [];
+    const eHome = mkdtempSync(join(tmpdir(), "as-mesh-red-eng-"));
+    cleanups.push(() => rmSync(eHome, { recursive: true, force: true }));
+    const eng = new EdgeEngine({
+      home: eHome,
+      redactionStore: {
+        words: (r?: string) => (r === undefined || r === "r1" ? [{ id: "w1", value: canary, restore: false, addedAt: 1 }] : []),
+      },
+      peerMesh: () => a.d.nodes,
+    });
+    eng.start();
+    cleanups.push(() => eng.stop());
+    const tools = new EdgeTools({ engine: eng, scopeOf: () => ({ sessionEpoch: "S1", rooms: activeRooms }) });
+
+    // 1. Global word blocked outgoing AND redacted in result/status/split-pages even when terminal is in 0 rooms
+    const execSpy = vi.spyOn(PcProvider.prototype, "execute").mockResolvedValue({ data: `${"x".repeat(242)}${canary}tail` });
+    const outBlocked = JSON.parse((await tools.call("T1", "edge_invoke", {
+      providerId: `node:${peer.id}`, capabilityId: "pc.system.info", params: { note: canary }, idempotencyKey: "out-g", waitSec: 2,
+    })).text) as { error?: string };
+    expect(outBlocked.error).toBe("edge_withheld");
+    expect(execSpy).not.toHaveBeenCalled();
+
+    const gInv = JSON.parse((await tools.call("T1", "edge_invoke", {
+      providerId: `node:${peer.id}`, capabilityId: "pc.system.info", params: {}, idempotencyKey: "in-g", waitSec: 2,
+    })).text) as { jobId: string; result?: unknown };
+    expect(JSON.stringify(gInv.result)).not.toContain(canary);
+    const gStat = JSON.parse((await tools.call("T1", "edge_job", { jobId: gInv.jobId, action: "status" })).text) as Record<string, unknown>;
+    expect(JSON.stringify(gStat)).not.toContain(canary);
+    let joined = "";
+    let cur = 0;
+    for (let i = 0; i < 6; i++) {
+      const page = JSON.parse((await tools.call("T1", "edge_job", { jobId: gInv.jobId, action: "result", cursor: cur, maxBytes: 256 })).text) as { chunk: string | null; nextCursor: number | null };
+      joined += page.chunk ?? "";
+      if (page.nextCursor == null) break;
+      cur = page.nextCursor;
+    }
+    expect(joined).not.toContain(canary);
+    expect(joined).toBe(JSON.stringify(gInv.result));
+
+    // 2. Room member rotation isolates status/result/cancel and idempotency keys
+    activeRooms = [seat1];
+    const rInv = JSON.parse((await tools.call("T1", "edge_invoke", {
+      room: "r1", providerId: `node:${peer.id}`, capabilityId: "pc.system.info", params: {}, idempotencyKey: "room-k", waitSec: 2,
+    })).text) as { jobId: string };
+    activeRooms = [{ ...seat1, member: "m2", leaseEpoch: "e2" }];
+    const crossStatus = JSON.parse((await tools.call("T1", "edge_job", { room: "r1", jobId: rInv.jobId, action: "status" })).text) as { error?: string };
+    expect(crossStatus.error).toBe("edge_forbidden");
+    const rInv2 = JSON.parse((await tools.call("T1", "edge_invoke", {
+      room: "r1", providerId: `node:${peer.id}`, capabilityId: "pc.system.info", params: {}, idempotencyKey: "room-k", waitSec: 2,
+    })).text) as { jobId: string };
+    expect(rInv2.jobId).not.toBe(rInv.jobId);
+  });
 });

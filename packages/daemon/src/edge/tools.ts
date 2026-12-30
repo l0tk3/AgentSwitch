@@ -223,6 +223,7 @@ export class EdgeTools {
               params,
               ...(timeoutSec !== undefined ? { timeoutSec } : {}),
               idempotencyKey,
+              requesterScope: scoped.scope,
               requesterTerminalId: terminal,
               requesterSessionEpoch: termInfo.sessionEpoch,
               requesterHandle: scoped.handle,
@@ -282,6 +283,7 @@ export class EdgeTools {
             const peerRes = await this.o.engine.peerJobAction({
               jobId,
               action,
+              requesterScope: scoped.scope,
               requesterTerminalId: terminal,
               requesterSessionEpoch: termInfo.sessionEpoch,
               cursor,

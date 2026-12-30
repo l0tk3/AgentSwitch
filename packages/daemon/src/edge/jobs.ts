@@ -163,6 +163,8 @@ export class EdgeEngine {
   private readonly waiters = new Map<string, Set<() => void>>();
   private readonly runningAborts = new Map<string, AbortController>();
   private readonly streams = new Set<StreamListener>();
+  /** Local immutable scope & redaction binding for 1-hop peer jobs (`node:<peerId>:<remoteJobId>`; #7432 ③). */
+  private readonly peerJobBindings = new Map<string, { readonly requesterScope: string; readonly redactionRooms: readonly string[] }>();
   private sweepTimer: ReturnType<typeof setInterval> | null = null;
   private stopped = false;
   private _enabled: boolean;
@@ -235,6 +237,7 @@ export class EdgeEngine {
     this.waiters.clear();
     for (const s of [...this.streams]) s.close();
     this.streams.clear();
+    this.peerJobBindings.clear();
     this.store.close();
   }
 
@@ -1785,6 +1788,7 @@ export class EdgeEngine {
     readonly params: Record<string, unknown>;
     readonly timeoutSec?: number;
     readonly idempotencyKey: string;
+    readonly requesterScope: string;
     readonly requesterTerminalId: string;
     readonly requesterSessionEpoch: string;
     readonly requesterHandle?: string | null;
@@ -1800,6 +1804,7 @@ export class EdgeEngine {
     readonly errorCode: string | null;
     readonly result?: Record<string, unknown>;
   }> {
+    if (this.stopped) throw new EdgeError(503, "edge_disabled", "Edge engine is stopped");
     if (!this._enabled) throw new EdgeError(503, "edge_disabled", "Edge subsystem is disabled");
     if (!req.providerId.startsWith("node:")) {
       throw new EdgeError(404, "edge_not_found", `unknown provider: ${req.providerId}`);
@@ -1808,27 +1813,28 @@ export class EdgeEngine {
       throw new EdgeError(400, "edge_bad_request", "idempotencyKey must be 1..128 chars");
     }
     const { mesh, peer } = this.requirePeer(req.providerId.slice("node:".length));
-    const redactionRooms = req.redactionRooms ?? [];
-    if (redactionRooms.length > 0 && this.deps.redactionStore) {
-      const redactor = new EdgeRedactor({ store: this.deps.redactionStore, rooms: redactionRooms, maxBytes: MAX_EDGE_RESULT_BYTES });
-      for (const [label, val] of [
-        ["target", req.target],
-        ["path", typeof req.params.path === "string" ? req.params.path : null],
-        ["credentialRef", typeof req.params.credentialRef === "string" ? req.params.credentialRef : null],
-        ["requesterHandle", req.requesterHandle ?? null],
-      ] as const) {
-        if (!val) continue;
-        const chk = redactor.redactText(val);
-        if (!chk.ok || chk.redactedCount > 0) {
-          throw new EdgeError(400, "edge_withheld", `request ${label} contains redacted term`);
-        }
-      }
-      const paramsChk = redactor.redactUnknown(req.params);
-      if (!paramsChk.ok || paramsChk.redactedCount > 0) {
-        throw new EdgeError(400, "edge_withheld", "request params contain redacted term");
+    const redactionRooms = [...(req.redactionRooms ?? [])];
+    // Always enforce global + local-room redaction rules on outgoing peer requests, even when `redactionRooms` is empty (#7432 ①).
+    const redactor = new EdgeRedactor({ store: this.deps.redactionStore ?? null, rooms: redactionRooms, maxBytes: MAX_EDGE_RESULT_BYTES });
+    for (const [label, val] of [
+      ["target", req.target],
+      ["path", typeof req.params.path === "string" ? req.params.path : null],
+      ["credentialRef", typeof req.params.credentialRef === "string" ? req.params.credentialRef : null],
+      ["requesterHandle", req.requesterHandle ?? null],
+    ] as const) {
+      if (!val) continue;
+      const chk = redactor.redactText(val);
+      if (!chk.ok || chk.redactedCount > 0) {
+        throw new EdgeError(400, "edge_withheld", `request ${label} contains redacted term`);
       }
     }
+    const paramsChk = redactor.redactUnknown(req.params);
+    if (!paramsChk.ok || paramsChk.redactedCount > 0) {
+      throw new EdgeError(400, "edge_withheld", "request params contain redacted term");
+    }
 
+    // Bind peer-side scope & idempotency strictly to the full immutable local `requesterScope` (including room/member/leaseEpoch; #7432 ③).
+    const peerSessionEpoch = sha256Hex(req.requesterScope);
     const waitSec = Math.min(Math.max(req.waitSec ?? DEFAULT_EDGE_WAIT_SEC, 0), MAX_EDGE_WAIT_SEC);
     const dialTimeoutMs = Math.max((waitSec + 10) * 1000, 15_000);
     const res = await this.dialPeerJson(mesh, peer, "POST", "/edge/mesh/jobs", {
@@ -1839,7 +1845,7 @@ export class EdgeEngine {
         ...(req.timeoutSec !== undefined ? { timeoutSec: req.timeoutSec } : {}),
         idempotencyKey: req.idempotencyKey,
         requesterTerminalId: req.requesterTerminalId,
-        requesterSessionEpoch: req.requesterSessionEpoch,
+        requesterSessionEpoch: peerSessionEpoch,
         requesterHandle: req.requesterHandle ?? null,
         waitSec,
       },
@@ -1850,13 +1856,18 @@ export class EdgeEngine {
     if (!remoteJobId || !/^[A-Za-z0-9_.-]+$/.test(remoteJobId)) {
       throw new EdgeError(502, "edge_internal_error", "peer returned invalid jobId");
     }
+    const fullJobId = `node:${peer.id}:${remoteJobId}`;
+    if (this.peerJobBindings.size >= 2000 && !this.peerJobBindings.has(fullJobId)) {
+      const oldest = this.peerJobBindings.keys().next().value;
+      if (oldest !== undefined) this.peerJobBindings.delete(oldest);
+    }
+    this.peerJobBindings.set(fullJobId, { requesterScope: req.requesterScope, redactionRooms });
 
     let result = res.body.result !== undefined && typeof res.body.result === "object" && res.body.result !== null
       ? (res.body.result as Record<string, unknown>)
       : undefined;
     let errorCode = typeof res.body.errorCode === "string" ? res.body.errorCode : null;
-    if (result !== undefined && redactionRooms.length > 0 && this.deps.redactionStore) {
-      const redactor = new EdgeRedactor({ store: this.deps.redactionStore, rooms: redactionRooms, maxBytes: MAX_EDGE_RESULT_BYTES });
+    if (result !== undefined) {
       const scrubbed = redactor.redactUnknown(result);
       if (!scrubbed.ok) {
         result = undefined;
@@ -1867,7 +1878,7 @@ export class EdgeEngine {
     }
 
     return {
-      jobId: `node:${peer.id}:${remoteJobId}`,
+      jobId: fullJobId,
       providerId: `node:${peer.id}`,
       capabilityId: req.capabilityId,
       executionState: typeof res.body.executionState === "string" ? res.body.executionState : "unknown",
@@ -1878,15 +1889,82 @@ export class EdgeEngine {
     };
   }
 
+  private async fetchAndRedactPeerResult(
+    mesh: EdgePeerMesh,
+    peer: Peer,
+    remoteJobId: string,
+    requesterTerminalId: string,
+    peerSessionEpoch: string,
+    redactionRooms: readonly string[],
+  ): Promise<{ readonly executionState: unknown; readonly errorCode: string | null; readonly redactedJson: string | null; readonly withheld: boolean }> {
+    const chunks: Buffer[] = [];
+    let collectedBytes = 0;
+    let cursor = 0;
+    let executionState: unknown = "unknown";
+    let errorCode: string | null = null;
+    for (let page = 0; page < 32; page++) {
+      const qs = new URLSearchParams({
+        requesterTerminalId,
+        requesterSessionEpoch: peerSessionEpoch,
+        result: "1",
+        cursor: String(cursor),
+        maxBytes: "65536",
+      });
+      const res = await this.dialPeerJson(mesh, peer, "GET", `/edge/mesh/jobs/${encodeURIComponent(remoteJobId)}?${qs.toString()}`, {
+        timeoutMs: 10_000,
+      });
+      if (res.status !== 200) this.throwPeerHttpError(res.status, res.body);
+      executionState = res.body.executionState;
+      errorCode = typeof res.body.errorCode === "string" ? res.body.errorCode : null;
+      const totalBytes = typeof res.body.totalBytes === "number" ? res.body.totalBytes : 0;
+      if (totalBytes > MAX_EDGE_RESULT_BYTES) {
+        return { executionState, errorCode: "edge_withheld", redactedJson: null, withheld: true };
+      }
+      const chunk = typeof res.body.chunk === "string" ? res.body.chunk : null;
+      if (chunk === null) {
+        if (page === 0) return { executionState, errorCode, redactedJson: null, withheld: false };
+        return { executionState, errorCode: "edge_withheld", redactedJson: null, withheld: true };
+      }
+      const buf = Buffer.from(chunk, "utf8");
+      collectedBytes += buf.byteLength;
+      if (collectedBytes > MAX_EDGE_RESULT_BYTES) {
+        return { executionState, errorCode: "edge_withheld", redactedJson: null, withheld: true };
+      }
+      chunks.push(buf);
+      const next = res.body.nextCursor;
+      if (next === null || next === undefined) break;
+      if (typeof next !== "number" || next <= cursor || page === 31) {
+        return { executionState, errorCode: "edge_withheld", redactedJson: null, withheld: true };
+      }
+      cursor = next;
+    }
+
+    const fullText = Buffer.concat(chunks).toString("utf8");
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(fullText);
+    } catch {
+      return { executionState, errorCode: "edge_withheld", redactedJson: null, withheld: true };
+    }
+    const redactor = new EdgeRedactor({ store: this.deps.redactionStore ?? null, rooms: redactionRooms, maxBytes: MAX_EDGE_RESULT_BYTES });
+    const scrubbed = redactor.redactUnknown(parsed);
+    if (!scrubbed.ok) {
+      return { executionState, errorCode: "edge_withheld", redactedJson: null, withheld: true };
+    }
+    return { executionState, errorCode, redactedJson: JSON.stringify(scrubbed.value), withheld: false };
+  }
+
   async peerJobAction(req: {
     readonly jobId: string;
     readonly action: "status" | "result" | "cancel";
+    readonly requesterScope: string;
     readonly requesterTerminalId: string;
     readonly requesterSessionEpoch: string;
     readonly cursor?: number;
     readonly maxBytes?: number;
     readonly redactionRooms?: readonly string[];
   }): Promise<Record<string, unknown>> {
+    if (this.stopped) throw new EdgeError(503, "edge_disabled", "Edge engine is stopped");
     if (!req.jobId.startsWith("node:")) {
       throw new EdgeError(400, "edge_bad_request", "not a peer node jobId");
     }
@@ -1900,12 +1978,18 @@ export class EdgeEngine {
     if (!/^[A-Za-z0-9_.-]+$/.test(remoteJobId)) {
       throw new EdgeError(400, "edge_bad_request", "invalid remote jobId");
     }
+    // Fail closed if local immutable scope binding is missing or belongs to another seat/scope (#7432 ③).
+    const binding = this.peerJobBindings.get(req.jobId);
+    if (!binding || binding.requesterScope !== req.requesterScope) {
+      throw new EdgeError(403, "edge_forbidden", "job belongs to another requester scope");
+    }
     const { mesh, peer } = this.requirePeer(peerId);
-    const redactionRooms = req.redactionRooms ?? [];
+    const peerSessionEpoch = sha256Hex(binding.requesterScope);
+    const effectiveRedactionRooms = [...new Set([...binding.redactionRooms, ...(req.redactionRooms ?? [])])];
 
     if (req.action === "cancel") {
       const res = await this.dialPeerJson(mesh, peer, "POST", `/edge/mesh/jobs/${encodeURIComponent(remoteJobId)}/cancel`, {
-        json: { requesterTerminalId: req.requesterTerminalId, requesterSessionEpoch: req.requesterSessionEpoch },
+        json: { requesterTerminalId: req.requesterTerminalId, requesterSessionEpoch: peerSessionEpoch },
         timeoutMs: 10_000,
       });
       if (res.status !== 200) this.throwPeerHttpError(res.status, res.body);
@@ -1916,48 +2000,73 @@ export class EdgeEngine {
       };
     }
 
+    if (req.action === "result") {
+      // Full-body structured redaction BEFORE UTF-8 safe pagination prevents cross-chunk redaction bypass (#7432 ②).
+      const fetched = await this.fetchAndRedactPeerResult(
+        mesh,
+        peer,
+        remoteJobId,
+        req.requesterTerminalId,
+        peerSessionEpoch,
+        effectiveRedactionRooms,
+      );
+      if (fetched.withheld || fetched.redactedJson === null) {
+        return {
+          jobId: req.jobId,
+          executionState: fetched.executionState,
+          chunk: null,
+          nextCursor: null,
+          totalBytes: 0,
+          errorCode: fetched.errorCode,
+        };
+      }
+      const raw = Buffer.from(fetched.redactedJson, "utf8");
+      const start = Math.max(0, Math.floor(req.cursor ?? 0));
+      if (start >= raw.byteLength) {
+        return {
+          jobId: req.jobId,
+          executionState: fetched.executionState,
+          chunk: "",
+          nextCursor: null,
+          totalBytes: raw.byteLength,
+          errorCode: fetched.errorCode,
+        };
+      }
+      const maxBytes = Math.min(Math.max(Math.floor(req.maxBytes ?? 65_536), 4), MAX_EDGE_RESULT_BYTES);
+      const end = utf8SafeEnd(raw, start, maxBytes);
+      const slice = raw.subarray(start, end);
+      return {
+        jobId: req.jobId,
+        executionState: fetched.executionState,
+        chunk: slice.toString("utf8"),
+        nextCursor: end < raw.byteLength ? end : null,
+        totalBytes: raw.byteLength,
+        errorCode: fetched.errorCode,
+      };
+    }
+
     const qs = new URLSearchParams({
       requesterTerminalId: req.requesterTerminalId,
-      requesterSessionEpoch: req.requesterSessionEpoch,
+      requesterSessionEpoch: peerSessionEpoch,
     });
-    if (req.action === "result") {
-      qs.set("result", "1");
-      if (req.cursor !== undefined) qs.set("cursor", String(Math.max(0, Math.floor(req.cursor))));
-      if (req.maxBytes !== undefined) qs.set("maxBytes", String(Math.min(Math.max(Math.floor(req.maxBytes), 256), MAX_EDGE_RESULT_BYTES)));
-    }
     const res = await this.dialPeerJson(mesh, peer, "GET", `/edge/mesh/jobs/${encodeURIComponent(remoteJobId)}?${qs.toString()}`, {
       timeoutMs: 10_000,
     });
     if (res.status !== 200) this.throwPeerHttpError(res.status, res.body);
 
-    if (req.action === "result") {
-      let chunk = typeof res.body.chunk === "string" ? res.body.chunk : null;
-      let errorCode = typeof res.body.errorCode === "string" ? res.body.errorCode : null;
-      if (chunk !== null && redactionRooms.length > 0 && this.deps.redactionStore) {
-        const redactor = new EdgeRedactor({ store: this.deps.redactionStore, rooms: redactionRooms, maxBytes: MAX_EDGE_RESULT_BYTES });
-        const scrubbed = redactor.redactText(chunk);
-        if (!scrubbed.ok) {
-          chunk = null;
-          errorCode = "edge_withheld";
-        } else {
-          chunk = scrubbed.value;
-        }
-      }
-      return {
-        jobId: req.jobId,
-        executionState: res.body.executionState,
-        chunk,
-        nextCursor: res.body.nextCursor ?? null,
-        totalBytes: typeof res.body.totalBytes === "number" ? res.body.totalBytes : 0,
-        errorCode,
-      };
-    }
-
-    let resultSummary = typeof res.body.resultSummary === "string" ? res.body.resultSummary : null;
-    if (resultSummary !== null && redactionRooms.length > 0 && this.deps.redactionStore) {
-      const redactor = new EdgeRedactor({ store: this.deps.redactionStore, rooms: redactionRooms, maxBytes: MAX_EDGE_RESULT_BYTES });
-      const scrubbed = redactor.redactText(resultSummary);
-      resultSummary = scrubbed.ok ? scrubbed.value : null;
+    const hasResult = Boolean(res.body.hasResult);
+    let resultSummary: string | null = null;
+    if (hasResult) {
+      // Derive status summary strictly from full structured redacted JSON so mid-word truncation can never leak secrets (#7432 ①②).
+      const fetched = await this.fetchAndRedactPeerResult(
+        mesh,
+        peer,
+        remoteJobId,
+        req.requesterTerminalId,
+        peerSessionEpoch,
+        effectiveRedactionRooms,
+      );
+      resultSummary = !fetched.withheld && fetched.redactedJson !== null ? fetched.redactedJson.slice(0, 240) : null;
     }
     return {
       jobId: req.jobId,
@@ -1965,7 +2074,7 @@ export class EdgeEngine {
       executionState: res.body.executionState,
       deliveryState: res.body.deliveryState,
       cancelRequested: Boolean(res.body.cancelRequested),
-      hasResult: Boolean(res.body.hasResult),
+      hasResult,
       resultSummary,
       errorCode: typeof res.body.errorCode === "string" ? res.body.errorCode : null,
       deadlineAt: res.body.deadlineAt ?? null,
