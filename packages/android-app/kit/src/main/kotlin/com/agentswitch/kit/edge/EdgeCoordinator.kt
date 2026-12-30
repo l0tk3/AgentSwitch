@@ -88,6 +88,8 @@ class EdgeCoordinator(
     private val runningJobs = LinkedHashMap<Pair<EdgePartitionKey, String>, Job>()
     // Tracks `/approval` and `/claim` HTTP calls currently in-flight in THIS process so reconciliation never interrupts them (#6802).
     private val inFlightLeaseRequests = HashSet<Pair<EdgePartitionKey, String>>()
+    // In-memory partition-scoped claim suppression fallback if disk save fails on `409 edge_expired` (#6943/#6952).
+    private val memoryBlockedClaimKeys = HashSet<Pair<EdgePartitionKey, String>>()
     private val lastFlushAtByPartition = LinkedHashMap<String, Long>()
     private val lastLeaseReconcileAtByPartition = LinkedHashMap<String, Long>()
     @Volatile
@@ -442,10 +444,23 @@ class EdgeCoordinator(
                         }
                         val droppedIds = newlyPendingResults.keys - reconciledResults.keys
                         // Prune ONLY intents that were ALREADY finished BEFORE `/pending` and unchanged (#6802/#6820/#6852/#6853).
+                        val prunedGrantsFromExpiredClaims = HashSet<String>()
+                        val mergedBlocked = LinkedHashSet(prev.blockedClaimKeys)
+                        synchronized(memoryBlockedClaimKeys) {
+                            for ((k, bk) in memoryBlockedClaimKeys) {
+                                if (k == key) mergedBlocked.add(bk)
+                            }
+                        }
                         val keptLeaseRequests = prev.pendingLeaseRequests.filter { (id, req) ->
-                            if (id in matchedLostIds) false
+                            val keep = if (id in matchedLostIds) false
                             else if ((key to id) in inFlightLeaseRequests) true
                             else prePendingPartition == key && prePendingFinishedIntents[id] != req
+                            if (!keep && id !in matchedLostIds) {
+                                // Authoritative fresh `/pending` confirmed no lease was issued on this epoch (#6952).
+                                req.pendingExpiredGrantId?.takeIf { it.isNotBlank() }?.let { prunedGrantsFromExpiredClaims.add(it) }
+                                req.pendingExpiredBlockKey?.takeIf { it.isNotBlank() }?.let { mergedBlocked.add(it) }
+                            }
+                            keep
                         }
                         prev.copy(
                             cursor = pendingSnap.cursor,
@@ -453,10 +468,11 @@ class EdgeCoordinator(
                             canceledJobIds = nextCanceled,
                             activeLeases = nextActiveLeases,
                             completedJobIds = nextCompleted,
+                            blockedClaimKeys = mergedBlocked,
                             pendingLeaseRequests = keptLeaseRequests,
                             pendingResults = reconciledResults,
                             savedApprovals = prev.savedApprovals - droppedIds,
-                            localGrants = prev.localGrants.filterValues { now < it.expiresAt },
+                            localGrants = prev.localGrants.filter { (gid, g) -> now < g.expiresAt && gid !in prunedGrantsFromExpiredClaims },
                         )
                     }
                 }
@@ -669,10 +685,22 @@ class EdgeCoordinator(
                                     !item.reconcileNeeded || (item.jobId to item.request.dispatchEpoch) in serverActive
                                 }
                                 val droppedIds = newlyPendingResults.keys - reconciledResults.keys
+                                val prunedGrantsFromExpiredClaims = HashSet<String>()
+                                val mergedBlocked = LinkedHashSet(prev.blockedClaimKeys)
+                                synchronized(memoryBlockedClaimKeys) {
+                                    for ((k, bk) in memoryBlockedClaimKeys) {
+                                        if (k == key) mergedBlocked.add(bk)
+                                    }
+                                }
                                 val keptLeaseRequests = prev.pendingLeaseRequests.filter { (id, req) ->
-                                    if (id in matchedLostIds) false
+                                    val keep = if (id in matchedLostIds) false
                                     else if ((key to id) in inFlightLeaseRequests) true
                                     else preGapFinishedIntents[id] != req
+                                    if (!keep && id !in matchedLostIds) {
+                                        req.pendingExpiredGrantId?.takeIf { it.isNotBlank() }?.let { prunedGrantsFromExpiredClaims.add(it) }
+                                        req.pendingExpiredBlockKey?.takeIf { it.isNotBlank() }?.let { mergedBlocked.add(it) }
+                                    }
+                                    keep
                                 }
                                 prev.copy(
                                     cursor = snap.cursor,
@@ -680,10 +708,11 @@ class EdgeCoordinator(
                                     canceledJobIds = nextCanceled,
                                     activeLeases = nextActiveLeases,
                                     completedJobIds = nextCompleted,
+                                    blockedClaimKeys = mergedBlocked,
                                     pendingLeaseRequests = keptLeaseRequests,
                                     pendingResults = reconciledResults,
                                     savedApprovals = prev.savedApprovals - droppedIds,
-                                    localGrants = prev.localGrants.filterValues { now < it.expiresAt },
+                                    localGrants = prev.localGrants.filter { (gid, g) -> now < g.expiresAt && gid !in prunedGrantsFromExpiredClaims },
                                 )
                             }
                         }
@@ -905,7 +934,7 @@ class EdgeCoordinator(
     ): Boolean {
         if (job.cancelRequestedAt != null) return false
         if (job.deadlineAt > 0L && now >= job.deadlineAt) return false
-        if (claimBlockKey(job.jobId, job.dispatchEpoch, job.grantId) in state.blockedClaimKeys) return false
+        if (isClaimBlocked(key, state, job)) return false
         val expectedProviderId = activeProviderId ?: "device:${key.deviceId}"
         if (job.providerId.isNotBlank() && job.providerId != expectedProviderId && job.providerId != "device:${key.deviceId}") {
             return false
@@ -1216,8 +1245,9 @@ class EdgeCoordinator(
                     }
                     throw e
                 }
-                // When job.grantId was known before `/claim`, missing or mismatched echoed grantId MUST refuse execution while keeping pendingLeaseRequests (#6920).
-                val grantIdMismatch = !job.grantId.isNullOrBlank() && claimReply.grantId != job.grantId
+                // When job.grantId was known before `/claim`, missing/malformed/mismatched echoed grantId MUST refuse execution while keeping pendingLeaseRequests (#6920/#6943).
+                val replyGrantMalformed = claimReply.grantId != null && (claimReply.grantId.isBlank() || claimReply.grantId != claimReply.grantId.trim())
+                val grantIdMismatch = replyGrantMalformed || (!job.grantId.isNullOrBlank() && claimReply.grantId != job.grantId)
                 if (!claimReply.ok || claimReply.jobId != jobId || claimReply.executionState != EdgeExecutionState.ACCEPTED.wire || grantIdMismatch) {
                     mutex.withLock {
                         store.update(key) { prev -> prev.copy(savedApprovals = prev.savedApprovals - jobId) }
@@ -1377,7 +1407,7 @@ class EdgeCoordinator(
         val preState = store.load(key)
         if (preState.corrupted) return
         if (job.jobId in preState.completedJobIds || job.jobId in preState.activeLeases || job.jobId in preState.canceledJobIds || job.jobId in preState.pendingLeaseRequests) return
-        if (claimBlockKey(job.jobId, job.dispatchEpoch, job.grantId) in preState.blockedClaimKeys) return
+        if (isClaimBlocked(key, preState, job)) return
         val requireNetwork = job.targetOrigin != null
         val pinnedBinding = networkProvider()
         val pinnedNetworkEpoch = pinnedBinding?.networkEpoch
@@ -1463,9 +1493,10 @@ class EdgeCoordinator(
                 }
                 return
             }
-            // Verify outer `/claim` envelope (`ok`, `jobId`, `executionState == "accepted"`, echoed `grantId`) BEFORE trusting lease (#6798/#6801/#6811/#6820/#6900/#6920).
-            // If `job.grantId` was known before `/claim`, a missing or mismatched `reply.grantId` MUST refuse execution while keeping `pendingLeaseRequests` for reconciliation (#6920).
-            val claimGrantMismatch = !job.grantId.isNullOrBlank() && reply.grantId != job.grantId
+            // Verify outer `/claim` envelope (`ok`, `jobId`, `executionState == "accepted"`, echoed `grantId`) BEFORE trusting lease (#6798/#6801/#6811/#6820/#6900/#6920/#6943).
+            // If `job.grantId` was known before `/claim`, a missing/malformed/mismatched `reply.grantId` MUST refuse execution while keeping `pendingLeaseRequests` for reconciliation (#6920).
+            val replyGrantMalformed = reply.grantId != null && (reply.grantId.isBlank() || reply.grantId != reply.grantId.trim())
+            val claimGrantMismatch = replyGrantMalformed || (!job.grantId.isNullOrBlank() && reply.grantId != job.grantId)
             if (!reply.ok || reply.jobId != job.jobId || reply.executionState != EdgeExecutionState.ACCEPTED.wire || claimGrantMismatch) {
                 return
             }
@@ -1591,10 +1622,10 @@ class EdgeCoordinator(
         requireNetwork: Boolean,
         now: Long,
     ): EdgeLocalGrant? {
-        // When server echoes an explicit matched `grantId`, resolve ONLY that exact local grant (#6889/#6890).
-        val requestedGrantId = job.grantId?.takeIf { it.isNotBlank() }
-        if (requestedGrantId != null) {
-            val exact = grants.firstOrNull { it.grantId == requestedGrantId } ?: return null
+        // When server echoes an explicit matched `grantId`, resolve ONLY that exact untrimmed local grant (#6889/#6890/#6943).
+        if (job.grantId != null) {
+            if (job.grantId.isBlank() || job.grantId != job.grantId.trim()) return null
+            val exact = grants.firstOrNull { it.grantId == job.grantId } ?: return null
             return exact.takeIf { grantMatchesJob(it, key, job, pinnedNetworkEpoch, requireNetwork, now) }
         }
         val matches = grants.filter { grantMatchesJob(it, key, job, pinnedNetworkEpoch, requireNetwork, now) }
@@ -1670,6 +1701,11 @@ class EdgeCoordinator(
     private fun claimBlockKey(jobId: String, dispatchEpoch: Int, grantId: String?): String =
         "$jobId|$dispatchEpoch|${grantId.orEmpty()}"
 
+    private fun isClaimBlocked(key: EdgePartitionKey, state: EdgePartitionState, job: EdgePendingJob): Boolean {
+        val blockKey = claimBlockKey(job.jobId, job.dispatchEpoch, job.grantId)
+        return blockKey in state.blockedClaimKeys || synchronized(memoryBlockedClaimKeys) { (key to blockKey) in memoryBlockedClaimKeys }
+    }
+
     private fun isClaimExpired409(error: Exception): Boolean {
         if (error !is APIError.Http || error.status != 409) return false
         val code = error.code?.trim()?.lowercase()
@@ -1678,10 +1714,16 @@ class EdgeCoordinator(
     }
 
     /**
-     * Authoritatively closes out a queued job whose `/claim` returned `409 edge_expired` (#6919):
-     * checks `/pending` first — if a lease was actually issued on the server, preserves `pendingLeaseRequests` for
-     * lost-reply reconciliation; otherwise persists `blockedClaimKeys` for `(jobId, dispatchEpoch, grantId)`, prunes
-     * the confirmed-expired local grant, and stops further `/claim` retries across heartbeats and re-syncs.
+     * Authoritatively closes out a queued job whose `/claim` returned `409 edge_expired` (#6919/#6952):
+     * 1) Immediately suppresses repeat auto-claims in memory (`memoryBlockedClaimKeys`) and on disk (`blockedClaimKeys`)
+     *    for `(jobId, dispatchEpoch, grantId)` even if storage save transiently fails (#6943).
+     * 2) Fetches `/pending` and verifies partition + freshness (`pairingEpoch == key.pairingEpoch && cursor >= localCursor`).
+     * 3) If `/pending` failed, belonged to another partition, or was stale — OR confirmed a lease was already issued —
+     *    PRESERVES `pendingLeaseRequests` (marking `pendingExpiredGrantId`) so subsequent authoritative reconciliation
+     *    either reports `interrupted` (when duplicate `/claim` had already issued a lease) or prunes the expired grant
+     *    only after confirming no lease was issued (#6952).
+     * 4) Only when an authoritative fresh `/pending` confirms no lease was issued on this epoch do we clear
+     *    `pendingLeaseRequests` and prune the expired local grant immediately.
      */
     private suspend fun handleClaimExpired409(
         api: AgentSwitchAPI,
@@ -1689,31 +1731,62 @@ class EdgeCoordinator(
         job: EdgePendingJob,
         intent: EdgePendingLeaseRequest,
     ) {
+        val blockKey = claimBlockKey(job.jobId, job.dispatchEpoch, job.grantId)
+        val expiredGrantId = job.grantId?.takeIf { it.isNotBlank() && it == it.trim() }
+        synchronized(memoryBlockedClaimKeys) { memoryBlockedClaimKeys.add(key to blockKey) }
+
         val authoritative = runCatching { api.edgePendingJobs() }.getOrNull()
-        val serverRow = authoritative?.jobs?.firstOrNull { it.jobId == job.jobId }
-        val leaseAlreadyIssued = serverRow != null && (
+        val currentState = runCatching { store.load(key) }.getOrNull()
+        val snapshotValid = authoritative != null &&
+            currentState != null &&
+            !currentState.corrupted &&
+            authoritative.pairingEpoch.isNotBlank() &&
+            authoritative.pairingEpoch == key.pairingEpoch &&
+            authoritative.cursor >= currentState.cursor &&
+            !sessionRevoked &&
+            activePartition == key
+        val serverRow = if (snapshotValid) authoritative.jobs.firstOrNull { it.jobId == job.jobId } else null
+        val leaseAlreadyIssued = snapshotValid && serverRow != null && (
             serverRow.execLeaseIssued ||
                 serverRow.state in setOf(EdgeExecutionState.ACCEPTED, EdgeExecutionState.RUNNING, EdgeExecutionState.RECONCILING)
             )
-        if (leaseAlreadyIssued) {
+
+        runCatching {
             mutex.withLock {
-                store.update(key) { prev -> prev.copy(savedApprovals = prev.savedApprovals - job.jobId) }
-            }
-            publish()
-            return
-        }
-        val blockKey = claimBlockKey(job.jobId, job.dispatchEpoch, job.grantId)
-        val expiredGrantId = job.grantId?.takeIf { it.isNotBlank() }
-        mutex.withLock {
-            store.update(key) { prev ->
-                val shouldClearIntent = prev.pendingLeaseRequests[job.jobId] == intent
-                prev.copy(
-                    pendingJobs = prev.pendingJobs - job.jobId,
-                    savedApprovals = prev.savedApprovals - job.jobId,
-                    pendingLeaseRequests = if (shouldClearIntent) prev.pendingLeaseRequests - job.jobId else prev.pendingLeaseRequests,
-                    localGrants = if (expiredGrantId != null) prev.localGrants - expiredGrantId else prev.localGrants,
-                    blockedClaimKeys = prev.blockedClaimKeys + blockKey,
-                )
+                store.update(key) { prev ->
+                    val mergedBlocked = prev.blockedClaimKeys + blockKey
+                    if (!snapshotValid || leaseAlreadyIssued) {
+                        // Keep `pendingLeaseRequests` intact so lost/duplicate-claim lease reconciles to `interrupted` (#6952).
+                        val updatedIntent = if (prev.pendingLeaseRequests[job.jobId] == intent) {
+                            intent.copy(
+                                pendingExpiredGrantId = if (leaseAlreadyIssued) null else expiredGrantId,
+                                pendingExpiredBlockKey = blockKey,
+                            )
+                        } else {
+                            prev.pendingLeaseRequests[job.jobId]
+                        }
+                        val nextIntents = if (updatedIntent != null) {
+                            prev.pendingLeaseRequests + (job.jobId to updatedIntent)
+                        } else {
+                            prev.pendingLeaseRequests
+                        }
+                        prev.copy(
+                            pendingJobs = prev.pendingJobs - job.jobId,
+                            savedApprovals = prev.savedApprovals - job.jobId,
+                            pendingLeaseRequests = nextIntents,
+                            blockedClaimKeys = mergedBlocked,
+                        )
+                    } else {
+                        val shouldClearIntent = prev.pendingLeaseRequests[job.jobId] == intent
+                        prev.copy(
+                            pendingJobs = prev.pendingJobs - job.jobId,
+                            savedApprovals = prev.savedApprovals - job.jobId,
+                            pendingLeaseRequests = if (shouldClearIntent) prev.pendingLeaseRequests - job.jobId else prev.pendingLeaseRequests,
+                            localGrants = if (expiredGrantId != null) prev.localGrants - expiredGrantId else prev.localGrants,
+                            blockedClaimKeys = mergedBlocked,
+                        )
+                    }
+                }
             }
         }
         publish()
@@ -2312,6 +2385,13 @@ class EdgeCoordinator(
                 val nextCompleted = LinkedHashSet(prev.completedJobIds)
                 val nextPending = LinkedHashMap(prev.pendingJobs)
                 val nextIntents = LinkedHashMap(prev.pendingLeaseRequests)
+                val nextGrants = LinkedHashMap(prev.localGrants)
+                val nextBlocked = LinkedHashSet(prev.blockedClaimKeys)
+                synchronized(memoryBlockedClaimKeys) {
+                    for ((k, bk) in memoryBlockedClaimKeys) {
+                        if (k == key) nextBlocked.add(bk)
+                    }
+                }
                 for ((id, frozenIntent) in targetIntents) {
                     if ((key to id) in inFlightLeaseRequests) continue
                     val lostReq = prev.pendingLeaseRequests[id]
@@ -2342,10 +2422,19 @@ class EdgeCoordinator(
                     } else if (j != null && j.state == EdgeExecutionState.QUEUED && j.cancelRequestedAt == null &&
                         id !in nextCompleted && id !in prev.activeLeases && id !in prev.canceledJobIds
                     ) {
-                        nextPending[id] = j
+                        lostReq.pendingExpiredGrantId?.takeIf { it.isNotBlank() }?.let { nextGrants.remove(it) }
+                        lostReq.pendingExpiredBlockKey?.takeIf { it.isNotBlank() }?.let { nextBlocked.add(it) }
                         nextIntents.remove(id)
-                        queuedToRetry.add(j)
+                        val blocked = claimBlockKey(j.jobId, j.dispatchEpoch, j.grantId) in nextBlocked
+                        if (!blocked) {
+                            nextPending[id] = j
+                            queuedToRetry.add(j)
+                        } else {
+                            nextPending.remove(id)
+                        }
                     } else {
+                        lostReq.pendingExpiredGrantId?.takeIf { it.isNotBlank() }?.let { nextGrants.remove(it) }
+                        lostReq.pendingExpiredBlockKey?.takeIf { it.isNotBlank() }?.let { nextBlocked.add(it) }
                         nextPending.remove(id)
                         nextIntents.remove(id)
                     }
@@ -2354,8 +2443,10 @@ class EdgeCoordinator(
                 prev.copy(
                     pendingJobs = nextPending,
                     completedJobIds = nextCompleted,
+                    blockedClaimKeys = nextBlocked,
                     pendingLeaseRequests = nextIntents,
                     pendingResults = nextResults,
+                    localGrants = nextGrants,
                 )
             }
             true

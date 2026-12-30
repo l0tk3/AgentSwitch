@@ -82,6 +82,9 @@ data class EdgePendingLeaseRequest(
     val expectedDispatchEpoch: Int,
     val kind: String,
     val createdAt: Long,
+    /** Set when `/claim` got `409 edge_expired` before an authoritative `/pending` confirmed no lease was issued (#6952). */
+    val pendingExpiredGrantId: String? = null,
+    val pendingExpiredBlockKey: String? = null,
 )
 
 @Serializable

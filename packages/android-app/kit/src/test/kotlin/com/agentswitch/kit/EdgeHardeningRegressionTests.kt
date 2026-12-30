@@ -1325,6 +1325,7 @@ class EdgeHardeningRegressionTests {
                 req.path.endsWith("/q-revoked/claim") -> { code = 409; """{"error":"edge_expired"}""" }
                 req.path.endsWith("/q-wrong/claim") -> """{"ok":true,"jobId":"q-wrong","executionState":"accepted","dispatchEpoch":1,"grantId":"G-other","lease":{"jobId":"q-wrong","approvalDigest":"ad","pairingEpoch":"p","dispatchEpoch":1,"networkEpoch":"netA","leaseExpiresAt":220000,"canonicalParamsJson":${JsonPrimitive(canon)}}}"""
                 req.path.endsWith("/q-missing/claim") -> """{"ok":true,"jobId":"q-missing","executionState":"accepted","dispatchEpoch":1,"lease":{"jobId":"q-missing","approvalDigest":"ad","pairingEpoch":"p","dispatchEpoch":1,"networkEpoch":"netA","leaseExpiresAt":220000,"canonicalParamsJson":${JsonPrimitive(canon)}}}"""
+                req.path.endsWith("/q-padded/claim") -> """{"ok":true,"jobId":"q-padded","executionState":"accepted","dispatchEpoch":1,"grantId":" G-ok ","lease":{"jobId":"q-padded","approvalDigest":"ad","pairingEpoch":"p","dispatchEpoch":1,"networkEpoch":"netA","leaseExpiresAt":220000,"canonicalParamsJson":${JsonPrimitive(canon)}}}"""
                 req.path.endsWith("/result") -> """{"ok":true,"jobId":"$jobId","executionState":"interrupted","deliveryAcked":true}"""
                 else -> """{"ok":true}"""
             }
@@ -1378,14 +1379,80 @@ class EdgeHardeningRegressionTests {
         assertTrue(store4.load(k4).pendingLeaseRequests.isEmpty())
         assertTrue(co4.currentSnapshot().pendingJobs.isEmpty())
 
-        // Known grantId with wrong or missing /claim reply.grantId refuses execution AND keeps pendingLeaseRequests for reconciliation (#6920).
+        // Known grantId with wrong, missing, or whitespace-padded /claim reply.grantId refuses execution AND keeps pendingLeaseRequests for reconciliation (#6920/#6943).
+        val qPadded = baseJob.copy(jobId = "q-padded", executionState = "queued", dispatchEpoch = 1, grantId = "G-ok")
         pending4 = "[]"
         co4.handleStreamEvent(api4, k4, EdgeStreamEvent.JobQueued(11L, qWrong, deviceId = "d", pairingEpoch = "p"), this)
         co4.handleStreamEvent(api4, k4, EdgeStreamEvent.JobQueued(12L, qMissing, deviceId = "d", pairingEpoch = "p"), this)
+        co4.handleStreamEvent(api4, k4, EdgeStreamEvent.JobQueued(13L, qPadded, deviceId = "d", pairingEpoch = "p"), this)
         advanceUntilIdle()
         assertEquals(1, t4.paths.count { it.endsWith("/q-wrong/claim") })
         assertEquals(1, t4.paths.count { it.endsWith("/q-missing/claim") })
+        assertEquals(1, t4.paths.count { it.endsWith("/q-padded/claim") })
         assertTrue(dns4.isEmpty())
-        assertEquals(setOf("q-wrong", "q-missing"), store4.load(k4).pendingLeaseRequests.keys)
+        assertEquals(setOf("q-wrong", "q-missing", "q-padded"), store4.load(k4).pendingLeaseRequests.keys)
+
+        // 5. #6952: `409 edge_expired` followed by a transient `/pending` 503 MUST keep `pendingLeaseRequests` (and suppress repeat `/claim`),
+        //    so the next valid `/pending` reporting `reconciling` + `execLeaseIssued=true` atomically sends `interrupted`!
+        val qDup = baseJob.copy(jobId = "q-dup", executionState = "queued", dispatchEpoch = 1, grantId = "G-dup")
+        var pendingFailOnce = true
+        var pendingDupJson = "[]"
+        val dns5 = mutableListOf<String>()
+        val t5 = FakeTransport({ req, _ ->
+            val jobId = req.path.split("/").dropLast(1).last()
+            var code = 200
+            val body = when {
+                req.path.endsWith("/register") -> """{"provider":{"providerId":"device:d","pairingEpoch":"p","manifestHash":"$hash"}}"""
+                req.path.endsWith("/pending") -> {
+                    if (pendingFailOnce && pendingDupJson != "[]") {
+                        pendingFailOnce = false
+                        code = 503
+                        """{"error":"temporarily_unavailable"}"""
+                    } else {
+                        """{"snapshot":true,"cursor":10,"pairingEpoch":"p","jobs":$pendingDupJson}"""
+                    }
+                }
+                req.path.endsWith("/q-dup/claim") -> { code = 409; """{"error":"edge_expired"}""" }
+                req.path.endsWith("/result") -> """{"ok":true,"jobId":"$jobId","executionState":"interrupted","deliveryAcked":true}"""
+                else -> """{"ok":true}"""
+            }
+            body.toByteArray() to httpResponse(req.url, code)
+        })
+        val store5 = MemoryEdgePartitionStore()
+        val api5 = AgentSwitchAPI(FixedEndpoint(APIEndpoint("192.168.1.5", 4713, EndpointKind.Lan)), t5, "fake")
+        val co5 = EdgeCoordinator(
+            store = store5,
+            networkProvider = {
+                object : EdgeNetworkBinding {
+                    override val networkEpoch = "netA"
+                    override val socketFactory: SocketFactory = SocketFactory.getDefault()
+                    override fun resolveAll(hostname: String): List<InetAddress> { dns5.add(hostname); return emptyList() }
+                    override fun isLost() = false
+                    override fun observeNetPath() = JsonObject(emptyMap())
+                }
+            },
+            availabilityProvider = { EdgeRuntimeAvailability("available") to EdgeRuntimeAvailability("available") },
+            nowMs = { 100_000L },
+            ioDispatcher = Dispatchers.Unconfined,
+        )
+        co5.updateGate(gate)
+        val (k5, _) = co5.syncAndReconcile(api5, "fp", "d", this)
+        store5.update(k5) { it.copy(localGrants = mapOf("G-dup" to seedGrant.copy(grantId = "G-dup"))) }
+        // Duplicate `/claim` gets 409 edge_expired, then immediate `/pending` fails 503 -> intent MUST stay preserved!
+        pendingDupJson = """[{"jobId":"q-dup","providerId":"device:d","pairingEpoch":"p","dispatchEpoch":1,"execLeaseIssued":true,"capabilityId":"mobile.net.http","manifestHash":"$hash","requesterScope":"local:terminal:t:se1","executionState":"reconciling"}]"""
+        co5.handleStreamEvent(api5, k5, EdgeStreamEvent.JobQueued(11L, qDup, deviceId = "d", pairingEpoch = "p"), this)
+        advanceUntilIdle()
+        assertEquals(1, t5.paths.count { it.endsWith("/q-dup/claim") })
+        assertTrue("q-dup" in store5.load(k5).pendingLeaseRequests)
+        assertTrue("G-dup" in store5.load(k5).localGrants)
+        // Next authoritative `/pending` confirms `reconciling` + `execLeaseIssued=true` -> atomically reports `interrupted`, 0 extra `/claim`, 0 DNS!
+        store5.update(k5) { it.copy(cursor = 9L) }
+        co5.syncAndReconcile(api5, "fp", "d", this)
+        advanceUntilIdle()
+        assertEquals(1, t5.paths.count { it.endsWith("/q-dup/claim") })
+        assertEquals(1, t5.paths.count { it.endsWith("/q-dup/result") })
+        assertEquals("interrupted", t5.requests.single { it.path.endsWith("/q-dup/result") }.jsonBody!!["state"]?.jsonPrimitive?.content)
+        assertTrue(store5.load(k5).pendingLeaseRequests.isEmpty())
+        assertTrue(dns5.isEmpty())
     }
 }
