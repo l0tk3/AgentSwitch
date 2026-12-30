@@ -98,6 +98,7 @@ class EdgeException(
     val code: EdgeErrorCode,
     val localDetail: String? = null,
     val responseReceived: Boolean = false,
+    val requestSent: Boolean = false,
 ) : Exception(localDetail ?: code.wire)
 
 @Serializable
@@ -200,6 +201,7 @@ data class EdgePendingJob(
     val credentialVersion: String = "none",
     val paramsDigest: String = "",
     val readOnlyUnverified: Boolean = false,
+    val allowApprovedPrivate: Boolean = false,
 ) {
     val state: EdgeExecutionState get() = EdgeExecutionState.fromWire(executionState)
     val risk: EdgeRiskLevel get() = EdgeRiskLevel.fromWire(effectiveRisk)
@@ -227,6 +229,7 @@ data class EdgeApprovalSnapshot(
     val paramsDigest: String,
     val credentialRef: String,
     val credentialVersion: String,
+    val allowApprovedPrivate: Boolean? = null,
     val expiresAt: Long,
 )
 
@@ -334,8 +337,9 @@ sealed interface EdgeStreamEvent {
     data class Heartbeat(val challenge: EdgeHeartbeatChallenge) : EdgeStreamEvent
     data class Gap(val notice: EdgeGapNotice) : EdgeStreamEvent
     data class JobPendingApproval(val seq: Long, val job: EdgePendingJob) : EdgeStreamEvent
-    data class JobQueued(val seq: Long, val job: EdgePendingJob) : EdgeStreamEvent
+    data class JobQueued(val seq: Long, val job: EdgePendingJob?, val jobId: String = job?.jobId.orEmpty(), val dispatchEpoch: Int = job?.dispatchEpoch ?: 0) : EdgeStreamEvent
     data class JobCanceled(val seq: Long, val jobId: String) : EdgeStreamEvent
+    data class JobExpired(val seq: Long, val jobId: String) : EdgeStreamEvent
     data class JobUpdated(val seq: Long, val eventType: String, val jobId: String?, val payload: JsonObject) : EdgeStreamEvent
     data class Revoked(val seq: Long?) : EdgeStreamEvent
     data class Ignored(val eventType: String, val raw: JsonElement?) : EdgeStreamEvent
@@ -346,5 +350,6 @@ object EdgeConstants {
     const val HARD_EDGE_REDACT_CAP_BYTES = 4 * 1024 * 1024
     const val MAX_MUTATING_GRANT_TTL_SEC = 10 * 60
     const val MAX_READ_GRANT_TTL_SEC = 24 * 60 * 60
-    const val DEFAULT_HEARTBEAT_STALE_MS = 65_000L
+    /** Matches Daemon's 45s mobile heartbeat freshness threshold (#6704). */
+    const val DEFAULT_HEARTBEAT_STALE_MS = 45_000L
 }

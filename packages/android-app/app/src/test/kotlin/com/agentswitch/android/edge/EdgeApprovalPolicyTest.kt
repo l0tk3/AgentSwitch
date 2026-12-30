@@ -31,13 +31,11 @@ class EdgeApprovalPolicyTest {
     }
 
     @Test
-    fun credentialVersionChangesOnSecretOrAccountRotation() {
-        val v1 = EdgeCredentialStore.computeCredentialVersion("router", "secret-1", "admin")
-        val v2 = EdgeCredentialStore.computeCredentialVersion("router", "secret-2", "admin")
-        val v3 = EdgeCredentialStore.computeCredentialVersion("router", "secret-1", "ops")
+    fun opaqueCredentialVersionIsRandomAndUniquePerSave() {
+        val v1 = EdgeCredentialStore.generateOpaqueVersion()
+        val v2 = EdgeCredentialStore.generateOpaqueVersion()
         assertTrue(v1.startsWith("v1:"))
-        assertFalse(v1.contains("secret-1"))
+        assertTrue(v1.length == 35)
         assertNotEquals(v1, v2)
-        assertNotEquals(v1, v3)
     }
 }

@@ -43,6 +43,7 @@ class AndroidEdgeNetwork(
     private val connectivity: ConnectivityManager? = appContext.getSystemService(ConnectivityManager::class.java)
 
     private val lock = Any()
+    private var preferredNetworkHandle: Long? = null
     private var currentNetwork: Network? = null
     private var currentBinding: BoundAndroidNetwork? = null
     private var currentEpoch: String? = null
@@ -167,30 +168,56 @@ class AndroidEdgeNetwork(
         val links = runCatching { cm.getLinkProperties(chosen) }.getOrNull()
         val nextEpoch = computeNetworkEpoch(chosen, caps, links)
         if (currentNetwork != chosen || currentEpoch != nextEpoch || currentBinding?.isLost() == true) {
-            if (currentNetwork != chosen) currentBinding?.markLost()
+            // Mark the previous binding lost even when the SAME Network object changes epoch (#6700).
+            currentBinding?.markLost()
             currentNetwork = chosen
             currentEpoch = nextEpoch
             currentBinding = BoundAndroidNetwork(cm, chosen, nextEpoch)
         }
     }
 
+    /** Explicitly select one candidate field Wi-Fi/Ethernet network handle when multiple exist (#6706). */
+    fun selectFieldNetworkHandle(handle: Long?) {
+        val changed: Boolean
+        synchronized(lock) {
+            preferredNetworkHandle = handle
+            val prevEpoch = currentEpoch
+            updateSelectionLocked()
+            changed = prevEpoch != currentEpoch
+        }
+        if (changed) onNetworkEpochChanged()
+    }
+
+    /** Candidate non-VPN Wi-Fi/Ethernet field networks currently visible to ConnectivityManager (#6706). */
+    fun candidateFieldNetworks(): List<Pair<Long, String>> {
+        val cm = connectivity ?: return emptyList()
+        @Suppress("DEPRECATION")
+        return runCatching { cm.allNetworks }.getOrNull().orEmpty().mapNotNull { net ->
+            val caps = runCatching { cm.getNetworkCapabilities(net) }.getOrNull() ?: return@mapNotNull null
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return@mapNotNull null
+            if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) && !caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) return@mapNotNull null
+            val iface = runCatching { cm.getLinkProperties(net)?.interfaceName }.getOrNull() ?: transportLabel(caps)
+            net.networkHandle to "${transportLabel(caps)} ($iface)"
+        }
+    }
+
     /**
-     * Prefer a non-VPN Wi-Fi/Ethernet network for on-site LAN execution; otherwise bind to the active network.
-     * Never silently mixes multiple networks.
+     * Prefer an explicit non-VPN Wi-Fi/Ethernet field network FIRST — even when cellular is the default active network
+     * alongside a no-internet field Wi-Fi (#6706). Respects explicit [preferredNetworkHandle] when multiple exist.
      */
     private fun selectFieldNetwork(cm: ConnectivityManager): Network? {
-        val active = runCatching { cm.activeNetwork }.getOrNull()
-        val activeCaps = active?.let { runCatching { cm.getNetworkCapabilities(it) }.getOrNull() }
-        if (active != null && activeCaps != null && !activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
-            return active
-        }
         @Suppress("DEPRECATION")
-        val nonVpnLan = runCatching { cm.allNetworks }.getOrNull()?.firstOrNull { net ->
-            val caps = runCatching { cm.getNetworkCapabilities(net) }.getOrNull() ?: return@firstOrNull false
+        val all = runCatching { cm.allNetworks }.getOrNull().orEmpty()
+        val lanCandidates = all.filter { net ->
+            val caps = runCatching { cm.getNetworkCapabilities(net) }.getOrNull() ?: return@filter false
             !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
                 (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) || caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET))
         }
-        return nonVpnLan ?: active
+        preferredNetworkHandle?.let { handle ->
+            lanCandidates.firstOrNull { it.networkHandle == handle }?.let { return it }
+        }
+        if (lanCandidates.isNotEmpty()) return lanCandidates.first()
+        return runCatching { cm.activeNetwork }.getOrNull()
     }
 
     private fun computeNetworkEpoch(network: Network, caps: NetworkCapabilities?, links: LinkProperties?): String {
@@ -211,9 +238,46 @@ class AndroidEdgeNetwork(
         override val networkEpoch: String?,
     ) : EdgeNetworkBinding {
         private val lost = AtomicBoolean(false)
+        private val cancelables = LinkedHashSet<() -> Unit>()
 
         fun markLost() {
             lost.set(true)
+            val toCancel = synchronized(cancelables) {
+                cancelables.toList().also { cancelables.clear() }
+            }
+            for (c in toCancel) runCatching { c() }
+        }
+
+        override fun registerCancelable(cancel: () -> Unit): () -> Unit {
+            if (isLost()) {
+                runCatching { cancel() }
+                return {}
+            }
+            synchronized(cancelables) {
+                if (isLost()) {
+                    runCatching { cancel() }
+                    return {}
+                }
+                cancelables.add(cancel)
+            }
+            return {
+                synchronized(cancelables) { cancelables.remove(cancel) }
+            }
+        }
+
+        /** Merge OS NetworkInterface IPs AND ConnectivityManager LinkProperties IPs so Android 11+ SELinux never hides local IPs (U2). */
+        override fun localInterfaceIps(): Set<String> {
+            val out = LinkedHashSet(EdgeSsrfGuard.collectLocalInterfaceIps())
+            runCatching { cm.getLinkProperties(network)?.linkAddresses }.getOrNull()?.forEach { la ->
+                EdgeSsrfGuard.normalizeIp(la.address)?.let { out.add(it.ip) }
+            }
+            @Suppress("DEPRECATION")
+            runCatching { cm.allNetworks }.getOrNull()?.forEach { net ->
+                runCatching { cm.getLinkProperties(net)?.linkAddresses }.getOrNull()?.forEach { la ->
+                    EdgeSsrfGuard.normalizeIp(la.address)?.let { out.add(it.ip) }
+                }
+            }
+            return out
         }
 
         override val socketFactory: SocketFactory

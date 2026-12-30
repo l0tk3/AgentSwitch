@@ -22,6 +22,7 @@ object EdgeCapabilities {
     fun phase1Manifests(
         pathAvailability: EdgeRuntimeAvailability = EdgeRuntimeAvailability(EdgeRuntimeStatus.AVAILABLE.wire),
         localNetworkAvailability: EdgeRuntimeAvailability = EdgeRuntimeAvailability(EdgeRuntimeStatus.AVAILABLE.wire),
+        hasLocalDeviceSecrets: Boolean = false,
     ): List<EdgeCapabilityManifest> = listOf(
         EdgeCapabilityManifest(
             id = MOBILE_NET_PATH,
@@ -132,7 +133,8 @@ object EdgeCapabilities {
                 schemes = listOf("https"),
                 identityPinning = listOf("tls_sha256"),
             ),
-            authModes = listOf("none", "local_device_secret"),
+            // Do not advertise `local_device_secret` unless the device has enrolled field credentials (#6703).
+            authModes = if (hasLocalDeviceSecrets) listOf("none", "local_device_secret") else listOf("none"),
             limits = EdgeCapabilityLimits(
                 maxTimeoutSec = 30,
                 maxRequestBytes = 65536,

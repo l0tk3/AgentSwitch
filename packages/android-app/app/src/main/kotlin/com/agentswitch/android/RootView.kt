@@ -143,6 +143,23 @@ fun RootView(model: AppModel, settings: AppSettings) {
         AppSwitcherCover(lock.enabled)
         SideEffect { model.locked = lock.locked }
         if (!demo) {
+            LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { model.edge.syncGateAndStream(model) }
+            LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) { model.edge.syncGateAndStream(model) }
+            LifecycleEventEffect(Lifecycle.Event.ON_STOP) { model.edge.syncGateAndStream(model) }
+            DisposableEffect(context, model) {
+                val lockReceiver = object : BroadcastReceiver() {
+                    override fun onReceive(ctx: Context?, intent: Intent?) {
+                        model.edge.syncGateAndStream(model)
+                    }
+                }
+                val filter = IntentFilter().apply {
+                    addAction(Intent.ACTION_SCREEN_OFF)
+                    addAction(Intent.ACTION_SCREEN_ON)
+                    addAction(Intent.ACTION_USER_PRESENT)
+                }
+                ContextCompat.registerReceiver(context, lockReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+                onDispose { runCatching { context.unregisterReceiver(lockReceiver) } }
+            }
             LaunchedEffect(model.inFront, model.locked, model.api, model.profile, model.connection, model.edge.enabled) {
                 model.edge.syncGateAndStream(model)
             }
@@ -175,12 +192,13 @@ fun RootView(model: AppModel, settings: AppSettings) {
                 if (model.addingMac) nav.present("addmac", stays = true) { AddMacSheet() }
             }
             val pendingEdge = model.edge.activeApproval
-            if (!lock.locked && pendingEdge != null) {
+            if (!lock.locked && pendingEdge != null && (demo || (model.edge.isDeviceUnlocked && model.edge.snapshot.canAcceptNewJob))) {
                 Box(Modifier.fillMaxSize().background(Theme.base).clickable(remember { MutableInteractionSource() }, null) { }) {
                     com.agentswitch.android.edge.EdgeApprovalSheet(
                         job = pendingEdge,
                         snapshot = model.edge.snapshot,
                         verifiedIdentity = model.edge.verifiedIdentities[pendingEdge.jobId],
+                        resolvedCredentialVersion = model.edge.resolveCredentialVersion(pendingEdge),
                         busy = model.edge.actionBusy,
                         error = model.edge.actionError,
                         onVerifyIdentity = { model.edge.verifyTlsIdentity(pendingEdge) },

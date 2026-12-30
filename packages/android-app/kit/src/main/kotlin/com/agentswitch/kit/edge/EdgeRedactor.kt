@@ -138,7 +138,7 @@ class EdgeRedactor(
 
     fun redactText(input: String): Outcome<String> = redactWithRules(input, literals)
 
-    /** Decode raw HTTP response bytes with strict UTF-8 and fail-closed binary / Content-Encoding checks. */
+    /** Decode raw HTTP response bytes with strict UTF-8, NUL-byte rejection, and fail-closed binary / Content-Encoding checks (U3). */
     fun redactHttpBody(
         bytes: ByteArray,
         contentType: String?,
@@ -152,9 +152,13 @@ class EdgeRedactor(
             return Outcome.Withheld(EdgeErrorCode.EDGE_WITHHELD)
         }
         val ct = contentType?.substringBefore(';')?.trim()?.lowercase().orEmpty()
-        val isLikelyBinary = ct.isNotEmpty() && !isTextualContentType(ct)
-        if (isLikelyBinary && hasInjectedSecrets) {
+        // Fail closed on non-textual Content-Type regardless of whether secrets were injected (parity with daemon redact.ts:259; U3).
+        if (ct.isNotEmpty() && !isTextualContentType(ct)) {
             return Outcome.Withheld(EdgeErrorCode.EDGE_WITHHELD)
+        }
+        // Reject raw NUL bytes (0x00) as binary payload (Java UTF-8 decoder allows 0x00; U3).
+        for (b in bytes) {
+            if (b == 0.toByte()) return Outcome.Withheld(EdgeErrorCode.EDGE_WITHHELD)
         }
         val text = decodeStrictUtf8(bytes)
             ?: return Outcome.Withheld(EdgeErrorCode.EDGE_WITHHELD)

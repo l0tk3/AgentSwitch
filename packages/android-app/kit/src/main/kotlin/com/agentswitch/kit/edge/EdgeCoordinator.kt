@@ -12,9 +12,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.doubleOrNull
-import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 
 /** Foreground & lock gate: both system device lock and app lock must be unlocked to accept/approve new jobs (§1.3). */
@@ -44,11 +42,24 @@ data class EdgeUiSnapshot(
 )
 
 /**
+ * Frozen execution context pinned BEFORE `/approval` or `/claim` and re-verified after every suspension point,
+ * before field DNS/socket I/O, and before deferred credential unseal (#6699/#6700).
+ */
+private data class PinnedExecutionContext(
+    val api: AgentSwitchAPI,
+    val partition: EdgePartitionKey,
+    val connectionEpoch: String?,
+    val binding: EdgeNetworkBinding?,
+    val networkEpoch: String?,
+    val requireNetwork: Boolean,
+)
+
+/**
  * Core Android mobile Edge provider coordinator (`docs/edge-tools-v0.md §1–§3`).
  *
- * Pure `:kit` implementation so the complete registration, atomic `pending -> stream?after=S`, `gap` reconciliation,
+ * Pure `:kit` implementation so registration, atomic `pending -> stream?after=S`, `gap` reconciliation,
  * authenticated heartbeat, partitioned persistence, foreground approval + `ExecLease.canonicalParamsJson` single-source
- * verification, and idempotent result delivery are unit-tested deterministically without Android UI dependencies.
+ * verification, pinned-network execution, and idempotent result delivery are unit-tested deterministically.
  */
 class EdgeCoordinator(
     private val store: EdgePartitionStore,
@@ -63,12 +74,20 @@ class EdgeCoordinator(
     private val onStateChanged: (EdgeUiSnapshot) -> Unit = {},
 ) {
     private val mutex = Mutex()
-    private val runningJobs = LinkedHashMap<String, Job>()
+    // Partition-scoped running jobs so Mac A's jobs NEVER leak into Mac B's activeJobs registration (#6701).
+    private val runningJobs = LinkedHashMap<Pair<EdgePartitionKey, String>, Job>()
+    private val lastFlushAtByPartition = LinkedHashMap<String, Long>()
+    @Volatile
+    private var sessionScope: CoroutineScope? = null
 
+    @Volatile
     private var gate: EdgeGateState = EdgeGateState()
+    @Volatile
     private var activePartition: EdgePartitionKey? = null
+    @Volatile
     private var activeApi: AgentSwitchAPI? = null
     private var activeProviderId: String? = null
+    @Volatile
     private var activeConnectionEpoch: String? = null
     private var backhaulReady: String = "offline"
     private var lastHeartbeatAt: Long? = null
@@ -87,22 +106,29 @@ class EdgeCoordinator(
             backhaulReady == "ready" -> "unknown"
             else -> backhaulReady
         }
-        val pending = part?.pendingJobs?.values
-            ?.filter { it.jobId !in part.canceledJobIds && it.jobId !in part.completedJobIds && it.state == EdgeExecutionState.PENDING_APPROVAL }
-            ?.sortedBy { it.createdAt }
-            ?: emptyList()
+        val partitionHealthy = part?.corrupted != true
+        val pending = if (partitionHealthy) {
+            part?.pendingJobs?.values
+                ?.filter { it.jobId !in part.canceledJobIds && it.jobId !in part.completedJobIds && it.state == EdgeExecutionState.PENDING_APPROVAL }
+                ?.sortedBy { it.createdAt }
+                ?: emptyList()
+        } else {
+            emptyList()
+        }
         return EdgeUiSnapshot(
             enabled = gate.enabled,
             backhaulReady = effectiveBackhaul,
-            canAcceptNewJob = gate.canAcceptNewJob,
+            canAcceptNewJob = gate.canAcceptNewJob && partitionHealthy,
             pairingEpoch = activePartition?.pairingEpoch,
             connectionEpoch = activeConnectionEpoch,
             networkEpoch = netEpoch,
             lastHeartbeatAt = lastHeartbeatAt,
             capabilities = caps,
             pendingJobs = pending,
-            activeJobIds = runningJobs.keys.toList(),
-            lastErrorCode = lastErrorCode,
+            activeJobIds = activePartition?.let { key ->
+                runningJobs.keys.filter { it.first == key }.map { it.second }
+            } ?: emptyList(),
+            lastErrorCode = if (!partitionHealthy) EdgeErrorCode.EDGE_INTERNAL_ERROR.wire else lastErrorCode,
         )
     }
 
@@ -116,25 +142,44 @@ class EdgeCoordinator(
         val api: AgentSwitchAPI?
         val part: EdgePartitionKey?
         val connEpoch: String?
+        var queuedToResume: List<EdgePendingJob> = emptyList()
+        val resumeScope: CoroutineScope?
         mutex.withLock {
             prevCanAccept = gate.canAcceptNewJob
             gate = next
             api = activeApi
             part = activePartition
             connEpoch = activeConnectionEpoch
+            resumeScope = sessionScope
             if (!next.isDeviceUnlocked || !next.isAppUnlocked) {
-                // Mark any active leases reconciling rather than falsely marking interrupted (§1.3).
+                // Mark active leases reconciling rather than falsely marking interrupted (§1.3).
                 part?.let { key ->
                     store.update(key) { st ->
                         if (st.activeLeases.isEmpty()) st
                         else st.copy(activeLeases = st.activeLeases.mapValues { (_, v) -> v.copy(reconciling = true) })
                     }
                 }
+            } else if (!prevCanAccept && next.canAcceptNewJob && part != null && !reconciling) {
+                val st = store.load(part)
+                queuedToResume = st.pendingJobs.values.filter { j ->
+                    j.state == EdgeExecutionState.QUEUED &&
+                        j.cancelRequestedAt == null &&
+                        j.jobId !in st.completedJobIds &&
+                        j.jobId !in st.activeLeases &&
+                        j.jobId !in st.canceledJobIds &&
+                        (j.deadlineAt <= 0L || nowMs() < j.deadlineAt)
+                }
             }
         }
         publish()
         if (prevCanAccept != next.canAcceptNewJob && api != null && part != null && connEpoch != null) {
             sendHeartbeatSafe(api, part, connEpoch)
+        }
+        // Resume pre-approved queued jobs that arrived while locked once unlocked in foreground (#6701).
+        if (queuedToResume.isNotEmpty() && api != null && part != null && resumeScope != null && gate.canAcceptNewJob && !reconciling) {
+            for (job in queuedToResume) {
+                claimAndExecuteQueued(api, part, job, resumeScope)
+            }
         }
     }
 
@@ -148,16 +193,26 @@ class EdgeCoordinator(
         deviceId: String,
         scope: CoroutineScope,
     ): Pair<EdgePartitionKey, Long> {
+        sessionScope = scope
         val (pathAvail, localAvail) = availabilityProvider()
         val caps = EdgeCapabilities.phase1Manifests(pathAvail, localAvail)
         val netEpoch = networkProvider()?.networkEpoch
+        // Never send another Mac's running jobIds during registration before pairingEpoch is confirmed (#6701).
+        val registerActiveJobs = mutex.withLock {
+            val cur = activePartition
+            if (cur != null && cur.nodeFingerprint == nodeFingerprint && cur.deviceId == deviceId) {
+                currentActiveJobSummaries(cur)
+            } else {
+                emptyList()
+            }
+        }
 
         val registerReply = api.registerEdgeProvider(
             EdgeRegisterRequest(
                 platform = "android",
                 capabilities = caps,
                 canAcceptNewJob = gate.canAcceptNewJob,
-                activeJobs = currentActiveJobSummaries(),
+                activeJobs = registerActiveJobs,
                 networkEpoch = netEpoch,
             ),
         )
@@ -169,40 +224,74 @@ class EdgeCoordinator(
 
         val newlyNoticed = ArrayList<String>()
         val queuedToClaim = ArrayList<EdgePendingJob>()
+        val crashedLeasesToReportUnknown = ArrayList<EdgeActiveLeaseRecord>()
         val committedState = mutex.withLock {
+            if (activePartition != null && activePartition != key) {
+                // Switching Mac/partition invalidates previous connectionEpoch & backhaul state (#6701).
+                activeConnectionEpoch = null
+                backhaulReady = "offline"
+                lastHeartbeatAt = null
+            }
             activeApi = api
             activePartition = key
             activeProviderId = registerReply.providerId ?: "device:$deviceId"
-            lastErrorCode = null
-            store.update(key) { prev ->
-                val nextPending = LinkedHashMap<String, EdgePendingJob>()
-                val nextCanceled = LinkedHashSet(prev.canceledJobIds)
-                for (job in pendingSnap.jobs) {
-                    if (job.cancelRequestedAt != null) {
-                        nextCanceled.add(job.jobId)
-                        continue
+            val loaded = store.load(key)
+            if (loaded.corrupted) {
+                lastErrorCode = EdgeErrorCode.EDGE_INTERNAL_ERROR.wire
+                loaded
+            } else {
+                lastErrorCode = null
+                store.update(key) { prev ->
+                    val nextPending = LinkedHashMap<String, EdgePendingJob>()
+                    val nextCanceled = LinkedHashSet(prev.canceledJobIds)
+                    for (job in pendingSnap.jobs) {
+                        if (job.cancelRequestedAt != null) {
+                            nextCanceled.add(job.jobId)
+                            continue
+                        }
+                        // Post-restart `reconciling`/leased items (#6673/#6677/#6701): NEVER re-approve or re-execute.
+                        // If a local activeLease exists with no running coroutine and no result outbox, report `unknown`!
+                        if (job.state == EdgeExecutionState.RECONCILING || job.state == EdgeExecutionState.ACCEPTED || job.state == EdgeExecutionState.RUNNING) {
+                            val orphan = prev.activeLeases[job.jobId]
+                            if (orphan != null && (key to job.jobId) !in runningJobs && job.jobId !in prev.pendingResults && orphan.dispatchEpoch == job.dispatchEpoch) {
+                                crashedLeasesToReportUnknown.add(orphan)
+                            }
+                            continue
+                        }
+                        nextPending[job.jobId] = job
+                        if (job.jobId !in prev.pendingJobs && job.state == EdgeExecutionState.PENDING_APPROVAL) {
+                            newlyNoticed.add(job.jobId)
+                        }
+                        if (job.state == EdgeExecutionState.QUEUED && job.jobId !in prev.completedJobIds && job.jobId !in prev.activeLeases) {
+                            queuedToClaim.add(job)
+                        }
                     }
-                    // Post-restart `reconciling` items may omit approval fields (#6673/#6677): NEVER re-approve or re-execute them.
-                    if (job.state == EdgeExecutionState.RECONCILING || job.state == EdgeExecutionState.ACCEPTED || job.state == EdgeExecutionState.RUNNING) {
-                        continue
-                    }
-                    nextPending[job.jobId] = job
-                    if (job.jobId !in prev.pendingJobs && job.state == EdgeExecutionState.PENDING_APPROVAL) {
-                        newlyNoticed.add(job.jobId)
-                    }
-                    if (job.state == EdgeExecutionState.QUEUED && job.jobId !in prev.completedJobIds && job.jobId !in prev.activeLeases) {
-                        queuedToClaim.add(job)
-                    }
+                    prev.copy(
+                        cursor = maxOf(prev.cursor, pendingSnap.cursor),
+                        pendingJobs = nextPending,
+                        canceledJobIds = nextCanceled,
+                    )
                 }
-                prev.copy(
-                    cursor = maxOf(prev.cursor, pendingSnap.cursor),
-                    pendingJobs = nextPending,
-                    canceledJobIds = nextCanceled,
-                )
             }
         }
         publish()
+        if (committedState.corrupted) {
+            return key to committedState.cursor
+        }
 
+        // Report `unknown` for process-crash orphan leases (never re-execute; §6.2, #6701).
+        for (orphan in crashedLeasesToReportUnknown) {
+            submitAndPersistResult(
+                api,
+                key,
+                orphan.jobId,
+                EdgeResultRequest(
+                    dispatchEpoch = orphan.dispatchEpoch,
+                    state = "unknown",
+                    errorCode = EdgeErrorCode.EDGE_INTERNAL_ERROR.wire,
+                ),
+            )
+        }
         // Notice-ack ONLY AFTER pending jobs have been atomically persisted (§1.1 #3).
         for (jobId in newlyNoticed) {
             runCatching { api.edgeNoticeAck(jobId) }
@@ -235,7 +324,7 @@ class EdgeCoordinator(
             }
         } finally {
             mutex.withLock {
-                if (activeApi === api) {
+                if (activeApi === api && activePartition == key) {
                     backhaulReady = "unknown"
                     activeConnectionEpoch = null
                     store.update(key) { st ->
@@ -255,18 +344,25 @@ class EdgeCoordinator(
         event: EdgeStreamEvent,
         scope: CoroutineScope,
     ): Boolean {
+        // Ignore events from any replaced/stale stream (#6700).
+        sessionScope = scope
+        val streamStillActive = mutex.withLock {
+            activeApi === null || (activeApi === api && (activePartition == null || activePartition == key))
+        }
+        if (!streamStillActive) return false
+
         when (event) {
             is EdgeStreamEvent.Heartbeat -> {
                 val c = event.challenge
                 if (c.deviceId != key.deviceId || c.pairingEpoch != key.pairingEpoch) {
                     return false
                 }
+                // Bind connectionEpoch only; NEVER publish `backhaulReady = "ready"` before POST /edge/heartbeat succeeds (#6699).
                 mutex.withLock {
-                    activeConnectionEpoch = c.connectionEpoch
-                    lastHeartbeatAt = nowMs()
-                    backhaulReady = "ready"
+                    if (activeApi === api && (activePartition == null || activePartition == key)) {
+                        activeConnectionEpoch = c.connectionEpoch
+                    }
                 }
-                publish()
                 sendHeartbeatSafe(api, key, c.connectionEpoch)
                 return true
             }
@@ -279,7 +375,12 @@ class EdgeCoordinator(
                     val toNotice = ArrayList<String>()
                     val toClaim = ArrayList<EdgePendingJob>()
                     val buffered: List<EdgeStreamEvent>
-                    mutex.withLock {
+                    val committed = mutex.withLock {
+                        if (activeApi !== null && (activeApi !== api || (activePartition != null && activePartition != key))) {
+                            reconciling = false
+                            gapBuffer.clear()
+                            return false
+                        }
                         store.update(key) { prev ->
                             val nextPending = LinkedHashMap<String, EdgePendingJob>()
                             val nextCanceled = LinkedHashSet(prev.canceledJobIds)
@@ -307,23 +408,17 @@ class EdgeCoordinator(
                         reconciling = false
                         buffered = gapBuffer.toList()
                         gapBuffer.clear()
+                        true
                     }
+                    if (!committed) return false
                     publish()
                     for (id in toNotice) runCatching { api.edgeNoticeAck(id) }
                     flushPendingResults(api, key)
                     if (gate.canAcceptNewJob) {
                         for (j in toClaim) claimAndExecuteQueued(api, key, j, scope)
                     }
-                    val afterCursor = store.load(key).cursor
                     for (b in buffered) {
-                        val bSeq = when (b) {
-                            is EdgeStreamEvent.JobPendingApproval -> b.seq
-                            is EdgeStreamEvent.JobQueued -> b.seq
-                            is EdgeStreamEvent.JobCanceled -> b.seq
-                            is EdgeStreamEvent.JobUpdated -> b.seq
-                            else -> Long.MAX_VALUE
-                        }
-                        if (bSeq > afterCursor) handleStreamEvent(api, key, b, scope)
+                        handleStreamEvent(api, key, b, scope)
                     }
                 } finally {
                     mutex.withLock { reconciling = false }
@@ -332,9 +427,11 @@ class EdgeCoordinator(
             }
             is EdgeStreamEvent.Revoked -> {
                 mutex.withLock {
-                    backhaulReady = "offline"
-                    activeConnectionEpoch = null
-                    lastErrorCode = EdgeErrorCode.EDGE_UNAUTHORIZED.wire
+                    if (activeApi === api && (activePartition == null || activePartition == key)) {
+                        backhaulReady = "offline"
+                        activeConnectionEpoch = null
+                        lastErrorCode = EdgeErrorCode.EDGE_UNAUTHORIZED.wire
+                    }
                 }
                 publish()
                 return false
@@ -344,15 +441,24 @@ class EdgeCoordinator(
                     mutex.withLock { gapBuffer.add(event) }
                     return true
                 }
-                // Persist event atomically FIRST, advance cursor SECOND, then send notice-ack (never grants execution!).
-                mutex.withLock {
+                // Guard `seq <= cursor` inside the SAME critical section as persistence so stale events NEVER resurrect cards (#6700).
+                val accepted = mutex.withLock {
+                    if (activeApi !== null && (activeApi !== api || (activePartition != null && activePartition != key))) return false
+                    var applied = false
                     store.update(key) { prev ->
-                        prev.copy(
-                            cursor = maxOf(prev.cursor, event.seq),
-                            pendingJobs = prev.pendingJobs + (event.job.jobId to event.job),
-                        )
+                        if (event.seq > 0L && event.seq <= prev.cursor) {
+                            prev
+                        } else {
+                            applied = true
+                            prev.copy(
+                                cursor = maxOf(prev.cursor, event.seq),
+                                pendingJobs = prev.pendingJobs + (event.job.jobId to event.job),
+                            )
+                        }
                     }
+                    applied
                 }
+                if (!accepted) return true
                 publish()
                 runCatching { api.edgeNoticeAck(event.job.jobId) }
                 return true
@@ -362,22 +468,38 @@ class EdgeCoordinator(
                     mutex.withLock { gapBuffer.add(event) }
                     return true
                 }
+                var mergedJob: EdgePendingJob? = null
                 val shouldClaim = mutex.withLock {
+                    if (activeApi !== null && (activeApi !== api || (activePartition != null && activePartition != key))) return false
                     val prev = store.load(key)
-                    store.save(
-                        prev.copy(
-                            cursor = maxOf(prev.cursor, event.seq),
-                            pendingJobs = prev.pendingJobs + (event.job.jobId to event.job),
-                        ),
-                    )
-                    gate.canAcceptNewJob &&
-                        event.job.jobId !in prev.completedJobIds &&
-                        event.job.jobId !in prev.activeLeases &&
-                        event.job.jobId !in prev.canceledJobIds
+                    if (event.seq > 0L && event.seq <= prev.cursor) {
+                        false
+                    } else {
+                        val existing = prev.pendingJobs[event.jobId]
+                        val resolved = event.job ?: existing?.copy(
+                            executionState = "queued",
+                            dispatchEpoch = if (event.dispatchEpoch > 0) event.dispatchEpoch else existing.dispatchEpoch,
+                        )
+                        mergedJob = resolved
+                        val nextPending = if (resolved != null) prev.pendingJobs + (resolved.jobId to resolved) else prev.pendingJobs
+                        store.save(
+                            prev.copy(
+                                cursor = maxOf(prev.cursor, event.seq),
+                                pendingJobs = nextPending,
+                            ),
+                        )
+                        resolved != null &&
+                            gate.canAcceptNewJob &&
+                            resolved.jobId !in prev.completedJobIds &&
+                            resolved.jobId !in prev.activeLeases &&
+                            resolved.jobId !in prev.canceledJobIds &&
+                            resolved.cancelRequestedAt == null
+                    }
                 }
+                val jobToClaim = mergedJob ?: return true
                 publish()
                 if (shouldClaim) {
-                    claimAndExecuteQueued(api, key, event.job, scope)
+                    claimAndExecuteQueued(api, key, jobToClaim, scope)
                 }
                 return true
             }
@@ -386,16 +508,55 @@ class EdgeCoordinator(
                     mutex.withLock { gapBuffer.add(event) }
                     return true
                 }
-                val running = mutex.withLock {
+                var running: Job? = null
+                val applied = mutex.withLock {
+                    if (activeApi !== null && (activeApi !== api || (activePartition != null && activePartition != key))) return false
+                    var ok = false
                     store.update(key) { prev ->
-                        prev.copy(
-                            cursor = maxOf(prev.cursor, event.seq),
-                            pendingJobs = prev.pendingJobs - event.jobId,
-                            canceledJobIds = prev.canceledJobIds + event.jobId,
-                        )
+                        if (event.seq > 0L && event.seq <= prev.cursor) {
+                            prev
+                        } else {
+                            ok = true
+                            prev.copy(
+                                cursor = maxOf(prev.cursor, event.seq),
+                                pendingJobs = prev.pendingJobs - event.jobId,
+                                canceledJobIds = prev.canceledJobIds + event.jobId,
+                            )
+                        }
                     }
-                    runningJobs.remove(event.jobId)
+                    if (ok) running = runningJobs.remove(key to event.jobId)
+                    ok
                 }
+                if (!applied) return true
+                running?.cancel()
+                publish()
+                return true
+            }
+            is EdgeStreamEvent.JobExpired -> {
+                if (reconciling) {
+                    mutex.withLock { gapBuffer.add(event) }
+                    return true
+                }
+                var running: Job? = null
+                val applied = mutex.withLock {
+                    if (activeApi !== null && (activeApi !== api || (activePartition != null && activePartition != key))) return false
+                    var ok = false
+                    store.update(key) { prev ->
+                        if (event.seq > 0L && event.seq <= prev.cursor) {
+                            prev
+                        } else {
+                            ok = true
+                            prev.copy(
+                                cursor = maxOf(prev.cursor, event.seq),
+                                pendingJobs = prev.pendingJobs - event.jobId,
+                                completedJobIds = prev.completedJobIds + event.jobId,
+                            )
+                        }
+                    }
+                    if (ok) running = runningJobs.remove(key to event.jobId)
+                    ok
+                }
+                if (!applied) return true
                 running?.cancel()
                 publish()
                 return true
@@ -403,7 +564,10 @@ class EdgeCoordinator(
             is EdgeStreamEvent.JobUpdated -> {
                 if (event.seq > 0L) {
                     mutex.withLock {
-                        store.update(key) { prev -> prev.copy(cursor = maxOf(prev.cursor, event.seq)) }
+                        if (activeApi !== null && (activeApi !== api || (activePartition != null && activePartition != key))) return false
+                        store.update(key) { prev ->
+                            if (event.seq <= prev.cursor) prev else prev.copy(cursor = event.seq)
+                        }
                     }
                 }
                 return true
@@ -431,18 +595,34 @@ class EdgeCoordinator(
     }
 
     /** Read-only TLS certificate probe so the user can inspect `tls_sha256:` before approving an HTTPS target (#6676). */
-    suspend fun probeTargetIdentity(targetOrigin: String, deadlineMs: Long = nowMs() + 10_000L): String {
-        val activeBinding = networkProvider()
+    suspend fun probeTargetIdentity(
+        targetOrigin: String,
+        allowApprovedPrivate: Boolean = false,
+        deadlineMs: Long = nowMs() + 10_000L,
+    ): String {
+        val binding = networkProvider()
             ?: throw EdgeException(EdgeErrorCode.EDGE_STALE_EPOCH, "no bound network")
+        return probeTargetIdentityOn(binding, targetOrigin, allowPrivateForTarget(targetOrigin, allowApprovedPrivate), deadlineMs)
+    }
+
+    private suspend fun probeTargetIdentityOn(
+        binding: EdgeNetworkBinding,
+        targetOrigin: String,
+        allowApprovedPrivate: Boolean,
+        deadlineMs: Long,
+    ): String {
+        if (binding.isLost()) {
+            throw EdgeException(EdgeErrorCode.EDGE_STALE_EPOCH, "bound network lost before TLS probe")
+        }
         val probed = withContext(ioDispatcher) {
             EdgeFieldTransport.executeNetDiag(
                 targetOrigin = targetOrigin,
-                binding = activeBinding,
+                binding = binding,
                 policy = EdgeSsrfGuard.Policy(
                     forbiddenPorts = forbiddenPortsProvider(),
-                    allowApprovedPrivate = true,
+                    allowApprovedPrivate = allowApprovedPrivate,
                     allowHttp = false,
-                    localInterfaceIps = activeBinding.localInterfaceIps(),
+                    localInterfaceIps = binding.localInterfaceIps(),
                     testAllowLoopbackHosts = testAllowLoopbackHosts,
                 ),
                 timeoutMs = 10_000,
@@ -457,8 +637,8 @@ class EdgeCoordinator(
 
     /**
      * Foreground user approves a pending job with complete frozen snapshot (`Approve Once` or scoped `Grant TTL`),
-     * verifies the returned `ExecLease` against `savedApproval.paramsDigest` using ONLY `canonicalParamsJson`,
-     * and launches execution.
+     * pinning the active network binding & partition BEFORE `/approval`, verifying the returned `ExecLease` against
+     * `savedApproval.paramsDigest` using ONLY `canonicalParamsJson`, and re-verifying all preconditions before launch.
      */
     suspend fun approveJob(
         jobId: String,
@@ -471,6 +651,9 @@ class EdgeCoordinator(
             throw EdgeException(EdgeErrorCode.EDGE_DENIED, "device and app must be unlocked in foreground to approve")
         }
         val state = store.load(key)
+        if (state.corrupted) {
+            throw EdgeException(EdgeErrorCode.EDGE_INTERNAL_ERROR, "edge partition storage corrupted")
+        }
         val job = state.pendingJobs[jobId]
             ?: throw EdgeException(EdgeErrorCode.EDGE_NOT_FOUND, "pending job not found")
         if (jobId in state.canceledJobIds || job.cancelRequestedAt != null) {
@@ -484,35 +667,35 @@ class EdgeCoordinator(
             throw EdgeException(EdgeErrorCode.EDGE_CONFLICT, "pending job missing paramsDigest")
         }
 
-        val binding = networkProvider()
-        val netEpoch = binding?.networkEpoch
-        if (job.targetOrigin != null && netEpoch.isNullOrBlank()) {
+        // Pin partition, connectionEpoch, and single-network binding BEFORE any probe or approval request (#6699/#6700).
+        val requireNetwork = job.targetOrigin != null
+        val pinnedBinding = networkProvider()
+        val pinnedNetworkEpoch = pinnedBinding?.networkEpoch
+        if (requireNetwork && (pinnedBinding == null || pinnedBinding.isLost() || pinnedNetworkEpoch.isNullOrBlank())) {
             throw EdgeException(EdgeErrorCode.EDGE_STALE_EPOCH, "networkEpoch required for network capability")
         }
+        val pinned = PinnedExecutionContext(
+            api = api,
+            partition = key,
+            connectionEpoch = activeConnectionEpoch,
+            binding = pinnedBinding,
+            networkEpoch = pinnedNetworkEpoch,
+            requireNetwork = requireNetwork,
+        )
 
-        // Resolve concrete `tls_sha256:` identity for https targets before submitting approval snapshot.
+        // Resolve concrete `tls_sha256:` identity for https targets on the PINNED binding before submitting approval.
+        val allowPrivate = allowPrivateForTarget(job.targetOrigin, job.allowApprovedPrivate)
         var targetIdentity = confirmedTargetIdentity?.takeIf { it.isNotBlank() } ?: job.targetIdentity
         if (job.targetOrigin != null && job.targetOrigin.startsWith("https://") && targetIdentity.isNullOrBlank()) {
-            val activeBinding = binding ?: throw EdgeException(EdgeErrorCode.EDGE_STALE_EPOCH, "no bound network")
-            val probed = withContext(ioDispatcher) {
-                EdgeFieldTransport.executeNetDiag(
-                    targetOrigin = job.targetOrigin,
-                    binding = activeBinding,
-                    policy = EdgeSsrfGuard.Policy(
-                        forbiddenPorts = forbiddenPortsProvider(),
-                        allowApprovedPrivate = true,
-                        allowHttp = false,
-                        localInterfaceIps = activeBinding.localInterfaceIps(),
-                        testAllowLoopbackHosts = testAllowLoopbackHosts,
-                    ),
-                    timeoutMs = 10_000,
-                    deadlineMs = if (job.deadlineAt > 0L) job.deadlineAt else now + 10_000L,
-                    nowMs = nowMs,
-                    customTls = customTls,
-                )
-            }
-            targetIdentity = probed.tlsIdentity
-                ?: throw EdgeException(EdgeErrorCode.EDGE_DENIED, "unable to verify tls_sha256 identity")
+            val activeBinding = pinnedBinding ?: throw EdgeException(EdgeErrorCode.EDGE_STALE_EPOCH, "no bound network")
+            targetIdentity = probeTargetIdentityOn(
+                binding = activeBinding,
+                targetOrigin = job.targetOrigin,
+                allowApprovedPrivate = allowPrivate,
+                deadlineMs = if (job.deadlineAt > 0L) job.deadlineAt else now + 10_000L,
+            )
+            // Re-verify gate, partition, cancellation, deadline, and pinned network after TLS probe (#6699/#6700).
+            verifyPinnedPreconditions(pinned, jobId, job.capabilityId, if (job.deadlineAt > 0L) job.deadlineAt else Long.MAX_VALUE, requireForeground = true)
         }
 
         val credentialVersion = if (job.credentialRef != "none" && job.credentialVersion == "pending_device") {
@@ -532,10 +715,11 @@ class EdgeCoordinator(
             manifestHash = job.manifestHash,
             targetOrigin = job.targetOrigin,
             targetIdentity = targetIdentity,
-            networkEpoch = netEpoch,
+            networkEpoch = pinnedNetworkEpoch,
             paramsDigest = job.paramsDigest,
             credentialRef = job.credentialRef.ifBlank { "none" },
             credentialVersion = credentialVersion,
+            allowApprovedPrivate = if (allowPrivate) true else null,
             expiresAt = expiresAt,
         )
         val saved = EdgeSavedApproval(
@@ -567,11 +751,11 @@ class EdgeCoordinator(
             throw EdgeException(EdgeErrorCode.EDGE_STALE_EPOCH, "approval reply dispatchEpoch mismatch")
         }
 
-        launchVerifiedLease(api, key, job, saved, lease, expectedDispatchEpoch, scope)
+        launchVerifiedLease(pinned, job, saved, lease, expectedDispatchEpoch, scope)
         return reply
     }
 
-    /** Claim a pre-approved `queued` job and verify single-source `ExecLease` before executing. */
+    /** Claim a pre-approved `queued` job with pinned network/partition and verify single-source `ExecLease` before executing. */
     private suspend fun claimAndExecuteQueued(
         api: AgentSwitchAPI,
         key: EdgePartitionKey,
@@ -580,6 +764,21 @@ class EdgeCoordinator(
     ) {
         if (!gate.canAcceptNewJob) return
         if (job.cancelRequestedAt != null) return
+        val requireNetwork = job.targetOrigin != null
+        val pinnedBinding = networkProvider()
+        val pinnedNetworkEpoch = pinnedBinding?.networkEpoch
+        if (requireNetwork && (pinnedBinding == null || pinnedBinding.isLost() || pinnedNetworkEpoch.isNullOrBlank())) {
+            return
+        }
+        val pinned = PinnedExecutionContext(
+            api = api,
+            partition = key,
+            connectionEpoch = activeConnectionEpoch,
+            binding = pinnedBinding,
+            networkEpoch = pinnedNetworkEpoch,
+            requireNetwork = requireNetwork,
+        )
+
         val reply = try {
             api.edgeClaimJob(job.jobId, job.dispatchEpoch)
         } catch (e: CancellationException) {
@@ -587,7 +786,9 @@ class EdgeCoordinator(
         } catch (_: Exception) {
             return
         }
+
         val state = store.load(key)
+        // NEVER backfill networkEpoch from post-claim `networkProvider()`; strictly use `pinnedNetworkEpoch` (#6700).
         val saved = state.savedApprovals[job.jobId] ?: EdgeSavedApproval(
             jobId = job.jobId,
             paramsDigest = job.paramsDigest,
@@ -599,7 +800,7 @@ class EdgeCoordinator(
                 manifestHash = job.manifestHash,
                 targetOrigin = job.targetOrigin,
                 targetIdentity = job.targetIdentity,
-                networkEpoch = networkProvider()?.networkEpoch,
+                networkEpoch = pinnedNetworkEpoch,
                 paramsDigest = job.paramsDigest,
                 credentialRef = job.credentialRef.ifBlank { "none" },
                 credentialVersion = job.credentialVersion.ifBlank { "none" },
@@ -608,23 +809,28 @@ class EdgeCoordinator(
             approvedAt = nowMs(),
         )
         // `/claim` keeps the queued job's exact dispatchEpoch (#6673).
-        launchVerifiedLease(api, key, job, saved, reply.lease, job.dispatchEpoch, scope)
+        launchVerifiedLease(pinned, job, saved, reply.lease, job.dispatchEpoch, scope)
     }
 
     private suspend fun launchVerifiedLease(
-        api: AgentSwitchAPI,
-        key: EdgePartitionKey,
+        pinned: PinnedExecutionContext,
         job: EdgePendingJob,
         saved: EdgeSavedApproval,
         lease: EdgeExecLease,
         expectedDispatchEpoch: Int,
         scope: CoroutineScope,
     ) {
+        val api = pinned.api
+        val key = pinned.partition
         val current = store.load(key)
+        if (current.corrupted) {
+            throw EdgeException(EdgeErrorCode.EDGE_INTERNAL_ERROR, "edge partition storage corrupted")
+        }
         if (job.jobId in current.completedJobIds || job.jobId in current.activeLeases) return
 
-        // Single-source ExecLease verification (#6641 / #6649 / #6661 / #6673): ONLY parse `lease.canonicalParamsJson`!
+        // Re-verify gate, foreground+dual-unlock, partition, connectionEpoch, pinned network, cancellation, and lease (#6699/#6700).
         val canonicalParams: JsonObject = try {
+            verifyPinnedPreconditions(pinned, job.jobId, job.capabilityId, lease.leaseExpiresAt, requireForeground = true)
             EdgeLeaseVerifier.verifyAndParseParams(
                 lease = lease,
                 expectedJobId = job.jobId,
@@ -661,41 +867,123 @@ class EdgeCoordinator(
         publish()
 
         val execJob = scope.launch {
-            executeJobWithLease(api, key, job, saved.snapshot, lease, canonicalParams)
+            executeJobWithLease(pinned, job, saved.snapshot, lease, canonicalParams)
         }
-        mutex.withLock { runningJobs[job.jobId] = execJob }
+        mutex.withLock { runningJobs[key to job.jobId] = execJob }
         publish()
     }
 
+    /**
+     * Re-check every execution precondition: enabled, dual-unlock (+ foreground when starting new work),
+     * same active partition & connectionEpoch, not canceled, not expired, and pinned network still alive on exact epoch.
+     */
+    private fun verifyPinnedPreconditions(
+        pinned: PinnedExecutionContext,
+        jobId: String,
+        capabilityId: String,
+        deadlineMs: Long,
+        requireForeground: Boolean,
+    ) {
+        val g = gate
+        if (!g.enabled) {
+            throw EdgeException(EdgeErrorCode.EDGE_DISABLED, "edge disabled before execution")
+        }
+        if (!g.isDeviceUnlocked || !g.isAppUnlocked) {
+            throw EdgeException(EdgeErrorCode.EDGE_DENIED, "device or app locked before execution")
+        }
+        if (requireForeground && !g.isForeground) {
+            throw EdgeException(EdgeErrorCode.EDGE_DENIED, "app left foreground before execution")
+        }
+        val (pathAvail, localAvail) = availabilityProvider()
+        val capAvail = if (capabilityId == EdgeCapabilities.MOBILE_NET_PATH) pathAvail else localAvail
+        if (capAvail.status != EdgeRuntimeStatus.AVAILABLE.wire) {
+            throw EdgeException(EdgeErrorCode.EDGE_CAPABILITY_UNAVAILABLE, "capability runtime availability is ${capAvail.status}")
+        }
+        if (activeApi !== pinned.api || activePartition != pinned.partition) {
+            throw EdgeException(EdgeErrorCode.EDGE_STALE_EPOCH, "active Mac or partition changed")
+        }
+        if (pinned.connectionEpoch != null && activeConnectionEpoch != pinned.connectionEpoch) {
+            throw EdgeException(EdgeErrorCode.EDGE_STALE_EPOCH, "active connectionEpoch changed")
+        }
+        val st = store.load(pinned.partition)
+        if (st.corrupted) {
+            throw EdgeException(EdgeErrorCode.EDGE_INTERNAL_ERROR, "edge partition corrupted")
+        }
+        if (jobId in st.canceledJobIds) {
+            throw EdgeException(EdgeErrorCode.EDGE_DENIED, "job canceled before execution")
+        }
+        if (nowMs() >= deadlineMs) {
+            throw EdgeException(EdgeErrorCode.EDGE_EXPIRED, "lease or job deadline expired")
+        }
+        if (pinned.requireNetwork) {
+            val b = pinned.binding
+            if (b == null || b.isLost()) {
+                throw EdgeException(EdgeErrorCode.EDGE_STALE_EPOCH, "pinned network lost")
+            }
+            val currentNet = networkProvider()?.networkEpoch
+            if (pinned.networkEpoch.isNullOrBlank() || b.networkEpoch != pinned.networkEpoch || currentNet != pinned.networkEpoch) {
+                throw EdgeException(EdgeErrorCode.EDGE_STALE_EPOCH, "networkEpoch changed since approval/claim")
+            }
+        }
+    }
+
+    /**
+     * Private LAN destinations are permitted ONLY when explicitly approved (`allowApprovedPrivate == true`) or when the
+     * user-approved target origin itself names an explicit private LAN IP literal / `.local` host — NEVER allowing a
+     * public domain name to DNS-rebind into RFC1918 / ULA private space (U2, §2.3).
+     */
+    private fun allowPrivateForTarget(targetOrigin: String?, explicitlyApproved: Boolean): Boolean {
+        if (explicitlyApproved) return true
+        if (targetOrigin.isNullOrBlank()) return false
+        val parsed = runCatching { EdgeSsrfGuard.parseStructuredTarget(targetOrigin, "/", allowHttp = true) }.getOrNull()
+            ?: return false
+        val host = parsed.hostname
+        if (host.endsWith(".local")) return true
+        val norm = EdgeSsrfGuard.normalizeIp(host) ?: return false
+        return EdgeSsrfGuard.classifyIp(norm.ip, emptySet()) == EdgeSsrfGuard.IpClass.PRIVATE_LAN
+    }
+
     private suspend fun executeJobWithLease(
-        api: AgentSwitchAPI,
-        key: EdgePartitionKey,
+        pinned: PinnedExecutionContext,
         job: EdgePendingJob,
         snapshot: EdgeApprovalSnapshot,
         lease: EdgeExecLease,
         params: JsonObject,
     ) {
+        val api = pinned.api
+        val key = pinned.partition
         suspend fun step(s: EdgeProgressStep) {
             runCatching { api.edgeReportProgress(job.jobId, lease.dispatchEpoch, s) }
         }
         val reportStepSync: (EdgeProgressStep) -> Unit = { _ -> /* steps reported at key boundaries below */ }
 
-        try {
-            step(EdgeProgressStep.STARTED)
-            val stateCheck = store.load(key)
-            if (job.jobId in stateCheck.canceledJobIds) {
-                submitAndPersistResult(api, key, job.jobId, EdgeResultRequest(lease.dispatchEpoch, "canceled", errorCode = EdgeErrorCode.EDGE_DENIED.wire))
-                return
+        // Guarded credential provider re-verifies all preconditions right before deferred unseal (#6700).
+        val guardedCredentials: EdgeFieldCredentialProvider? = credentialProvider?.let { delegate ->
+            object : EdgeFieldCredentialProvider {
+                override fun versionOf(credentialRef: String): String? = delegate.versionOf(credentialRef)
+                override fun revealAfterVerify(credentialRef: String, expectedVersion: String): EdgeFieldCredentialProvider.RevealedSecret {
+                    verifyPinnedPreconditions(pinned, job.jobId, job.capabilityId, lease.leaseExpiresAt, requireForeground = false)
+                    return delegate.revealAfterVerify(credentialRef, expectedVersion)
+                }
             }
-            if (nowMs() >= lease.leaseExpiresAt) {
-                submitAndPersistResult(api, key, job.jobId, EdgeResultRequest(lease.dispatchEpoch, "failed", errorCode = EdgeErrorCode.EDGE_EXPIRED.wire))
-                return
-            }
+        }
 
+        val allowPrivate = allowPrivateForTarget(snapshot.targetOrigin, snapshot.allowApprovedPrivate == true || job.allowApprovedPrivate)
+
+        try {
+            verifyPinnedPreconditions(pinned, job.jobId, job.capabilityId, lease.leaseExpiresAt, requireForeground = false)
+            step(EdgeProgressStep.STARTED)
+            verifyPinnedPreconditions(pinned, job.jobId, job.capabilityId, lease.leaseExpiresAt, requireForeground = false)
             step(EdgeProgressStep.EXECUTING)
-            val binding = networkProvider()
-                ?: throw EdgeException(EdgeErrorCode.EDGE_CAPABILITY_UNAVAILABLE, "no active network binding")
+            // Mandatory check AFTER all suspension points and IMMEDIATELY BEFORE field I/O (DNS/TCP/TLS/HTTP; #6700).
+            verifyPinnedPreconditions(pinned, job.jobId, job.capabilityId, lease.leaseExpiresAt, requireForeground = false)
+
+            // Strictly use the PINNED binding (NEVER fall back to a new default network!).
+            val binding = pinned.binding
+                ?: throw EdgeException(EdgeErrorCode.EDGE_CAPABILITY_UNAVAILABLE, "no pinned network binding")
+
             val resultPair: Pair<JsonObject, EdgeTargetReachableReport?> = withContext(ioDispatcher) {
+                verifyPinnedPreconditions(pinned, job.jobId, job.capabilityId, lease.leaseExpiresAt, requireForeground = false)
                 when (job.capabilityId) {
                     EdgeCapabilities.MOBILE_NET_PATH -> {
                         val observed = binding.observeNetPath()
@@ -708,13 +996,13 @@ class EdgeCoordinator(
                     EdgeCapabilities.MOBILE_NET_DIAG -> {
                         val origin = snapshot.targetOrigin
                             ?: throw EdgeException(EdgeErrorCode.EDGE_BAD_REQUEST, "mobile.net.diag requires targetOrigin")
-                        val timeoutSec = params["timeoutSec"]?.jsonPrimitive?.doubleOrNull?.toInt()?.coerceIn(1, 30) ?: 15
+                        val timeoutSec = (params["timeoutSec"] as? kotlinx.serialization.json.JsonPrimitive)?.doubleOrNull?.toInt()?.coerceIn(1, 30) ?: 15
                         val diag = EdgeFieldTransport.executeNetDiag(
                             targetOrigin = origin,
                             binding = binding,
                             policy = EdgeSsrfGuard.Policy(
                                 forbiddenPorts = forbiddenPortsProvider(),
-                                allowApprovedPrivate = true,
+                                allowApprovedPrivate = allowPrivate,
                                 allowHttp = true,
                                 localInterfaceIps = binding.localInterfaceIps(),
                                 testAllowLoopbackHosts = testAllowLoopbackHosts,
@@ -726,16 +1014,20 @@ class EdgeCoordinator(
                             onStep = reportStepSync,
                             customTls = customTls,
                         )
-                        diag.toJson() to EdgeTargetReachableReport(origin = origin, status = "reachable", networkEpoch = binding.networkEpoch)
+                        diag.toJson() to EdgeTargetReachableReport(origin = origin, status = "reachable", networkEpoch = pinned.networkEpoch)
                     }
                     EdgeCapabilities.MOBILE_NET_HTTP -> {
                         val origin = snapshot.targetOrigin
                             ?: throw EdgeException(EdgeErrorCode.EDGE_BAD_REQUEST, "mobile.net.http requires targetOrigin")
-                        val method = params["method"]?.jsonPrimitive?.content ?: "GET"
-                        val path = params["path"]?.jsonPrimitive?.content ?: "/"
-                        val headersMap = (params["headers"] as? JsonObject)?.entries?.associate { (k, v) -> k to v.jsonPrimitive.content } ?: emptyMap()
-                        val body = params["body"]?.jsonPrimitive?.content
-                        val authScheme = params["authScheme"]?.jsonPrimitive?.content
+                        val method = stringParam(params, "method") ?: "GET"
+                        val path = stringParam(params, "path") ?: "/"
+                        // Safe header extraction: ignore non-string / null entries rather than crashing (U5).
+                        val headersMap = (params["headers"] as? JsonObject)?.entries?.mapNotNull { (k, v) ->
+                            val str = (v as? kotlinx.serialization.json.JsonPrimitive)?.takeIf { it.isString }?.content ?: return@mapNotNull null
+                            k to str
+                        }?.toMap() ?: emptyMap()
+                        val body = stringParam(params, "body")
+                        val authScheme = stringParam(params, "authScheme")
                         val httpRes = EdgeFieldTransport.executeNetHttp(
                             targetOrigin = origin,
                             method = method,
@@ -745,7 +1037,7 @@ class EdgeCoordinator(
                             binding = binding,
                             policy = EdgeSsrfGuard.Policy(
                                 forbiddenPorts = forbiddenPortsProvider(),
-                                allowApprovedPrivate = true,
+                                allowApprovedPrivate = allowPrivate,
                                 allowHttp = snapshot.credentialRef == "none" && origin.startsWith("http://"),
                                 localInterfaceIps = binding.localInterfaceIps(),
                                 testAllowLoopbackHosts = testAllowLoopbackHosts,
@@ -754,19 +1046,33 @@ class EdgeCoordinator(
                             credentialRef = snapshot.credentialRef,
                             expectedCredentialVersion = snapshot.credentialVersion,
                             authScheme = authScheme,
-                            credentialProvider = credentialProvider,
+                            credentialProvider = guardedCredentials,
                             maxRequestBytes = 65536,
                             maxResponseBytes = EdgeConstants.MAX_EDGE_RESULT_BYTES,
                             timeoutMs = 30_000,
                             deadlineMs = lease.leaseExpiresAt,
                             nowMs = nowMs,
                             onStep = reportStepSync,
+                            verifyBeforeSend = {
+                                verifyPinnedPreconditions(pinned, job.jobId, job.capabilityId, lease.leaseExpiresAt, requireForeground = false)
+                            },
                             customTls = customTls,
                         )
-                        httpRes.toJson() to EdgeTargetReachableReport(origin = origin, status = "reachable", networkEpoch = binding.networkEpoch)
+                        httpRes.toJson() to EdgeTargetReachableReport(origin = origin, status = "reachable", networkEpoch = pinned.networkEpoch)
                     }
                     else -> throw EdgeException(EdgeErrorCode.EDGE_CAPABILITY_UNAVAILABLE, "unsupported mobile capability")
                 }
+            }
+
+            // Enforce final serialized JSON UTF-8 size <= 512 KiB BEFORE queuing/uploading (#6711).
+            val serializedSize = EdgeCanonicalJson.stringify(resultPair.first).toByteArray(Charsets.UTF_8).size
+            if (serializedSize > EdgeConstants.MAX_EDGE_RESULT_BYTES) {
+                throw EdgeException(
+                    EdgeErrorCode.EDGE_WITHHELD,
+                    "serialized result exceeds 512 KiB limit",
+                    responseReceived = true,
+                    requestSent = true,
+                )
             }
 
             step(EdgeProgressStep.UPLOADING)
@@ -785,17 +1091,40 @@ class EdgeCoordinator(
         } catch (e: CancellationException) {
             val isCanceled = job.jobId in store.load(key).canceledJobIds
             if (isCanceled) {
+                val writeUncertain = job.risk == EdgeRiskLevel.MUTATING
                 submitAndPersistResult(
                     api,
                     key,
                     job.jobId,
-                    EdgeResultRequest(lease.dispatchEpoch, "canceled", errorCode = EdgeErrorCode.EDGE_DENIED.wire),
+                    EdgeResultRequest(
+                        lease.dispatchEpoch,
+                        if (writeUncertain) "unknown" else "canceled",
+                        errorCode = EdgeErrorCode.EDGE_DENIED.wire,
+                    ),
                 )
             }
             throw e
         } catch (e: EdgeException) {
-            // Preserve `responseReceived` fail-closed semantics: withheld after receiving response reports `unknown` (#6660).
-            val finalState = if (e.responseReceived && e.code == EdgeErrorCode.EDGE_WITHHELD) "unknown" else "failed"
+            val isCanceled = job.jobId in store.load(key).canceledJobIds
+            val isWrite = job.risk == EdgeRiskLevel.MUTATING ||
+                (job.capabilityId == EdgeCapabilities.MOBILE_NET_HTTP && job.method?.uppercase() !in setOf("GET", "HEAD"))
+            val finalState = when {
+                isWrite && (e.requestSent || e.responseReceived) -> "unknown"
+                e.responseReceived && e.code == EdgeErrorCode.EDGE_WITHHELD -> "unknown"
+                isCanceled -> "canceled"
+                else -> "failed"
+            }
+            // Report `unreachable` when field network target failed to connect/resolve/complete (U5).
+            val unreachableReport = if (
+                pinned.requireNetwork &&
+                snapshot.targetOrigin != null &&
+                e.code == EdgeErrorCode.EDGE_INTERNAL_ERROR &&
+                !e.responseReceived
+            ) {
+                EdgeTargetReachableReport(origin = snapshot.targetOrigin, status = "unreachable", networkEpoch = pinned.networkEpoch)
+            } else {
+                null
+            }
             submitAndPersistResult(
                 api,
                 key,
@@ -804,6 +1133,7 @@ class EdgeCoordinator(
                     dispatchEpoch = lease.dispatchEpoch,
                     state = finalState,
                     errorCode = e.code.wire,
+                    targetReachable = unreachableReport,
                 ),
             )
         } catch (_: Exception) {
@@ -818,12 +1148,15 @@ class EdgeCoordinator(
                 ),
             )
         } finally {
-            mutex.withLock { runningJobs.remove(job.jobId) }
+            mutex.withLock { runningJobs.remove(key to job.jobId) }
             publish()
         }
     }
 
-    /** Persist terminal result in partition outbox first, then submit until `deliveryAcked == true` (§1.1 #3). */
+    private fun stringParam(params: JsonObject, key: String): String? =
+        (params[key] as? kotlinx.serialization.json.JsonPrimitive)?.takeIf { it.isString }?.content
+
+    /** Persist terminal result in partition outbox first, then submit until `deliveryAcked == true && jobId == jobId` (§1.1 #3, #6701). */
     private suspend fun submitAndPersistResult(
         api: AgentSwitchAPI,
         key: EdgePartitionKey,
@@ -842,7 +1175,7 @@ class EdgeCoordinator(
         }
         try {
             val reply = api.edgeSubmitResult(jobId, request)
-            if (reply.deliveryAcked) {
+            if (reply.deliveryAcked && reply.jobId == jobId) {
                 mutex.withLock {
                     store.update(key) { prev ->
                         prev.copy(
@@ -854,26 +1187,21 @@ class EdgeCoordinator(
             }
         } catch (e: CancellationException) {
             throw e
-        } catch (e: APIError.Http) {
-            // Terminal/stale-epoch 404 or 409 means Daemon will never accept this epoch; drop outbox entry cleanly.
-            if (e.status == 404 || e.status == 409) {
-                mutex.withLock {
-                    store.update(key) { prev -> prev.copy(pendingResults = prev.pendingResults - jobId) }
-                }
-            }
         } catch (_: Exception) {
-            // Keep in `pendingResults` outbox for idempotent retry on reconnect.
+            // Keep in `pendingResults` outbox for idempotent retry / reconciliation (#6704).
         }
         publish()
     }
 
-    /** Re-submit any unacked results in the current partition until `deliveryAcked == true`. */
+    /** Re-submit any unacked results in the current partition until `deliveryAcked == true && reply.jobId == item.jobId`. */
     suspend fun flushPendingResults(api: AgentSwitchAPI, key: EdgePartitionKey) {
         val outbox = store.load(key).pendingResults.values.toList()
+        if (outbox.isEmpty()) return
+        mutex.withLock { lastFlushAtByPartition[key.storageId] = nowMs() }
         for (item in outbox) {
             try {
                 val reply = api.edgeSubmitResult(item.jobId, item.request)
-                if (reply.deliveryAcked) {
+                if (reply.deliveryAcked && reply.jobId == item.jobId) {
                     mutex.withLock {
                         store.update(key) { prev ->
                             prev.copy(
@@ -885,19 +1213,34 @@ class EdgeCoordinator(
                 }
             } catch (e: CancellationException) {
                 throw e
-            } catch (e: APIError.Http) {
-                if (e.status == 404 || e.status == 409) {
-                    mutex.withLock {
-                        store.update(key) { prev -> prev.copy(pendingResults = prev.pendingResults - item.jobId) }
-                    }
-                }
             } catch (_: Exception) {
-                // Retry on next reconcile.
+                // Keep in outbox (including 404/409 until reconciled; #6704).
             }
         }
     }
 
-    /** Notify Daemon immediately when active network changes (triggers server grant revocation on network switch). */
+    /** Re-register provider manifest/runtimeAvailability when permissions or capabilities change (#6706). */
+    suspend fun onCapabilitiesChanged() {
+        val (api, key) = mutex.withLock { activeApi to activePartition }
+        publish()
+        if (api != null && key != null) {
+            val (pathAvail, localAvail) = availabilityProvider()
+            val caps = EdgeCapabilities.phase1Manifests(pathAvail, localAvail)
+            runCatching {
+                api.registerEdgeProvider(
+                    EdgeRegisterRequest(
+                        platform = "android",
+                        capabilities = caps,
+                        canAcceptNewJob = gate.canAcceptNewJob,
+                        activeJobs = currentActiveJobSummaries(key),
+                        networkEpoch = networkProvider()?.networkEpoch,
+                    ),
+                )
+            }
+        }
+    }
+
+    /** Notify Daemon immediately when active network changes (sends explicit `networkEpoch: null` when disconnected). */
     suspend fun onNetworkChanged() {
         val (api, key, connEpoch) = mutex.withLock { Triple(activeApi, activePartition, activeConnectionEpoch) }
         publish()
@@ -907,30 +1250,48 @@ class EdgeCoordinator(
     }
 
     private suspend fun sendHeartbeatSafe(api: AgentSwitchAPI, key: EdgePartitionKey, connEpoch: String) {
+        var shouldFlushOutbox = false
         try {
             api.edgeHeartbeat(
                 EdgeHeartbeatRequest(
                     pairingEpoch = key.pairingEpoch,
                     connectionEpoch = connEpoch,
                     canAcceptNewJob = gate.canAcceptNewJob,
-                    activeJobs = currentActiveJobSummaries(),
+                    activeJobs = currentActiveJobSummaries(key),
                     networkEpoch = networkProvider()?.networkEpoch,
                 ),
             )
+            // Update `backhaulReady = "ready"` ONLY after POST /edge/heartbeat succeeds for this active connection (#6699).
+            val now = nowMs()
             mutex.withLock {
-                lastHeartbeatAt = nowMs()
-                backhaulReady = "ready"
+                if (activeApi === api && (activePartition == null || activePartition == key) && activeConnectionEpoch == connEpoch) {
+                    lastHeartbeatAt = now
+                    backhaulReady = "ready"
+                    val hasPending = store.load(key).pendingResults.isNotEmpty()
+                    val lastFlush = lastFlushAtByPartition[key.storageId] ?: 0L
+                    if (hasPending && now - lastFlush >= 10_000L) {
+                        shouldFlushOutbox = true
+                    }
+                }
             }
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
-            mutex.withLock { backhaulReady = "unknown" }
+            mutex.withLock {
+                if (activeApi === api && activeConnectionEpoch == connEpoch) {
+                    backhaulReady = "unknown"
+                }
+            }
         }
         publish()
+        // Periodically retry unacked receipts while the live stream is healthy without re-executing (#6704).
+        if (shouldFlushOutbox) {
+            flushPendingResults(api, key)
+        }
     }
 
-    private fun currentActiveJobSummaries(): List<EdgeActiveJobSummary> =
-        runningJobs.keys.map { EdgeActiveJobSummary(jobId = it, resumable = false) }
+    private fun currentActiveJobSummaries(forKey: EdgePartitionKey): List<EdgeActiveJobSummary> =
+        runningJobs.keys.filter { it.first == forKey }.map { EdgeActiveJobSummary(jobId = it.second, resumable = false) }
 
     private fun requireActiveSession(): Pair<AgentSwitchAPI, EdgePartitionKey> {
         val api = activeApi ?: throw EdgeException(EdgeErrorCode.EDGE_UNAUTHORIZED, "not connected to paired Mac")

@@ -55,6 +55,8 @@ data class EdgePartitionState(
     val completedJobIds: Set<String> = emptySet(),
     val canceledJobIds: Set<String> = emptySet(),
     val pendingResults: Map<String, EdgePendingResult> = emptyMap(),
+    /** True when the on-disk partition file was corrupt/unreadable — fail closed instead of silently resetting (U5). */
+    val corrupted: Boolean = false,
 )
 
 /**
@@ -109,9 +111,10 @@ class FileEdgePartitionStore(private val rootDir: File) : EdgePartitionStore {
         if (!file.isFile) return EdgePartitionState(key)
         return try {
             val decoded = KitJson.decodeFromString(EdgePartitionState.serializer(), file.readText(Charsets.UTF_8))
-            if (decoded.key == key) decoded else EdgePartitionState(key)
+            if (decoded.key == key) decoded else EdgePartitionState(key, corrupted = true)
         } catch (_: Exception) {
-            EdgePartitionState(key)
+            // Fail closed on corrupt partition file rather than silently clearing dedup/cancel history (U5).
+            EdgePartitionState(key, corrupted = true)
         }
     }
 

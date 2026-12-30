@@ -9,6 +9,7 @@ import java.net.Socket
 import java.security.cert.X509Certificate
 import java.util.Base64
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.SocketFactory
 import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SNIHostName
@@ -45,6 +46,8 @@ interface EdgeNetworkBinding {
     fun resolveAll(hostname: String): List<InetAddress>
     fun isLost(): Boolean
     fun localInterfaceIps(): Set<String> = EdgeSsrfGuard.collectLocalInterfaceIps()
+    /** Optional hook so losing the bound network actively aborts in-flight sockets/calls (#6706). */
+    fun registerCancelable(cancel: () -> Unit): () -> Unit = {}
     /** Read-only snapshot of existing network observations for `mobile.net.path` (ZERO implicit probing). */
     fun observeNetPath(): JsonObject
 }
@@ -174,6 +177,10 @@ object EdgeFieldTransport {
         val tcpStart = System.nanoTime()
         val rawSocket = binding.socketFactory.createSocket()
         var sslSocket: SSLSocket? = null
+        val unregisterSocket = binding.registerCancelable {
+            runCatching { sslSocket?.close() }
+            runCatching { rawSocket.close() }
+        }
         try {
             rawSocket.soTimeout = remainingTcp
             rawSocket.connect(InetSocketAddress(pinnedAddr, target.port), remainingTcp)
@@ -236,6 +243,7 @@ object EdgeFieldTransport {
         } catch (e: Exception) {
             throw EdgeException(EdgeErrorCode.EDGE_INTERNAL_ERROR, "net.diag failed: ${e.javaClass.simpleName}")
         } finally {
+            unregisterSocket()
             runCatching { sslSocket?.close() }
             runCatching { rawSocket.close() }
         }
@@ -267,6 +275,7 @@ object EdgeFieldTransport {
         deadlineMs: Long,
         nowMs: () -> Long = System::currentTimeMillis,
         onStep: (EdgeProgressStep) -> Unit = {},
+        verifyBeforeSend: () -> Unit = {},
         customTls: TlsConfig? = null,
     ): NetHttpResult {
         ensureNetworkAlive(binding, deadlineMs, nowMs)
@@ -304,7 +313,13 @@ object EdgeFieldTransport {
         val remaining = remainingTimeoutMs(timeoutMs, deadlineMs, nowMs)
         var verifiedTlsIdentity: String? = null
         val injectedSecrets = ArrayList<EdgeRedactor.InjectedSecret>()
+        var requestSent = false
         var responseSeen = false
+        // One-shot send gate: OkHttp's RetryAndFollowUpInterceptor can retry 503 + Retry-After: 0 even with
+        // retryOnConnectionFailure(false); strictly reject any second network attempt or credential reveal (#6701).
+        val sentOnce = AtomicBoolean(false)
+        var originalRetryAfter: String? = null
+        var activeCall: okhttp3.Call? = null
 
         val pinnedDns = Dns { host ->
             if (!host.equals(target.hostname, ignoreCase = true)) {
@@ -341,7 +356,16 @@ object EdgeFieldTransport {
 
         // NetworkInterceptor runs AFTER TCP + TLS handshake and BEFORE writing HTTP headers/body to the wire.
         val postVerifyInterceptor = Interceptor { chain ->
+            if (!sentOnce.compareAndSet(false, true)) {
+                throw EdgeException(
+                    EdgeErrorCode.EDGE_CONFLICT,
+                    "duplicate HTTP follow-up blocked",
+                    responseReceived = responseSeen,
+                    requestSent = requestSent,
+                )
+            }
             ensureNetworkAlive(binding, deadlineMs, nowMs)
+            verifyBeforeSend()
             val conn = chain.connection()
                 ?: throw EdgeException(EdgeErrorCode.EDGE_INTERNAL_ERROR, "missing connection")
             verifyConnectedPeer(conn.socket(), pinnedNorm, target.port, binding)
@@ -370,6 +394,9 @@ object EdgeFieldTransport {
                 val provider = credentialProvider
                     ?: throw EdgeException(EdgeErrorCode.EDGE_DENIED, "credential provider unavailable")
                 val revealed = provider.revealAfterVerify(credentialRef, expectedCredentialVersion)
+                if (revealed.version != expectedCredentialVersion) {
+                    throw EdgeException(EdgeErrorCode.EDGE_STALE_EPOCH, "credential version mismatch after reveal")
+                }
                 val authValue = when {
                     authScheme.equals("basic", ignoreCase = true) || (!revealed.account.isNullOrEmpty() && !authScheme.equals("bearer", ignoreCase = true)) -> {
                         val user = revealed.account.orEmpty()
@@ -382,8 +409,28 @@ object EdgeFieldTransport {
                 reqBuilder.header("Authorization", authValue)
             }
 
+            // Re-verify bound network liveness, absolute deadline, and coordinator preconditions AFTER credential
+            // reveal and IMMEDIATELY BEFORE writing any application bytes to the wire (#6703).
+            try {
+                ensureNetworkAlive(binding, deadlineMs, nowMs)
+                verifyBeforeSend()
+            } catch (e: EdgeException) {
+                activeCall?.cancel()
+                throw e
+            }
+
+            requestSent = true
             onStep(EdgeProgressStep.REQUEST_SENT)
-            chain.proceed(reqBuilder.build())
+            val response = chain.proceed(reqBuilder.build())
+            // Strip `Retry-After` on 503/408 responses so OkHttp's RetryAndFollowUpInterceptor never issues a follow-up
+            // retry while preserving the exact first response status & body (#6701).
+            if (response.code == 503 || response.code == 408) {
+                originalRetryAfter = response.header("Retry-After")
+                if (originalRetryAfter != null) {
+                    return@Interceptor response.newBuilder().removeHeader("Retry-After").build()
+                }
+            }
+            response
         }
 
         val clientBuilder = OkHttpClient.Builder()
@@ -433,17 +480,20 @@ object EdgeFieldTransport {
             .method(upperMethod, reqBody)
             .build()
 
+        val call = client.newCall(request)
+        activeCall = call
+        val unregisterCall = binding.registerCancelable { runCatching { call.cancel() } }
         try {
-            client.newCall(request).execute().use { response ->
+            call.execute().use { response ->
                 responseSeen = true
                 onStep(EdgeProgressStep.RESPONSE_RECEIVED)
                 if (response.code in 300..399) {
-                    throw EdgeException(EdgeErrorCode.EDGE_REDIRECT_BLOCKED, "automatic redirects are disabled", responseReceived = true)
+                    throw EdgeException(EdgeErrorCode.EDGE_REDIRECT_BLOCKED, "automatic redirects are disabled", responseReceived = true, requestSent = requestSent)
                 }
 
                 // Read bounded response bytes; oversize fails closed (`edge_withheld`) preserving `responseReceived = true`.
                 val rawBytes = readBoundedBytes(response.body.byteStream(), maxResponseBytes, binding, deadlineMs, nowMs)
-                    ?: throw EdgeException(EdgeErrorCode.EDGE_WITHHELD, "response exceeded maxResponseBytes", responseReceived = true)
+                    ?: throw EdgeException(EdgeErrorCode.EDGE_WITHHELD, "response exceeded maxResponseBytes", responseReceived = true, requestSent = requestSent)
 
                 onStep(EdgeProgressStep.REDACTING)
                 val redactor = EdgeRedactor(secrets = injectedSecrets, maxBytes = maxResponseBytes)
@@ -457,22 +507,34 @@ object EdgeFieldTransport {
                     )
                 }
                 if (bodyOut !is EdgeRedactor.Outcome.Ok) {
-                    throw EdgeException(EdgeErrorCode.EDGE_WITHHELD, "response body withheld by redactor", responseReceived = true)
+                    throw EdgeException(EdgeErrorCode.EDGE_WITHHELD, "response body withheld by redactor", responseReceived = true, requestSent = requestSent)
                 }
 
-                // Project & redact safe headers (strip Set-Cookie / Authorization echoes).
+                // Project & redact BOTH response header names AND values (drop header if name matches secret; U3 / daemon redact.ts:278).
                 var redactedCount = bodyOut.redactedCount
                 val safeHeaders = LinkedHashMap<String, String>()
                 for (name in response.headers.names()) {
                     val lower = name.lowercase()
                     if (lower == "set-cookie" || lower == "authorization" || lower == "www-authenticate") continue
+                    val nameCheck = redactor.redactText(name)
+                    if (nameCheck !is EdgeRedactor.Outcome.Ok || nameCheck.redactedCount > 0) {
+                        redactedCount++
+                        continue
+                    }
                     val joined = response.headers.values(name).joinToString(", ")
                     val rh = redactor.redactText(joined)
                     if (rh !is EdgeRedactor.Outcome.Ok) {
-                        throw EdgeException(EdgeErrorCode.EDGE_WITHHELD, "response header withheld by redactor", responseReceived = true)
+                        throw EdgeException(EdgeErrorCode.EDGE_WITHHELD, "response header withheld by redactor", responseReceived = true, requestSent = requestSent)
                     }
                     redactedCount += rh.redactedCount
                     safeHeaders[lower] = rh.value
+                }
+                originalRetryAfter?.let { ra ->
+                    val rh = redactor.redactText(ra)
+                    if (rh is EdgeRedactor.Outcome.Ok) {
+                        redactedCount += rh.redactedCount
+                        safeHeaders["retry-after"] = rh.value
+                    }
                 }
 
                 return NetHttpResult(
@@ -490,8 +552,9 @@ object EdgeFieldTransport {
         } catch (e: IOException) {
             // Unwrap EdgeException thrown inside NetworkInterceptor or SocketFactory.
             (e.cause as? EdgeException)?.let { throw it }
-            throw EdgeException(EdgeErrorCode.EDGE_INTERNAL_ERROR, "HTTP transport failed: ${e.javaClass.simpleName}", responseReceived = responseSeen)
+            throw EdgeException(EdgeErrorCode.EDGE_INTERNAL_ERROR, "HTTP transport failed: ${e.javaClass.simpleName}", responseReceived = responseSeen, requestSent = requestSent)
         } finally {
+            unregisterCall()
             client.connectionPool.evictAll()
             client.dispatcher.executorService.shutdown()
         }

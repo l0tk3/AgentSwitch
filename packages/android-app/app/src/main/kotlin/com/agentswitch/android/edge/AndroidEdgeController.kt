@@ -68,6 +68,11 @@ class AndroidEdgeController(
     private var currentApi: AgentSwitchAPI? = null
     private var isForeground: Boolean = false
     private var isAppUnlocked: Boolean = true
+    @Volatile
+    private var pairedServerPorts: Set<Int> = emptySet()
+
+    val isDeviceUnlocked: Boolean
+        get() = credentials?.isDeviceUnlocked != false
 
     val coordinator: EdgeCoordinator = EdgeCoordinator(
         store = store,
@@ -77,7 +82,7 @@ class AndroidEdgeController(
                 ?: (EdgeRuntimeAvailability(EdgeRuntimeStatus.AVAILABLE.wire) to EdgeRuntimeAvailability(EdgeRuntimeStatus.AVAILABLE.wire))
         },
         credentialProvider = credentials,
-        forbiddenPortsProvider = { EdgeSsrfGuard.DEFAULT_CONTROL_PORTS },
+        forbiddenPortsProvider = { EdgeSsrfGuard.DEFAULT_CONTROL_PORTS + pairedServerPorts },
         onStateChanged = { next ->
             snapshot = next
             val currentId = activeApproval?.jobId
@@ -104,9 +109,10 @@ class AndroidEdgeController(
 
     /** Called by RootView / AppModel whenever foreground, lock, Mac profile, or connection state changes. */
     fun syncGateAndStream(model: AppModel) {
+        pairedServerPorts = model.macs.servers.mapTo(LinkedHashSet()) { it.port }
         isForeground = model.inFront
         isAppUnlocked = !model.locked
-        val deviceUnlocked = credentials?.isDeviceUnlocked != false
+        val deviceUnlocked = isDeviceUnlocked
         val gate = EdgeGateState(
             enabled = enabled,
             isForeground = isForeground,
@@ -118,6 +124,12 @@ class AndroidEdgeController(
         val api = model.api
         val profile = model.profile
         val connected = model.connection is ConnectionState.Connected
+        // Switching Mac invalidates any previous Mac's pending approval card and probed TLS cache (#6701).
+        if (currentMacFp != null && profile?.fingerprint != currentMacFp) {
+            activeApproval = null
+            verifiedIdentities = emptyMap()
+            actionError = null
+        }
         if (!enabled || !connected || api == null || profile == null || !isForeground || !isAppUnlocked || !deviceUnlocked) {
             if (!enabled || api == null || profile == null || !connected) {
                 stopStream()
@@ -131,6 +143,20 @@ class AndroidEdgeController(
         startStream(api, profile.fingerprint, profile.deviceId)
     }
 
+    /** Handle Android 17 (`targetSdk >= 37`) `ACCESS_LOCAL_NETWORK` permission result & re-register capabilities (#6706). */
+    fun onLocalNetworkPermissionResult(granted: Boolean, permanentlyDenied: Boolean) {
+        network?.markLocalNetworkPermissionDenied(!granted && permanentlyDenied)
+        scope.launch { coordinator.onCapabilitiesChanged() }
+    }
+
+    /** Resolve concrete local credential version for approval UI display without unsealing plaintext (#6703). */
+    fun resolveCredentialVersion(job: EdgePendingJob): String {
+        if (job.credentialRef == "none" || job.credentialVersion != "pending_device") {
+            return job.credentialVersion.ifBlank { "none" }
+        }
+        return credentials?.versionOf(job.credentialRef) ?: "pending_device"
+    }
+
     fun verifyTlsIdentity(job: EdgePendingJob) {
         val origin = job.targetOrigin ?: return
         if (actionBusy || !origin.startsWith("https://")) return
@@ -138,7 +164,7 @@ class AndroidEdgeController(
             actionBusy = true
             actionError = null
             try {
-                val id = coordinator.probeTargetIdentity(origin)
+                val id = coordinator.probeTargetIdentity(origin, allowApprovedPrivate = job.allowApprovedPrivate)
                 verifiedIdentities = verifiedIdentities + (job.jobId to id)
             } catch (e: CancellationException) {
                 throw e
@@ -282,10 +308,10 @@ object DemoEdge {
         deliveryState = "delivered",
         createdAt = System.currentTimeMillis() - 12_000L,
         deadlineAt = System.currentTimeMillis() + 180_000L,
-        effectiveRisk = "scoped_read",
+        effectiveRisk = "mutating",
         method = "GET",
         targetIdentity = "tls_sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
-        canonicalActionPath = "/api/v1/health?detail=summary",
+        canonicalActionPath = "GET /api/v1/health",
         impactSummary = "Single GET request to local LAN service on current Wi-Fi",
         credentialRef = "none",
         credentialVersion = "none",

@@ -1,10 +1,20 @@
 package com.agentswitch.android.edge
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -14,11 +24,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.agentswitch.android.LocalAppModel
 import com.agentswitch.android.design.BarWord
-import com.agentswitch.android.design.FormPage
 import com.agentswitch.android.design.FormRow
 import com.agentswitch.android.design.FormSection
+import com.agentswitch.android.design.HairRule
 import com.agentswitch.android.design.LabeledRow
 import com.agentswitch.android.design.LocalLook
+import com.agentswitch.android.design.NavBar
 import com.agentswitch.android.design.SquareButton
 import com.agentswitch.android.design.Theme
 import com.agentswitch.android.design.code
@@ -140,6 +151,7 @@ fun EdgeApprovalSheet(
     job: EdgePendingJob,
     snapshot: EdgeUiSnapshot,
     verifiedIdentity: String? = null,
+    resolvedCredentialVersion: String? = null,
     busy: Boolean,
     error: String?,
     onVerifyIdentity: () -> Unit = {},
@@ -150,83 +162,111 @@ fun EdgeApprovalSheet(
 ) {
     val classic = LocalLook.current.isClassic
     val effectiveIdentity = verifiedIdentity ?: job.targetIdentity
+    val effectiveCredVersion = resolvedCredentialVersion ?: job.credentialVersion.ifBlank { "none" }
     val needsTlsVerify = job.targetOrigin?.startsWith("https://") == true && effectiveIdentity.isNullOrBlank()
-    val canApprove = snapshot.canAcceptNewJob && !busy
-    val canGrant = canOfferGrant(job.copy(targetIdentity = effectiveIdentity))
+    val needsCredentialResolve = job.credentialRef != "none" && effectiveCredVersion == "pending_device"
+    val canVerifyTls = snapshot.canAcceptNewJob && !busy
+    // Require concrete TLS identity and concrete credential version BEFORE enabling Approve (#6703).
+    val canApprove = snapshot.canAcceptNewJob && !busy && !needsTlsVerify && !needsCredentialResolve
+    val canGrant = canApprove && canOfferGrant(job.copy(targetIdentity = effectiveIdentity))
     val grantSec = if (job.risk == EdgeRiskLevel.MUTATING) EdgeConstants.MAX_MUTATING_GRANT_TTL_SEC else 3600
     val grantLabel = if (job.risk == EdgeRiskLevel.MUTATING) "Grant 10m" else "Grant 1h"
 
-    FormPage(
-        title = "Edge Approval",
-        leading = { BarWord("Close", onDismiss, enabled = !busy) },
-    ) {
-        // Explicit distinction: receiving a notification does NOT grant execution authority (§1.1 #3).
-        FormSection(footer = "Notice delivered only — nothing executes on this phone until you explicitly approve below.") {
-            FormRow(first = true) {
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(
-                            if (classic) "Awaiting Approval" else "[AWAITING APPROVAL]",
-                            color = Theme.waiting,
-                            style = mono(12, FontWeight.SemiBold),
-                        )
-                        if (job.readOnlyUnverified) {
+    Column(Modifier.fillMaxSize().background(Theme.base)) {
+        NavBar(
+            title = "Edge Approval",
+            leading = { BarWord("Close", onDismiss, enabled = !busy) },
+        )
+        Column(
+            Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
+                .padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 16.dp),
+        ) {
+            // Explicit distinction: receiving a notification does NOT grant execution authority (§1.1 #3).
+            FormSection(footer = "Notice delivered only — nothing executes on this phone until you explicitly approve below.") {
+                FormRow(first = true) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Text(
-                                "Read-only unverified",
-                                color = Theme.secondaryInk,
-                                style = mono(11),
+                                if (classic) "Awaiting Approval" else "[AWAITING APPROVAL]",
+                                color = Theme.waiting,
+                                style = mono(12, FontWeight.SemiBold),
                             )
+                            if (job.readOnlyUnverified) {
+                                Text(
+                                    "Read-only unverified",
+                                    color = Theme.secondaryInk,
+                                    style = mono(11),
+                                )
+                            }
                         }
+                        Text(
+                            job.impactSummary.ifBlank { job.canonicalActionPath.ifBlank { job.capabilityId } },
+                            color = Theme.ink,
+                            style = plain(15, FontWeight.Medium),
+                        )
                     }
-                    Text(
-                        job.impactSummary.ifBlank { "${job.method ?: "RUN"} ${job.targetOrigin.orEmpty()}${job.canonicalActionPath}" },
-                        color = Theme.ink,
-                        style = plain(15, FontWeight.Medium),
-                    )
+                }
+            }
+
+            FormSection("Request Details") {
+                DetailField("Capability", job.capabilityId, first = true, monospace = true)
+                DetailField("Provider", job.providerId, monospace = true)
+                DetailField(
+                    "Risk",
+                    if (job.readOnlyUnverified) "${job.effectiveRisk} (read-only unverified)" else job.effectiveRisk,
+                    valueColor = when (job.risk) {
+                        EdgeRiskLevel.MUTATING -> Theme.failed
+                        EdgeRiskLevel.SCOPED_READ -> Theme.waiting
+                        EdgeRiskLevel.OBSERVE -> Theme.done
+                    },
+                    monospace = true,
+                )
+                DetailField("Target Origin", job.targetOrigin ?: "None", monospace = true)
+                DetailField("Target Identity", effectiveIdentity ?: if (needsTlsVerify) "Unverified (inspect TLS before approve)" else "None", monospace = true)
+                // Daemon's `canonicalActionPath` already includes the HTTP method (e.g. `GET /api/v1/health`; U1/#6706).
+                DetailField("Action", job.canonicalActionPath.ifBlank { job.method ?: "/" }, monospace = true)
+                DetailField("Credential", "${job.credentialRef.ifBlank { "none" }} ($effectiveCredVersion)", monospace = true)
+                DetailField(
+                    "Requester",
+                    listOfNotNull(job.requesterHandle?.let { "@$it" }, job.requesterScope.takeIf { it.isNotBlank() }).joinToString(" · "),
+                    monospace = true,
+                )
+                DetailField("Params Digest", job.paramsDigest.ifBlank { "missing" }, monospace = true)
+                DetailField("Expires", formatDeadline(job.deadlineAt), monospace = true)
+            }
+
+            if (!snapshot.canAcceptNewJob) {
+                FormSection {
+                    NoteRow("Unlock device and keep AgentSwitch in foreground to approve.", first = true, color = Theme.waiting)
+                }
+            }
+
+            if (needsCredentialResolve) {
+                FormSection {
+                    NoteRow("Local credential \"${job.credentialRef}\" is not enrolled on this phone.", first = true, color = Theme.failed)
+                }
+            }
+
+            error?.let { msg ->
+                FormSection {
+                    NoteRow(msg, first = true, color = Theme.failed)
                 }
             }
         }
 
-        FormSection("Request Details") {
-            DetailField("Capability", job.capabilityId, first = true, monospace = true)
-            DetailField("Provider", job.providerId, monospace = true)
-            DetailField(
-                "Risk",
-                if (job.readOnlyUnverified) "${job.effectiveRisk} (read-only unverified)" else job.effectiveRisk,
-                valueColor = when (job.risk) {
-                    EdgeRiskLevel.MUTATING -> Theme.failed
-                    EdgeRiskLevel.SCOPED_READ -> Theme.waiting
-                    EdgeRiskLevel.OBSERVE -> Theme.done
-                },
-                monospace = true,
-            )
-            DetailField("Target Origin", job.targetOrigin ?: "None", monospace = true)
-            DetailField("Target Identity", effectiveIdentity ?: if (needsTlsVerify) "Unverified (inspect TLS before approve)" else "None", monospace = true)
-            DetailField("Action", listOfNotNull(job.method, job.canonicalActionPath.takeIf { it.isNotBlank() }).joinToString(" ").ifBlank { "/" }, monospace = true)
-            DetailField("Credential", "${job.credentialRef.ifBlank { "none" }} (${job.credentialVersion.ifBlank { "none" }})", monospace = true)
-            DetailField(
-                "Requester",
-                listOfNotNull(job.requesterHandle?.let { "@$it" }, job.requesterScope.takeIf { it.isNotBlank() }).joinToString(" · "),
-                monospace = true,
-            )
-            DetailField("Params Digest", job.paramsDigest.ifBlank { "missing" }, monospace = true)
-            DetailField("Expires", formatDeadline(job.deadlineAt), monospace = true)
-        }
-
-        if (!snapshot.canAcceptNewJob) {
-            FormSection {
-                NoteRow("Unlock device and keep AgentSwitch in foreground to approve.", first = true, color = Theme.waiting)
-            }
-        }
-
-        error?.let { msg ->
-            FormSection {
-                NoteRow(msg, first = true, color = Theme.failed)
-            }
-        }
-
+        // Pinned action bar with navigationBarsPadding() so Deny / Approve / Grant are NEVER clipped by gesture nav (U1).
+        HairRule()
         Column(
-            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+            Modifier
+                .fillMaxWidth()
+                .background(Theme.base)
+                .navigationBarsPadding()
+                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
+                .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             if (needsTlsVerify) {
@@ -234,7 +274,8 @@ fun EdgeApprovalSheet(
                     word = if (busy) "Verifying TLS…" else "Verify TLS Identity",
                     onClick = onVerifyIdentity,
                     modifier = Modifier.fillMaxWidth(),
-                    enabled = canApprove,
+                    prominent = true,
+                    enabled = canVerifyTls,
                 )
             }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {

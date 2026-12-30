@@ -12,10 +12,13 @@ import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.transformWhile
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 
@@ -24,11 +27,11 @@ data class EdgeRegisterReply(
     val provider: JsonObject? = null,
 ) {
     val pairingEpoch: String?
-        get() = provider?.get("pairingEpoch")?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
+        get() = provider?.get("pairingEpoch")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
     val providerId: String?
-        get() = provider?.get("providerId")?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
+        get() = provider?.get("providerId")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
     val manifestHash: String?
-        get() = provider?.get("manifestHash")?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
+        get() = provider?.get("manifestHash")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
 }
 
 @Serializable
@@ -45,12 +48,43 @@ data class EdgeProgressReply(
     val lastCompletedStep: String? = null,
 )
 
+/**
+ * Explicit-null JSON bodies for `/edge/providers/register` and `/edge/heartbeat` ONLY (#6699/#6700):
+ * global `KitJson` uses `explicitNulls = false`, which would omit `"networkEpoch": null` on disconnect and leave
+ * Daemon holding the stale network epoch. Building explicit `JsonObject` bodies preserves `"networkEpoch": null`
+ * without altering global serialization.
+ */
+internal fun encodeEdgeRegisterBody(request: EdgeRegisterRequest): JsonObject = buildJsonObject {
+    put("platform", JsonPrimitive(request.platform))
+    put(
+        "capabilities",
+        JsonArray(request.capabilities.map { KitJson.encodeToJsonElement(EdgeCapabilityManifest.serializer(), it) }),
+    )
+    put("canAcceptNewJob", JsonPrimitive(request.canAcceptNewJob))
+    put(
+        "activeJobs",
+        JsonArray(request.activeJobs.map { KitJson.encodeToJsonElement(EdgeActiveJobSummary.serializer(), it) }),
+    )
+    put("networkEpoch", request.networkEpoch?.let { JsonPrimitive(it) } ?: JsonNull)
+}
+
+internal fun encodeEdgeHeartbeatBody(request: EdgeHeartbeatRequest): JsonObject = buildJsonObject {
+    put("pairingEpoch", JsonPrimitive(request.pairingEpoch))
+    put("connectionEpoch", JsonPrimitive(request.connectionEpoch))
+    put("canAcceptNewJob", JsonPrimitive(request.canAcceptNewJob))
+    put(
+        "activeJobs",
+        JsonArray(request.activeJobs.map { KitJson.encodeToJsonElement(EdgeActiveJobSummary.serializer(), it) }),
+    )
+    put("networkEpoch", request.networkEpoch?.let { JsonPrimitive(it) } ?: JsonNull)
+}
+
 /** Phone-only `/edge` client routes (`packages/daemon/src/api/edge.ts` §2). */
 suspend fun AgentSwitchAPI.registerEdgeProvider(request: EdgeRegisterRequest): EdgeRegisterReply =
-    post(listOf("edge", "providers", "register"), request, EdgeRegisterRequest.serializer(), EdgeRegisterReply.serializer())
+    post(listOf("edge", "providers", "register"), encodeEdgeRegisterBody(request), JsonObject.serializer(), EdgeRegisterReply.serializer())
 
 suspend fun AgentSwitchAPI.edgeHeartbeat(request: EdgeHeartbeatRequest): EdgeHeartbeatReply =
-    post(listOf("edge", "heartbeat"), request, EdgeHeartbeatRequest.serializer(), EdgeHeartbeatReply.serializer())
+    post(listOf("edge", "heartbeat"), encodeEdgeHeartbeatBody(request), JsonObject.serializer(), EdgeHeartbeatReply.serializer())
 
 suspend fun AgentSwitchAPI.edgePendingJobs(): EdgePendingSnapshot =
     get(listOf("edge", "jobs", "pending"), EdgePendingSnapshot.serializer(), alone = true)
@@ -123,6 +157,13 @@ object EdgeStreamParser {
     fun parse(eventType: String, data: String, idHeader: String?): EdgeStreamEvent {
         val rawElement = runCatching { KitJson.parseToJsonElement(data) }.getOrNull()
         val obj = rawElement as? JsonObject ?: return EdgeStreamEvent.Ignored(eventType, rawElement)
+        val seq = obj["seq"]?.jsonPrimitive?.longOrNull ?: idHeader?.toLongOrNull() ?: 0L
+        val payload = (obj["payload"] as? JsonObject) ?: obj
+        val topJobId = obj["jobId"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+        val payloadJobId = payload["jobId"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+        val resolvedJobId = payloadJobId ?: topJobId
+        val fallbackPairingEpoch = obj["pairingEpoch"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+
         return when (eventType) {
             "heartbeat" -> {
                 val challenge = runCatching { KitJson.decodeFromJsonElement(EdgeHeartbeatChallenge.serializer(), obj) }.getOrNull()
@@ -134,71 +175,62 @@ object EdgeStreamParser {
                     ?: EdgeGapNotice()
                 EdgeStreamEvent.Gap(notice)
             }
-            "job_pending_approval", "job_queued" -> {
-                val seq = obj["seq"]?.jsonPrimitive?.longOrNull ?: idHeader?.toLongOrNull() ?: 0L
-                val payload = (obj["payload"] as? JsonObject) ?: obj
-                val job = decodePendingJob(payload, fallbackJobId = obj["jobId"]?.jsonPrimitive?.content, fallbackPairingEpoch = obj["pairingEpoch"]?.jsonPrimitive?.content)
+            "job_pending_approval" -> {
+                val job = decodePendingJob(payload, fallbackJobId = resolvedJobId, fallbackPairingEpoch = fallbackPairingEpoch)
                     ?: return EdgeStreamEvent.Ignored(eventType, rawElement)
-                if (eventType == "job_pending_approval") EdgeStreamEvent.JobPendingApproval(seq, job)
-                else EdgeStreamEvent.JobQueued(seq, job)
+                EdgeStreamEvent.JobPendingApproval(seq, job)
             }
-            "job_canceled" -> {
-                val seq = obj["seq"]?.jsonPrimitive?.longOrNull ?: idHeader?.toLongOrNull() ?: 0L
-                val payload = (obj["payload"] as? JsonObject) ?: obj
-                val jobId = obj["jobId"]?.jsonPrimitive?.content
-                    ?: payload["jobId"]?.jsonPrimitive?.content
-                    ?: return EdgeStreamEvent.Ignored(eventType, rawElement)
+            "job_queued" -> {
+                val job = decodePendingJob(payload, fallbackJobId = resolvedJobId, fallbackPairingEpoch = fallbackPairingEpoch)
+                val jobId = job?.jobId ?: resolvedJobId ?: return EdgeStreamEvent.Ignored(eventType, rawElement)
+                val dispatchEpoch = payload["dispatchEpoch"]?.jsonPrimitive?.intOrNull ?: job?.dispatchEpoch ?: 0
+                EdgeStreamEvent.JobQueued(seq = seq, job = job, jobId = jobId, dispatchEpoch = dispatchEpoch)
+            }
+            "job_cancel_requested", "job_canceled" -> {
+                val jobId = resolvedJobId ?: return EdgeStreamEvent.Ignored(eventType, rawElement)
                 EdgeStreamEvent.JobCanceled(seq, jobId)
             }
-            "revoked" -> {
-                val seq = obj["seq"]?.jsonPrimitive?.longOrNull ?: idHeader?.toLongOrNull()
-                EdgeStreamEvent.Revoked(seq)
+            "job_expired" -> {
+                val jobId = resolvedJobId ?: return EdgeStreamEvent.Ignored(eventType, rawElement)
+                EdgeStreamEvent.JobExpired(seq, jobId)
+            }
+            "revoked", "device_disabled" -> {
+                EdgeStreamEvent.Revoked(obj["seq"]?.jsonPrimitive?.longOrNull ?: idHeader?.toLongOrNull())
             }
             else -> {
-                val seq = obj["seq"]?.jsonPrimitive?.longOrNull ?: idHeader?.toLongOrNull() ?: 0L
-                val payload = (obj["payload"] as? JsonObject) ?: obj
-                val jobId = obj["jobId"]?.jsonPrimitive?.content ?: payload["jobId"]?.jsonPrimitive?.content
-                EdgeStreamEvent.JobUpdated(seq, eventType, jobId, payload)
+                EdgeStreamEvent.JobUpdated(seq, eventType, resolvedJobId, payload)
             }
         }
     }
 
+    /**
+     * Shares `EdgePendingJob.serializer()` with `GET /edge/jobs/pending` (using `contentOrNull` for envelope fallbacks
+     * so JSON `null` is NEVER decoded as the literal string `"null"`; #6699).
+     */
     private fun decodePendingJob(
         payload: JsonObject,
         fallbackJobId: String?,
         fallbackPairingEpoch: String?,
     ): EdgePendingJob? {
-        val jobId = payload["jobId"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() } ?: fallbackJobId ?: return null
-        val providerId = payload["providerId"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() } ?: ""
-        val pairingEpoch = payload["pairingEpoch"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() } ?: fallbackPairingEpoch ?: ""
-        val capabilityId = payload["capabilityId"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() } ?: return null
-        val manifestHash = payload["manifestHash"]?.jsonPrimitive?.content ?: ""
-        val requesterScope = payload["requesterScope"]?.jsonPrimitive?.content ?: ""
-        return EdgePendingJob(
-            jobId = jobId,
-            providerId = providerId,
-            pairingEpoch = pairingEpoch,
-            dispatchEpoch = payload["dispatchEpoch"]?.jsonPrimitive?.intOrNull ?: 0,
-            execLeaseIssued = payload["execLeaseIssued"]?.jsonPrimitive?.booleanOrNull ?: false,
-            capabilityId = capabilityId,
-            manifestHash = manifestHash,
-            requesterScope = requesterScope,
-            requesterHandle = payload["requesterHandle"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() },
-            targetOrigin = payload["targetOrigin"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() },
-            executionState = payload["executionState"]?.jsonPrimitive?.content ?: "pending_approval",
-            deliveryState = payload["deliveryState"]?.jsonPrimitive?.content ?: "pending",
-            cancelRequestedAt = payload["cancelRequestedAt"]?.jsonPrimitive?.longOrNull,
-            createdAt = payload["createdAt"]?.jsonPrimitive?.longOrNull ?: 0L,
-            deadlineAt = payload["deadlineAt"]?.jsonPrimitive?.longOrNull ?: 0L,
-            effectiveRisk = payload["effectiveRisk"]?.jsonPrimitive?.content ?: "scoped_read",
-            method = payload["method"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() },
-            targetIdentity = payload["targetIdentity"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() },
-            canonicalActionPath = payload["canonicalActionPath"]?.jsonPrimitive?.content ?: "/",
-            impactSummary = payload["impactSummary"]?.jsonPrimitive?.content ?: "",
-            credentialRef = payload["credentialRef"]?.jsonPrimitive?.content ?: "none",
-            credentialVersion = payload["credentialVersion"]?.jsonPrimitive?.content ?: "none",
-            paramsDigest = payload["paramsDigest"]?.jsonPrimitive?.content ?: "",
-            readOnlyUnverified = payload["readOnlyUnverified"]?.jsonPrimitive?.booleanOrNull ?: false,
-        )
+        val jobId = payload["jobId"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: fallbackJobId ?: return null
+        val capId = payload["capabilityId"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: return null
+        val merged = LinkedHashMap(payload)
+        merged["jobId"] = JsonPrimitive(jobId)
+        merged["capabilityId"] = JsonPrimitive(capId)
+        if (merged["providerId"]?.jsonPrimitive?.contentOrNull.isNullOrBlank()) {
+            merged["providerId"] = JsonPrimitive("")
+        }
+        if (merged["pairingEpoch"]?.jsonPrimitive?.contentOrNull.isNullOrBlank()) {
+            merged["pairingEpoch"] = JsonPrimitive(fallbackPairingEpoch ?: "")
+        }
+        if (merged["manifestHash"]?.jsonPrimitive?.contentOrNull == null) {
+            merged["manifestHash"] = JsonPrimitive("")
+        }
+        if (merged["requesterScope"]?.jsonPrimitive?.contentOrNull == null) {
+            merged["requesterScope"] = JsonPrimitive("")
+        }
+        return runCatching {
+            KitJson.decodeFromJsonElement(EdgePendingJob.serializer(), JsonObject(merged))
+        }.getOrNull()
     }
 }
