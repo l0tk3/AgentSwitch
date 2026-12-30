@@ -100,6 +100,9 @@ struct EdgeApprovalSheet: View {
                     frozenCredentialVersion = edge.credentialVersion(ref: job.resolvedCredentialRef)
                 }
             }
+            .onDisappear {
+                edge.cancelProbe(for: job.jobId)
+            }
             .navigationTitle("Edge Approval")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -121,11 +124,13 @@ struct EdgeApprovalSheet: View {
                     Circle()
                         .fill(Theme.waiting.opacity(0.85))
                         .frame(width: 7, height: 7)
-                    Text("Notice Received · Not Yet Executed")
+                    Text(job.executionState == .queued ? "Confirmation Required · Not Yet Executed" : "Notice Received · Not Yet Executed")
                         .font(look.isClassic ? .subheadline.weight(.semibold) : .system(size: 13.5, weight: .semibold, design: .monospaced))
                         .foregroundStyle(Theme.ink)
                 }
-                Text("Receiving this notice does not authorize execution. Review the frozen parameters below and approve in foreground to issue a one-time execution lease.")
+                Text(job.executionState == .queued
+                     ? "No matching local grant is available on this device. Confirm once in foreground to claim and run this job without creating a reusable grant."
+                     : "Receiving this notice does not authorize execution. Review the frozen parameters below and approve in foreground to issue a one-time execution lease.")
                     .font(.footnote)
                     .foregroundStyle(Theme.secondaryInk)
                     .fixedSize(horizontal: false, vertical: true)

@@ -153,12 +153,20 @@ public struct EdgeClaimReply: Decodable, Sendable, Equatable {
     public let jobId: String
     public let executionState: EdgeExecutionState
     public let lease: EdgeExecLease
+    public let grantId: String?
 
-    public init(ok: Bool, jobId: String, executionState: EdgeExecutionState, lease: EdgeExecLease) {
+    public init(
+        ok: Bool,
+        jobId: String,
+        executionState: EdgeExecutionState,
+        lease: EdgeExecLease,
+        grantId: String? = nil
+    ) {
         self.ok = ok
         self.jobId = jobId
         self.executionState = executionState
         self.lease = lease
+        self.grantId = grantId
     }
 }
 

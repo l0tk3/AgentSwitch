@@ -530,6 +530,7 @@ public struct EdgePendingJob: Codable, Sendable, Hashable, Identifiable {
     public let credentialVersion: String?
     public let paramsDigest: String?
     public let readOnlyUnverified: Bool?
+    public let grantId: String?
 
     public var id: String { jobId }
 
@@ -557,7 +558,8 @@ public struct EdgePendingJob: Codable, Sendable, Hashable, Identifiable {
         credentialRef: String? = nil,
         credentialVersion: String? = nil,
         paramsDigest: String? = nil,
-        readOnlyUnverified: Bool? = nil
+        readOnlyUnverified: Bool? = nil,
+        grantId: String? = nil
     ) {
         self.jobId = jobId
         self.providerId = providerId
@@ -583,6 +585,7 @@ public struct EdgePendingJob: Codable, Sendable, Hashable, Identifiable {
         self.credentialVersion = credentialVersion
         self.paramsDigest = paramsDigest
         self.readOnlyUnverified = readOnlyUnverified
+        self.grantId = grantId
     }
 
     public var resolvedRisk: EdgeRiskLevel { effectiveRisk ?? .scopedRead }
@@ -595,7 +598,7 @@ public struct EdgePendingJob: Codable, Sendable, Hashable, Identifiable {
         case jobId, providerId, pairingEpoch, dispatchEpoch, execLeaseIssued, capabilityId, manifestHash
         case requesterScope, requesterHandle, targetOrigin, executionState, deliveryState, cancelRequestedAt
         case createdAt, deadlineAt, effectiveRisk, method, targetIdentity, canonicalActionPath, impactSummary
-        case credentialRef, credentialVersion, paramsDigest, readOnlyUnverified
+        case credentialRef, credentialVersion, paramsDigest, readOnlyUnverified, grantId
     }
 
     public init(from decoder: Decoder) throws {
@@ -624,6 +627,7 @@ public struct EdgePendingJob: Codable, Sendable, Hashable, Identifiable {
         credentialVersion = try? c.decodeIfPresent(String.self, forKey: .credentialVersion)
         paramsDigest = try? c.decodeIfPresent(String.self, forKey: .paramsDigest)
         readOnlyUnverified = try? c.decodeIfPresent(Bool.self, forKey: .readOnlyUnverified)
+        grantId = try? c.decodeIfPresent(String.self, forKey: .grantId)
     }
 }
 

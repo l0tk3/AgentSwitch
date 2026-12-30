@@ -27,19 +27,22 @@ public struct EdgeSavedApproval: Codable, Sendable, Equatable {
     public let snapshot: EdgeApprovalSnapshot
     public let approvedAtMs: Int64
     public let allowApprovedPrivate: Bool
+    public let grantId: String?
 
     public init(
         jobId: String,
         paramsDigest: String,
         snapshot: EdgeApprovalSnapshot,
         approvedAtMs: Int64,
-        allowApprovedPrivate: Bool = false
+        allowApprovedPrivate: Bool = false,
+        grantId: String? = nil
     ) {
         self.jobId = jobId
         self.paramsDigest = paramsDigest
         self.snapshot = snapshot
         self.approvedAtMs = approvedAtMs
         self.allowApprovedPrivate = allowApprovedPrivate
+        self.grantId = grantId
     }
 }
 
@@ -63,6 +66,8 @@ public struct EdgeSavedGrant: Codable, Sendable, Equatable {
     public let credentialVersion: String
     public let allowApprovedPrivate: Bool
     public let expiresAtMs: Int64
+    public let grantSeq: Int
+    public let preExistingPendingJobIds: Set<String>
 
     public init(
         grantId: String,
@@ -81,7 +86,9 @@ public struct EdgeSavedGrant: Codable, Sendable, Equatable {
         credentialRef: String,
         credentialVersion: String,
         allowApprovedPrivate: Bool,
-        expiresAtMs: Int64
+        expiresAtMs: Int64,
+        grantSeq: Int = 0,
+        preExistingPendingJobIds: Set<String> = []
     ) {
         self.grantId = grantId
         self.requesterScope = requesterScope
@@ -100,6 +107,99 @@ public struct EdgeSavedGrant: Codable, Sendable, Equatable {
         self.credentialVersion = credentialVersion
         self.allowApprovedPrivate = allowApprovedPrivate
         self.expiresAtMs = expiresAtMs
+        self.grantSeq = grantSeq
+        self.preExistingPendingJobIds = preExistingPendingJobIds
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case grantId, requesterScope, providerId, pairingEpoch, networkEpoch, capabilityId, manifestHash
+        case effectiveRisk, targetOrigin, targetIdentity, allowedMethod, actionPathScope, paramsScopeDigest
+        case credentialRef, credentialVersion, allowApprovedPrivate, expiresAtMs, grantSeq, preExistingPendingJobIds
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        grantId = try c.decode(String.self, forKey: .grantId)
+        requesterScope = try c.decode(String.self, forKey: .requesterScope)
+        providerId = try c.decode(String.self, forKey: .providerId)
+        pairingEpoch = try c.decode(String.self, forKey: .pairingEpoch)
+        networkEpoch = try c.decodeIfPresent(String.self, forKey: .networkEpoch)
+        capabilityId = try c.decode(String.self, forKey: .capabilityId)
+        manifestHash = try c.decode(String.self, forKey: .manifestHash)
+        effectiveRisk = try c.decode(EdgeRiskLevel.self, forKey: .effectiveRisk)
+        targetOrigin = try c.decodeIfPresent(String.self, forKey: .targetOrigin)
+        targetIdentity = try c.decodeIfPresent(String.self, forKey: .targetIdentity)
+        allowedMethod = try c.decodeIfPresent(String.self, forKey: .allowedMethod)
+        actionPathScope = try c.decode(String.self, forKey: .actionPathScope)
+        paramsScopeDigest = try c.decode(String.self, forKey: .paramsScopeDigest)
+        credentialRef = try c.decode(String.self, forKey: .credentialRef)
+        credentialVersion = try c.decode(String.self, forKey: .credentialVersion)
+        allowApprovedPrivate = try c.decode(Bool.self, forKey: .allowApprovedPrivate)
+        expiresAtMs = try c.decode(Int64.self, forKey: .expiresAtMs)
+        grantSeq = try c.decodeIfPresent(Int.self, forKey: .grantSeq) ?? 0
+        preExistingPendingJobIds = try c.decodeIfPresent(Set<String>.self, forKey: .preExistingPendingJobIds) ?? []
+    }
+
+    /// Canonical scope family key shared by grants and pending jobs of the same authorization scope (#6912).
+    public static func makeScopeFamilyKey(
+        requesterScope: String,
+        providerId: String,
+        pairingEpoch: String,
+        networkEpoch: String?,
+        capabilityId: String,
+        manifestHash: String,
+        targetOrigin: String?,
+        allowedMethod: String?,
+        actionPathScope: String,
+        paramsScopeDigest: String,
+        credentialRef: String
+    ) -> String {
+        let netPart = (targetOrigin?.isEmpty == false) ? (networkEpoch ?? "") : ""
+        return [
+            requesterScope,
+            providerId,
+            pairingEpoch,
+            netPart,
+            capabilityId,
+            manifestHash,
+            targetOrigin ?? "",
+            allowedMethod ?? "",
+            actionPathScope,
+            paramsScopeDigest,
+            credentialRef,
+        ].joined(separator: "\u{1F}")
+    }
+
+    public static func scopeFamilyKey(for job: EdgePendingJob, networkEpoch: String?) -> String {
+        makeScopeFamilyKey(
+            requesterScope: job.requesterScope,
+            providerId: job.providerId,
+            pairingEpoch: job.pairingEpoch,
+            networkEpoch: networkEpoch,
+            capabilityId: job.capabilityId,
+            manifestHash: job.manifestHash,
+            targetOrigin: job.targetOrigin,
+            allowedMethod: job.method,
+            actionPathScope: job.resolvedActionPath,
+            paramsScopeDigest: job.paramsDigest ?? "",
+            credentialRef: job.resolvedCredentialRef
+        )
+    }
+
+    public var scopeFamilyKey: String {
+        Self.makeScopeFamilyKey(
+            requesterScope: requesterScope,
+            providerId: providerId,
+            pairingEpoch: pairingEpoch,
+            networkEpoch: networkEpoch,
+            capabilityId: capabilityId,
+            manifestHash: manifestHash,
+            targetOrigin: targetOrigin,
+            allowedMethod: allowedMethod,
+            actionPathScope: actionPathScope,
+            paramsScopeDigest: paramsScopeDigest,
+            credentialRef: credentialRef
+        )
     }
 
     /// Strict scope match for a server-issued `queued` job with a new `jobId` (#6773 ①).
@@ -144,6 +244,23 @@ public struct EdgeSavedGrant: Codable, Sendable, Equatable {
         return true
     }
 
+    /// True when two local grants cover the exact same authorization scope (used to atomically replace revoked grants, #6889).
+    public func sameScope(as other: EdgeSavedGrant) -> Bool {
+        requesterScope == other.requesterScope
+            && providerId == other.providerId
+            && pairingEpoch == other.pairingEpoch
+            && networkEpoch == other.networkEpoch
+            && capabilityId == other.capabilityId
+            && manifestHash == other.manifestHash
+            && targetOrigin == other.targetOrigin
+            && targetIdentity == other.targetIdentity
+            && allowedMethod == other.allowedMethod
+            && actionPathScope == other.actionPathScope
+            && paramsScopeDigest == other.paramsScopeDigest
+            && credentialRef == other.credentialRef
+            && credentialVersion == other.credentialVersion
+    }
+
     public func materializeApproval(for job: EdgePendingJob, nowMs: Int64) -> EdgeSavedApproval? {
         guard !paramsScopeDigest.isEmpty, job.paramsDigest == paramsScopeDigest else { return nil }
         let snap = EdgeApprovalSnapshot(
@@ -165,7 +282,8 @@ public struct EdgeSavedGrant: Codable, Sendable, Equatable {
             paramsDigest: paramsScopeDigest,
             snapshot: snap,
             approvedAtMs: nowMs,
-            allowApprovedPrivate: allowApprovedPrivate
+            allowApprovedPrivate: allowApprovedPrivate,
+            grantId: grantId
         )
     }
 }
@@ -252,6 +370,8 @@ public struct EdgeLeaseRequestIntent: Codable, Sendable, Equatable {
     public let expectedDispatchEpoch: Int
     public let kind: String // "approval" | "claim"
     public let recordedAtMs: Int64
+    public let grantId: String?
+    public var rejectedByServer: Bool
 
     public init(
         jobId: String,
@@ -259,7 +379,9 @@ public struct EdgeLeaseRequestIntent: Codable, Sendable, Equatable {
         pairingEpoch: String,
         expectedDispatchEpoch: Int,
         kind: String,
-        recordedAtMs: Int64
+        recordedAtMs: Int64,
+        grantId: String? = nil,
+        rejectedByServer: Bool = false
     ) {
         self.jobId = jobId
         self.providerId = providerId
@@ -267,6 +389,24 @@ public struct EdgeLeaseRequestIntent: Codable, Sendable, Equatable {
         self.expectedDispatchEpoch = expectedDispatchEpoch
         self.kind = kind
         self.recordedAtMs = recordedAtMs
+        self.grantId = grantId
+        self.rejectedByServer = rejectedByServer
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case jobId, providerId, pairingEpoch, expectedDispatchEpoch, kind, recordedAtMs, grantId, rejectedByServer
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        jobId = try c.decode(String.self, forKey: .jobId)
+        providerId = try c.decode(String.self, forKey: .providerId)
+        pairingEpoch = try c.decode(String.self, forKey: .pairingEpoch)
+        expectedDispatchEpoch = try c.decode(Int.self, forKey: .expectedDispatchEpoch)
+        kind = try c.decode(String.self, forKey: .kind)
+        recordedAtMs = try c.decode(Int64.self, forKey: .recordedAtMs)
+        grantId = try c.decodeIfPresent(String.self, forKey: .grantId)
+        rejectedByServer = try c.decodeIfPresent(Bool.self, forKey: .rejectedByServer) ?? false
     }
 }
 
@@ -290,11 +430,24 @@ public struct EdgePartitionState: Codable, Sendable, Equatable {
     public var completedJobIds: Set<String> = []
     /// Job IDs with known server cancel requests (`cancelRequestedAt != nil` / `job_cancel_requested`): never start execution.
     public var canceledJobIds: Set<String> = []
+    /// Monotonic per-partition sequence tracking grant/pending_approval ordering within each scope (#6912).
+    public var nextScopeSeq: Int = 0
+    /// Latest scope-level sequence number observed per `EdgeSavedGrant.scopeFamilyKey` (#6912).
+    public var latestScopeSeqByKey: [String: Int] = [:]
+    /// Pending approval job IDs already observed so routine `/pending` polls do not spuriously bump scope order (#6912).
+    public var seenPendingApprovalJobIds: Set<String> = []
+    /// Queued `(jobId|dispatchEpoch|grantId)` tuples whose `/claim` was explicitly rejected by server (e.g. 409 `edge_expired`) with no lease issued: never auto-claim in a loop (#6918, #6919).
+    public var claimRejectedJobIds: Set<String> = []
+
+    public static func claimRejectedKey(jobId: String, dispatchEpoch: Int, grantId: String?) -> String {
+        "\(jobId)|\(dispatchEpoch)|\(grantId ?? "")"
+    }
 
     public init() {}
 
     private enum CodingKeys: String, CodingKey {
         case cursor, pendingJobs, approvedSnapshots, inflightLeaseRequests, savedGrants, activeJobs, pendingResults, completedJobIds, canceledJobIds
+        case nextScopeSeq, latestScopeSeqByKey, seenPendingApprovalJobIds, claimRejectedJobIds
     }
 
     public init(from decoder: Decoder) throws {
@@ -310,6 +463,10 @@ public struct EdgePartitionState: Codable, Sendable, Equatable {
         pendingResults = try c.decodeIfPresent([String: EdgePendingResultRecord].self, forKey: .pendingResults) ?? [:]
         completedJobIds = try c.decodeIfPresent(Set<String>.self, forKey: .completedJobIds) ?? []
         canceledJobIds = try c.decodeIfPresent(Set<String>.self, forKey: .canceledJobIds) ?? []
+        nextScopeSeq = try c.decodeIfPresent(Int.self, forKey: .nextScopeSeq) ?? 0
+        latestScopeSeqByKey = try c.decodeIfPresent([String: Int].self, forKey: .latestScopeSeqByKey) ?? [:]
+        seenPendingApprovalJobIds = try c.decodeIfPresent(Set<String>.self, forKey: .seenPendingApprovalJobIds) ?? []
+        claimRejectedJobIds = try c.decodeIfPresent(Set<String>.self, forKey: .claimRejectedJobIds) ?? []
     }
 }
 

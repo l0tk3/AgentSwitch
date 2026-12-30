@@ -336,12 +336,14 @@ final class EdgeCoordinator {
             lastError = "请先解锁应用后再审批端侧任务"
             return
         }
-        guard boundFingerprint == req.nodeFingerprint, runtime != nil else { return }
+        guard boundFingerprint == req.nodeFingerprint, let rt = runtime else { return }
         let genAtStart = bindingGen
         let refreshed = await refreshPending()
-        guard refreshed, bindingGen == genAtStart, pendingNotificationJob?.jobId == req.jobId else { return }
+        guard refreshed, bindingGen == genAtStart, currentGate.canAcceptNewJob, pendingNotificationJob?.jobId == req.jobId else { return }
+        let latestSnap = await rt.currentSnapshot
+        guard bindingGen == genAtStart, currentGate.canAcceptNewJob, pendingNotificationJob?.jobId == req.jobId else { return }
         pendingNotificationJob = nil
-        if let job = snapshot.pendingApprovals.first(where: { $0.jobId == req.jobId }) {
+        if let job = latestSnap.pendingApprovals.first(where: { $0.jobId == req.jobId }) {
             presentedApproval = job
         }
     }
@@ -430,6 +432,14 @@ final class EdgeCoordinator {
         }
         probeTask = task
         await task.value
+    }
+
+    func cancelProbe(for jobId: String) {
+        guard probingCertJobId == jobId else { return }
+        probeGen += 1
+        probeTask?.cancel()
+        probeTask = nil
+        probingCertJobId = nil
     }
 
     func approve(job: EdgePendingJob, grantTtlSec: Int?, allowApprovedPrivate: Bool, expectedCredentialVersion: String? = nil) async {
@@ -566,12 +576,15 @@ final class EdgeCoordinator {
 
         if let shown = presentedApproval, !next.pendingApprovals.contains(where: { $0.jobId == shown.jobId }) {
             presentedApproval = nil
-            if probingCertJobId == shown.jobId {
-                probeGen += 1
-                probeTask?.cancel()
-                probeTask = nil
-                probingCertJobId = nil
-            }
+        }
+        if let probingId = probingCertJobId, !next.pendingApprovals.contains(where: { $0.jobId == probingId }) {
+            probeGen += 1
+            probeTask?.cancel()
+            probeTask = nil
+            probingCertJobId = nil
+        }
+        if next.backhaulReady == .ready, pendingNotificationJob != nil, currentGate.canAcceptNewJob {
+            Task { await flushPendingNotificationIfReady() }
         }
     }
 
@@ -701,8 +714,13 @@ final class EdgeCoordinator {
         let center = NotificationCenter.default
         let lockedObs = center.addObserver(forName: UIApplication.protectedDataWillBecomeUnavailableNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.isDeviceUnlocked = false
-                self?.syncGate()
+                guard let self else { return }
+                self.isDeviceUnlocked = false
+                self.probeGen += 1
+                self.probeTask?.cancel()
+                self.probeTask = nil
+                self.probingCertJobId = nil
+                self.syncGate()
             }
         }
         let unlockedObs = center.addObserver(forName: UIApplication.protectedDataDidBecomeAvailableNotification, object: nil, queue: .main) { [weak self] _ in

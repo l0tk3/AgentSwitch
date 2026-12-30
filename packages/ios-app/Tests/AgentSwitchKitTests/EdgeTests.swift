@@ -1124,6 +1124,405 @@ final class EdgeTests: XCTestCase {
         XCTAssertEqual(apiOnline.submittedResults.last?.state, .interrupted)
         let afterOnlineHB = try onlineStore.load(for: EdgePartitionKey(nodeFingerprint: "fp-online", deviceId: "dev-1", pairingEpoch: "pe-1"))
         XCTAssertTrue(afterOnlineHB.inflightLeaseRequests.isEmpty)
+
+        // 8) Cold-start reconcile cleans persisted pre-503 intent on round 1 when server never issued a lease (#6880 ①)
+        let coldStore = MemoryEdgePartitionStore()
+        let coldKey = EdgePartitionKey(nodeFingerprint: "fp-cold", deviceId: "dev-1", pairingEpoch: "pe-1")
+        var preCold = EdgePartitionState()
+        preCold.inflightLeaseRequests["j-cold"] = EdgeLeaseRequestIntent(
+            jobId: "j-cold", providerId: "device:dev-1", pairingEpoch: "pe-1",
+            expectedDispatchEpoch: 1, kind: "approval", recordedAtMs: 7_000
+        )
+        try coldStore.save(preCold, for: coldKey)
+        let coldJob = EdgePendingJob(
+            jobId: "j-cold", providerId: "device:dev-1", pairingEpoch: "pe-1", dispatchEpoch: 0,
+            execLeaseIssued: false, capabilityId: EdgeMobileCapabilities.pathId, manifestHash: "mh1",
+            requesterScope: "local:terminal:t1:s1", targetOrigin: nil,
+            executionState: .pendingApproval, deliveryState: .delivered, createdAt: 7_000, deadlineAt: 90_000,
+            effectiveRisk: .observe, canonicalActionPath: "mobile.net.path", impactSummary: "Path",
+            credentialRef: "none", credentialVersion: "none",
+            paramsDigest: EdgeCanonical.sha256Hex("{}")
+        )
+        let apiCold = MockEdgeBackhaulAPI(
+            pairingEpoch: "pe-1", manifestHash: "mh1", pendingCursor: 1, pendingJobs: [coldJob],
+            leaseToReturn: EdgeExecLease(jobId: "j-cold", approvalDigest: "a", pairingEpoch: "pe-1", dispatchEpoch: 1, leaseExpiresAt: 90_000, canonicalParamsJson: "{}")
+        )
+        let rtCold = EdgeRuntime(
+            nodeFingerprint: "fp-cold", deviceId: "dev-1", api: apiCold, store: coldStore,
+            executor: StubExecutor { _ in EdgeExecutionOutput(result: [:]) },
+            gate: EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true),
+            localNetwork: .granted, networkEpoch: "net-A", nowMs: { 8_000 }
+        )
+        _ = try await rtCold.registerAndReconcile()
+        let coldSnap = await rtCold.currentSnapshot
+        XCTAssertEqual(coldSnap.pendingApprovals.map(\.jobId), ["j-cold"], "Unissued intent must be cleared on cold-start round 1")
+        let coldDisk = try coldStore.load(for: coldKey)
+        XCTAssertTrue(coldDisk.inflightLeaseRequests.isEmpty)
+
+        // 9) Cancelling a blocking DNS lookup under deadline settles immediately with CancellationError (#6880 ③)
+        let blockingPolicy = EdgeSSRFPolicy(
+            lookupAll: { _ in
+                // Ignores Swift task cancellation (simulates blocking getaddrinfo)
+                await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+                    DispatchQueue.global().asyncAfter(deadline: .now() + 0.8) { c.resume() }
+                }
+                return []
+            },
+            localInterfaceIps: { [] }
+        )
+        let dnsStart = ContinuousClock.now
+        let dnsTask = Task {
+            try await EdgeSSRF.resolveAndVerifyTarget(
+                origin: "https://blocking-dns.invalid",
+                policy: blockingPolicy,
+                deadline: ContinuousClock.now + .seconds(2)
+            )
+        }
+        try await Task.sleep(for: .milliseconds(30))
+        dnsTask.cancel()
+        do {
+            _ = try await dnsTask.value
+            XCTFail("Expected CancellationError")
+        } catch is CancellationError {
+            XCTAssertLessThan(ContinuousClock.now - dnsStart, .milliseconds(400))
+        }
+
+        // 10) Revoked same-scope grant G1 (allowApprovedPrivate=true) replaced by G2 (allowApprovedPrivate=false)
+        //     must NEVER leak allowApprovedPrivate=true onto queued job 3 (#6889)
+        let scopeStore = MemoryEdgePartitionStore()
+        let scopeDigest = EdgeCanonical.sha256Hex(#"{"method":"GET","path":"/status"}"#)
+        let g1Job = makeNetworkJob(jobId: "j-g1", paramsDigest: scopeDigest, method: "GET", path: "GET /status")
+        let g2Job = makeNetworkJob(jobId: "j-g2", paramsDigest: scopeDigest, method: "GET", path: "GET /status")
+        let g3Job = EdgePendingJob(
+            jobId: "j-g3", providerId: "device:dev-1", pairingEpoch: "pe-1", dispatchEpoch: 1,
+            execLeaseIssued: false, capabilityId: EdgeMobileCapabilities.httpId, manifestHash: "mh1",
+            requesterScope: "local:terminal:t1:s1", targetOrigin: "https://192.168.1.50:8443",
+            executionState: .queued, deliveryState: .delivered, createdAt: 3_000, deadlineAt: 60_000,
+            effectiveRisk: .mutating, method: "GET", targetIdentity: "tls_sha256:aaaa",
+            canonicalActionPath: "GET /status", impactSummary: "Check status", credentialRef: "none",
+            credentialVersion: "none", paramsDigest: scopeDigest
+        )
+        let recordedPrivateFlags = LockedBox<[Bool]>([])
+        let scopeExec = StubExecutor { ctx in
+            recordedPrivateFlags.withLock { $0.append(ctx.allowApprovedPrivate) }
+            return EdgeExecutionOutput(result: ["ok": .bool(true)])
+        }
+        let g1Lease = EdgeExecLease(jobId: "j-g1", approvalDigest: "a1", pairingEpoch: "pe-1", networkEpoch: "net-A", dispatchEpoch: 2, leaseExpiresAt: 60_000, canonicalParamsJson: #"{"method":"GET","path":"/status"}"#)
+        let apiScope = MockEdgeBackhaulAPI(pairingEpoch: "pe-1", manifestHash: "mh1", pendingCursor: 1, pendingJobs: [g1Job], leaseToReturn: g1Lease)
+        apiScope.grantIdToReturn = "G1"
+        apiScope.grantExpiresAtToReturn = 120_000
+        let rtScope = EdgeRuntime(
+            nodeFingerprint: "fp-scope", deviceId: "dev-1", api: apiScope, store: scopeStore,
+            executor: scopeExec,
+            gate: EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true),
+            localNetwork: .granted, networkEpoch: "net-A", nowMs: { 2_000 }
+        )
+        _ = try await rtScope.registerAndReconcile()
+        _ = try await rtScope.approve(jobId: "j-g1", grantTtlSec: 120, targetIdentity: "tls_sha256:aaaa", allowApprovedPrivate: true)
+        await rtScope.waitForAllRunningJobs()
+
+        // G1 revoked on server -> job 2 arrives as pending_approval and is approved with allowApprovedPrivate=false + G2
+        apiScope.pendingJobs = [g2Job]
+        apiScope.leaseToReturn = EdgeExecLease(jobId: "j-g2", approvalDigest: "a2", pairingEpoch: "pe-1", networkEpoch: "net-A", dispatchEpoch: 2, leaseExpiresAt: 60_000, canonicalParamsJson: #"{"method":"GET","path":"/status"}"#)
+        apiScope.grantIdToReturn = "G2"
+        _ = try await rtScope.registerAndReconcile()
+        _ = try await rtScope.approve(jobId: "j-g2", grantTtlSec: 120, targetIdentity: "tls_sha256:aaaa", allowApprovedPrivate: false)
+        await rtScope.waitForAllRunningJobs()
+
+        // Job 3 arrives as queued -> MUST inherit G2's allowApprovedPrivate=false (NOT revoked G1's true!)
+        apiScope.pendingJobs = [g3Job]
+        apiScope.claimLeaseToReturn = EdgeExecLease(jobId: "j-g3", approvalDigest: "a3", pairingEpoch: "pe-1", networkEpoch: "net-A", dispatchEpoch: 1, leaseExpiresAt: 60_000, canonicalParamsJson: #"{"method":"GET","path":"/status"}"#)
+        _ = try await rtScope.registerAndReconcile()
+        await rtScope.waitForAllRunningJobs()
+        XCTAssertEqual(recordedPrivateFlags.withLock { $0 }, [true, false, false])
+
+        // 11) Exact `grantId` binding (#6898/#6900): queued job referencing an unknown `grantId` MUST NOT fall back to G2,
+        //     and MUST surface in `pendingApprovals` for one-time foreground recovery (#6911)
+        let g4MismatchJob = EdgePendingJob(
+            jobId: "j-g4-mismatch", providerId: "device:dev-1", pairingEpoch: "pe-1", dispatchEpoch: 1,
+            execLeaseIssued: false, capabilityId: EdgeMobileCapabilities.httpId, manifestHash: "mh1",
+            requesterScope: "local:terminal:t1:s1", targetOrigin: "https://192.168.1.50:8443",
+            executionState: .queued, deliveryState: .delivered, createdAt: 4_000, deadlineAt: 60_000,
+            effectiveRisk: .mutating, method: "GET", targetIdentity: "tls_sha256:aaaa",
+            canonicalActionPath: "GET /status", impactSummary: "Check status", credentialRef: "none",
+            credentialVersion: "none", paramsDigest: scopeDigest, grantId: "G-MISSING"
+        )
+        apiScope.pendingJobs = [g4MismatchJob]
+        apiScope.claimLeaseToReturn = EdgeExecLease(jobId: "j-g4-mismatch", approvalDigest: "a4", pairingEpoch: "pe-1", networkEpoch: "net-A", dispatchEpoch: 1, leaseExpiresAt: 60_000, canonicalParamsJson: #"{"method":"GET","path":"/status"}"#)
+        _ = try await rtScope.registerAndReconcile()
+        await rtScope.waitForAllRunningJobs()
+        XCTAssertEqual(recordedPrivateFlags.withLock { $0 }, [true, false, false])
+        let missingSnap = await rtScope.currentSnapshot
+        XCTAssertEqual(missingSnap.pendingApprovals.map(\.jobId), ["j-g4-mismatch"])
+        // Foreground one-time confirmation goes via `/claim` with original dispatchEpoch and creates NO TTL grant (#6911)
+        _ = try await rtScope.approve(jobId: "j-g4-mismatch", grantTtlSec: 300, targetIdentity: "tls_sha256:aaaa", allowApprovedPrivate: false)
+        await rtScope.waitForAllRunningJobs()
+        XCTAssertEqual(recordedPrivateFlags.withLock { $0 }, [true, false, false, false])
+        XCTAssertEqual(apiScope.claimedJobs.last?.jobId, "j-g4-mismatch")
+        let diskAfterQueuedConfirm = try scopeStore.load(for: EdgePartitionKey(nodeFingerprint: "fp-scope", deviceId: "dev-1", pairingEpoch: "pe-1"))
+        XCTAssertEqual(diskAfterQueuedConfirm.savedGrants.map(\.grantId), ["G2"])
+    }
+
+    func testGrantOrderOnceLateAndQueuedForegroundRecovery() async throws {
+        let digest = EdgeCanonical.sha256Hex(#"{"method":"GET","path":"/status"}"#)
+        let canon = #"{"method":"GET","path":"/status"}"#
+        let partKey = EdgePartitionKey(nodeFingerprint: "fp-order", deviceId: "dev-1", pairingEpoch: "pe-1")
+
+        // 1) `once` regression (#6912 ①): two concurrent pending cards J1 & J2 arrive before approval;
+        //    J1 approved with 120s TTL (G1), J2 approved ONCE (nil TTL) -> G1 MUST remain valid for queued J3!
+        do {
+            let store = MemoryEdgePartitionStore()
+            let j1 = makeNetworkJob(jobId: "once-1", paramsDigest: digest, method: "GET", path: "GET /status")
+            let j2 = makeNetworkJob(jobId: "once-2", paramsDigest: digest, method: "GET", path: "GET /status")
+            let j3 = EdgePendingJob(
+                jobId: "once-3", providerId: "device:dev-1", pairingEpoch: "pe-1", dispatchEpoch: 1,
+                execLeaseIssued: false, capabilityId: EdgeMobileCapabilities.httpId, manifestHash: "mh1",
+                requesterScope: "local:terminal:t1:s1", targetOrigin: "https://192.168.1.50:8443",
+                executionState: .queued, deliveryState: .delivered, createdAt: 3_000, deadlineAt: 60_000,
+                effectiveRisk: .mutating, method: "GET", targetIdentity: "tls_sha256:aaaa",
+                canonicalActionPath: "GET /status", impactSummary: "Check status", credentialRef: "none",
+                credentialVersion: "none", paramsDigest: digest, grantId: "G1"
+            )
+            let exec = StubExecutor { _ in EdgeExecutionOutput(result: ["ok": .bool(true)]) }
+            let api = MockEdgeBackhaulAPI(
+                pairingEpoch: "pe-1", manifestHash: "mh1", pendingCursor: 1, pendingJobs: [j1, j2],
+                leaseToReturn: EdgeExecLease(jobId: "once-1", approvalDigest: "a1", pairingEpoch: "pe-1", networkEpoch: "net-A", dispatchEpoch: 2, leaseExpiresAt: 60_000, canonicalParamsJson: canon)
+            )
+            api.grantIdToReturn = "G1"
+            api.grantExpiresAtToReturn = 120_000
+            let rt = EdgeRuntime(
+                nodeFingerprint: "fp-order", deviceId: "dev-1", api: api, store: store, executor: exec,
+                gate: EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true),
+                localNetwork: .granted, networkEpoch: "net-A", nowMs: { 2_000 }
+            )
+            _ = try await rt.registerAndReconcile()
+            _ = try await rt.approve(jobId: "once-1", grantTtlSec: 120, targetIdentity: "tls_sha256:aaaa", allowApprovedPrivate: true)
+            await rt.waitForAllRunningJobs()
+
+            api.leaseToReturn = EdgeExecLease(jobId: "once-2", approvalDigest: "a2", pairingEpoch: "pe-1", networkEpoch: "net-A", dispatchEpoch: 2, leaseExpiresAt: 60_000, canonicalParamsJson: canon)
+            api.grantIdToReturn = nil
+            _ = try await rt.approve(jobId: "once-2", grantTtlSec: nil, targetIdentity: "tls_sha256:aaaa", allowApprovedPrivate: true)
+            await rt.waitForAllRunningJobs()
+
+            let afterOnce = try store.load(for: partKey)
+            XCTAssertEqual(afterOnce.savedGrants.map(\.grantId), ["G1"], "Approving pre-existing card once must preserve G1")
+
+            api.pendingJobs = [j3]
+            api.claimLeaseToReturn = EdgeExecLease(jobId: "once-3", approvalDigest: "a3", pairingEpoch: "pe-1", networkEpoch: "net-A", dispatchEpoch: 1, leaseExpiresAt: 60_000, canonicalParamsJson: canon)
+            _ = try await rt.registerAndReconcile()
+            await rt.waitForAllRunningJobs()
+            XCTAssertEqual(exec.callCount, 3)
+            XCTAssertEqual(api.claimedJobs.map(\.jobId), ["once-3"])
+        }
+
+        // 2) `late` concurrent approval (#6912 ②): delayed G1 reply returning AFTER G2 was saved
+        //    MUST NOT overwrite or delete G2; queued J3 must inherit G2 (allowApprovedPrivate=false).
+        do {
+            let store = MemoryEdgePartitionStore()
+            let j1 = makeNetworkJob(jobId: "late-1", paramsDigest: digest, method: "GET", path: "GET /status")
+            let j2 = makeNetworkJob(jobId: "late-2", paramsDigest: digest, method: "GET", path: "GET /status")
+            let j3 = EdgePendingJob(
+                jobId: "late-3", providerId: "device:dev-1", pairingEpoch: "pe-1", dispatchEpoch: 1,
+                execLeaseIssued: false, capabilityId: EdgeMobileCapabilities.httpId, manifestHash: "mh1",
+                requesterScope: "local:terminal:t1:s1", targetOrigin: "https://192.168.1.50:8443",
+                executionState: .queued, deliveryState: .delivered, createdAt: 3_000, deadlineAt: 60_000,
+                effectiveRisk: .mutating, method: "GET", targetIdentity: "tls_sha256:aaaa",
+                canonicalActionPath: "GET /status", impactSummary: "Check status", credentialRef: "none",
+                credentialVersion: "none", paramsDigest: digest
+            )
+            let flags = LockedBox<[String: Bool]>([:])
+            let exec = StubExecutor { ctx in
+                flags.withLock { $0[ctx.jobId] = ctx.allowApprovedPrivate }
+                return EdgeExecutionOutput(result: ["ok": .bool(true)])
+            }
+            let releaseG1 = LockedBox<CheckedContinuation<Void, Never>?>(nil)
+            let g1Entered = LockedBox<CheckedContinuation<Void, Never>?>(nil)
+            let api = MockEdgeBackhaulAPI(
+                pairingEpoch: "pe-1", manifestHash: "mh1", pendingCursor: 1, pendingJobs: [j1],
+                leaseToReturn: EdgeExecLease(jobId: "late-1", approvalDigest: "a1", pairingEpoch: "pe-1", networkEpoch: "net-A", dispatchEpoch: 2, leaseExpiresAt: 60_000, canonicalParamsJson: canon)
+            )
+            api.approvalResponder = { jobId, _ in
+                if jobId == "late-1" {
+                    await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+                        releaseG1.withLock { $0 = c }
+                        let waiter = g1Entered.withLock { let w = $0; $0 = nil; return w }
+                        waiter?.resume()
+                    }
+                    return EdgeApprovalReply(
+                        ok: true, jobId: "late-1", executionState: .accepted, dispatchEpoch: 2,
+                        lease: EdgeExecLease(jobId: "late-1", approvalDigest: "a1", pairingEpoch: "pe-1", networkEpoch: "net-A", dispatchEpoch: 2, leaseExpiresAt: 60_000, canonicalParamsJson: canon),
+                        grantId: "G1", grantExpiresAt: 120_000
+                    )
+                }
+                return EdgeApprovalReply(
+                    ok: true, jobId: jobId, executionState: .accepted, dispatchEpoch: 2,
+                    lease: EdgeExecLease(jobId: jobId, approvalDigest: "a2", pairingEpoch: "pe-1", networkEpoch: "net-A", dispatchEpoch: 2, leaseExpiresAt: 60_000, canonicalParamsJson: canon),
+                    grantId: "G2", grantExpiresAt: 120_000
+                )
+            }
+            let rt = EdgeRuntime(
+                nodeFingerprint: "fp-order", deviceId: "dev-1", api: api, store: store, executor: exec,
+                gate: EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true),
+                localNetwork: .granted, networkEpoch: "net-A", nowMs: { 2_000 }
+            )
+            _ = try await rt.registerAndReconcile()
+            let t1 = Task {
+                try await rt.approve(jobId: "late-1", grantTtlSec: 120, targetIdentity: "tls_sha256:aaaa", allowApprovedPrivate: true)
+            }
+            await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+                if releaseG1.withLock({ $0 != nil }) {
+                    c.resume()
+                } else {
+                    g1Entered.withLock { $0 = c }
+                }
+            }
+            // Server revokes G1 & delivers J2; J2 is approved with allowApprovedPrivate=false -> G2 saved first
+            api.pendingJobs = [j2]
+            _ = try await rt.registerAndReconcile()
+            _ = try await rt.approve(jobId: "late-2", grantTtlSec: 120, targetIdentity: "tls_sha256:aaaa", allowApprovedPrivate: false)
+            // Release delayed G1 reply AFTER G2 is already saved
+            let cont = releaseG1.withLock { let c = $0; $0 = nil; return c }
+            cont?.resume()
+            _ = try await t1.value
+            await rt.waitForAllRunningJobs()
+
+            let afterLate = try store.load(for: partKey)
+            XCTAssertEqual(afterLate.savedGrants.map(\.grantId), ["G2"], "Late G1 reply must never overwrite newer G2")
+            XCTAssertEqual(afterLate.savedGrants.first?.allowApprovedPrivate, false)
+
+            api.pendingJobs = [j3]
+            api.claimLeaseToReturn = EdgeExecLease(jobId: "late-3", approvalDigest: "a3", pairingEpoch: "pe-1", networkEpoch: "net-A", dispatchEpoch: 1, leaseExpiresAt: 60_000, canonicalParamsJson: canon)
+            _ = try await rt.registerAndReconcile()
+            await rt.waitForAllRunningJobs()
+            XCTAssertEqual(flags.withLock { $0["late-3"] }, false)
+        }
+
+        // 3) `lost` & `deny` recovery (#6911): after G2 503 leaves 0 local grants, queued job surfaces in `pendingApprovals`;
+        //    denying it suppresses re-popping across subsequent `/pending` refreshes with 0 `/claim`.
+        do {
+            let store = MemoryEdgePartitionStore()
+            let qLost = EdgePendingJob(
+                jobId: "q-lost", providerId: "device:dev-1", pairingEpoch: "pe-1", dispatchEpoch: 1,
+                execLeaseIssued: false, capabilityId: EdgeMobileCapabilities.httpId, manifestHash: "mh1",
+                requesterScope: "local:terminal:t1:s1", targetOrigin: "https://192.168.1.50:8443",
+                executionState: .queued, deliveryState: .delivered, createdAt: 4_000, deadlineAt: 60_000,
+                effectiveRisk: .mutating, method: "GET", targetIdentity: "tls_sha256:aaaa",
+                canonicalActionPath: "GET /status", impactSummary: "Check status", credentialRef: "none",
+                credentialVersion: "none", paramsDigest: digest
+            )
+            let exec = StubExecutor { _ in EdgeExecutionOutput(result: ["ok": .bool(true)]) }
+            let api = MockEdgeBackhaulAPI(
+                pairingEpoch: "pe-1", manifestHash: "mh1", pendingCursor: 1, pendingJobs: [qLost],
+                leaseToReturn: EdgeExecLease(jobId: "q-lost", approvalDigest: "a", pairingEpoch: "pe-1", networkEpoch: "net-A", dispatchEpoch: 1, leaseExpiresAt: 60_000, canonicalParamsJson: canon)
+            )
+            let rt = EdgeRuntime(
+                nodeFingerprint: "fp-order", deviceId: "dev-1", api: api, store: store, executor: exec,
+                gate: EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true),
+                localNetwork: .granted, networkEpoch: "net-A", nowMs: { 5_000 }
+            )
+            _ = try await rt.registerAndReconcile()
+            var snap = await rt.currentSnapshot
+            XCTAssertEqual(snap.pendingApprovals.map(\.jobId), ["q-lost"])
+            XCTAssertTrue(api.claimedJobs.isEmpty)
+
+            try await rt.deny(jobId: "q-lost")
+            _ = try await rt.registerAndReconcile()
+            snap = await rt.currentSnapshot
+            XCTAssertTrue(snap.pendingApprovals.isEmpty, "Denied queued job must never re-pop")
+            XCTAssertTrue(api.claimedJobs.isEmpty)
+            XCTAssertEqual(exec.callCount, 0)
+        }
+
+        // 4) `/claim` 409 on revoked grant (#6918): prunes dead grant on reconcile, does NOT loop `/claim`,
+        //    and surfaces job in `pendingApprovals` for explicit foreground action.
+        do {
+            let store = MemoryEdgePartitionStore()
+            var pre = EdgePartitionState()
+            pre.savedGrants = [
+                EdgeSavedGrant(
+                    grantId: "G-REVOKED", requesterScope: "local:terminal:t1:s1", providerId: "device:dev-1",
+                    pairingEpoch: "pe-1", networkEpoch: "net-A", capabilityId: EdgeMobileCapabilities.httpId,
+                    manifestHash: "mh1", effectiveRisk: .mutating, targetOrigin: "https://192.168.1.50:8443",
+                    targetIdentity: "tls_sha256:aaaa", allowedMethod: "GET", actionPathScope: "GET /status",
+                    paramsScopeDigest: digest, credentialRef: "none", credentialVersion: "none",
+                    allowApprovedPrivate: true, expiresAtMs: 120_000, grantSeq: 1
+                )
+            ]
+            try store.save(pre, for: partKey)
+            let qRevoked = EdgePendingJob(
+                jobId: "q-revoked", providerId: "device:dev-1", pairingEpoch: "pe-1", dispatchEpoch: 1,
+                execLeaseIssued: false, capabilityId: EdgeMobileCapabilities.httpId, manifestHash: "mh1",
+                requesterScope: "local:terminal:t1:s1", targetOrigin: "https://192.168.1.50:8443",
+                executionState: .queued, deliveryState: .delivered, createdAt: 4_000, deadlineAt: 60_000,
+                effectiveRisk: .mutating, method: "GET", targetIdentity: "tls_sha256:aaaa",
+                canonicalActionPath: "GET /status", impactSummary: "Check status", credentialRef: "none",
+                credentialVersion: "none", paramsDigest: digest, grantId: "G-REVOKED"
+            )
+            let exec = StubExecutor { _ in EdgeExecutionOutput(result: ["ok": .bool(true)]) }
+            let api = MockEdgeBackhaulAPI(
+                pairingEpoch: "pe-1", manifestHash: "mh1", pendingCursor: 1, pendingJobs: [qRevoked],
+                leaseToReturn: EdgeExecLease(jobId: "q-revoked", approvalDigest: "a", pairingEpoch: "pe-1", networkEpoch: "net-A", dispatchEpoch: 1, leaseExpiresAt: 60_000, canonicalParamsJson: canon)
+            )
+            api.failClaimWithStatus = 409
+            let rt = EdgeRuntime(
+                nodeFingerprint: "fp-order", deviceId: "dev-1", api: api, store: store, executor: exec,
+                gate: EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true),
+                localNetwork: .granted, networkEpoch: "net-A", nowMs: { 5_000 }
+            )
+            _ = try await rt.registerAndReconcile()
+            XCTAssertEqual(api.claimedJobs.count, 1)
+            // Next two reconciles: dead grant pruned, ZERO retry `/claim` loop, surfaces in `pendingApprovals`
+            _ = try await rt.registerAndReconcile()
+            _ = try await rt.registerAndReconcile()
+            XCTAssertEqual(api.claimedJobs.count, 1, "409-rejected queued job must not loop /claim")
+            let snap = await rt.currentSnapshot
+            XCTAssertEqual(snap.pendingApprovals.map(\.jobId), ["q-revoked"])
+            let afterDisk = try store.load(for: partKey)
+            XCTAssertTrue(afterDisk.savedGrants.isEmpty)
+        }
+
+        // 5) `/claim` reply missing or mismatched `grantId` when `job.grantId` was known (#6920):
+        //    refuses execution (0 calls) and retains `inflightLeaseRequests` for reconcile.
+        for badReplyGrant in [nil, "G-WRONG"] as [String?] {
+            let store = MemoryEdgePartitionStore()
+            var pre = EdgePartitionState()
+            pre.savedGrants = [
+                EdgeSavedGrant(
+                    grantId: "G1", requesterScope: "local:terminal:t1:s1", providerId: "device:dev-1",
+                    pairingEpoch: "pe-1", networkEpoch: "net-A", capabilityId: EdgeMobileCapabilities.httpId,
+                    manifestHash: "mh1", effectiveRisk: .mutating, targetOrigin: "https://192.168.1.50:8443",
+                    targetIdentity: "tls_sha256:aaaa", allowedMethod: "GET", actionPathScope: "GET /status",
+                    paramsScopeDigest: digest, credentialRef: "none", credentialVersion: "none",
+                    allowApprovedPrivate: false, expiresAtMs: 120_000, grantSeq: 1
+                )
+            ]
+            try store.save(pre, for: partKey)
+            let qJob = EdgePendingJob(
+                jobId: "q-bad-claim", providerId: "device:dev-1", pairingEpoch: "pe-1", dispatchEpoch: 1,
+                execLeaseIssued: false, capabilityId: EdgeMobileCapabilities.httpId, manifestHash: "mh1",
+                requesterScope: "local:terminal:t1:s1", targetOrigin: "https://192.168.1.50:8443",
+                executionState: .queued, deliveryState: .delivered, createdAt: 4_000, deadlineAt: 60_000,
+                effectiveRisk: .mutating, method: "GET", targetIdentity: "tls_sha256:aaaa",
+                canonicalActionPath: "GET /status", impactSummary: "Check status", credentialRef: "none",
+                credentialVersion: "none", paramsDigest: digest, grantId: "G1"
+            )
+            let exec = StubExecutor { _ in EdgeExecutionOutput(result: ["ok": .bool(true)]) }
+            let api = MockEdgeBackhaulAPI(
+                pairingEpoch: "pe-1", manifestHash: "mh1", pendingCursor: 1, pendingJobs: [qJob],
+                leaseToReturn: EdgeExecLease(jobId: "q-bad-claim", approvalDigest: "a", pairingEpoch: "pe-1", networkEpoch: "net-A", dispatchEpoch: 1, leaseExpiresAt: 60_000, canonicalParamsJson: canon)
+            )
+            api.overrideClaimGrantId = .some(badReplyGrant)
+            let rt = EdgeRuntime(
+                nodeFingerprint: "fp-order", deviceId: "dev-1", api: api, store: store, executor: exec,
+                gate: EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true),
+                localNetwork: .granted, networkEpoch: "net-A", nowMs: { 5_000 }
+            )
+            _ = try await rt.registerAndReconcile()
+            await rt.waitForAllRunningJobs()
+            XCTAssertEqual(exec.callCount, 0, "Missing or mismatched claim reply grantId must refuse execution")
+            let afterDisk = try store.load(for: partKey)
+            XCTAssertNotNil(afterDisk.inflightLeaseRequests["q-bad-claim"], "Intent must be retained for reconcile")
+        }
     }
 
     func testHardeningHeartbeatExpirySeqIsolationDiskFailureAndRestartUnknown() async throws {
@@ -1361,7 +1760,7 @@ private final class MockEdgeBackhaulAPI: EdgeBackhaulAPI, @unchecked Sendable {
     let manifestHash: String
     let pendingCursor: Int
     var pendingJobs: [EdgePendingJob]
-    let leaseToReturn: EdgeExecLease
+    var leaseToReturn: EdgeExecLease
 
     var noticeAckedJobIds: [String] = []
     var heartbeats: [EdgeHeartbeatBody] = []
@@ -1375,6 +1774,9 @@ private final class MockEdgeBackhaulAPI: EdgeBackhaulAPI, @unchecked Sendable {
     var grantIdToReturn: String?
     var grantExpiresAtToReturn: Int64?
     var claimLeaseToReturn: EdgeExecLease?
+    var failClaimWithStatus: Int?
+    var overrideClaimGrantId: String?? = nil
+    var approvalResponder: (@Sendable (String, EdgeApprovalBody) async throws -> EdgeApprovalReply)?
 
     init(pairingEpoch: String, manifestHash: String, pendingCursor: Int, pendingJobs: [EdgePendingJob], leaseToReturn: EdgeExecLease) {
         self.pairingEpoch = pairingEpoch
@@ -1412,6 +1814,10 @@ private final class MockEdgeBackhaulAPI: EdgeBackhaulAPI, @unchecked Sendable {
     }
 
     func edgeSubmitApproval(jobId: String, body: EdgeApprovalBody) async throws -> EdgeApprovalReply {
+        let customResponder = lock.withLock { approvalResponder }
+        if let customResponder {
+            return try await customResponder(jobId, body)
+        }
         let (shouldFail, gid, gexp) = lock.withLock { () -> (Bool, String?, Int64?) in
             if failNextApproval {
                 failNextApproval = false
@@ -1439,11 +1845,20 @@ private final class MockEdgeBackhaulAPI: EdgeBackhaulAPI, @unchecked Sendable {
     }
 
     func edgeClaimJob(jobId: String, dispatchEpoch: Int, networkEpoch: String?) async throws -> EdgeClaimReply {
-        let lease = lock.withLock { () -> EdgeExecLease in
+        let (failStatus, lease, replyGrantId) = lock.withLock { () -> (Int?, EdgeExecLease, String?) in
             claimedJobs.append((jobId: jobId, dispatchEpoch: dispatchEpoch, networkEpoch: networkEpoch))
-            return claimLeaseToReturn ?? leaseToReturn
+            let echoedGrant: String?
+            if let override = overrideClaimGrantId {
+                echoedGrant = override
+            } else {
+                echoedGrant = pendingJobs.first { $0.jobId == jobId }?.grantId
+            }
+            return (failClaimWithStatus, claimLeaseToReturn ?? leaseToReturn, echoedGrant)
         }
-        return EdgeClaimReply(ok: true, jobId: jobId, executionState: .accepted, lease: lease)
+        if let failStatus {
+            throw APIError.http(status: failStatus, message: "edge_conflict")
+        }
+        return EdgeClaimReply(ok: true, jobId: jobId, executionState: .accepted, lease: lease, grantId: replyGrantId)
     }
 
     func edgeReportProgress(jobId: String, dispatchEpoch: Int, step: EdgeProgressStep) async throws -> EdgeProgressReply {
