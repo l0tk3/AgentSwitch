@@ -298,8 +298,10 @@ public actor EdgeTunnelManager {
             .filter { $0.state == .pendingApproval }
             .sorted { $0.createdBootMonoMs < $1.createdBootMonoMs }
             .map(\.request)
+        // Only truly `.active` tunnels appear in `activeTunnels` (never `.accepted`/`.opening` before WS 101 completes, #8029 ①).
+        // `stopAllTunnels()` / `revokeAll()` still cover ALL non-terminal records in `self.tunnels`.
         let active = tunnels.values
-            .filter { $0.state == .accepted || $0.state == .opening || $0.state == .active }
+            .filter { $0.state == .active }
             .sorted { $0.createdBootMonoMs < $1.createdBootMonoMs }
             .map { $0.makeSummary() }
         return EdgeTunnelSnapshot(
@@ -362,7 +364,7 @@ public actor EdgeTunnelManager {
     /// - Default (`backgroundGraceDeadlineMonoMs == nil`): fail-closed immediate revocation on `!isForeground`.
     /// - Device lock, App Lock, or Edge disabled ALWAYS revoke immediately with ZERO grace.
     /// - Any `pending_approval`/`accepted`/`opening` requests are ALWAYS immediately rejected on `!isForeground`.
-    /// - Valid grace applies ONLY to already-`.active` tunnels and is strictly clamped to `min(provided, now + 25_000, minActiveTTL)`.
+    /// - Valid grace applies ONLY to already-`.active` tunnels and is strictly clamped to `min(provided, now + 25_000, maxActiveTTL)`.
     public func updateGate(_ next: EdgeExecutionGate, backgroundGraceDeadlineMonoMs providedGraceDeadlineMonoMs: Int64? = nil) {
         guard let now = assertFresh() else {
             gate = next

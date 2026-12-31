@@ -285,6 +285,152 @@ public struct EdgeTunnelIdleTimerController {
     }
 }
 
+/// Non-blocking bounded wait helper that returns promptly at `timeoutSeconds` even when `operation` ignores
+/// cooperative Swift cancellation (unlike `withTaskGroup`, which always awaits every child task, #8029 ②).
+public enum EdgeTunnelBoundedWait {
+    public static func runWithTimeout(
+        timeoutSeconds: Double,
+        operation: @escaping @Sendable () async -> Void
+    ) async {
+        let clamped = max(0.01, timeoutSeconds)
+        let shot = SingleShotContinuation<Void>()
+        let opTask = Task {
+            await operation()
+            shot.finish(.success(()))
+        }
+        let timerQueue = DispatchQueue(label: "com.agentswitch.edge.tunnel.bounded.wait")
+        timerQueue.asyncAfter(deadline: .now() + clamped) {
+            if shot.finish(.success(())) {
+                opTask.cancel()
+            }
+        }
+        _ = try? await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                shot.install(cont)
+                if Task.isCancelled {
+                    if shot.finish(.success(())) {
+                        opTask.cancel()
+                    }
+                }
+            }
+        } onCancel: {
+            if shot.finish(.success(())) {
+                opTask.cancel()
+            }
+        }
+    }
+}
+
+/// One-shot guarded background-task release helper guaranteeing the OS handle is released promptly and strictly ONCE (#8029 ②).
+public final class EdgeTunnelOneShotRelease<Handle: Equatable & Sendable>: @unchecked Sendable {
+    private let box: LockedBox<Handle?>
+    private let invalid: Handle
+    private let releaseFn: @Sendable (Handle) -> Void
+
+    public init(handle: Handle, invalid: Handle, release: @escaping @Sendable (Handle) -> Void) {
+        self.box = LockedBox(handle == invalid ? nil : handle)
+        self.invalid = invalid
+        self.releaseFn = release
+    }
+
+    @discardableResult
+    public func releaseOnce() -> Bool {
+        let toRelease: Handle? = box.withLock { current in
+            guard let h = current, h != invalid else { return nil }
+            current = nil
+            return h
+        }
+        guard let toRelease else { return false }
+        releaseFn(toRelease)
+        return true
+    }
+}
+
+/// Pure, testable monotonic-generation coordinator for Live Activity sync/end ordering (#8030 J2, #8031):
+/// - A late `sync(gen)` arriving after a newer `endAll(gen2 > gen)` NEVER creates/updates a zombie card (and immediately
+///   ends any card that `request()` just returned if superseded mid-flight).
+/// - A stale `endAll(gen)` running after a newer `sync(gen3 > gen)` NEVER tears down the new round's card.
+public final class EdgeTunnelLiveActivityEpochGate: @unchecked Sendable {
+    private struct State {
+        var generation: UInt64 = 0
+        var desiredActive: Bool = false
+        var activeActivityId: String?
+        var activeActivityGen: UInt64 = 0
+    }
+    private let box = LockedBox(State())
+
+    public init() {}
+
+    /// Synchronously reserves the next generation for an active sync (call BEFORE spawning async Task).
+    public func beginSync() -> UInt64 {
+        box.withLock { s in
+            s.generation &+= 1
+            s.desiredActive = true
+            return s.generation
+        }
+    }
+
+    /// Synchronously reserves the next generation for teardown (call BEFORE spawning async Task).
+    public func beginEndAll() -> UInt64 {
+        box.withLock { s in
+            s.generation &+= 1
+            s.desiredActive = false
+            s.activeActivityId = nil
+            s.activeActivityGen = 0
+            return s.generation
+        }
+    }
+
+    public func isCurrentSync(_ gen: UInt64) -> Bool {
+        box.withLock { $0.generation == gen && $0.desiredActive }
+    }
+
+    public func isCurrentEnd(_ gen: UInt64) -> Bool {
+        box.withLock { $0.generation == gen && !$0.desiredActive }
+    }
+
+    /// Records the activity ID owned by `gen` if still current; returns `false` if superseded (caller MUST end it `.immediate`).
+    @discardableResult
+    public func registerStartedActivity(id: String, for gen: UInt64) -> Bool {
+        box.withLock { s in
+            guard s.generation == gen && s.desiredActive else { return false }
+            s.activeActivityId = id
+            s.activeActivityGen = gen
+            return true
+        }
+    }
+
+    /// Returns true if `endAll(gen)` is allowed to end `activityId` without clobbering a newer round's activity.
+    public func shouldEnd(activityId: String, forEndGen gen: UInt64) -> Bool {
+        box.withLock { s in
+            if s.generation == gen && !s.desiredActive {
+                return true
+            }
+            // A newer round started; NEVER kill the newer round's live activity!
+            if s.desiredActive && s.activeActivityGen > gen && s.activeActivityId == activityId {
+                return false
+            }
+            // Only clean up if this end generation is still authoritative
+            return s.generation <= gen
+        }
+    }
+
+    /// Returns true if a superseded `sync(gen)` MUST end `activityId` `.immediate` after an `await` (e.g. `update`/`request`):
+    /// - True when a newer teardown (`!desiredActive`) superseded `gen` (kills zombie card).
+    /// - True when a newer `sync` already owns a DIFFERENT activity ID (cleans duplicate).
+    /// - False when a newer `sync` is active and reusing or about to reuse `activityId` (never kills live card).
+    public func shouldEndAfterSupersededSync(activityId: String, forSyncGen gen: UInt64) -> Bool {
+        box.withLock { s in
+            guard s.generation > gen else { return false }
+            if !s.desiredActive { return true }
+            if let newerId = s.activeActivityId, s.activeActivityGen > gen, newerId != activityId {
+                return true
+            }
+            return false
+        }
+    }
+}
+
 // MARK: - 9-Byte Binary Multiplex Framing Protocol (Rev 5 §2.2)
 
 public enum EdgeTunnelMuxFrameType: UInt8, Sendable, Equatable {

@@ -1453,6 +1453,90 @@ final class EdgeV1bTunnelTests: XCTestCase {
         XCTAssertEqual(decoded, singleState)
     }
 
+    func testUnactivatedAcceptedOpeningTunnelsExcludedFromActiveSnapshotAndBoundedWaitReturnsOnTime() async throws {
+        // #8029 ①: While `/accept` or WS `101` is in flight (`accepted` / `opening`), `activeTunnels` MUST remain empty
+        // (never shown as active or holding keep-awake), yet `stopAllTunnels()` still covers & aborts them!
+        for phase in ["accepted", "opening"] {
+            let clock = MutableMonoClock(initial: 100_000)
+            let api = MockTunnelAPI()
+            let mgr = EdgeTunnelManager(
+                deviceId: "dev-1",
+                api: api,
+                gate: openGate(),
+                localNetwork: .granted,
+                networkEpoch: "net-A",
+                wifiInfo: sampleWifi,
+                pairingEpoch: "pe-1",
+                dialer: FakeTunnelDialer(),
+                localInterfaceIps: { ["192.168.31.42"] },
+                bootMonoMs: { try clock.now() },
+                wallNowMs: { 50_000 },
+                sweepIntervalNs: 60_000_000_000
+            )
+
+            let observedCount = OSAllocatedUnfairLock<Int>(initialState: -1)
+            let checkHook: @Sendable () async -> Void = {
+                let snap = await mgr.currentSnapshot
+                observedCount.withLock { $0 = snap.activeTunnels.count }
+            }
+            if phase == "accepted" {
+                api.onAcceptHook.withLock { $0 = checkHook }
+            } else {
+                api.onWsOpenHook.withLock { $0 = checkHook }
+            }
+
+            await mgr.handleOpenRequested(makeOpenRequest(id: "tun-in-flight-\(phase)"))
+            try await mgr.approve(tunnelId: "tun-in-flight-\(phase)")
+            XCTAssertEqual(observedCount.withLock { $0 }, 0, "Tunnel in \(phase) state must NOT appear in activeTunnels")
+            let afterActive = await mgr.currentSnapshot
+            XCTAssertEqual(afterActive.activeTunnels.count, 1)
+            XCTAssertEqual(afterActive.activeTunnels.first?.state, .active)
+            await mgr.invalidate()
+        }
+
+        // #8029 ②: `EdgeTunnelBoundedWait.runWithTimeout` returns promptly at timeout even when inner cleanup
+        // ignores cooperative cancellation, and `EdgeTunnelOneShotRelease` invokes release strictly ONCE!
+        let releasedCount = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let releaser = EdgeTunnelOneShotRelease<Int>(handle: 42, invalid: 0) { _ in
+            releasedCount.withLock { $0 += 1 }
+        }
+        let start = ContinuousClock.now
+        await EdgeTunnelBoundedWait.runWithTimeout(timeoutSeconds: 0.15) {
+            await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+                DispatchQueue.global().asyncAfter(deadline: .now() + 0.9) { c.resume() }
+            }
+        }
+        let elapsed = start.duration(to: .now)
+        let elapsedSec = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
+        XCTAssertLessThan(elapsedSec, 0.45, "Bounded wait must return promptly at timeout even with non-cancellable cleanup (elapsed=\(elapsedSec)s)")
+
+        XCTAssertTrue(releaser.releaseOnce())
+        XCTAssertFalse(releaser.releaseOnce())
+        XCTAssertFalse(releaser.releaseOnce())
+        XCTAssertEqual(releasedCount.withLock { $0 }, 1, "Background task handle must be released strictly once")
+
+        // #8030 J2 & #8031: Monotonic epoch gate prevents (1) late sync after endAll from creating a zombie card,
+        // (2) newer sync superseding an earlier sync from killing the reused card, and (3) stale endAll from clobbering a newer sync round's card!
+        let gate = EdgeTunnelLiveActivityEpochGate()
+        let syncGen0 = gate.beginSync()
+        XCTAssertTrue(gate.registerStartedActivity(id: "reused-act-0", for: syncGen0))
+        let syncGen1 = gate.beginSync()
+        XCTAssertFalse(gate.shouldEndAfterSupersededSync(activityId: "reused-act-0", forSyncGen: syncGen0), "Newer sync superseding older sync MUST NOT kill the reused live activity")
+        XCTAssertTrue(gate.isCurrentSync(syncGen1))
+        let endGen2 = gate.beginEndAll()
+        XCTAssertFalse(gate.isCurrentSync(syncGen1), "Late sync(gen1) after endAll(gen2) must be rejected")
+        XCTAssertFalse(gate.registerStartedActivity(id: "zombie-act-1", for: syncGen1), "Mid-flight Activity.request after endAll must fail registration so caller ends it immediately")
+        XCTAssertTrue(gate.shouldEndAfterSupersededSync(activityId: "zombie-act-1", forSyncGen: syncGen1), "Teardown-superseded sync MUST end zombie card")
+        XCTAssertTrue(gate.shouldEnd(activityId: "zombie-act-1", forEndGen: endGen2))
+
+        // Start a brand-new round (gen3) before stale endAll(gen2) finishes
+        let syncGen3 = gate.beginSync()
+        XCTAssertTrue(gate.registerStartedActivity(id: "fresh-act-3", for: syncGen3))
+        XCTAssertFalse(gate.isCurrentEnd(endGen2), "Stale endAll(gen2) must see it was superseded by sync(gen3)")
+        XCTAssertFalse(gate.shouldEnd(activityId: "fresh-act-3", forEndGen: endGen2), "Stale endAll(gen2) MUST NOT clobber newer round's fresh-act-3")
+        XCTAssertTrue(gate.shouldEndAfterSupersededSync(activityId: "dup-act-1", forSyncGen: syncGen1), "Superseded duplicate distinct from fresh-act-3 SHOULD be cleaned")
+    }
+
     // MARK: - Helpers
 
     private func waitUntil(timeoutMs: Int, _ predicate: @escaping @Sendable () async -> Bool) async throws {
