@@ -261,4 +261,235 @@ class AndroidEdgeTunnelControllerTest {
             scope.cancel()
         }
     }
+
+    @Test
+    fun keepAliveConsentFollowerHoldNoTerminalPollingNotificationStopAndServiceFailure() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val settings = HashMap<String, String>()
+        val mono = AtomicLong(10_000L)
+        val notifAllowed = AtomicBoolean(false)
+        val startServiceSucceeds = AtomicBoolean(true)
+        var startServiceCalls = 0
+        val wsClosedById = java.util.concurrent.ConcurrentHashMap<String, AtomicBoolean>()
+        val listenersById = java.util.concurrent.ConcurrentHashMap<String, EdgeTunnelWebSocketListener>()
+        val socketsById = java.util.concurrent.ConcurrentHashMap<String, EdgeTunnelWebSocket>()
+
+        val fakeConnector = EdgeTunnelWebSocketConnector { _, _, headers, _, listener ->
+            val id = headers["X-Edge-Tunnel-Id"].orEmpty()
+            val closedFlag = AtomicBoolean(false)
+            wsClosedById[id] = closedFlag
+            val ws = object : EdgeTunnelWebSocket {
+                override fun sendBinary(bytes: ByteArray): Boolean = !closedFlag.get()
+                override fun close(code: Int, reason: String): Boolean { closedFlag.set(true); return true }
+                override fun cancel() { closedFlag.set(true) }
+            }
+            listenersById[id] = listener
+            socketsById[id] = ws
+            ws
+        }
+
+        val binding = object : EdgeNetworkBinding {
+            override val networkEpoch: String = "net:wifi:ka-app"
+            override val socketFactory: SocketFactory = SocketFactory.getDefault()
+            override val wifiSocketFactory: SocketFactory = SocketFactory.getDefault()
+            override fun resolveAll(hostname: String): List<InetAddress> = emptyList()
+            override fun isLost(): Boolean = false
+            override fun observeNetPath(): JsonObject = buildJsonObject {}
+            override fun wifiInfo(): EdgeWifiInfo = EdgeWifiInfo(
+                available = true,
+                interfaceName = "wlan0",
+                ipv4 = "192.168.50.12",
+                prefixLength = 24,
+                cidr = EdgeSsrfGuard.ipv4SubnetCidr("192.168.50.12", 24),
+                ipv6 = emptyList(),
+                gateway = "192.168.50.1",
+                dnsServers = listOf("192.168.50.1"),
+                vpnActive = false,
+                vpnLockdown = false,
+            )
+        }
+
+        val http = object : HTTPTransport {
+            override suspend fun send(request: HTTPRequest): Pair<ByteArray, HTTPResponse> {
+                val id = request.url.substringAfter("/edge/tunnels/").substringBefore("/")
+                val body = if (request.url.endsWith("/accept")) {
+                    """{"ok":true,"tunnelId":"$id","attachToken":"tok-$id","wsPath":"/edge/tunnel/ws","expiresAt":0,"idleTimeoutSec":180}"""
+                } else {
+                    """{"ok":true,"tunnelId":"$id","state":"closed"}"""
+                }
+                return body.toByteArray() to HTTPResponse(200)
+            }
+
+            override suspend fun <T> stream(request: HTTPRequest, read: suspend (HTTPResponse, Flow<ByteArray>) -> T): T =
+                read(HTTPResponse(200), emptyFlow())
+        }
+        val api = AgentSwitchAPI(
+            endpoints = object : EndpointProviding {
+                override suspend fun endpoint(): APIEndpoint = APIEndpoint("127.0.0.1", 4713, EndpointKind.Lan)
+                override suspend fun reportFailure(endpoint: APIEndpoint) {}
+            },
+            transport = http,
+            token = "dev-tok",
+        )
+        val macA = ServerProfile("Mac A", 4713, "aa".repeat(32), listOf("192.168.50.2"), emptyList(), "", "dev-a", 0L)
+
+        try {
+            val follower = com.agentswitch.android.platform.Follower(
+                context = null,
+                settings = null,
+                notifier = null,
+                notifierAllowed = { notifAllowed.get() },
+                startService = {
+                    startServiceCalls++
+                    startServiceSucceeds.get()
+                },
+            )
+            val controller = AndroidEdgeController(
+                context = null,
+                settings = null,
+                scope = scope,
+                readSetting = { settings[it] },
+                writeSetting = { k, v -> if (v == null) settings.remove(k) else settings[k] = v },
+                bootMonoMs = { mono.get() },
+                tunnelWsConnector = fakeConnector,
+                networkProviderOverride = { binding },
+            )
+            controller.attachFollower(follower)
+            controller.updateNodeEnabled(macA.fingerprint, macA.deviceId, true)
+            controller.syncRuntime(api = api, profile = macA, connected = true, inFront = true, locked = false, pairedPorts = setOf(4713))
+            val exp = System.currentTimeMillis() + 300_000L
+
+            // 1) When notifications are NOT allowed -> canKeepTunnelAliveInBackground == false; even passing true forces false & does NOT start FollowService!
+            assertFalse(controller.canKeepTunnelAliveInBackground)
+            controller.tunnelManager.onTunnelOpenRequested(
+                api, macA.fingerprint, "pe-a",
+                EdgeTunnelOpenRequest("tun-no-notif", "pe-a", "net:wifi:ka-app", "Mac A", "T1", 300, 180, exp),
+            )
+            assertTrue(controller.approveTunnel("tun-no-notif", keepAliveInBackground = true))
+            repeat(50) { if (socketsById["tun-no-notif"] != null) return@repeat; delay(20L) }
+            listenersById["tun-no-notif"]!!.onOpen(socketsById["tun-no-notif"]!!)
+            assertFalse(controller.tunnelSnapshot.primaryActive!!.keepAliveInBackground)
+            assertNull(follower.edgeTunnel.value)
+            assertEquals(0, startServiceCalls)
+            controller.stopTunnel("tun-no-notif")
+
+            // 2) Grant notifications -> opting in holds Follower without polling terminals (`shown == null`), survives background, and notification Stop clears all!
+            // Also verify synthetic canary privacy (Rev 2 §0.3, §1.4 #6): CANARY_TOKEN / CANARY_MAC_NAME / CANARY_SUBNET NEVER appear in EdgeTunnelNotice or lock-screen copy!
+            val canaryMac = "CANARY_MAC_NAME_ALICE"
+            val canarySubnet = "192.168.50.0/24"
+            val canaryToken = "tok-tun-ka-ok"
+            notifAllowed.set(true)
+            assertTrue(controller.canKeepTunnelAliveInBackground)
+            controller.tunnelManager.onTunnelOpenRequested(
+                api, macA.fingerprint, "pe-a",
+                EdgeTunnelOpenRequest("tun-ka-ok", "pe-a", "net:wifi:ka-app", canaryMac, "T2", 300, 180, exp),
+            )
+            assertTrue(controller.approveTunnel("tun-ka-ok", keepAliveInBackground = true))
+            repeat(50) { if (socketsById["tun-ka-ok"] != null) return@repeat; delay(20L) }
+            listenersById["tun-ka-ok"]!!.onOpen(socketsById["tun-ka-ok"]!!)
+            assertEquals(1, startServiceCalls)
+            val notice1 = follower.edgeTunnel.value
+            assertNotNull(notice1)
+            assertEquals(1, notice1.count)
+            val copy1 = com.agentswitch.android.platform.Follower.tunnelNotificationCopy(notice1, hasActiveTerminals = false)
+            assertEquals("LAN 跳板活跃", copy1.title)
+            assertEquals("停止", copy1.actionLabel)
+            val serialized1 = "${notice1}|${copy1.title}|${copy1.text}|${copy1.actionLabel}"
+            assertFalse(serialized1.contains(canaryMac), "lock-screen notification must NEVER contain requesterName")
+            assertFalse(serialized1.contains(canarySubnet), "lock-screen notification must NEVER contain allowedSubnet")
+            assertFalse(serialized1.contains(canaryToken), "lock-screen notification must NEVER contain attachToken")
+            assertTrue(follower.shouldKeepServiceRunning)
+            assertFalse(follower.shouldPollTerminals, "must NOT poll terminals when shown == null")
+
+            // Open a 2nd opted-in tunnel -> action label MUST switch to "全部停止" and title shows "(2)", still zero canary leakage!
+            controller.tunnelManager.onTunnelOpenRequested(
+                api, macA.fingerprint, "pe-a",
+                EdgeTunnelOpenRequest("tun-ka-ok2", "pe-a", "net:wifi:ka-app", canaryMac, "T2b", 300, 180, exp),
+            )
+            assertTrue(controller.approveTunnel("tun-ka-ok2", keepAliveInBackground = true))
+            repeat(50) { if (socketsById["tun-ka-ok2"] != null) return@repeat; delay(20L) }
+            listenersById["tun-ka-ok2"]!!.onOpen(socketsById["tun-ka-ok2"]!!)
+            val notice2 = follower.edgeTunnel.value!!
+            assertEquals(2, notice2.count)
+            val copy2 = com.agentswitch.android.platform.Follower.tunnelNotificationCopy(notice2, hasActiveTerminals = true)
+            assertEquals("LAN 跳板活跃 (2)", copy2.title)
+            assertEquals("全部停止", copy2.actionLabel)
+            val serialized2 = "${notice2}|${copy2.title}|${copy2.text}|${copy2.actionLabel}"
+            assertFalse(serialized2.contains(canaryMac))
+            assertFalse(serialized2.contains(canarySubnet))
+            assertFalse(serialized2.contains(canaryToken))
+
+            // Simulate FollowService.startForeground() succeeding + coexistence with terminal following (`shown != null`)
+            follower.onServiceForegroundStarted()
+            follower.shown.value = com.agentswitch.android.platform.Follower.Shown(state = null, mac = canaryMac)
+            controller.syncRuntime(api = api, profile = macA, connected = true, inFront = false, locked = false, pairedPorts = setOf(4713))
+            assertFalse(wsClosedById["tun-ka-ok"]!!.get(), "opted-in tunnel must stay alive in background while service is active")
+            assertFalse(wsClosedById["tun-ka-ok2"]!!.get())
+
+            // Simulate tapping "全部停止" on persistent notification -> stops ALL tunnels, leaves terminal following (`shown != null`) intact!
+            follower.handleStopEdgeTunnelsAction()
+            // Repeated Stop is idempotent
+            follower.handleStopEdgeTunnelsAction()
+            assertTrue(wsClosedById["tun-ka-ok"]!!.get())
+            assertTrue(wsClosedById["tun-ka-ok2"]!!.get())
+            assertTrue(controller.tunnelSnapshot.activeTunnels.isEmpty())
+            assertNull(follower.edgeTunnel.value)
+            assertNotNull(follower.shown.value, "stopping Edge tunnels must NOT disturb active terminal following")
+            assertTrue(follower.shouldKeepServiceRunning)
+            assertTrue(follower.shouldPollTerminals)
+            // Clearing `shown` now releases service hold completely
+            follower.shown.value = null
+            assertFalse(follower.shouldKeepServiceRunning)
+
+            // 3) App Lock (`locked = true`) IMMEDIATELY revokes opted-in tunnel even while FollowService is active (Rev 2 §1.2)
+            controller.syncRuntime(api = api, profile = macA, connected = true, inFront = true, locked = false, pairedPorts = setOf(4713))
+            controller.tunnelManager.onTunnelOpenRequested(
+                api, macA.fingerprint, "pe-a",
+                EdgeTunnelOpenRequest("tun-ka-applock", "pe-a", "net:wifi:ka-app", "Mac A", "T3a", 300, 180, exp),
+            )
+            assertTrue(controller.approveTunnel("tun-ka-applock", keepAliveInBackground = true))
+            repeat(50) { if (socketsById["tun-ka-applock"] != null) return@repeat; delay(20L) }
+            listenersById["tun-ka-applock"]!!.onOpen(socketsById["tun-ka-applock"]!!)
+            follower.onServiceForegroundStarted()
+            controller.syncRuntime(api = api, profile = macA, connected = true, inFront = false, locked = true, pairedPorts = setOf(4713))
+            assertTrue(wsClosedById["tun-ka-applock"]!!.get(), "App Lock must immediately revoke opted-in background tunnel")
+            assertEquals("device_locked", controller.tunnelSnapshot.lastCloseReason)
+            assertNull(follower.edgeTunnel.value)
+
+            // 4) FollowService.onDestroy() while backgrounded (not app-locked) immediately revokes opted-in tunnel fail-closed
+            controller.syncRuntime(api = api, profile = macA, connected = true, inFront = true, locked = false, pairedPorts = setOf(4713))
+            controller.tunnelManager.onTunnelOpenRequested(
+                api, macA.fingerprint, "pe-a",
+                EdgeTunnelOpenRequest("tun-ka-kill", "pe-a", "net:wifi:ka-app", "Mac A", "T3", 300, 180, exp),
+            )
+            assertTrue(controller.approveTunnel("tun-ka-kill", keepAliveInBackground = true))
+            repeat(50) { if (socketsById["tun-ka-kill"] != null) return@repeat; delay(20L) }
+            listenersById["tun-ka-kill"]!!.onOpen(socketsById["tun-ka-kill"]!!)
+            follower.onServiceForegroundStarted()
+            controller.syncRuntime(api = api, profile = macA, connected = true, inFront = false, locked = false, pairedPorts = setOf(4713))
+            assertFalse(wsClosedById["tun-ka-kill"]!!.get())
+            follower.onServiceDestroyed()
+            assertTrue(wsClosedById["tun-ka-kill"]!!.get(), "service destroy must immediately revoke background tunnel fail-closed")
+            assertEquals("background_service_stopped", controller.tunnelSnapshot.lastCloseReason)
+            assertNull(follower.edgeTunnel.value)
+
+            // 5) startForegroundService throwing fails closed on background
+            startServiceSucceeds.set(false)
+            controller.syncRuntime(api = api, profile = macA, connected = true, inFront = true, locked = false, pairedPorts = setOf(4713))
+            controller.tunnelManager.onTunnelOpenRequested(
+                api, macA.fingerprint, "pe-a",
+                EdgeTunnelOpenRequest("tun-ka-failstart", "pe-a", "net:wifi:ka-app", "Mac A", "T4", 300, 180, exp),
+            )
+            assertTrue(controller.approveTunnel("tun-ka-failstart", keepAliveInBackground = true))
+            repeat(50) { if (socketsById["tun-ka-failstart"] != null) return@repeat; delay(20L) }
+            listenersById["tun-ka-failstart"]!!.onOpen(socketsById["tun-ka-failstart"]!!)
+            assertNull(follower.edgeTunnel.value)
+            controller.syncRuntime(api = api, profile = macA, connected = true, inFront = false, locked = false, pairedPorts = setOf(4713))
+            assertTrue(wsClosedById["tun-ka-failstart"]!!.get())
+            assertTrue(controller.tunnelSnapshot.activeTunnels.isEmpty())
+            assertFalse(controller.tunnelManager.hasWatchdogRunning)
+        } finally {
+            scope.cancel()
+        }
+    }
 }

@@ -18,7 +18,6 @@ import androidx.compose.runtime.setValue
 import com.agentswitch.android.AgentSwitchApp
 import com.agentswitch.android.AppSettings
 import com.agentswitch.android.MainActivity
-import com.agentswitch.android.R
 import com.agentswitch.kit.live.LiveState
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -27,18 +26,17 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
-// Following the Mac from behind (docs/app-v0.md §5b “后台跟随”, 2026-11-12): the Live Activity's counterpart on
-// Android, and what the iPhone cannot do.
+// Following the Mac from behind (docs/app-v0.md §5b “后台跟随”, 2026-11-12) and compliant Edge jump-tunnel keep-alive
+// (`Edge-Tunnel-Keepalive-Spec-8010.md` §1.3).
 //
-// Android freezes an app within seconds of its leaving the screen. Frozen, it asks the Mac nothing, so it learns of
-// nothing and notifies of nothing: a terminal that comes to need you, a turn that ends. While something is in
-// progress — a terminal at work — a foreground service keeps the app running and asking, and the service's
-// ongoing notification says what is in progress (the summary the iPhone's Live Activity shows, `LiveSummary`). With
-// nothing in progress there is no service and no notification, and the phone is left alone.
-//
-// Three parts: `FollowRule` (when), `Follower` (what is shown; starts the service), `FollowService` (keeps asking).
+// Android freezes an app within seconds of its leaving the screen. While something is in progress — a terminal at work
+// or an explicitly opted-in LAN jump tunnel — a single `connectedDevice` foreground service keeps the process alive and
+// displays a non-secret ongoing notification. When neither terminals nor tunnels need it, the service and WakeLocks stop
+// immediately.
 
 /**
  * When the Mac is followed, given what is in progress: while anything runs; and for [lingerMs] after the last of it
@@ -69,35 +67,101 @@ class FollowRule(private val lingerMs: Long = defaultLingerMs) {
 }
 
 /** What is in progress as the ongoing notification says it, and whether the service that owns it should be running. */
-class Follower(context: Context, private val settings: AppSettings, private val notifier: Notifier) {
-    private val context = context.applicationContext
-    private val manager: NotificationManager? = context.getSystemService(NotificationManager::class.java)
+class Follower internal constructor(
+    context: Context?,
+    private val settings: AppSettings?,
+    private val notifier: Notifier?,
+    private val notifierAllowed: () -> Boolean,
+    private val startService: () -> Boolean,
+) {
+    constructor(context: Context, settings: AppSettings, notifier: Notifier) : this(
+        context = context.applicationContext,
+        settings = settings,
+        notifier = notifier,
+        notifierAllowed = { notifier.allowed },
+        startService = {
+            try {
+                context.applicationContext.startForegroundService(Intent(context.applicationContext, FollowService::class.java))
+                true
+            } catch (_: Exception) {
+                false
+            }
+        },
+    )
+
+    private val context: Context? = context?.applicationContext
+    private val manager: NotificationManager? = this.context?.getSystemService(NotificationManager::class.java)
     private val rule = FollowRule()
 
-    /** What the notification shows: the summary and the Mac's name. */
+    /** What the notification shows for terminal following: the summary and the Mac's name. */
     data class Shown(val state: LiveState?, val mac: String)
 
-    /** What the service shows now; null: nothing is followed, and a running service ends itself. */
+    /**
+     * Strictly privacy-minimized ongoing-notification summary for explicitly opted-in background Edge jump tunnels
+     * (`Edge-Tunnel-Keepalive-Spec-8010.md` Rev 2 §0.3, §1.3).
+     * NEVER carries tokens, epochs, credentials, `requesterName`, `allowedSubnet`, or target hosts.
+     */
+    data class EdgeTunnelNotice(
+        val count: Int,
+        val expiresAtEpochMs: Long,
+    )
+
+    /** Pure privacy-minimized lock-screen notification copy for unit-test canary assertions (§1.3, §1.4 #6). */
+    internal data class TunnelNotificationCopy(
+        val title: String,
+        val text: String,
+        val actionLabel: String,
+    )
+
+    /** What the service shows for terminal following; null: no terminal following active. */
     val shown = MutableStateFlow<Shown?>(null)
+
+    /** Active opted-in Edge jump tunnel hold; null: no tunnel hold active. */
+    val edgeTunnel = MutableStateFlow<EdgeTunnelNotice?>(null)
+
+    /** Invoked immediately when user taps "停止 / Stop" on the ongoing tunnel notification. */
+    var onEdgeTunnelStopRequested: (() -> Unit)? = null
+
+    /**
+     * Fail-closed foreground-service liveness callback:
+     * - `true` ONLY after `FollowService.startForeground(...)` actually succeeds.
+     * - `false` on `startForegroundService` failure, `startForeground` failure, missing notification permission, or `onDestroy()`.
+     */
+    var onEdgeTunnelServiceStateChanged: ((Boolean) -> Unit)? = null
 
     /** Set as the service is asked for and cleared as it ends: it is asked for once. */
     internal var running = false
+
+    /** True ONLY while `FollowService.startForeground(...)` has succeeded and `onDestroy()` has not run. */
+    @Volatile
+    internal var foregroundActive = false
+
     private var last: Pair<LiveState?, String> = null to "Mac"
 
+    val notificationsAllowed: Boolean
+        get() = notifierAllowed()
+
+    val shouldKeepServiceRunning: Boolean
+        get() = shown.value != null || edgeTunnel.value != null
+
+    /** Terminal/room polling runs ONLY when terminal following is active — NEVER solely for an Edge tunnel (§1.3). */
+    val shouldPollTerminals: Boolean
+        get() = shown.value != null
+
     /** Settings › Alerts & Voice › Follow in Background. */
-    var enabled: Boolean by mutableStateOf(settings.bool(KEY, true))
+    var enabled: Boolean by mutableStateOf(settings?.bool(KEY, true) ?: true)
         private set
 
     fun choose(on: Boolean) {
         enabled = on
-        settings.putBool(KEY, on)
+        settings?.putBool(KEY, on)
         sync(last.first, last.second)
     }
 
     init {
         manager?.createNotificationChannel(
             NotificationChannel(CHANNEL, "In Progress", NotificationManager.IMPORTANCE_LOW).apply {
-                description = "有终端在工作时显示；这期间应用在后台保持连接。"
+                description = "有终端在工作或反向隧道保活时显示；这期间应用在后台保持连接。"
                 setShowBadge(false)
             },
         )
@@ -111,38 +175,117 @@ class Follower(context: Context, private val settings: AppSettings, private val 
     fun sync(state: LiveState?, mac: String, ending: Boolean = false) {
         last = state to mac
         // An end still to come only keeps a following going, it starts none.
-        val follows = enabled && notifier.allowed && rule.follows(state, System.currentTimeMillis(), ending = ending && shown.value != null)
+        val follows = enabled && notifierAllowed() && rule.follows(state, System.currentTimeMillis(), ending = ending && shown.value != null)
         shown.value = if (follows) Shown(state, mac) else null
-        if (shown.value != null && !running) start()
+        if (shown.value != null && !running) start(forEdgeTunnel = false)
     }
 
-    private fun start() {
-        running = true
-        try {
-            context.startForegroundService(Intent(context, FollowService::class.java))
-        } catch (_: Exception) {
-            // Asked for from behind, later than Android allows: the next change seen in front starts it.
-            running = false
+    /**
+     * Sync the Edge jump-tunnel foreground-service hold (`Edge-Tunnel-Keepalive-Spec-8010.md` §1.3).
+     * Fail-closed when notifications are disallowed or service startup throws.
+     */
+    fun syncEdgeTunnel(notice: EdgeTunnelNotice?) {
+        if (notice == null) {
+            edgeTunnel.value = null
+            return
+        }
+        if (!notifierAllowed()) {
+            edgeTunnel.value = null
+            onEdgeTunnelServiceStateChanged?.invoke(false)
+            return
+        }
+        edgeTunnel.value = notice
+        if (foregroundActive) {
+            onEdgeTunnelServiceStateChanged?.invoke(true)
+        } else if (!running) {
+            start(forEdgeTunnel = true)
         }
     }
 
-    /** The ongoing notification for `shown` (null: the moment before the service ends). */
-    internal fun notification(shown: Shown?): Notification {
+    internal fun onServiceForegroundStarted() {
+        running = true
+        foregroundActive = true
+        onEdgeTunnelServiceStateChanged?.invoke(true)
+    }
+
+    internal fun onServiceForegroundFailed() {
+        running = false
+        foregroundActive = false
+        edgeTunnel.value = null
+        onEdgeTunnelServiceStateChanged?.invoke(false)
+    }
+
+    internal fun onServiceDestroyed() {
+        running = false
+        foregroundActive = false
+        edgeTunnel.value = null
+        onEdgeTunnelServiceStateChanged?.invoke(false)
+    }
+
+    internal fun handleStopEdgeTunnelsAction() {
+        val cb = onEdgeTunnelStopRequested
+        if (cb != null) {
+            cb.invoke()
+        } else {
+            edgeTunnel.value = null
+        }
+    }
+
+    private fun start(forEdgeTunnel: Boolean) {
+        running = true
+        val started = startService()
+        if (!started) {
+            // Asked for from behind, later than Android allows, or blocked by OS: fail closed for tunnels!
+            running = false
+            foregroundActive = false
+            if (forEdgeTunnel || edgeTunnel.value != null) {
+                edgeTunnel.value = null
+                onEdgeTunnelServiceStateChanged?.invoke(false)
+            }
+        }
+    }
+
+    /** The ongoing notification for `shown` and/or active opted-in `tunnel` (strictly non-secret). */
+    internal fun notification(shown: Shown?, tunnel: EdgeTunnelNotice? = edgeTunnel.value): Notification {
+        val ctx = requireNotNull(context) { "Follower.notification requires Android Context" }
         val state = shown?.state
         val lead = state?.lead
         val single = state?.rows?.singleOrNull()
-        val open = if (single != null) Intent(Intent.ACTION_VIEW, Uri.parse(single.link), context, MainActivity::class.java)
-        else Intent(context, MainActivity::class.java)
+        val open = if (tunnel == null && single != null) {
+            Intent(Intent.ACTION_VIEW, Uri.parse(single.link), ctx, MainActivity::class.java)
+        } else {
+            Intent(ctx, MainActivity::class.java)
+        }
         open.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-        val builder = Notification.Builder(context, CHANNEL)
-            .setSmallIcon(StatusIcon.of(context))
+        val builder = Notification.Builder(ctx, CHANNEL)
+            .setSmallIcon(StatusIcon.of(ctx))
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setShowWhen(false)
-            .setCategory(Notification.CATEGORY_PROGRESS)
-            .setContentIntent(PendingIntent.getActivity(context, 0, open, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE))
+            .setCategory(if (tunnel != null) Notification.CATEGORY_SERVICE else Notification.CATEGORY_PROGRESS)
+            .setContentIntent(PendingIntent.getActivity(ctx, 0, open, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE))
         // Shown at once: by default Android holds a service's notification back for ten seconds.
         if (Build.VERSION.SDK_INT >= 31) builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
+
+        if (tunnel != null) {
+            val copy = tunnelNotificationCopy(tunnel, hasActiveTerminals = state != null && lead != null)
+            val stopIntent = Intent(ctx, FollowService::class.java).setAction(ACTION_STOP_EDGE_TUNNELS)
+            val stopPending = PendingIntent.getService(
+                ctx,
+                STOP_TUNNEL_REQUEST_CODE,
+                stopIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            builder
+                .setContentTitle(copy.title)
+                .setContentText(copy.text)
+                .addAction(Notification.Action.Builder(null, copy.actionLabel, stopPending).build())
+            if (tunnel.expiresAtEpochMs > 0L) {
+                builder.setShowWhen(true).setWhen(tunnel.expiresAtEpochMs).setUsesChronometer(true).setChronometerCountDown(true)
+            }
+            return builder.build()
+        }
+
         if (state == null || lead == null) return builder.setContentTitle(if (shown == null) "AgentSwitch" else "Finishing").build()
         builder.setSubText(shown.mac)
         if (single != null) {
@@ -161,9 +304,35 @@ class Follower(context: Context, private val settings: AppSettings, private val 
         const val CHANNEL = "following"
         const val ID = 1
         const val KEY = "followInBackground"
+        const val ACTION_STOP_EDGE_TUNNELS = "com.agentswitch.android.action.STOP_EDGE_TUNNELS"
+        private const val STOP_TUNNEL_REQUEST_CODE = 4719
 
         /** How often the Mac is asked from behind. In front the pages ask (every 4 seconds); behind, less often. */
         const val pollMs = 5_000L
+
+        /** Bounded WakeLock window for opted-in background Edge jump tunnels (30s hold, renewed every 20s). */
+        const val TUNNEL_WAKE_HOLD_MS = 30_000L
+        const val TUNNEL_WAKE_RENEW_MS = 20_000L
+
+        /**
+         * Build strictly privacy-minimized lock-screen notification copy (`Edge-Tunnel-Keepalive-Spec-8010.md` Rev 2 §0.3, §1.3):
+         * shows ONLY active tunnel count and exact stop scope (`停止` for 1, `全部停止` for >1) — NEVER `requesterName`,
+         * `allowedSubnet`, tokens, or target hosts.
+         */
+        internal fun tunnelNotificationCopy(
+            tunnel: EdgeTunnelNotice,
+            hasActiveTerminals: Boolean = false,
+        ): TunnelNotificationCopy {
+            val n = tunnel.count.coerceAtLeast(1)
+            val title = if (n > 1) "LAN 跳板活跃 ($n)" else "LAN 跳板活跃"
+            val actionLabel = if (n > 1) "全部停止" else "停止"
+            val text = if (hasActiveTerminals) {
+                "后台保活中 · 含活跃终端 · 点击「$actionLabel」立即断开"
+            } else {
+                "后台保活中 · 解锁应用查看详情或点击「$actionLabel」"
+            }
+            return TunnelNotificationCopy(title = title, text = text, actionLabel = actionLabel)
+        }
 
         private fun word(row: LiveState.Row): String = if (row.needsYou) "Needs You" else "Busy"
 
@@ -177,67 +346,107 @@ class Follower(context: Context, private val settings: AppSettings, private val 
 }
 
 /**
- * The service behind [Follower]: for as long as it runs the app is not frozen, and while the app is not in front it
- * asks the Mac every [Follower.pollMs] what the terminals are doing and what waits in the rooms — which is what posts
- * the notifications (`AppModel.refreshTerminals`, `AppModel.refreshRoomAttention`, `AppModel.refreshLive`). It ends itself when [Follower]
- * shows nothing.
- *
- * Its kind is `connectedDevice` (a paired Mac, reached over the network): no limit of hours a day, as `dataSync` has.
- * The processor is kept awake from one asking to the next, by a lock that lets go by itself if the asking ever stops;
- * with the screen off a timer does not run otherwise.
+ * The service behind [Follower]:
+ * - Keeps the app unfrozen while either terminal following (`follower.shown != null`) OR an explicitly opted-in Edge
+ *   jump tunnel (`follower.edgeTunnel != null`) is active, and stops immediately once BOTH become null.
+ * - Terminal/room polling runs ONLY when `follower.shown != null` (zero terminal polling when holding solely for a
+ *   jump tunnel).
+ * - Holds a bounded `PARTIAL_WAKE_LOCK` (`30s` acquired, renewed every `20s`) while `follower.edgeTunnel != null` and
+ *   releases it immediately when `edgeTunnel` clears or `onDestroy()` runs.
+ * - Handles one-tap notification Stop (`ACTION_STOP_EDGE_TUNNELS`) immediately via `follower.handleStopEdgeTunnelsAction()`.
  */
 class FollowService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var wake: PowerManager.WakeLock? = null
+    private var tunnelWake: PowerManager.WakeLock? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_NOT_STICKY
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == Follower.ACTION_STOP_EDGE_TUNNELS) {
+            (application as AgentSwitchApp).follower.handleStopEdgeTunnelsAction()
+        }
+        return START_NOT_STICKY
+    }
 
     override fun onCreate() {
         super.onCreate()
         val app = application as AgentSwitchApp
         val follower = app.follower
         try {
-            startForeground(Follower.ID, follower.notification(follower.shown.value), ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+            startForeground(
+                Follower.ID,
+                follower.notification(follower.shown.value, follower.edgeTunnel.value),
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE,
+            )
         } catch (_: Exception) {
+            follower.onServiceForegroundFailed()
             stopSelf()
             return
         }
-        follower.running = true
-        wake = getSystemService(PowerManager::class.java)?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AgentSwitch:follow")?.apply { setReferenceCounted(false) }
+        follower.onServiceForegroundStarted()
+        val power = getSystemService(PowerManager::class.java)
+        wake = power?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AgentSwitch:follow")?.apply { setReferenceCounted(false) }
+        tunnelWake = power?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AgentSwitch:edgeTunnel")?.apply { setReferenceCounted(false) }
         val manager = getSystemService(NotificationManager::class.java)
         scope.launch {
-            follower.shown.collect { shown ->
-                if (shown == null) {
+            combine(follower.shown, follower.edgeTunnel) { shown, tunnel -> shown to tunnel }.collect { (shown, tunnel) ->
+                if (shown == null && tunnel == null) {
+                    releaseTunnelWake()
                     stopForeground(STOP_FOREGROUND_REMOVE)
                     stopSelf()
-                } else manager?.notify(Follower.ID, follower.notification(shown))
+                } else {
+                    if (tunnel == null) releaseTunnelWake()
+                    manager?.notify(Follower.ID, follower.notification(shown, tunnel))
+                }
             }
         }
+        // Bounded PARTIAL_WAKE_LOCK strictly while an opted-in Edge tunnel is active (never held when idle).
+        scope.launch {
+            while (true) {
+                if (follower.edgeTunnel.value != null) {
+                    tunnelWake?.acquire(Follower.TUNNEL_WAKE_HOLD_MS)
+                    delay(Follower.TUNNEL_WAKE_RENEW_MS)
+                } else {
+                    releaseTunnelWake()
+                    follower.edgeTunnel.first { it != null }
+                }
+            }
+        }
+        // Terminal/room polling runs ONLY when `follower.shouldPollTerminals` (`shown != null`), never solely for tunnels.
         scope.launch {
             val model = app.model
             while (true) {
-                if (!model.inFront) {
-                    wake?.acquire(Follower.pollMs * 6)
-                    try {
-                        model.refreshTerminals()
-                        model.refreshRoomAttention()
-                        model.refreshLive()
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (_: Exception) {
+                if (follower.shouldPollTerminals) {
+                    if (!model.inFront) {
+                        wake?.acquire(Follower.pollMs * 6)
+                        try {
+                            model.refreshTerminals()
+                            model.refreshRoomAttention()
+                            model.refreshLive()
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                        }
                     }
+                    delay(Follower.pollMs)
+                } else {
+                    wake?.let { if (it.isHeld) it.release() }
+                    follower.shown.first { it != null }
                 }
-                delay(Follower.pollMs)
             }
         }
+    }
+
+    private fun releaseTunnelWake() {
+        tunnelWake?.let { if (it.isHeld) it.release() }
     }
 
     override fun onDestroy() {
         scope.cancel()
         wake?.let { if (it.isHeld) it.release() }
-        (application as AgentSwitchApp).follower.running = false
+        releaseTunnelWake()
+        (application as AgentSwitchApp).follower.onServiceDestroyed()
         super.onDestroy()
     }
 }

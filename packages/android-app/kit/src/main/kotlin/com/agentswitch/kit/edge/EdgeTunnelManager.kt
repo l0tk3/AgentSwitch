@@ -163,6 +163,8 @@ class EdgeTunnelManager(
     private var clockUntrusted: Boolean = false
 
     private var gate: EdgeGateState = EdgeGateState()
+    /** True ONLY while Android's `FollowService` foreground hold is actively running (`Edge-Tunnel-Keepalive-Spec-8010.md` §1.2). */
+    private var backgroundServiceActive: Boolean = false
     private val tunnels = LinkedHashMap<String, TunnelSession>()
     // Bounded in-memory tombstones so stopped/denied/closed tunnelIds can never be re-queued on duplicate SSE (#7947 A1).
     private val closedTunnelIds = LinkedHashSet<String>()
@@ -225,12 +227,35 @@ class EdgeTunnelManager(
         if (changed) onStateChanged(snap)
     }
 
-    /** Update foreground/lock/enabled gate; any drop in foreground/unlock/enabled immediately tears down all tunnels (§4.3). */
+    /**
+     * Update foreground/lock/enabled gate (`Edge-Tunnel-Keepalive-Spec-8010.md` §1.2):
+     * - ALL `PENDING_APPROVAL` requests are immediately rejected on background/lock/disable.
+     * - Foreground-only tunnels (`keepAliveInBackground == false`) are immediately revoked on background/lock.
+     * - Opted-in tunnels (`keepAliveInBackground == true`) survive background/lock ONLY while
+     *   `backgroundServiceActive == true && enabled && localNetwork == granted && wifi.available && !vpnLockdown`.
+     */
     fun onGateChanged(next: EdgeGateState) {
         val (plans, changed, snap) = synchronized(stateLock) {
             gate = next
             val nowMono = sampleBootMonoLocked()
             val td = assertFreshLocked(nowMono)
+            Triple(td, td.isNotEmpty(), buildSnapshotLocked(nowMono))
+        }
+        executeTeardowns(plans)
+        if (changed) onStateChanged(snap)
+    }
+
+    /**
+     * Report whether the OS foreground keep-alive service (`FollowService`) is actively holding the process
+     * (`Edge-Tunnel-Keepalive-Spec-8010.md` §1.2–§1.3). Flipping `true -> false` while backgrounded/locked immediately
+     * revokes opted-in tunnels fail-closed with `background_service_stopped`.
+     */
+    fun updateBackgroundService(active: Boolean) {
+        val (plans, changed, snap) = synchronized(stateLock) {
+            val dropped = backgroundServiceActive && !active
+            backgroundServiceActive = active
+            val nowMono = sampleBootMonoLocked()
+            val td = assertFreshLocked(nowMono, serviceJustDropped = dropped)
             Triple(td, td.isNotEmpty(), buildSnapshotLocked(nowMono))
         }
         executeTeardowns(plans)
@@ -455,8 +480,11 @@ class EdgeTunnelManager(
      * Explicit foreground user approval (`Allow` button tap).
      * Runs synchronous inline `assertFresh()` FIRST; returns `false` without activating if expired, locked,
      * backgrounded, network-drifted, or clock-untrusted.
+     *
+     * [keepAliveInBackground] defaults to `false` (fail-closed) and only takes effect when opted in on the approval UI
+     * AND `FollowService` is actively running (`Edge-Tunnel-Keepalive-Spec-8010.md` §1.1–§1.2).
      */
-    fun approveTunnel(tunnelId: String): Boolean {
+    fun approveTunnel(tunnelId: String, keepAliveInBackground: Boolean = false): Boolean {
         var acceptArgs: AcceptDispatch? = null
         val (plans, changed, snap) = synchronized(stateLock) {
             val nowMono = sampleBootMonoLocked()
@@ -505,6 +533,7 @@ class EdgeTunnelManager(
             }
 
             session.state = EdgeTunnelState.ACCEPTED
+            session.keepAliveInBackground = keepAliveInBackground
             session.acceptedMonoMs = nowMono
             session.attachDeadlineMonoMs = nowMono + ATTACH_TIMEOUT_MS
             session.hardDeadlineMonoMs = nowMono + session.ttlSec * 1_000L
@@ -1730,32 +1759,52 @@ class EdgeTunnelManager(
     private fun sampleBootMonoNoMutateLocked(): Long? =
         if (clockUntrusted || lastBootMonoSample == Long.MIN_VALUE) null else lastBootMonoSample
 
-    private fun assertFreshLocked(nowMono: Long?): List<TeardownPlan> {
+    private fun assertFreshLocked(nowMono: Long?, serviceJustDropped: Boolean = false): List<TeardownPlan> {
         val plans = ArrayList<TeardownPlan>()
+        val inForegroundAndUnlocked = gate.isForeground && gate.isDeviceUnlocked && gate.isAppUnlocked
         val iter = tunnels.values.iterator()
         while (iter.hasNext()) {
             val s = iter.next()
+            val wifi = s.binding.wifiInfo()
             val reason: String? = when {
                 nowMono == null -> "clock_untrusted"
-                !gate.canAcceptNewJob -> if (s.state == EdgeTunnelState.PENDING_APPROVAL) {
-                    EdgeErrorCode.APPROVAL_UNAVAILABLE.wire
-                } else {
-                    "gate_closed"
-                }
-                s.binding.isLost() || s.binding.isWifiLost() -> EdgeErrorCode.EDGE_WIFI_UNAVAILABLE.wire
+                !gate.enabled -> EdgeErrorCode.EDGE_DISABLED.wire
+                !gate.isAppUnlocked -> "device_locked"
+                s.binding.isLost() || s.binding.isWifiLost() || wifi == null || !wifi.available ->
+                    EdgeErrorCode.EDGE_WIFI_UNAVAILABLE.wire
+                wifi.vpnLockdown -> EdgeErrorCode.EDGE_VPN_LOCKDOWN.wire
                 s.binding.localNetworkPermission() != "granted" -> EdgeErrorCode.EDGE_PERMISSION_DENIED.wire
-                s.state == EdgeTunnelState.PENDING_APPROVAL && nowMono >= s.approvalDeadlineMonoMs ->
-                    EdgeErrorCode.EDGE_EXPIRED.wire
-                (s.state == EdgeTunnelState.ACCEPTED || s.state == EdgeTunnelState.OPENING) &&
-                    (nowMono >= s.attachDeadlineMonoMs || nowMono >= s.hardDeadlineMonoMs) ->
-                    if (nowMono >= s.hardDeadlineMonoMs) "ttl_expired" else "attach_timeout"
-                s.state == EdgeTunnelState.ACTIVE && nowMono >= s.hardDeadlineMonoMs ->
-                    "ttl_expired"
-                s.state == EdgeTunnelState.ACTIVE && (nowMono - s.lastActivityMonoMs) >= s.idleTimeoutSec * 1_000L ->
-                    "idle_timeout"
-                s.state == EdgeTunnelState.ACTIVE && (nowMono - s.lastPongMonoMs) >= PONG_DEADLINE_MS ->
-                    "pong_timeout"
-                else -> null
+                s.state == EdgeTunnelState.PENDING_APPROVAL -> when {
+                    !inForegroundAndUnlocked -> EdgeErrorCode.APPROVAL_UNAVAILABLE.wire
+                    nowMono >= s.approvalDeadlineMonoMs -> EdgeErrorCode.EDGE_EXPIRED.wire
+                    else -> null
+                }
+                s.state == EdgeTunnelState.ACCEPTED || s.state == EdgeTunnelState.OPENING -> when {
+                    // In-flight approvals (not yet ACTIVE) MUST abort immediately on background/lock — never resurrect on late callbacks (§0.1, §1.2).
+                    !inForegroundAndUnlocked ->
+                        if (!gate.isForeground) "app_backgrounded" else "device_locked"
+                    nowMono >= s.hardDeadlineMonoMs -> "ttl_expired"
+                    nowMono >= s.attachDeadlineMonoMs -> "attach_timeout"
+                    else -> null
+                }
+                else -> when {
+                    s.state == EdgeTunnelState.ACTIVE && nowMono >= s.hardDeadlineMonoMs ->
+                        "ttl_expired"
+                    s.state == EdgeTunnelState.ACTIVE && (nowMono - s.lastActivityMonoMs) >= s.idleTimeoutSec * 1_000L ->
+                        "idle_timeout"
+                    s.state == EdgeTunnelState.ACTIVE && (nowMono - s.lastPongMonoMs) >= PONG_DEADLINE_MS ->
+                        "pong_timeout"
+                    !inForegroundAndUnlocked -> when {
+                        !s.keepAliveInBackground ->
+                            if (!gate.isForeground) "app_backgrounded" else "device_locked"
+                        !backgroundServiceActive ->
+                            if (serviceJustDropped) "background_service_stopped"
+                            else if (!gate.isForeground) "app_backgrounded"
+                            else "device_locked"
+                        else -> null
+                    }
+                    else -> null
+                }
             }
             if (reason != null) {
                 iter.remove()
@@ -1973,6 +2022,7 @@ class EdgeTunnelManager(
                     0L
                 },
                 expiresAt = s.expiresAtWall,
+                keepAliveInBackground = s.keepAliveInBackground,
             )
             if (s.state == EdgeTunnelState.PENDING_APPROVAL) {
                 if (pending == null) pending = item
@@ -2120,6 +2170,7 @@ class EdgeTunnelManager(
         val createdMonoMs: Long,
         val approvalDeadlineMonoMs: Long,
     ) {
+        var keepAliveInBackground: Boolean = false
         var acceptedMonoMs: Long = 0L
         var attachDeadlineMonoMs: Long = 0L
         var hardDeadlineMonoMs: Long = 0L

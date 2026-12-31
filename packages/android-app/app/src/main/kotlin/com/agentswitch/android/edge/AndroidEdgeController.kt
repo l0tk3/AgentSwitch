@@ -9,6 +9,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.agentswitch.android.AppModel
 import com.agentswitch.android.AppSettings
+import com.agentswitch.android.platform.Follower
+import com.agentswitch.android.platform.Notifier
 import com.agentswitch.kit.api.APIError
 import com.agentswitch.kit.api.AgentSwitchAPI
 import com.agentswitch.kit.connection.ConnectionState
@@ -76,6 +78,7 @@ class AndroidEdgeController(
     private val tunnelWsConnector: EdgeTunnelWebSocketConnector = OkHttpEdgeTunnelWebSocketConnector(),
     private val networkProviderOverride: (() -> EdgeNetworkBinding?)? = null,
     private val deviceInfoOverride: (() -> EdgeDeviceInfo?)? = null,
+    private val notificationsAllowedOverride: (() -> Boolean)? = null,
 ) {
     private val network: AndroidEdgeNetwork? = context?.let {
         AndroidEdgeNetwork(it) {
@@ -160,19 +163,83 @@ class AndroidEdgeController(
     private var isAppUnlocked: Boolean = true
     @Volatile
     private var pairedServerPorts: Set<Int> = emptySet()
+    @Volatile
+    private var boundFollower: Follower? = null
+    @Volatile
+    private var boundNotifier: Notifier? = null
 
     val isDeviceUnlocked: Boolean
         get() = credentials?.isDeviceUnlocked != false
 
-    /** Strictly in-memory reverse jump-host L4 TCP tunnel manager (`Edge-v1b-Contract-7846.md` Rev 5). */
+    /** True iff notification permission is currently granted so background/screen-off keep-alive can be opted in (§1.1). */
+    val canKeepTunnelAliveInBackground: Boolean
+        get() = notificationsAllowedOverride?.invoke()
+            ?: boundFollower?.notificationsAllowed
+            ?: boundNotifier?.allowed
+            ?: false
+
+    /** Strictly in-memory reverse jump-host L4 TCP tunnel manager (`Edge-v1b-Contract-7846.md` Rev 5, `#8010`). */
     val tunnelManager: EdgeTunnelManager = EdgeTunnelManager(
         scope = scope,
         networkProvider = { networkProviderOverride?.invoke() ?: network?.currentBinding() },
         forbiddenPortsProvider = { EdgeSsrfGuard.DEFAULT_CONTROL_PORTS + pairedServerPorts },
         bootMonoMs = bootMonoMs,
         wsConnector = tunnelWsConnector,
-        onStateChanged = { next -> tunnelSnapshot = next },
+        onStateChanged = { next ->
+            tunnelSnapshot = next
+            syncTunnelKeepAliveService(next)
+        },
     )
+
+    fun attachFollower(follower: Follower?) {
+        boundFollower?.let { prev ->
+            if (prev !== follower) {
+                prev.onEdgeTunnelStopRequested = null
+                prev.onEdgeTunnelServiceStateChanged = null
+                prev.syncEdgeTunnel(null)
+            }
+        }
+        boundFollower = follower
+        if (follower == null) {
+            tunnelManager.updateBackgroundService(false)
+            return
+        }
+        follower.onEdgeTunnelStopRequested = { stopAllTunnels() }
+        follower.onEdgeTunnelServiceStateChanged = { active ->
+            tunnelManager.updateBackgroundService(active && canKeepTunnelAliveInBackground)
+        }
+        tunnelManager.updateBackgroundService(follower.foregroundActive && canKeepTunnelAliveInBackground)
+        syncTunnelKeepAliveService(tunnelSnapshot)
+    }
+
+    fun attachNotifier(notifier: Notifier?) {
+        boundNotifier = notifier
+        if (!canKeepTunnelAliveInBackground) {
+            boundFollower?.syncEdgeTunnel(null)
+            tunnelManager.updateBackgroundService(false)
+        }
+    }
+
+    private fun syncTunnelKeepAliveService(snap: EdgeTunnelSnapshot) {
+        val follower = boundFollower ?: return
+        val optedIn = snap.activeTunnels.filter { it.keepAliveInBackground }
+        if (optedIn.isEmpty()) {
+            follower.syncEdgeTunnel(null)
+            return
+        }
+        if (!canKeepTunnelAliveInBackground) {
+            follower.syncEdgeTunnel(null)
+            tunnelManager.updateBackgroundService(false)
+            return
+        }
+        val maxExpiry = optedIn.maxOf { it.expiresAt }
+        follower.syncEdgeTunnel(
+            Follower.EdgeTunnelNotice(
+                count = optedIn.size,
+                expiresAtEpochMs = maxExpiry,
+            ),
+        )
+    }
 
     val coordinator: EdgeCoordinator = EdgeCoordinator(
         store = store,
@@ -347,7 +414,12 @@ class AndroidEdgeController(
             isDeviceUnlocked = deviceUnlocked,
             isAppUnlocked = isAppUnlocked,
         )
-        // Synchronously gate jump tunnels BEFORE async coordinator updates so lock/background/OFF closes sockets immediately (§4.3).
+        // Re-check notification permission fail-closed BEFORE gate transitions so revoked notifications cannot keep tunnels alive (§1.2).
+        if (!canKeepTunnelAliveInBackground) {
+            boundFollower?.syncEdgeTunnel(null)
+            tunnelManager.updateBackgroundService(false)
+        }
+        // Synchronously gate jump tunnels BEFORE async coordinator updates so lock/background/OFF closes non-opted-in sockets immediately (§1.2).
         tunnelManager.onGateChanged(gate)
         if (!connected || api == null) {
             tunnelManager.closeAll("disconnected", notifyServer = false)
@@ -499,8 +571,14 @@ class AndroidEdgeController(
         tunnelManager.onWake()
     }
 
-    /** Explicit foreground user approval (`Allow` button) for a pending jump tunnel (§1.1). */
-    fun approveTunnel(tunnelId: String): Boolean = tunnelManager.approveTunnel(tunnelId)
+    /**
+     * Explicit foreground user approval (`Allow` button) for a pending jump tunnel (§1.1).
+     * Forces [keepAliveInBackground] to `false` when notification permission is not granted (fail-closed).
+     */
+    fun approveTunnel(tunnelId: String, keepAliveInBackground: Boolean = false): Boolean {
+        val effectiveKeepAlive = keepAliveInBackground && canKeepTunnelAliveInBackground
+        return tunnelManager.approveTunnel(tunnelId, keepAliveInBackground = effectiveKeepAlive)
+    }
 
     /** Explicit foreground user denial (`Deny` button) for a pending jump tunnel (§1.1). */
     fun denyTunnel(tunnelId: String) = tunnelManager.denyTunnel(tunnelId)

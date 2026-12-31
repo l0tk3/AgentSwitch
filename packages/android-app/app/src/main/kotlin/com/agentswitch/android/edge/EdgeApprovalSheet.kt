@@ -300,7 +300,8 @@ internal fun EdgeSettingsPage(
                                 overflow = TextOverflow.Ellipsis,
                             )
                             Text(
-                                "${tunnel.requesterLabel} · ${tunnel.activeStreams} stream${if (tunnel.activeStreams == 1) "" else "s"}",
+                                "${tunnel.requesterLabel} · ${tunnel.activeStreams} stream${if (tunnel.activeStreams == 1) "" else "s"}" +
+                                    if (tunnel.keepAliveInBackground) " · Keep-Alive" else "",
                                 color = Theme.secondaryInk,
                                 style = mono(12),
                                 maxLines = 1,
@@ -703,10 +704,16 @@ fun RemoteMacApprovalSheet(
 @Composable
 fun EdgeTunnelApprovalSheet(
     tunnel: EdgeTunnelUiItem,
-    onAllow: () -> Unit,
+    notificationsAllowed: Boolean = false,
+    onAllow: (keepAliveInBackground: Boolean) -> Unit,
     onDeny: () -> Unit,
 ) {
     val classic = LocalLook.current.isClassic
+    // Always defaults to `false` per new `tunnelId` — never silently carries over across requests or permission restores (#8016 ①).
+    var keepAliveInBackground by remember(tunnel.tunnelId) { mutableStateOf(false) }
+    LaunchedEffect(notificationsAllowed) {
+        if (!notificationsAllowed) keepAliveInBackground = false
+    }
     var remainingMs by remember(tunnel.tunnelId) { mutableLongStateOf(tunnel.approvalRemainingMs.coerceAtLeast(0L)) }
     LaunchedEffect(tunnel.tunnelId) {
         while (remainingMs > 0L) {
@@ -731,7 +738,7 @@ fun EdgeTunnelApprovalSheet(
                 .padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 16.dp),
         ) {
             FormSection(
-                footer = "Jump tunnels are off by default. Nothing opens until you tap Allow, and locking or leaving AgentSwitch stops the tunnel immediately.",
+                footer = "Jump tunnels are off by default. Nothing opens until you tap Allow; without background keep-alive, locking or leaving AgentSwitch stops the tunnel immediately.",
             ) {
                 FormRow(first = true) {
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -766,6 +773,22 @@ fun EdgeTunnelApprovalSheet(
                 )
             }
 
+            FormSection(
+                footer = if (notificationsAllowed) {
+                    "默认关闭，仅对本次隧道生效。开启后切后台或息屏将通过常驻通知保持在线（App 主动上锁仍立即断开），随时可在应用顶栏或通知栏一键停止。"
+                } else {
+                    "需先开启通知权限才可后台保活；未授权时此开关强制关闭，切后台或锁屏将立即断开。"
+                },
+            ) {
+                ToggleRow(
+                    label = "后台/息屏保活（通过常驻通知，含一键停止）",
+                    checked = keepAliveInBackground && notificationsAllowed,
+                    first = true,
+                    enabled = notificationsAllowed,
+                    onChange = { keepAliveInBackground = it && notificationsAllowed },
+                )
+            }
+
             if (expired) {
                 FormSection {
                     NoteRow("This jump tunnel request has expired and will not activate.", first = true, color = Theme.failed)
@@ -791,7 +814,7 @@ fun EdgeTunnelApprovalSheet(
                 )
                 SquareButton(
                     word = if (expired) "Expired" else "Allow",
-                    onClick = onAllow,
+                    onClick = { onAllow(keepAliveInBackground && notificationsAllowed) },
                     modifier = Modifier.weight(1f),
                     prominent = true,
                     enabled = !expired,
@@ -889,7 +912,8 @@ fun EdgeActiveTunnelBanner(
                                 overflow = TextOverflow.Ellipsis,
                             )
                             Text(
-                                "${tunnel.allowedSubnet} · $stateLabel",
+                                "${tunnel.allowedSubnet} · $stateLabel" +
+                                    if (tunnel.keepAliveInBackground) " · Keep-Alive" else "",
                                 color = if (multiple) Theme.secondaryInk else Theme.ink,
                                 style = code(12),
                                 maxLines = 1,

@@ -217,7 +217,8 @@ fun RootView(model: AppModel, settings: AppSettings) {
                 Box(Modifier.fillMaxSize().background(Theme.base).clickable(remember { MutableInteractionSource() }, null) { }) {
                     com.agentswitch.android.edge.EdgeTunnelApprovalSheet(
                         tunnel = pendingTunnel,
-                        onAllow = { model.edge.approveTunnel(pendingTunnel.tunnelId) },
+                        notificationsAllowed = demo || model.edge.canKeepTunnelAliveInBackground,
+                        onAllow = { keepAlive -> model.edge.approveTunnel(pendingTunnel.tunnelId, keepAliveInBackground = keepAlive) },
                         onDeny = { model.edge.denyTunnel(pendingTunnel.tunnelId) },
                     )
                 }

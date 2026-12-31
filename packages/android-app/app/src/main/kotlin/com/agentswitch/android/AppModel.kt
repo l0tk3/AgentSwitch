@@ -117,6 +117,10 @@ class AppModel(
 
     /** Follows the Mac from behind while something is in progress (FollowService); null in sample screens and tests. */
     var follower: com.agentswitch.android.platform.Follower? = null
+        set(value) {
+            field = value
+            edge.attachFollower(value)
+        }
 
     /** The app is in front (its activity is resumed). */
     var inFront: Boolean by mutableStateOf(true)
@@ -143,6 +147,10 @@ class AppModel(
 
     /** The phone's own notifications; none in a preview or a test. */
     var notifier: Notifier? = null
+        set(value) {
+            field = value
+            edge.attachNotifier(value)
+        }
 
     /**
      * The terminal whose page is on screen and started (TerminalPage: in front and unlocked): nothing is notified of it

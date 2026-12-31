@@ -140,6 +140,7 @@ data class EdgeTunnelUiItem(
     val bytesOut: Long,
     val approvalRemainingMs: Long,
     val expiresAt: Long,
+    val keepAliveInBackground: Boolean = false,
 )
 
 data class EdgeTunnelSnapshot(

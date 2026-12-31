@@ -1278,6 +1278,248 @@ class EdgeV1bTunnelTests {
     }
 
     // =========================================================================
+    // 8. Compliant Per-Tunnel Background Keep-Alive (`Edge-Tunnel-Keepalive-Spec-8010.md` §1.4)
+    // =========================================================================
+
+    @Test
+    fun keepAliveOptedInSurvivesBackgroundAndLockWhilePendingAndForegroundOnlyRevokeImmediately() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val clock = FakeBootClock(10_000L)
+            val tracker = TrackingSocketFactory()
+            val binding = FakeWifiBinding(networkEpoch = "net:wifi:ka1", socketFactory = tracker)
+            val fakeHttp = FakeTunnelHttpTransport()
+            val fakeWsConnector = FakeWsConnector()
+            val api = makeApi(fakeHttp)
+
+            val manager = EdgeTunnelManager(
+                scope = scope,
+                networkProvider = { binding },
+                bootMonoMs = clock::now,
+                wsConnector = fakeWsConnector,
+                watchdogIntervalMs = 50_000L,
+            )
+            val openGate = EdgeGateState(enabled = true, isForeground = true, isDeviceUnlocked = true, isAppUnlocked = true)
+            manager.onGateChanged(openGate)
+            manager.updateBackgroundService(true)
+
+            // 1) Approve tun-ka WITH keepAliveInBackground = true
+            manager.onTunnelOpenRequested(api, "fp1", "pe-1", sampleRequest("tun-ka", "net:wifi:ka1"))
+            assertTrue(manager.approveTunnel("tun-ka", keepAliveInBackground = true))
+            waitUntil { fakeWsConnector.lastHeaders["X-Edge-Tunnel-Id"] == "tun-ka" }
+            val wsKa = fakeWsConnector.openLast()
+
+            // 2) Approve sibling tun-fg WITHOUT keepAliveInBackground (default false)
+            manager.onTunnelOpenRequested(api, "fp1", "pe-1", sampleRequest("tun-fg", "net:wifi:ka1"))
+            assertTrue(manager.approveTunnel("tun-fg", keepAliveInBackground = false))
+            waitUntil { fakeWsConnector.lastHeaders["X-Edge-Tunnel-Id"] == "tun-fg" }
+            val wsFg = fakeWsConnector.openLast()
+            assertEquals(2, manager.snapshot().activeTunnels.size)
+
+            // Background app -> foreground-only sibling MUST revoke immediately (`app_backgrounded`), opted-in survives!
+            manager.onGateChanged(openGate.copy(isForeground = false))
+            assertTrue(wsFg.closed.get(), "foreground-only sibling must close immediately on background")
+            assertFalse(wsKa.closed.get(), "opted-in tunnel with active service must survive background")
+            assertEquals(listOf("tun-ka"), manager.snapshot().activeTunnels.map { it.tunnelId })
+            assertTrue(manager.snapshot().activeTunnels.single().keepAliveInBackground)
+
+            // Also lock device while backgrounded -> opted-in still survives while service is active
+            manager.onGateChanged(openGate.copy(isForeground = false, isDeviceUnlocked = false))
+            assertFalse(wsKa.closed.get(), "opted-in tunnel with active service must survive screen lock")
+            assertEquals(1, manager.activeNonTerminalCount)
+
+            // New pending request while locked/backgrounded MUST still be rejected immediately (zero background approval!)
+            manager.onTunnelOpenRequested(api, "fp1", "pe-1", sampleRequest("tun-new-bg", "net:wifi:ka1"))
+            assertNull(manager.snapshot().pendingApproval)
+            waitUntil { fakeHttp.acceptCalls.any { it.first == "tun-new-bg" && it.second["errorCode"]?.jsonPrimitive?.content == "approval_unavailable" } }
+
+            // Return to foreground, queue a pending request, then background -> pending MUST immediately clear while opted-in survives!
+            manager.onGateChanged(openGate)
+            manager.onTunnelOpenRequested(api, "fp1", "pe-1", sampleRequest("tun-pending", "net:wifi:ka1"))
+            assertEquals("tun-pending", manager.snapshot().pendingApproval?.tunnelId)
+            manager.onGateChanged(openGate.copy(isForeground = false))
+            assertNull(manager.snapshot().pendingApproval, "pending request must always clear on background")
+            assertEquals(listOf("tun-ka"), manager.snapshot().activeTunnels.map { it.tunnelId })
+
+            // Flip backgroundServiceActive true -> false while backgrounded -> IMMEDIATE revoke (`background_service_stopped`) + 0 further frames!
+            manager.updateBackgroundService(false)
+            assertTrue(wsKa.closed.get())
+            assertEquals(0, manager.activeNonTerminalCount)
+            assertEquals("background_service_stopped", manager.snapshot().lastCloseReason)
+            wsKa.deliverFromServer(EdgeTunnelCodec.encodePing(77L))
+            assertNull(wsKa.pollFrame(streamId = 0L, timeoutMs = 100L), "must deliver zero frames after background_service_stopped")
+            assertFalse(manager.hasWatchdogRunning)
+            assertEquals(0, tracker.openCount.get())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun keepAliveWithoutServiceRevokesFailClosedAndStillObeysAllHardRevocations() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val clock = FakeBootClock(10_000L)
+            val localPerm = java.util.concurrent.atomic.AtomicReference("granted")
+            var currentBinding = FakeWifiBinding(
+                networkEpoch = "net:wifi:ka2",
+                socketFactory = TrackingSocketFactory(),
+                localPermissionProvider = { localPerm.get() },
+            )
+            val fakeHttp = FakeTunnelHttpTransport()
+            val fakeWsConnector = FakeWsConnector()
+            val api = makeApi(fakeHttp)
+            val openGate = EdgeGateState(enabled = true, isForeground = true, isDeviceUnlocked = true, isAppUnlocked = true)
+
+            val manager = EdgeTunnelManager(
+                scope = scope,
+                networkProvider = { currentBinding },
+                bootMonoMs = clock::now,
+                wsConnector = fakeWsConnector,
+                watchdogIntervalMs = 50_000L,
+            )
+            manager.onGateChanged(openGate)
+
+            // 1) Opted-in WITHOUT backgroundServiceActive -> fail-closed immediate revoke on background!
+            manager.updateBackgroundService(false)
+            manager.onTunnelOpenRequested(api, "fp1", "pe-1", sampleRequest("tun-nosvc", "net:wifi:ka2"))
+            assertTrue(manager.approveTunnel("tun-nosvc", keepAliveInBackground = true))
+            waitUntil { fakeWsConnector.lastHeaders["X-Edge-Tunnel-Id"] == "tun-nosvc" }
+            val wsNoSvc = fakeWsConnector.openLast()
+            manager.onGateChanged(openGate.copy(isForeground = false))
+            assertTrue(wsNoSvc.closed.get())
+            assertEquals(0, manager.activeNonTerminalCount)
+            assertEquals("app_backgrounded", manager.snapshot().lastCloseReason)
+
+            // Helper to start an opted-in tunnel with active service and put app in background
+            suspend fun startBackgroundOptedIn(id: String, ttlSec: Int = 300, idleSec: Int = 180): FakeWsSocket {
+                manager.onGateChanged(openGate)
+                manager.updateBackgroundService(true)
+                manager.onTunnelOpenRequested(api, "fp1", "pe-1", sampleRequest(id, currentBinding.networkEpoch!!, ttlSec = ttlSec, idleSec = idleSec))
+                assertTrue(manager.approveTunnel(id, keepAliveInBackground = true))
+                waitUntil { fakeWsConnector.lastHeaders["X-Edge-Tunnel-Id"] == id }
+                val ws = fakeWsConnector.openLast()
+                manager.onGateChanged(openGate.copy(isForeground = false, isDeviceUnlocked = false))
+                assertEquals(1, manager.activeNonTerminalCount)
+                return ws
+            }
+
+            // 2) edgeEnabled = false -> revokes immediately
+            val wsEdgeOff = startBackgroundOptedIn("tun-edge-off")
+            manager.onGateChanged(openGate.copy(enabled = false, isForeground = false, isDeviceUnlocked = false))
+            assertTrue(wsEdgeOff.closed.get())
+            assertEquals(0, manager.activeNonTerminalCount)
+            assertEquals(EdgeErrorCode.EDGE_DISABLED.wire, manager.snapshot().lastCloseReason)
+
+            // 3) networkEpoch change -> revokes immediately
+            val wsNet = startBackgroundOptedIn("tun-net")
+            currentBinding = FakeWifiBinding(
+                networkEpoch = "net:wifi:ka2-b",
+                socketFactory = TrackingSocketFactory(),
+                localPermissionProvider = { localPerm.get() },
+            )
+            manager.onNetworkChanged()
+            assertTrue(wsNet.closed.get())
+            assertEquals(0, manager.activeNonTerminalCount)
+            assertEquals("network_changed", manager.snapshot().lastCloseReason)
+
+            // 4) localNetwork = denied -> revokes immediately
+            val wsPerm = startBackgroundOptedIn("tun-perm")
+            localPerm.set("denied")
+            manager.onWake()
+            assertTrue(wsPerm.closed.get())
+            assertEquals(0, manager.activeNonTerminalCount)
+            assertEquals(EdgeErrorCode.EDGE_PERMISSION_DENIED.wire, manager.snapshot().lastCloseReason)
+            localPerm.set("granted")
+
+            // 5) user_stopped -> revokes immediately
+            val wsStop = startBackgroundOptedIn("tun-stop")
+            manager.closeAll("user_stopped", notifyServer = true)
+            assertTrue(wsStop.closed.get())
+            assertEquals(0, manager.activeNonTerminalCount)
+            assertEquals("user_stopped", manager.snapshot().lastCloseReason)
+
+            // 6) Monotonic elapsedRealtime() TTL expiry -> revokes immediately
+            val wsTtl = startBackgroundOptedIn("tun-ttl", ttlSec = 60, idleSec = 30)
+            clock.advance(61_000L)
+            wsTtl.deliverFromServer(EdgeTunnelCodec.encodePing(1L))
+            assertTrue(wsTtl.closed.get())
+            assertEquals(0, manager.activeNonTerminalCount)
+            assertEquals("ttl_expired", manager.snapshot().lastCloseReason)
+
+            // 7) Untrusted clock (moves backwards) -> clock_untrusted immediately
+            var rawClock = 500_000L
+            val mClk = EdgeTunnelManager(scope, { currentBinding }, bootMonoMs = { rawClock }, wsConnector = fakeWsConnector, watchdogIntervalMs = 50_000L)
+            mClk.onGateChanged(openGate)
+            mClk.updateBackgroundService(true)
+            mClk.onTunnelOpenRequested(api, "fp1", "pe-1", sampleRequest("tun-clk-bg", currentBinding.networkEpoch!!))
+            assertTrue(mClk.approveTunnel("tun-clk-bg", keepAliveInBackground = true))
+            waitUntil { fakeWsConnector.lastHeaders["X-Edge-Tunnel-Id"] == "tun-clk-bg" }
+            val wsClk = fakeWsConnector.openLast()
+            mClk.onGateChanged(openGate.copy(isForeground = false))
+            assertEquals(1, mClk.activeNonTerminalCount)
+            rawClock = 499_000L
+            mClk.onWake()
+            assertTrue(wsClk.closed.get())
+            assertEquals(0, mClk.activeNonTerminalCount)
+            assertEquals("clock_untrusted", mClk.snapshot().lastCloseReason)
+            assertFalse(mClk.hasWatchdogRunning)
+
+            // 8) App Lock (`isAppUnlocked = false`) IMMEDIATELY revokes opted-in background tunnel (`device_locked`; Rev 2 §1.2 / #8016 ①)
+            val wsAppLock = startBackgroundOptedIn("tun-app-lock")
+            manager.onGateChanged(openGate.copy(isForeground = false, isDeviceUnlocked = true, isAppUnlocked = false))
+            assertTrue(wsAppLock.closed.get(), "App Lock must immediately revoke even opted-in background tunnels")
+            assertEquals(0, manager.activeNonTerminalCount)
+            assertEquals("device_locked", manager.snapshot().lastCloseReason)
+
+            // 9) In-flight approval race (Rev 2 §0.1, §1.4 #3):
+            // 9a) User taps Allow (keepAlive=true), WS handshake still in OPENING when app backgrounds -> aborts immediately; late onOpen MUST NOT activate!
+            manager.onGateChanged(openGate)
+            manager.updateBackgroundService(true)
+            manager.onTunnelOpenRequested(api, "fp1", "pe-1", sampleRequest("tun-inflight-ws", currentBinding.networkEpoch!!))
+            assertTrue(manager.approveTunnel("tun-inflight-ws", keepAliveInBackground = true))
+            waitUntil { fakeWsConnector.lastHeaders["X-Edge-Tunnel-Id"] == "tun-inflight-ws" }
+            assertEquals(EdgeTunnelState.OPENING, manager.snapshot().primaryActive?.state)
+            manager.onGateChanged(openGate.copy(isForeground = false))
+            assertEquals(0, manager.activeNonTerminalCount, "in-flight OPENING approval must abort on background")
+            // Late onOpen arrives after background abort -> MUST close WS and NEVER resurrect tunnel!
+            val lateWs = fakeWsConnector.openLast()
+            assertTrue(lateWs.closed.get(), "late onOpen after abort must immediately close WS")
+            assertEquals(0, manager.activeNonTerminalCount)
+
+            // 9b) User taps Allow, Stop fires while HTTP /accept is still suspended -> late /accept reply MUST NOT connect WS or resurrect!
+            val acceptRelease = kotlinx.coroutines.CompletableDeferred<Unit>()
+            val delayedHttp = object : HTTPTransport {
+                override suspend fun send(request: HTTPRequest): Pair<ByteArray, HTTPResponse> {
+                    if (request.url.endsWith("/accept")) {
+                        acceptRelease.await()
+                        return """{"ok":true,"tunnelId":"tun-inflight-http","attachToken":"tok-late","wsPath":"/edge/tunnel/ws","expiresAt":0,"idleTimeoutSec":180}""".toByteArray() to HTTPResponse(200)
+                    }
+                    return """{"ok":true}""".toByteArray() to HTTPResponse(200)
+                }
+                override suspend fun <T> stream(request: HTTPRequest, read: suspend (HTTPResponse, Flow<ByteArray>) -> T): T =
+                    read(HTTPResponse(200), emptyFlow())
+            }
+            val delayedApi = makeApi(delayedHttp)
+            val beforeConnects = fakeWsConnector.connectCount.get()
+            manager.onGateChanged(openGate)
+            manager.onTunnelOpenRequested(delayedApi, "fp1", "pe-1", sampleRequest("tun-inflight-http", currentBinding.networkEpoch!!))
+            assertTrue(manager.approveTunnel("tun-inflight-http", keepAliveInBackground = true))
+            assertEquals(EdgeTunnelState.ACCEPTED, manager.snapshot().primaryActive?.state)
+            // Repeated Stop while /accept is in flight is idempotent
+            manager.closeAll("user_stopped", notifyServer = true)
+            manager.closeAll("user_stopped", notifyServer = true)
+            acceptRelease.complete(Unit)
+            kotlinx.coroutines.delay(80L)
+            assertEquals(beforeConnects, fakeWsConnector.connectCount.get(), "late /accept reply after Stop must NOT open WS")
+            assertEquals(0, manager.activeNonTerminalCount)
+            assertFalse(manager.hasWatchdogRunning)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    // =========================================================================
     // Test Helpers & Fakes
     // =========================================================================
 
@@ -1340,6 +1582,7 @@ class EdgeV1bTunnelTests {
         private val wifiIpv6s: List<String> = emptyList(),
         private val dnsServers: List<String> = listOf("192.168.31.1"),
         private val vpnLockdown: Boolean = false,
+        private val localPermissionProvider: () -> String = { "granted" },
         private val onResolveAll: () -> Unit = {},
     ) : EdgeNetworkBinding {
         constructor(
@@ -1350,12 +1593,14 @@ class EdgeV1bTunnelTests {
             wifiIpv6s: List<String> = emptyList(),
             dnsServers: List<String> = listOf("192.168.31.1"),
             vpnLockdown: Boolean = false,
+            localPermissionProvider: () -> String = { "granted" },
             onResolveAll: () -> Unit = {},
-        ) : this(networkEpoch, { socketFactory }, wifiIpv4, wifiPrefix, wifiIpv6s, dnsServers, vpnLockdown, onResolveAll)
+        ) : this(networkEpoch, { socketFactory }, wifiIpv4, wifiPrefix, wifiIpv6s, dnsServers, vpnLockdown, localPermissionProvider, onResolveAll)
 
         private val lost = AtomicBoolean(false)
         override val socketFactory: SocketFactory get() = socketFactoryProvider()
         override val wifiSocketFactory: SocketFactory get() = socketFactoryProvider()
+        override fun localNetworkPermission(): String = localPermissionProvider()
 
         override fun resolveAll(hostname: String): List<InetAddress> {
             onResolveAll()
