@@ -21,12 +21,14 @@ struct EdgeTunnelApprovalSheet: View {
     private var needsLocalNetAuth: Bool { edge.localNetwork.state == .undetermined }
     private var localNetDenied: Bool { edge.localNetwork.state == .denied }
     private var wifiUnavailable: Bool { allowedSubnet == nil || edge.pathSnapshot.wifi?.vpnLockdown == true }
+    private var isExpired: Bool { Int64(Date().timeIntervalSince1970 * 1000) >= request.expiresAt }
+    private var invalidDuration: Bool { !request.hasValidDurations }
 
     private var allowDisabled: Bool {
         busy || lock.locked || !edge.currentGate.canAcceptNewJob
             || edge.snapshot.disabledByMac
             || edge.snapshot.pairingEpoch != request.pairingEpoch
-            || localNetDenied || wifiUnavailable
+            || localNetDenied || wifiUnavailable || isExpired || invalidDuration
     }
 
     var body: some View {
@@ -36,7 +38,7 @@ struct EdgeTunnelApprovalSheet: View {
                 warningSection
                 requesterSection
                 scopeSection
-                if needsLocalNetAuth || localNetDenied || wifiUnavailable {
+                if needsLocalNetAuth || localNetDenied || wifiUnavailable || isExpired || invalidDuration {
                     guardsSection
                 }
                 if let err = edge.tunnelError {
@@ -144,6 +146,18 @@ struct EdgeTunnelApprovalSheet: View {
 
             if wifiUnavailable {
                 Text("An active private Wi-Fi network without VPN lockdown is required to open a LAN jump tunnel.")
+                    .font(.footnote)
+                    .foregroundStyle(Theme.failed)
+            }
+
+            if isExpired {
+                Text("This jump tunnel request has expired and can no longer be approved.")
+                    .font(.footnote)
+                    .foregroundStyle(Theme.failed)
+            }
+
+            if invalidDuration {
+                Text("Requested tunnel duration is outside allowed limits (TTL 60–900s, idle 30–600s).")
                     .font(.footnote)
                     .foregroundStyle(Theme.failed)
             }

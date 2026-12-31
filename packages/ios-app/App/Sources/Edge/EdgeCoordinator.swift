@@ -989,11 +989,7 @@ final class EdgeCoordinator {
                 // Cancelled cleanly on lock/background/switch/network change
             } catch let err as EdgeFailure where err.localNetworkPolicyDenied {
                 guard self.probeGen == myProbeGen else { return }
-                self.localNetwork.markPolicyDenied()
-                self.syncPathSnapshotPermission()
-                if let rt = self.runtime {
-                    await rt.updateNetwork(localNetwork: .denied, networkEpoch: self.pathSnapshot.networkEpoch)
-                }
+                await self.handleLocalNetworkPolicyDenied()
                 self.lastError = "系统已拒绝本地网络权限，请在 iOS 设置 › AgentSwitch › 本地网络中开启"
             } catch {
                 guard self.probeGen == myProbeGen else { return }
@@ -1060,11 +1056,7 @@ final class EdgeCoordinator {
             probedCertByJob.removeValue(forKey: job.jobId)
             if presentedApproval?.jobId == job.jobId { presentedApproval = nil }
         } catch let err as EdgeFailure where err.localNetworkPolicyDenied {
-            localNetwork.markPolicyDenied()
-            syncPathSnapshotPermission()
-            if let rt = runtime {
-                await rt.updateNetwork(localNetwork: .denied, networkEpoch: pathSnapshot.networkEpoch)
-            }
+            await handleLocalNetworkPolicyDenied()
             lastError = "系统已拒绝本地网络权限，请在 iOS 设置 › AgentSwitch › 本地网络中开启"
         } catch {
             lastError = error.localizedDescription
@@ -1098,14 +1090,28 @@ final class EdgeCoordinator {
             probedCertByJob.removeValue(forKey: job.jobId)
             if presentedApproval?.jobId == job.jobId { presentedApproval = nil }
         } catch let err as EdgeFailure where err.localNetworkPolicyDenied {
-            localNetwork.markPolicyDenied()
-            syncPathSnapshotPermission()
-            if let rt = runtime {
-                await rt.updateNetwork(localNetwork: .denied, networkEpoch: pathSnapshot.networkEpoch)
-            }
+            await handleLocalNetworkPolicyDenied()
             lastError = "系统已拒绝本地网络权限，请在 iOS 设置 › AgentSwitch › 本地网络中开启"
         } catch {
             lastError = error.localizedDescription
+        }
+    }
+
+    /// Unified system Local Network policy-denial handler: immediately revokes BOTH short-job runtime AND jump tunnels
+    /// even when no extra `NWPathMonitor` transition occurs on the same Wi-Fi (#7938 ②).
+    private func handleLocalNetworkPolicyDenied() async {
+        localNetwork.markPolicyDenied()
+        syncPathSnapshotPermission()
+        presentedTunnelApproval = nil
+        if let mgr = tunnelManager {
+            await mgr.updateNetwork(
+                localNetwork: .denied,
+                networkEpoch: pathSnapshot.networkEpoch,
+                wifiInfo: pathSnapshot.wifi
+            )
+        }
+        if let rt = runtime {
+            await rt.updateNetwork(localNetwork: .denied, networkEpoch: pathSnapshot.networkEpoch)
         }
     }
 
@@ -1280,16 +1286,8 @@ final class EdgeCoordinator {
         }
         if let shown = presentedApproval,
            (runtimeUnavailable || next.pairingEpoch != shown.pairingEpoch || !next.pendingApprovals.contains(where: { $0.jobId == shown.jobId })) {
-            let oldTunnel = tunnelManager
-        tunnelManager = nil
-        if let oldTunnel {
-            Task { await oldTunnel.invalidate() }
-        }
-        tunnelSnapshot = EdgeTunnelSnapshot()
-        presentedTunnelApproval = nil
-        busyTunnelId = nil
-        tunnelError = nil
-        presentedApproval = nil
+            // Dismissing a short-job approval card NEVER touches the independent jump-tunnel manager (#7938 ③, #7939 I1)
+            presentedApproval = nil
         }
         if let probingId = probingCertJobId,
            (runtimeUnavailable || !next.pendingApprovals.contains(where: { $0.jobId == probingId })) {

@@ -862,6 +862,206 @@ final class EdgeV1bTunnelTests: XCTestCase {
         await mgr.invalidate()
     }
 
+    // MARK: - 9. Regression Tests for #7938 ①②③ & #7939 I2–I4
+
+    func testOutOfRangeOrExpiredConsentRequestsRejectedWithoutUpwardClamp() async throws {
+        let clock = MutableMonoClock(initial: 10_000)
+        let api = MockTunnelAPI()
+        let mgr = EdgeTunnelManager(
+            deviceId: "dev-1",
+            api: api,
+            gate: openGate(),
+            localNetwork: .granted,
+            networkEpoch: "net-A",
+            wifiInfo: sampleWifi,
+            pairingEpoch: "pe-1",
+            dialer: FakeTunnelDialer(),
+            localInterfaceIps: { ["192.168.31.42"] },
+            bootMonoMs: { try clock.now() },
+            wallNowMs: { 50_000 },
+            sweepIntervalNs: 60_000_000_000
+        )
+
+        // Out-of-range durations (including < min, > max, and idle > ttl) MUST be rejected, never clamped upward (#7938 ①)
+        let invalidPairs: [(Int, Int)] = [(59, 30), (60, 29), (1, 1), (901, 60), (300, 601), (120, 180)]
+        for (idx, (ttl, idle)) in invalidPairs.enumerated() {
+            await mgr.handleOpenRequested(makeOpenRequest(id: "bad-dur-\(idx)", ttlSec: ttl, idleTimeoutSec: idle))
+        }
+
+        // Already-expired expiresAt <= nowWall MUST be rejected (#7938 ①)
+        let expiredReq = EdgeTunnelOpenRequest(
+            tunnelId: "expired-req",
+            deviceId: "dev-1",
+            pairingEpoch: "pe-1",
+            networkEpoch: "net-A",
+            requesterName: "Studio Mac",
+            requesterLabel: "Term",
+            ttlSec: 300,
+            idleTimeoutSec: 180,
+            expiresAt: 50_000 // == nowWall
+        )
+        await mgr.handleOpenRequested(expiredReq)
+
+        let snap = await mgr.currentSnapshot
+        XCTAssertTrue(snap.pendingRequests.isEmpty, "Invalid/expired requests must never enter pending_approval")
+        XCTAssertTrue(snap.activeTunnels.isEmpty)
+
+        // Valid request preserves exact user-visible duration (never longer than shown)
+        await mgr.handleOpenRequested(makeOpenRequest(id: "ok-dur", ttlSec: 60, idleTimeoutSec: 30))
+        try await mgr.approve(tunnelId: "ok-dur")
+        let activeSnap = await mgr.currentSnapshot
+        XCTAssertEqual(activeSnap.activeTunnels.first?.ttlSec, 60)
+        XCTAssertEqual(activeSnap.activeTunnels.first?.idleTimeoutSec, 30)
+        await mgr.invalidate()
+    }
+
+    func testSameNetworkPolicyDenialRevokesImmediatelyAndRejectsSlash31And32WifiMasks() async throws {
+        // /31 and /32 point-to-point/host Wi-Fi masks MUST NOT be widened to /30 (#7939 I4)
+        for pfx in [31, 32] {
+            let narrowWifi = EdgeWifiInterfaceInfo(
+                available: true, interfaceName: "en0", ipv4: "192.168.31.2", prefixLength: pfx,
+                cidr: "192.168.31.2/\(pfx)", gateway: "192.168.31.1", dnsServers: [], vpnActive: false, vpnLockdown: false
+            )
+            XCTAssertNil(EdgeTunnelACL.computeAllowedSubnet(wifi: narrowWifi), "/\(pfx) must not widen to /30")
+            let res = await EdgeTunnelACL.resolveAndVerifyOpen(
+                EdgeTunnelOpenPayload(host: "192.168.31.1", port: 22, hostType: "ipv4"),
+                wifi: narrowWifi, explicitDnsServer: nil, localIps: ["192.168.31.2"], forbiddenPorts: [4713, 4714]
+            )
+            XCTAssertEqual(res, .failure(.aclDenied), "/\(pfx) must deny sibling IP")
+        }
+
+        // Same-network policy denial with NO networkEpoch change immediately revokes active + pending tunnels (#7938 ②)
+        let clock = MutableMonoClock(initial: 10_000)
+        let api = MockTunnelAPI()
+        let mgr = EdgeTunnelManager(
+            deviceId: "dev-1",
+            api: api,
+            gate: openGate(),
+            localNetwork: .granted,
+            networkEpoch: "net-A",
+            wifiInfo: sampleWifi,
+            pairingEpoch: "pe-1",
+            dialer: FakeTunnelDialer(),
+            localInterfaceIps: { ["192.168.31.42"] },
+            bootMonoMs: { try clock.now() },
+            wallNowMs: { 50_000 },
+            sweepIntervalNs: 60_000_000_000
+        )
+        await mgr.handleOpenRequested(makeOpenRequest(id: "tun-active"))
+        try await mgr.approve(tunnelId: "tun-active")
+        await mgr.handleOpenRequested(makeOpenRequest(id: "tun-pending"))
+
+        // Policy denied on exact SAME networkEpoch "net-A"
+        await mgr.updateNetwork(localNetwork: .denied, networkEpoch: "net-A", wifiInfo: sampleWifi)
+        let snapAfterDeny = await mgr.currentSnapshot
+        XCTAssertTrue(snapAfterDeny.activeTunnels.isEmpty)
+        XCTAssertTrue(snapAfterDeny.pendingRequests.isEmpty)
+        XCTAssertEqual(api.lastWs?.closeCount, 1)
+
+        // Late approval fails closed
+        do {
+            try await mgr.approve(tunnelId: "tun-pending")
+            XCTFail("Late approval after policy denial must fail")
+        } catch let err as EdgeFailure {
+            XCTAssertEqual(err.code, .edgePermissionDenied)
+        }
+    }
+
+    func testWebSocketConnectRejectsHttp403BlackholeTimeoutAndBadWsPath() async throws {
+        // 1) HTTP 403 immediately fails `URLSessionEdgeTunnelWebSocket.connect` (never enters `.active`) (#7939 I3)
+        let listener403 = try NWListener(using: .tcp)
+        let q403 = DispatchQueue(label: "test.v1b.ws403")
+        let port403Box = OSAllocatedUnfairLock(initialState: UInt16(0))
+        let sem403 = DispatchSemaphore(value: 0)
+        listener403.stateUpdateHandler = { st in
+            if case .ready = st {
+                port403Box.withLock { $0 = listener403.port?.rawValue ?? 0 }
+                sem403.signal()
+            }
+        }
+        listener403.newConnectionHandler = { conn in
+            conn.start(queue: q403)
+            conn.receive(minimumIncompleteLength: 1, maximumLength: 4096) { _, _, _, _ in
+                let resp = Data("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+                conn.send(content: resp, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
+                    conn.cancel()
+                })
+            }
+        }
+        listener403.start(queue: q403)
+        defer { listener403.cancel() }
+        XCTAssertEqual(sem403.wait(timeout: .now() + 3), .success)
+
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let wsTask403 = session.webSocketTask(with: URLRequest(url: URL(string: "ws://127.0.0.1:\(port403Box.withLock { $0 })/edge/tunnel/ws")!))
+        do {
+            _ = try await URLSessionEdgeTunnelWebSocket.connect(task: wsTask403, timeoutSec: 2.0)
+            XCTFail("HTTP 403 must fail WebSocket connect BEFORE returning")
+        } catch {
+            // Expected failure
+        }
+
+        // 2) Blackhole TCP listener times out cleanly within timeoutSec (#7939 I3)
+        let listenerHole = try NWListener(using: .tcp)
+        let qHole = DispatchQueue(label: "test.v1b.wshole")
+        let portHoleBox = OSAllocatedUnfairLock(initialState: UInt16(0))
+        let semHole = DispatchSemaphore(value: 0)
+        let heldConns = OSAllocatedUnfairLock<[NWConnection]>(initialState: [])
+        listenerHole.stateUpdateHandler = { st in
+            if case .ready = st {
+                portHoleBox.withLock { $0 = listenerHole.port?.rawValue ?? 0 }
+                semHole.signal()
+            }
+        }
+        listenerHole.newConnectionHandler = { conn in
+            conn.start(queue: qHole)
+            heldConns.withLock { $0.append(conn) }
+            // Silently hold without answering HTTP 101
+        }
+        listenerHole.start(queue: qHole)
+        defer {
+            listenerHole.cancel()
+            for c in heldConns.withLock({ $0 }) { c.cancel() }
+        }
+        XCTAssertEqual(semHole.wait(timeout: .now() + 3), .success)
+
+        let wsTaskHole = session.webSocketTask(with: URLRequest(url: URL(string: "ws://127.0.0.1:\(portHoleBox.withLock { $0 })/edge/tunnel/ws")!))
+        do {
+            _ = try await URLSessionEdgeTunnelWebSocket.connect(task: wsTaskHole, timeoutSec: 0.2)
+            XCTFail("Blackhole WS handshake must time out")
+        } catch let err as EdgeFailure {
+            XCTAssertEqual(err.code, .edgeExpired)
+        }
+
+        // 3) Non-`/edge/tunnel/ws` wsPath rejected by `EdgeTunnelManager.approve` (#7939 I3)
+        let clock = MutableMonoClock(initial: 10_000)
+        let api = MockTunnelAPI()
+        api.overrideWsPath.withLock { $0 = "/edge/tunnel/ws?evil=1" }
+        let mgr = EdgeTunnelManager(
+            deviceId: "dev-1",
+            api: api,
+            gate: openGate(),
+            localNetwork: .granted,
+            networkEpoch: "net-A",
+            wifiInfo: sampleWifi,
+            pairingEpoch: "pe-1",
+            dialer: FakeTunnelDialer(),
+            localInterfaceIps: { ["192.168.31.42"] },
+            bootMonoMs: { try clock.now() },
+            wallNowMs: { 50_000 },
+            sweepIntervalNs: 60_000_000_000
+        )
+        await mgr.handleOpenRequested(makeOpenRequest(id: "tun-bad-path"))
+        do {
+            try await mgr.approve(tunnelId: "tun-bad-path")
+            XCTFail("Disallowed wsPath must fail")
+        } catch let err as EdgeFailure {
+            XCTAssertEqual(err.code, .edgeBadRequest)
+        }
+        XCTAssertEqual(api.wsOpenCalls.count, 0)
+    }
+
     // MARK: - Helpers
 
     private func waitUntil(timeoutMs: Int, _ predicate: @escaping @Sendable () async -> Bool) async throws {
@@ -973,6 +1173,7 @@ private final class MockTunnelAPI: EdgeTunnelAPI, @unchecked Sendable {
 
     let onAcceptHook = OSAllocatedUnfairLock<(@Sendable () async -> Void)?>(initialState: nil)
     let onWsOpenHook = OSAllocatedUnfairLock<(@Sendable () async -> Void)?>(initialState: nil)
+    let overrideWsPath = OSAllocatedUnfairLock<String?>(initialState: nil)
 
     private let state = OSAllocatedUnfairLock<(accepts: [AcceptCall], closes: [String], wsOpens: [WsOpenCall], lastWs: FakeWebSocket?, seq: Int)>(
         initialState: ([], [], [], nil, 0)
@@ -990,11 +1191,12 @@ private final class MockTunnelAPI: EdgeTunnelAPI, @unchecked Sendable {
         }
         let hook = onAcceptHook.withLock { $0 }
         await hook?()
+        let path = overrideWsPath.withLock { $0 } ?? "/edge/tunnel/ws"
         return EdgeTunnelAcceptReply(
             ok: true,
             tunnelId: tunnelId,
             attachToken: body.decision == "approve" ? "secret-attach-tok-\(seq)" : nil,
-            wsPath: "/edge/tunnel/ws",
+            wsPath: path,
             expiresAt: 1_000_000,
             idleTimeoutSec: 180
         )

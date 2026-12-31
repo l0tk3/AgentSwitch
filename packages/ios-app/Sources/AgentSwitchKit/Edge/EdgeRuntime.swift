@@ -1503,17 +1503,25 @@ public actor EdgeRuntime {
         case "tunnel_open_requested", "tunnel_closed", "tunnel_canceled", "tunnel_expired":
             // Strictly in-memory reverse jump-host tunnel events (Edge v1b): NEVER persisted to EdgePartitionStore!
             guard !invalidated, !disabledByMac, !gapPendingReconcile, let key = partitionKey else { return }
-            if let env = try? JSONDecoder().decode(EdgeEventEnvelope.self, from: data),
-               env.deviceId == deviceId,
-               env.pairingEpoch == key.pairingEpoch,
-               env.seq > state.cursor {
+            if let env = try? JSONDecoder().decode(EdgeEventEnvelope.self, from: data) {
+                // Sequenced envelope: NEVER fall through to unsequenced forwarding on replay (`seq <= cursor`) or mismatch (#7939 I2)
+                guard env.deviceId == deviceId,
+                      env.pairingEpoch == key.pairingEpoch,
+                      env.seq > state.cursor else {
+                    return
+                }
                 await applySequencedEvent(env)
                 return
             }
-            // Direct unsequenced SSE tunnel event: validate pairingEpoch & optional deviceId before forwarding
+            // Direct unsequenced SSE tunnel event: strictly require matching non-empty `pairingEpoch` and reject any `seq` field (#7939 I2)
             if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                if obj["seq"] != nil { return }
                 if let evDev = obj["deviceId"] as? String, evDev != deviceId { return }
-                if let evPair = obj["pairingEpoch"] as? String, evPair != key.pairingEpoch { return }
+                guard let evPair = obj["pairingEpoch"] as? String,
+                      !evPair.isEmpty,
+                      evPair == key.pairingEpoch else {
+                    return
+                }
                 onTunnelEvent?(message.event, data, key.pairingEpoch)
             }
 

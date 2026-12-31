@@ -91,6 +91,13 @@ public struct EdgeTunnelOpenRequest: Codable, Sendable, Equatable, Identifiable 
         self.expiresAt = expiresAt
         self.dnsServer = dnsServer
     }
+    public var hasValidDurations: Bool {
+        ttlSec >= EdgeTunnelConstants.minTtlSec
+            && ttlSec <= EdgeTunnelConstants.maxTtlSec
+            && idleTimeoutSec >= EdgeTunnelConstants.minIdleTimeoutSec
+            && idleTimeoutSec <= EdgeTunnelConstants.maxIdleTimeoutSec
+            && idleTimeoutSec <= ttlSec
+    }
 }
 
 /// Non-secret tunnel close/cancel SSE event payload.
@@ -484,15 +491,19 @@ public enum EdgeTunnelACL {
     /// - IPv4 RFC-1918: clamps prefix `< 24` to `/24` around phone's own IPv4 (§1.5).
     /// - IPv6 ULA (`fc00::/7`, excluding `fd00:ec2::254`): `/64` prefix when no private IPv4 is present.
     public static func computeAllowedSubnet(wifi: EdgeWifiInterfaceInfo?) -> String? {
-        guard let wifi, wifi.available else { return nil }
+        guard let wifi, wifi.available, !wifi.vpnLockdown else { return nil }
         if let ip4 = wifi.ipv4,
            let norm = EdgeSSRF.normalizeIp(ip4),
            norm.family == 4,
            !EdgeSSRF.isFakeIp(norm.ip),
            EdgeSSRF.isPrivateRfc1918OrUlaIp(norm.ip) {
-            let effPrefix = max(min(wifi.prefixLength ?? 24, 30), 24)
-            if let range = EdgeSSRF.ipv4SubnetRange(ip: norm.ip, prefixLength: effPrefix) {
-                return "\(EdgeSSRF.uint32ToIpv4(range.network))/\(effPrefix)"
+            let rawPrefix = wifi.prefixLength ?? 24
+            // Never widen /31 or /32 point-to-point/host masks into a /30 LAN subnet (#7939 I4)
+            if rawPrefix >= 1 && rawPrefix <= 30 {
+                let effPrefix = max(rawPrefix, 24)
+                if let range = EdgeSSRF.ipv4SubnetRange(ip: norm.ip, prefixLength: effPrefix) {
+                    return "\(EdgeSSRF.uint32ToIpv4(range.network))/\(effPrefix)"
+                }
             }
         }
         for rawV6 in wifi.ipv6 {
@@ -543,7 +554,11 @@ public enum EdgeTunnelACL {
                 return false
             }
             let rawPrefix = wifi.prefixLength ?? 24
-            let effectivePrefix = max(min(rawPrefix, 30), 24)
+            // Strictly reject /31, /32, or invalid masks — NEVER widen to /30 (#7939 I4)
+            guard rawPrefix >= 1 && rawPrefix <= 30 else {
+                return false
+            }
+            let effectivePrefix = max(rawPrefix, 24)
             guard let clamped = EdgeSSRF.ipv4SubnetRange(ip: wifiNorm4.ip, prefixLength: effectivePrefix) else {
                 return false
             }
@@ -552,7 +567,7 @@ public enum EdgeTunnelACL {
                 return false
             }
             // Also exclude actual wider subnet's network & broadcast if rawPrefix < effectivePrefix
-            if rawPrefix >= 1 && rawPrefix <= 30,
+            if rawPrefix < effectivePrefix,
                let actual = EdgeSSRF.ipv4SubnetRange(ip: wifiNorm4.ip, prefixLength: rawPrefix) {
                 guard targetInt > actual.network && targetInt < actual.broadcast else {
                     return false

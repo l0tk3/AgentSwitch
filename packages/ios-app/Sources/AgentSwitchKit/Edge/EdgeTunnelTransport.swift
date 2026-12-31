@@ -9,10 +9,90 @@ public protocol EdgeTunnelWebSocket: Sendable {
     func close(code: URLSessionWebSocketTask.CloseCode, reason: String?)
 }
 
+/// Per-task delegate awaiting true HTTP `101 Switching Protocols` completion while preserving
+/// session-level `PinnedTrustDelegate` certificate pinning and blocking all HTTP redirects (#7939 I3).
+private final class WebSocketHandshakeDelegate: NSObject, URLSessionWebSocketDelegate, @unchecked Sendable {
+    private let shot: SingleShotContinuation<Void>
+
+    init(shot: SingleShotContinuation<Void>) {
+        self.shot = shot
+    }
+
+    func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didOpenWithProtocol protocol: String?) {
+        shot.finish(.success(()))
+    }
+
+    func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didCloseWith closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
+        shot.finish(.failure(EdgeFailure(.edgeConflict, localDetail: "WebSocket closed during handshake (\(closeCode.rawValue))")))
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if let error {
+            shot.finish(.failure(error))
+        } else {
+            shot.finish(.failure(EdgeFailure(.edgeConflict, localDetail: "WebSocket completed without opening")))
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+                    completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+}
+
 /// Native `URLSessionWebSocketTask` wrapper backed by `PinnedSessionTransport`'s TLS-pinned `URLSession`.
 public final class URLSessionEdgeTunnelWebSocket: EdgeTunnelWebSocket, @unchecked Sendable {
     private let task: URLSessionWebSocketTask
     private let closedBox = LockedBox(false)
+
+    /// Starts the WebSocket task and awaits true HTTP `101 Switching Protocols` completion (bounded by `timeoutSec`).
+    /// Rejects HTTP 403/404, TLS pin mismatches, refused connections, and blackhole handshakes BEFORE returning (#7939 I3).
+    public static func connect(
+        task: URLSessionWebSocketTask,
+        timeoutSec: TimeInterval = Double(EdgeTunnelConstants.attachTimeoutMs) / 1000.0
+    ) async throws -> URLSessionEdgeTunnelWebSocket {
+        task.maximumMessageSize = EdgeTunnelConstants.maxWsMessageBytes
+        let shot = SingleShotContinuation<Void>()
+        let delegate = WebSocketHandshakeDelegate(shot: shot)
+        task.delegate = delegate
+        let clampedTimeout = max(0.05, min(timeoutSec, Double(EdgeTunnelConstants.attachTimeoutMs) / 1000.0))
+
+        do {
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                    shot.install(cont)
+                    if Task.isCancelled {
+                        if shot.finish(.failure(CancellationError())) {
+                            task.cancel(with: .goingAway, reason: nil)
+                        }
+                        return
+                    }
+                    let timerQueue = DispatchQueue(label: "com.agentswitch.edge.tunnel.ws.handshake")
+                    timerQueue.asyncAfter(deadline: .now() + clampedTimeout) {
+                        if shot.finish(.failure(EdgeFailure(.edgeExpired, localDetail: "WebSocket 101 handshake timed out"))) {
+                            task.cancel(with: .goingAway, reason: Data("attach_timeout".utf8))
+                        }
+                    }
+                    task.resume()
+                }
+            } onCancel: {
+                if shot.finish(.failure(CancellationError())) {
+                    task.cancel(with: .goingAway, reason: nil)
+                }
+            }
+        } catch {
+            task.cancel(with: .goingAway, reason: nil)
+            throw error
+        }
+
+        return URLSessionEdgeTunnelWebSocket(alreadyOpenedTask: task)
+    }
+
+    private init(alreadyOpenedTask task: URLSessionWebSocketTask) {
+        self.task = task
+        self.task.maximumMessageSize = EdgeTunnelConstants.maxWsMessageBytes
+    }
 
     public init(task: URLSessionWebSocketTask) {
         self.task = task
@@ -88,6 +168,7 @@ extension AgentSwitchAPI: EdgeTunnelAPI {
 
     /// Opens a TLS-pinned `wss://` WebSocket to `/edge/tunnel/ws` with `attachToken` strictly in
     /// `X-Edge-Tunnel-Token` HTTP header (NEVER in URL query string, Rev 5 §1.2 & §2.1).
+    /// Strictly validates `wsPath == "/edge/tunnel/ws"` and awaits HTTP `101 Switching Protocols` (#7939 I3).
     public func edgeTunnelOpenWebSocket(
         tunnelId: String,
         attachToken: String,
@@ -95,15 +176,14 @@ extension AgentSwitchAPI: EdgeTunnelAPI {
         networkEpoch: String,
         wsPath: String
     ) async throws -> any EdgeTunnelWebSocket {
+        guard wsPath == "/edge/tunnel/ws" else {
+            throw EdgeFailure(.edgeBadRequest, localDetail: "wsPath must be exactly /edge/tunnel/ws")
+        }
         guard let pinned = transport as? PinnedSessionTransport else {
             throw EdgeFailure(.edgeInternalError, localDetail: "WebSocket requires PinnedSessionTransport")
         }
         let lease = try await endpoints.lease()
-        let segments = wsPath
-            .split(separator: "/", omittingEmptySubsequences: true)
-            .map(String.init)
-        let effectiveSegments = segments.isEmpty ? ["edge", "tunnel", "ws"] : segments
-        let httpUrl = lease.endpoint.url(effectiveSegments, query: [])
+        let httpUrl = lease.endpoint.url(["edge", "tunnel", "ws"], query: [])
         guard var components = URLComponents(url: httpUrl, resolvingAgainstBaseURL: false) else {
             throw EdgeFailure(.edgeBadRequest, localDetail: "invalid tunnel WebSocket URL")
         }
@@ -131,7 +211,10 @@ extension AgentSwitchAPI: EdgeTunnelAPI {
         req.setValue(pairingEpoch, forHTTPHeaderField: "X-Edge-Pairing-Epoch")
         req.setValue(networkEpoch, forHTTPHeaderField: "X-Edge-Network-Epoch")
         let wsTask = pinned.webSocket(req, maxMessageSize: EdgeTunnelConstants.maxWsMessageBytes)
-        return URLSessionEdgeTunnelWebSocket(task: wsTask)
+        return try await URLSessionEdgeTunnelWebSocket.connect(
+            task: wsTask,
+            timeoutSec: Double(EdgeTunnelConstants.attachTimeoutMs) / 1000.0
+        )
     }
 }
 

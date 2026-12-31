@@ -94,11 +94,10 @@ public actor EdgeTunnelManager {
             self.lastActivityBootMonoMs = nowBootMonoMs
             self.lastPongBootMonoMs = nowBootMonoMs
             self.lastPingSentBootMonoMs = nowBootMonoMs
-            let clampedTtl = min(max(request.ttlSec, EdgeTunnelConstants.minTtlSec), EdgeTunnelConstants.maxTtlSec)
-            let clampedIdle = min(max(request.idleTimeoutSec, EdgeTunnelConstants.minIdleTimeoutSec), EdgeTunnelConstants.maxIdleTimeoutSec)
-            self.ttlSec = clampedTtl
-            self.idleTimeoutSec = clampedIdle
-            self.expiresAtWallMs = request.expiresAt > nowWallMs ? request.expiresAt : (nowWallMs + Int64(clampedTtl) * 1000)
+            // Request durations are already validated in `handleOpenRequested` (never clamped upward above user-shown values, #7938 ①)
+            self.ttlSec = request.ttlSec
+            self.idleTimeoutSec = request.idleTimeoutSec
+            self.expiresAtWallMs = min(request.expiresAt, nowWallMs + Int64(request.ttlSec) * 1000)
             self.state = .pendingApproval
         }
 
@@ -379,7 +378,8 @@ public actor EdgeTunnelManager {
         case "tunnel_closed", "tunnel_canceled", "tunnel_expired":
             guard let ev = try? JSONDecoder().decode(EdgeTunnelRemoteCloseEvent.self, from: payload) else { return }
             if let evDev = ev.deviceId, evDev != deviceId { return }
-            if let evPair = ev.pairingEpoch, let curPair = pairingEpoch, evPair != curPair { return }
+            // Strictly require matching non-empty pairingEpoch (#7939 I2)
+            guard let curPair = pairingEpoch, let evPair = ev.pairingEpoch, !evPair.isEmpty, evPair == curPair else { return }
             stoppedTunnelIds.insert(ev.tunnelId)
             closeTunnelInternal(tunnelId: ev.tunnelId, reason: ev.reason ?? eventType, notifyRemote: false)
         default:
@@ -400,6 +400,17 @@ public actor EdgeTunnelManager {
         // Stopped tunnels NEVER reopen (§1.1)
         guard !stoppedTunnelIds.contains(req.tunnelId) else { return }
         guard tunnels[req.tunnelId] == nil else { return }
+
+        // Strictly reject out-of-range durations or already-expired consent requests — NEVER clamp upward above user-shown values (#7938 ①)
+        let nowWall = wallNowMsProvider()
+        guard req.hasValidDurations else {
+            fireAndForgetDeny(req: req, errorCode: .edgeBadRequest)
+            return
+        }
+        guard req.expiresAt > nowWall else {
+            fireAndForgetDeny(req: req, errorCode: .edgeExpired)
+            return
+        }
 
         // Gate check: locked / backgrounded / disabled -> immediately deny, never activate (§1.1)
         guard gate.canAcceptNewJob else {
@@ -504,6 +515,11 @@ public actor EdgeTunnelManager {
         guard let rec = tunnels[tunnelId], rec.state == .pendingApproval else {
             throw EdgeFailure(.edgeExpired, localDetail: "tunnel approval request no longer pending")
         }
+        // Reject expired or non-compliant consent requests before issuing /accept (#7938 ①)
+        guard rec.request.hasValidDurations, wallNowMsProvider() < rec.expiresAtWallMs else {
+            closeTunnelInternal(tunnelId: tunnelId, reason: "approval_expired", notifyRemote: false)
+            throw EdgeFailure(.edgeExpired, localDetail: "tunnel approval request has expired")
+        }
         guard rec.gateEpochAtCreate == gateEpoch,
               rec.netRevEpochAtCreate == networkRevocationEpoch,
               rec.pairRevEpochAtCreate == pairingRevocationEpoch,
@@ -573,26 +589,41 @@ public actor EdgeTunnelManager {
             throw EdgeFailure(.edgeConflict, localDetail: "invalid accept reply or missing attachToken")
         }
 
-        if let serverIdle = reply.idleTimeoutSec {
-            rec.idleTimeoutSec = min(rec.idleTimeoutSec, max(EdgeTunnelConstants.minIdleTimeoutSec, serverIdle))
+        if let serverIdle = reply.idleTimeoutSec, serverIdle > 0 {
+            // Only narrow (never exceed what the user consented to, #7938 ①)
+            rec.idleTimeoutSec = min(rec.idleTimeoutSec, serverIdle)
         }
         if let serverExp = reply.expiresAt, serverExp > 0 {
             rec.expiresAtWallMs = min(rec.expiresAtWallMs, serverExp)
         }
 
-        // Transition accepted -> opening and dial TLS-pinned `wss://` with `attachToken` strictly in header
+        // Enforce strict wsPath == "/edge/tunnel/ws" before opening WebSocket (#7939 I3)
+        let wsPath = reply.wsPath ?? "/edge/tunnel/ws"
+        guard wsPath == "/edge/tunnel/ws" else {
+            closeTunnelInternal(tunnelId: tunnelId, reason: "invalid_ws_path", notifyRemote: true)
+            throw EdgeFailure(.edgeBadRequest, localDetail: "server returned disallowed wsPath")
+        }
+
+        // Transition accepted -> opening and dial TLS-pinned `wss://` bounded by remaining attachTimeout (10s, #7939 I3)
         rec.state = .opening
         emitSnapshot()
 
-        let wsPath = (reply.wsPath?.isEmpty == false) ? reply.wsPath! : "/edge/tunnel/ws"
+        let elapsedAttachMs = afterAcceptNow - (rec.acceptedBootMonoMs ?? afterAcceptNow)
+        let remainingAttachMs = EdgeTunnelConstants.attachTimeoutMs - elapsedAttachMs
+        guard remainingAttachMs > 0 else {
+            closeTunnelInternal(tunnelId: tunnelId, reason: "attach_timeout", notifyRemote: true)
+            throw EdgeFailure(.edgeExpired, localDetail: "attach timeout elapsed before WebSocket open")
+        }
+
         let ws: any EdgeTunnelWebSocket
         do {
-            ws = try await api.edgeTunnelOpenWebSocket(
+            ws = try await openWebSocketWithDeadline(
                 tunnelId: tunnelId,
                 attachToken: attachToken,
                 pairingEpoch: rec.pairingEpoch,
                 networkEpoch: rec.networkEpoch,
-                wsPath: wsPath
+                wsPath: wsPath,
+                timeoutMs: remainingAttachMs
             )
         } catch {
             _ = assertFresh()
@@ -815,6 +846,17 @@ public actor EdgeTunnelManager {
                 }
                 await self.finishOpeningWithError(tunnelId: tunnelId, instanceId: recInstanceId, streamId: sid, code: errCode)
             case .success(let target):
+                // Mandatory post-DNS / pre-dial freshness & revocation epoch check BEFORE opening any new LAN socket (#7848 ①, #7939 I4)
+                let stillAllowed = await self.canProceedToDial(
+                    tunnelId: tunnelId,
+                    instanceId: recInstanceId,
+                    streamId: sid,
+                    expectedGate: expectedGate,
+                    expectedNetRev: expectedNetRev,
+                    expectedPairRev: expectedPairRev
+                )
+                guard stillAllowed, !Task.isCancelled else { return }
+
                 let dialResult = await dialer.dial(
                     target: target,
                     timeoutSec: EdgeTunnelConstants.openConnectTimeoutSec,
@@ -839,6 +881,79 @@ public actor EdgeTunnelManager {
             }
         }
         rec.openingStreams[sid] = task
+    }
+
+    private func canProceedToDial(
+        tunnelId: String,
+        instanceId: UUID,
+        streamId: UInt32,
+        expectedGate: Int,
+        expectedNetRev: Int,
+        expectedPairRev: Int
+    ) -> Bool {
+        guard assertFresh() != nil,
+              !invalidated, !disabledByMac, gate.canAcceptNewJob,
+              localNetwork != .denied,
+              gateEpoch == expectedGate,
+              networkRevocationEpoch == expectedNetRev,
+              pairingRevocationEpoch == expectedPairRev,
+              let rec = tunnels[tunnelId],
+              rec.instanceId == instanceId,
+              rec.state == .active,
+              rec.openingStreams[streamId] != nil else {
+            return false
+        }
+        return true
+    }
+
+    private func openWebSocketWithDeadline(
+        tunnelId: String,
+        attachToken: String,
+        pairingEpoch: String,
+        networkEpoch: String,
+        wsPath: String,
+        timeoutMs: Int64
+    ) async throws -> any EdgeTunnelWebSocket {
+        let apiRef = self.api
+        let shot = SingleShotContinuation<any EdgeTunnelWebSocket>()
+        let taskBox = LockedBox<Task<Void, Never>?>(nil)
+        let remSec = max(0.05, Double(timeoutMs) / 1000.0)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<any EdgeTunnelWebSocket, Error>) in
+                shot.install(cont)
+                if Task.isCancelled {
+                    shot.finish(.failure(CancellationError()))
+                    return
+                }
+                let timerQueue = DispatchQueue(label: "com.agentswitch.edge.tunnel.attach.deadline")
+                timerQueue.asyncAfter(deadline: .now() + remSec) {
+                    if shot.finish(.failure(EdgeFailure(.edgeExpired, localDetail: "WebSocket attach timed out"))) {
+                        taskBox.withLock { $0?.cancel() }
+                    }
+                }
+                let openTask = Task {
+                    do {
+                        let ws = try await apiRef.edgeTunnelOpenWebSocket(
+                            tunnelId: tunnelId,
+                            attachToken: attachToken,
+                            pairingEpoch: pairingEpoch,
+                            networkEpoch: networkEpoch,
+                            wsPath: wsPath
+                        )
+                        if !shot.finish(.success(ws)) {
+                            ws.close(code: .goingAway, reason: "attach_timeout")
+                        }
+                    } catch {
+                        shot.finish(.failure(error))
+                    }
+                }
+                taskBox.withLock { $0 = openTask }
+            }
+        } onCancel: {
+            if shot.finish(.failure(CancellationError())) {
+                taskBox.withLock { $0?.cancel() }
+            }
+        }
     }
 
     private func handleStreamPolicyDenied(tunnelId: String, expectedNetRev: Int) {
@@ -1194,7 +1309,11 @@ public actor EdgeTunnelManager {
 
     private func runWsSenderLoop(tunnelId: String, instanceId: UUID, ws: any EdgeTunnelWebSocket) async {
         while !Task.isCancelled {
-            guard let rec = tunnels[tunnelId], rec.instanceId == instanceId else {
+            // Line-1 inline freshness check before sending any outbound mux frame (#7939 I4)
+            guard assertFresh() != nil,
+                  let rec = tunnels[tunnelId],
+                  rec.instanceId == instanceId,
+                  rec.state == .active else {
                 return
             }
             guard !rec.pendingWsFrames.isEmpty else {
