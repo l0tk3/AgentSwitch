@@ -1,11 +1,14 @@
 import AgentSwitchKit
 import SwiftUI
 
-/// Explicit foreground confirmation sheet for Edge v1b reverse jump-host TCP tunnels (Rev 5 §1.1).
+/// Explicit foreground confirmation sheet for Edge v1b reverse jump-host TCP tunnels (Rev 5 §1.1, `#8076`).
 ///
 /// - Default OFF / never auto-accepted.
-/// - Shows requesting Mac name, terminal/session label, exact allowed private Wi-Fi subnet,
-///   requested TTL & idle timeout, and explicit Allow / Deny actions.
+/// - Places egress scope, data-cost warning, duration, and stop instructions above requester details so long custom
+///   requester names and large Dynamic Type never obscure scope or potential carrier charges (`#8081 ②`).
+/// - Distinguishes confirmed cellular vs unconfirmed non-Wi-Fi paths (`#8081 ②`).
+/// - Per-request toggles (`keepScreenAwake`, `allowPublicForThisTunnel`) ALWAYS default to `false` and reset on
+///   `tunnelId`, master switch, or `publicEgressEpoch` changes (`#8016 ①`, `#8081 ①`).
 /// - Uses direct `@Bindable` / `@State` wiring in `body` (Xcode 26.6 IRGen rule).
 struct EdgeTunnelApprovalSheet: View {
     let request: EdgeTunnelOpenRequest
@@ -16,21 +19,48 @@ struct EdgeTunnelApprovalSheet: View {
     @Environment(\.dismiss) private var dismiss
     /// Per-request opt-in keep-screen-awake toggle — ALWAYS defaults to `false` with zero carryover across requests (#8010 §2.2, #8016 ①).
     @State private var keepScreenAwake = false
+    /// Per-request opt-in public egress on Wi-Fi — ALWAYS defaults to `false`, cleared whenever `tunnelId` or `publicEgressEpoch` changes (#8076, #8081 ①).
+    @State private var allowPublicForThisTunnel = false
+    /// Captures `publicEgressEpoch` when user opts into public egress so a master-switch OFF->ON cycle invalidates delayed taps (#8081 ①).
+    @State private var publicOptInEpoch: Int?
 
     private var edge: EdgeCoordinator { model.edge }
     private var busy: Bool { edge.busyTunnelId == request.tunnelId }
+    private var pendingMode: EdgeTunnelEgressMode { edge.pendingTunnelEgressMode(for: request.tunnelId) }
+    private var isPublicOnlyRequest: Bool { pendingMode == .publicOnly }
     private var allowedSubnet: String? { edge.currentAllowedTunnelSubnet }
-    private var needsLocalNetAuth: Bool { edge.localNetwork.state == .undetermined }
-    private var localNetDenied: Bool { edge.localNetwork.state == .denied }
-    private var wifiUnavailable: Bool { allowedSubnet == nil || edge.pathSnapshot.wifi?.vpnLockdown == true }
+    private var vpnLockdown: Bool { edge.pathSnapshot.wifi?.vpnLockdown == true }
+    private var needsLocalNetAuth: Bool { !isPublicOnlyRequest && edge.localNetwork.state == .undetermined }
+    private var localNetDenied: Bool { !isPublicOnlyRequest && edge.localNetwork.state == .denied }
+    private var wifiUnavailable: Bool { !isPublicOnlyRequest && (allowedSubnet == nil || vpnLockdown) }
+    private var publicEgressDisabledForPublicOnly: Bool { isPublicOnlyRequest && !edge.allowPublicTunnelEgress }
+    private var publicOnlyHasInvalidDns: Bool {
+        isPublicOnlyRequest && !(request.dnsServer?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+    }
+    private var missingNetworkEpoch: Bool { edge.pathSnapshot.networkEpoch == nil }
     private var isExpired: Bool { Int64(Date().timeIntervalSince1970 * 1000) >= request.expiresAt }
     private var invalidDuration: Bool { !request.hasValidDurations }
+
+    private var effectiveMode: EdgeTunnelEgressMode {
+        if isPublicOnlyRequest { return .publicOnly }
+        if edge.allowPublicTunnelEgress && allowPublicForThisTunnel { return .lanAndPublic }
+        return .lanOnly
+    }
 
     private var allowDisabled: Bool {
         busy || lock.locked || !edge.currentGate.canAcceptNewJob
             || edge.snapshot.disabledByMac
             || edge.snapshot.pairingEpoch != request.pairingEpoch
-            || localNetDenied || wifiUnavailable || isExpired || invalidDuration
+            || vpnLockdown || missingNetworkEpoch
+            || localNetDenied || wifiUnavailable
+            || publicEgressDisabledForPublicOnly || publicOnlyHasInvalidDns
+            || isExpired || invalidDuration
+    }
+
+    private var hasGuardNotice: Bool {
+        needsLocalNetAuth || localNetDenied || wifiUnavailable || vpnLockdown
+            || publicEgressDisabledForPublicOnly || publicOnlyHasInvalidDns
+            || missingNetworkEpoch || isExpired || invalidDuration
     }
 
     var body: some View {
@@ -38,9 +68,9 @@ struct EdgeTunnelApprovalSheet: View {
         NavigationStack {
             LookForm {
                 warningSection
-                requesterSection
                 scopeSection
-                if needsLocalNetAuth || localNetDenied || wifiUnavailable || isExpired || invalidDuration {
+                requesterSection
+                if hasGuardNotice {
                     guardsSection
                 }
                 if let err = edge.tunnelError {
@@ -48,6 +78,7 @@ struct EdgeTunnelApprovalSheet: View {
                         Text(err)
                             .font(.footnote)
                             .foregroundStyle(Theme.failed)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
             }
@@ -55,10 +86,21 @@ struct EdgeTunnelApprovalSheet: View {
                 actionBar
             }
             .onAppear {
-                keepScreenAwake = false
+                resetPerRequestToggles()
             }
             .onChange(of: request.tunnelId) { _, _ in
-                keepScreenAwake = false
+                resetPerRequestToggles()
+            }
+            .onChange(of: edge.allowPublicTunnelEgress) { _, _ in
+                allowPublicForThisTunnel = false
+                publicOptInEpoch = nil
+            }
+            .onChange(of: edge.tunnelSnapshot.publicEgressEpoch) { _, _ in
+                allowPublicForThisTunnel = false
+                publicOptInEpoch = nil
+            }
+            .onChange(of: allowPublicForThisTunnel) { _, checked in
+                publicOptInEpoch = checked ? edge.tunnelSnapshot.publicEgressEpoch : nil
             }
             .navigationTitle("Jump Tunnel Request")
             .navigationBarTitleDisplayMode(.inline)
@@ -74,21 +116,50 @@ struct EdgeTunnelApprovalSheet: View {
         .presentationDetents([.large])
     }
 
+    private func resetPerRequestToggles() {
+        keepScreenAwake = false
+        allowPublicForThisTunnel = false
+        publicOptInEpoch = nil
+    }
+
     private var warningSection: some View {
         Section {
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {
                     Circle()
-                        .fill(Theme.waiting.opacity(0.9))
-                        .frame(width: 7, height: 7)
+                        .fill((effectiveMode.allowsPublic ? Theme.failed : Theme.waiting).opacity(0.95))
+                        .frame(width: 8, height: 8)
                     Text("Foreground Confirmation Required · Not Yet Active")
                         .font(look.isClassic ? .subheadline.weight(.semibold) : .system(size: 13.5, weight: .semibold, design: .monospaced))
                         .foregroundStyle(Theme.ink)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                Text("Allowing opens a temporary in-memory TCP relay through this phone's physical Wi-Fi for the private subnet below. Locking the phone, switching networks, leaving the app, or tapping Stop closes it immediately.")
-                    .font(.footnote)
-                    .foregroundStyle(Theme.secondaryInk)
-                    .fixedSize(horizontal: false, vertical: true)
+                if isPublicOnlyRequest {
+                    Text(edge.isConfirmedCellularPath
+                         ? "蜂窝移动网络 · 仅公网出口（可能消耗移动流量）"
+                         : "非 Wi-Fi 网络 · 仅公网出口（未确认为 Wi-Fi，若经移动网络可能产生流量费用）")
+                        .font(look.isClassic ? .footnote.weight(.semibold) : .system(size: 12.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(Theme.failed)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text("本次将通过手机当前非 Wi-Fi 网络仅放行公网目标（拦截全部私网 RFC1918/ULA、回环、本机 IP、云元数据与 Fake-IP）。持续最长 \(formatDuration(request.ttlSec))，空闲 \(formatDuration(request.idleTimeoutSec)) 自动断开；锁屏、切网或点停止立即关闭。")
+                        .font(.footnote)
+                        .foregroundStyle(Theme.secondaryInk)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else if effectiveMode == .lanAndPublic {
+                    Text("当前授权范围：Wi-Fi 局域网段 + 公网出口（公网流量经本机发出，可能产生流量费用）")
+                        .font(look.isClassic ? .footnote.weight(.semibold) : .system(size: 12.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(Theme.waiting)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text("本次允许访问下方 Wi-Fi 局域网段及公网目标，始终拦截跨网段私网、回环、本机 IP、云元数据与 Fake-IP。持续最长 \(formatDuration(request.ttlSec))，锁屏、切网或点停止立即关闭。")
+                        .font(.footnote)
+                        .foregroundStyle(Theme.secondaryInk)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Text("当前授权范围：仅限下方 Wi-Fi 局域网段（不含公网出口）。持续最长 \(formatDuration(request.ttlSec))，空闲 \(formatDuration(request.idleTimeoutSec)) 自动断开；锁屏、切网、退后台超宽限或点停止立即关闭。")
+                        .font(.footnote)
+                        .foregroundStyle(Theme.secondaryInk)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
             .padding(.vertical, 2)
         }
@@ -96,8 +167,8 @@ struct EdgeTunnelApprovalSheet: View {
 
     private var requesterSection: some View {
         Section {
-            detailRow("Mac", value: request.requesterName, mono: false)
-            detailRow("Terminal / Session", value: request.requesterLabel, mono: true)
+            detailRow("Mac", value: request.requesterName, mono: false, maxLines: 4)
+            detailRow("Terminal / Session", value: request.requesterLabel, mono: true, maxLines: 3)
             detailRow("Pairing Epoch", value: request.pairingEpoch, mono: true)
         } header: {
             SectionLabel("Requester")
@@ -107,23 +178,37 @@ struct EdgeTunnelApprovalSheet: View {
     private var scopeSection: some View {
         Section {
             detailRow(
-                "Allowed Wi-Fi Subnet",
-                value: allowedSubnet ?? "Unavailable (Private Wi-Fi Required)",
+                "Egress Scope",
+                value: effectiveMode.displayScope(allowedSubnet: isPublicOnlyRequest ? nil : allowedSubnet),
                 mono: true,
-                tone: allowedSubnet == nil ? Theme.failed : Theme.ink
+                tone: effectiveMode.allowsPublic ? Theme.waiting : Theme.ink,
+                maxLines: 3
             )
+            if !isPublicOnlyRequest {
+                detailRow(
+                    "Allowed Wi-Fi Subnet",
+                    value: allowedSubnet ?? "Unavailable (Private Wi-Fi Required)",
+                    mono: true,
+                    tone: allowedSubnet == nil ? Theme.failed : Theme.ink
+                )
+            }
             detailRow("Max Duration (TTL)", value: formatDuration(request.ttlSec), mono: true)
             detailRow("Idle Timeout", value: formatDuration(request.idleTimeoutSec), mono: true)
-            if let dns = request.dnsServer, !dns.isEmpty {
+            if !isPublicOnlyRequest, let dns = request.dnsServer, !dns.isEmpty {
                 detailRow("LAN DNS Server", value: dns, mono: true)
             }
             detailRow("Network Epoch", value: edge.pathSnapshot.networkEpoch ?? "Unknown", mono: true)
+            if !isPublicOnlyRequest && edge.allowPublicTunnelEgress {
+                Toggle("本次同时放行公网出口", isOn: $allowPublicForThisTunnel)
+                    .tint(look.isClassic ? Theme.signal : Theme.ink)
+            }
             Toggle("隧道活跃期间保持亮屏", isOn: $keepScreenAwake)
                 .tint(look.isClassic ? Theme.signal : Theme.ink)
         } header: {
             SectionLabel("Tunnel Scope & Limits")
         } footer: {
-            Text("默认不阻止息屏，仅对本次请求生效。未锁屏短暂切后台最多宽限 25 秒，锁屏或 App 上锁立即断开；可随时通过顶部横幅或灵动岛/锁屏实时活动一键停止（将同步撤销全部活跃及建立中隧道）。")
+            Text("默认不阻止息屏，公网/亮屏选项均仅对本次请求生效。未锁屏短暂切后台最多宽限 25 秒，锁屏或 App 上锁立即断开；可随时通过顶部横幅或灵动岛/锁屏实时活动一键停止（将同步撤销全部活跃及建立中隧道）。")
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -154,24 +239,54 @@ struct EdgeTunnelApprovalSheet: View {
                 Text("Local Network permission is denied in iOS Settings. Enable it before opening a LAN jump tunnel.")
                     .font(.footnote)
                     .foregroundStyle(Theme.failed)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
-            if wifiUnavailable {
+            if vpnLockdown {
+                Text("VPN lockdown is active; jump tunnels cannot be opened while VPN lockdown blocks direct routes.")
+                    .font(.footnote)
+                    .foregroundStyle(Theme.failed)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if wifiUnavailable {
                 Text("An active private Wi-Fi network without VPN lockdown is required to open a LAN jump tunnel.")
                     .font(.footnote)
                     .foregroundStyle(Theme.failed)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if publicEgressDisabledForPublicOnly {
+                Text("「允许跳板隧道访问公网 / 蜂窝网络」已在设置中关闭，无法批准公网出口请求。")
+                    .font(.footnote)
+                    .foregroundStyle(Theme.failed)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if publicOnlyHasInvalidDns {
+                Text("非 Wi-Fi 公网出口模式不支持自定义私网 DNS 服务器，此请求无法批准。")
+                    .font(.footnote)
+                    .foregroundStyle(Theme.failed)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if missingNetworkEpoch {
+                Text("当前无有效网络路径（Network Epoch 缺失），请检查网络连接后重试。")
+                    .font(.footnote)
+                    .foregroundStyle(Theme.failed)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             if isExpired {
                 Text("This jump tunnel request has expired and can no longer be approved.")
                     .font(.footnote)
                     .foregroundStyle(Theme.failed)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             if invalidDuration {
                 Text("Requested tunnel duration is outside allowed limits (TTL 60–900s, idle 30–600s).")
                     .font(.footnote)
                     .foregroundStyle(Theme.failed)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         } header: {
             SectionLabel("Pre-Flight Checks")
@@ -193,7 +308,16 @@ struct EdgeTunnelApprovalSheet: View {
             .disabled(busy)
 
             Button {
-                Task { await edge.approveTunnel(request, keepScreenAwake: keepScreenAwake) }
+                let optInPublic = !isPublicOnlyRequest && allowPublicForThisTunnel
+                let expectedEpoch = isPublicOnlyRequest ? edge.tunnelSnapshot.publicEgressEpoch : (optInPublic ? publicOptInEpoch : nil)
+                Task {
+                    await edge.approveTunnel(
+                        request,
+                        keepScreenAwake: keepScreenAwake,
+                        allowPublicEgress: optInPublic,
+                        expectedPublicEgressEpoch: expectedEpoch
+                    )
+                }
             } label: {
                 HStack(spacing: 6) {
                     if busy { ProgressView().controlSize(.small) }
@@ -212,7 +336,7 @@ struct EdgeTunnelApprovalSheet: View {
         .background(.bar)
     }
 
-    private func detailRow(_ title: String, value: String, mono: Bool, tone: Color = Theme.secondaryInk) -> some View {
+    private func detailRow(_ title: String, value: String, mono: Bool, tone: Color = Theme.secondaryInk, maxLines: Int = 2) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 10) {
             Text(title)
                 .font(.caption)
@@ -222,7 +346,8 @@ struct EdgeTunnelApprovalSheet: View {
                 .font(mono ? .system(size: 12.5, design: .monospaced) : .subheadline)
                 .foregroundStyle(tone)
                 .multilineTextAlignment(.trailing)
-                .lineLimit(2)
+                .lineLimit(maxLines)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 

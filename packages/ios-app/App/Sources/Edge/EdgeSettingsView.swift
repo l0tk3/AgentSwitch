@@ -57,12 +57,22 @@ struct EdgeSettingsView: View {
                 Text("Turning a Mac on lets it run this phone's Edge Tools automatically while AgentSwitch is open. Requests using local credentials still ask before running; turning a Mac off or re-pairing stops access immediately.")
             }
 
+            Section {
+                EdgePublicEgressToggleRow(isEnabled: edge.allowPublicTunnelEgress) { next in
+                    edge.setAllowPublicTunnelEgress(next)
+                }
+            } header: {
+                SectionLabel("Jump Tunnel Egress")
+            } footer: {
+                Text("默认关闭（仅限当前 Wi-Fi 局域网段）。开启后可在每次前台授权时放行蜂窝或公网出口；始终拦截回环、本机 IP、云元数据、Fake-IP 与配对控制口。关闭后立即撤销所有公网/蜂窝隧道，不影响仅局域网隧道。")
+            }
+
             if !edge.tunnelSnapshot.activeTunnels.isEmpty {
                 Section {
                     ForEach(edge.tunnelSnapshot.activeTunnels) { tunnel in
                         HStack(spacing: 10) {
                             VStack(alignment: .leading, spacing: 3) {
-                                Text("\(tunnel.requesterName) · \(tunnel.allowedSubnet)")
+                                Text("\(tunnel.requesterName) · \(tunnel.egressMode.displayScope(allowedSubnet: tunnel.allowedSubnet))")
                                     .mono(13, weight: .semibold)
                                     .foregroundStyle(Theme.ink)
                                     .lineLimit(1)
@@ -434,6 +444,42 @@ private struct EdgeNodeToggleRow: View {
                         .mono(11)
                         .foregroundStyle(Theme.inkDim)
                 }
+            }
+            Spacer(minLength: 8)
+            Toggle("", isOn: $toggleOn)
+                .labelsHidden()
+                .tint(look.isClassic ? Theme.signal : Theme.ink)
+        }
+        .onAppear {
+            toggleOn = isEnabled
+        }
+        .onChange(of: isEnabled) { _, next in
+            if toggleOn != next { toggleOn = next }
+        }
+        .onChange(of: toggleOn) { _, next in
+            if next != isEnabled { onToggle(next) }
+        }
+    }
+}
+
+/// Persisted Layer-1 opt-in toggle for cellular / public jump tunnel egress using `@State` sync (zero custom `Binding`, `#8076`).
+private struct EdgePublicEgressToggleRow: View {
+    let isEnabled: Bool
+    let onToggle: (Bool) -> Void
+
+    @Environment(\.interfaceLook) private var look
+    @State private var toggleOn = false
+
+    var body: some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("允许跳板隧道访问公网 / 蜂窝网络")
+                    .font(look.isClassic ? .subheadline.weight(.medium) : .system(size: 13.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle(Theme.ink)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(isEnabled ? "已开启 · 每次仍需前台确认" : "默认关闭 · 仅限当前 Wi-Fi 局域网段")
+                    .mono(11.5)
+                    .foregroundStyle(isEnabled ? Theme.waiting : Theme.inkDim)
             }
             Spacer(minLength: 8)
             Toggle("", isOn: $toggleOn)

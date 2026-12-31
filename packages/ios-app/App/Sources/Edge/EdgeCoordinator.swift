@@ -13,6 +13,7 @@ import UIKit
 @Observable
 final class EdgeCoordinator {
     private static let credRefsKey = "edgeLocalCredentialRefs"
+    private static let allowPublicTunnelEgressKey = "edgeAllowPublicTunnelEgress"
 
     struct EnrolledCredentialSummary: Identifiable, Equatable {
         let ref: String
@@ -43,10 +44,49 @@ final class EdgeCoordinator {
     private(set) var tunnelSnapshot = EdgeTunnelSnapshot()
     private(set) var busyTunnelId: String?
     private(set) var tunnelError: String?
+    /// Layer-1 phone Settings master switch for opt-in cellular / public jump tunnel egress (persisted, default `false`, `#8076`).
+    private(set) var allowPublicTunnelEgress: Bool = false
     var presentedTunnelApproval: EdgeTunnelOpenRequest?
 
     var currentAllowedTunnelSubnet: String? {
         EdgeTunnelACL.computeAllowedSubnet(wifi: pathSnapshot.wifi)
+    }
+
+    /// True ONLY when `NWPathMonitor` explicitly reports `.cellular` without `.wifi` (`#8081 ②`).
+    /// Prevents mislabeling an unconfirmed non-Wi-Fi path as confirmed cellular.
+    var isConfirmedCellularPath: Bool {
+        pathSnapshot.interfaceTypes.contains("cellular") && !pathSnapshot.interfaceTypes.contains("wifi")
+    }
+
+    func pendingTunnelEgressMode(for tunnelId: String) -> EdgeTunnelEgressMode {
+        if let known = tunnelSnapshot.pendingModes[tunnelId] {
+            return known
+        }
+        return currentAllowedTunnelSubnet != nil ? .lanOnly : .publicOnly
+    }
+
+    func setAllowPublicTunnelEgress(_ enabled: Bool) {
+        #if DEBUG
+        if isDemoMode {
+            allowPublicTunnelEgress = enabled
+            if !enabled,
+               let shown = presentedTunnelApproval,
+               pendingTunnelEgressMode(for: shown.tunnelId) != .lanOnly {
+                presentedTunnelApproval = nil
+            }
+            return
+        }
+        #endif
+        UserDefaults.standard.set(enabled, forKey: Self.allowPublicTunnelEgressKey)
+        allowPublicTunnelEgress = enabled
+        if !enabled,
+           let shown = presentedTunnelApproval,
+           pendingTunnelEgressMode(for: shown.tunnelId) != .lanOnly {
+            presentedTunnelApproval = nil
+        }
+        if let mgr = tunnelManager {
+            Task { await mgr.updateAllowPublicEgress(enabled) }
+        }
     }
 
     // MARK: - Isolated Remote Mac Local Approvals (`GET /edge/local-approvals/pending`, `#7191`)
@@ -105,6 +145,7 @@ final class EdgeCoordinator {
     init(allowList: EdgeNodeAllowList = EdgeNodeAllowList()) {
         self.allowList = allowList
         self.nodePermissions = allowList.allEntries()
+        self.allowPublicTunnelEgress = UserDefaults.standard.bool(forKey: Self.allowPublicTunnelEgressKey)
         self.idleTimerController = EdgeTunnelIdleTimerController { disabled in
             MainActor.assumeIsolated {
                 UIApplication.shared.isIdleTimerDisabled = disabled
@@ -379,6 +420,7 @@ final class EdgeCoordinator {
             networkEpoch: pathSnapshot.networkEpoch,
             wifiInfo: pathSnapshot.wifi,
             pairingEpoch: snapshot.pairingEpoch,
+            allowPublicEgress: allowPublicTunnelEgress,
             forbiddenPorts: { pBox.withLock { $0 } },
             onSnapshot: { [weak self] nextTunnelSnap in
                 Task { @MainActor [weak self] in
@@ -1131,7 +1173,12 @@ final class EdgeCoordinator {
 
     // MARK: - Reverse Jump-Host Tunnel Foreground Actions (Edge v1b, Rev 5)
 
-    func approveTunnel(_ req: EdgeTunnelOpenRequest, keepScreenAwake: Bool = false) async {
+    func approveTunnel(
+        _ req: EdgeTunnelOpenRequest,
+        keepScreenAwake: Bool = false,
+        allowPublicEgress: Bool = false,
+        expectedPublicEgressEpoch: Int? = nil
+    ) async {
         #if DEBUG
         if isDemoMode {
             if presentedTunnelApproval?.tunnelId == req.tunnelId {
@@ -1153,7 +1200,11 @@ final class EdgeCoordinator {
         }
         defer { if busyTunnelId == req.tunnelId { busyTunnelId = nil } }
         do {
-            try await mgr.approve(tunnelId: req.tunnelId)
+            try await mgr.approve(
+                tunnelId: req.tunnelId,
+                allowPublicEgress: allowPublicEgress,
+                expectedPublicEgressEpoch: expectedPublicEgressEpoch
+            )
             if keepScreenAwake {
                 keepAwakeTunnelIds.insert(req.tunnelId)
             }

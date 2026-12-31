@@ -40,7 +40,8 @@ public actor EdgeTunnelManager {
     private final class TunnelRecord {
         let instanceId = UUID()
         let request: EdgeTunnelOpenRequest
-        let allowedSubnet: String
+        let allowedSubnet: String?
+        var egressMode: EdgeTunnelEgressMode
         let effectiveDnsServer: String?
         let pairingEpoch: String
         let networkEpoch: String
@@ -48,6 +49,8 @@ public actor EdgeTunnelManager {
         let gateEpochAtCreate: Int
         let netRevEpochAtCreate: Int
         let pairRevEpochAtCreate: Int
+        let publicEgressEpochAtCreate: Int
+        var publicEgressEpochAtApprove: Int
         let createdBootMonoMs: Int64
         var acceptedBootMonoMs: Int64?
         var ttlStartBootMonoMs: Int64
@@ -72,7 +75,8 @@ public actor EdgeTunnelManager {
 
         init(
             request: EdgeTunnelOpenRequest,
-            allowedSubnet: String,
+            allowedSubnet: String?,
+            egressMode: EdgeTunnelEgressMode,
             effectiveDnsServer: String?,
             pairingEpoch: String,
             networkEpoch: String,
@@ -80,11 +84,13 @@ public actor EdgeTunnelManager {
             gateEpochAtCreate: Int,
             netRevEpochAtCreate: Int,
             pairRevEpochAtCreate: Int,
+            publicEgressEpochAtCreate: Int,
             nowBootMonoMs: Int64,
             nowWallMs: Int64
         ) {
             self.request = request
             self.allowedSubnet = allowedSubnet
+            self.egressMode = egressMode
             self.effectiveDnsServer = effectiveDnsServer
             self.pairingEpoch = pairingEpoch
             self.networkEpoch = networkEpoch
@@ -92,6 +98,8 @@ public actor EdgeTunnelManager {
             self.gateEpochAtCreate = gateEpochAtCreate
             self.netRevEpochAtCreate = netRevEpochAtCreate
             self.pairRevEpochAtCreate = pairRevEpochAtCreate
+            self.publicEgressEpochAtCreate = publicEgressEpochAtCreate
+            self.publicEgressEpochAtApprove = publicEgressEpochAtCreate
             self.createdBootMonoMs = nowBootMonoMs
             self.ttlStartBootMonoMs = nowBootMonoMs
             self.lastActivityBootMonoMs = nowBootMonoMs
@@ -111,6 +119,7 @@ public actor EdgeTunnelManager {
                 requesterName: request.requesterName,
                 requesterLabel: request.requesterLabel,
                 allowedSubnet: allowedSubnet,
+                egressMode: egressMode,
                 pairingEpoch: pairingEpoch,
                 networkEpoch: networkEpoch,
                 ttlSec: ttlSec,
@@ -132,6 +141,7 @@ public actor EdgeTunnelManager {
     private let forbiddenPorts: @Sendable () -> Set<Int>
     private let localInterfaceIps: @Sendable () -> Set<String>
     private let dnsResolver: EdgeTunnelDNSResolver?
+    private let systemDnsResolver: EdgeTunnelSystemDNSResolver?
     private let testAllowLoopbackHosts: Set<String>
     private let sweepIntervalNs: UInt64
     private let onSnapshot: (@Sendable (EdgeTunnelSnapshot) -> Void)?
@@ -141,7 +151,9 @@ public actor EdgeTunnelManager {
     private var localNetwork: EdgeLocalNetworkAvailability
     private var networkEpoch: String?
     private var wifiInfo: EdgeWifiInterfaceInfo?
+    private var vpnLockdownActive: Bool = false
     private var pairingEpoch: String?
+    private var allowPublicEgress: Bool = false
     private var disabledByMac: Bool = false
     private var invalidated: Bool = false
 
@@ -152,6 +164,10 @@ public actor EdgeTunnelManager {
     private var gateEpoch: Int = 0
     private var networkRevocationEpoch: Int = 0
     private var pairingRevocationEpoch: Int = 0
+    /// Monotonic epoch bumped whenever `allowPublicEgress` flips `true -> false` (#8081 ①, #8083 #5):
+    /// invalidates stale public opt-in clicks & in-flight public callbacks even if the switch is turned back ON,
+    /// while leaving `.lanOnly` tunnels untouched.
+    private var publicEgressEpoch: Int = 0
 
     /// Monotonic `CLOCK_MONOTONIC_RAW` deadline for the brief <=25s iOS background grace window (#8010 §2.1).
     /// Nil whenever in foreground or when no valid OS background task grace is active.
@@ -171,11 +187,14 @@ public actor EdgeTunnelManager {
         localNetwork: EdgeLocalNetworkAvailability = .undetermined,
         networkEpoch: String? = nil,
         wifiInfo: EdgeWifiInterfaceInfo? = nil,
+        vpnLockdown: Bool = false,
         pairingEpoch: String? = nil,
+        allowPublicEgress: Bool = false,
         dialer: any EdgeTunnelDialer = NWEdgeTunnelDialer(),
         forbiddenPorts: @escaping @Sendable () -> Set<Int> = { [4713, 4714] },
         localInterfaceIps: @escaping @Sendable () -> Set<String> = EdgeSSRF.collectLocalInterfaceIps,
         dnsResolver: EdgeTunnelDNSResolver? = nil,
+        systemDnsResolver: EdgeTunnelSystemDNSResolver? = nil,
         testAllowLoopbackHosts: Set<String> = [],
         bootMonoMs: @escaping EdgeTunnelClock.BootMonoMsProvider = EdgeTunnelClock.bootMonoMs,
         wallNowMs: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) },
@@ -189,11 +208,14 @@ public actor EdgeTunnelManager {
         self.localNetwork = localNetwork
         self.networkEpoch = networkEpoch
         self.wifiInfo = wifiInfo
+        self.vpnLockdownActive = vpnLockdown
         self.pairingEpoch = pairingEpoch
+        self.allowPublicEgress = allowPublicEgress
         self.dialer = dialer
         self.forbiddenPorts = forbiddenPorts
         self.localInterfaceIps = localInterfaceIps
         self.dnsResolver = dnsResolver
+        self.systemDnsResolver = systemDnsResolver
         self.testAllowLoopbackHosts = testAllowLoopbackHosts
         self.bootMonoMsProvider = bootMonoMs
         self.wallNowMsProvider = wallNowMs
@@ -294,10 +316,14 @@ public actor EdgeTunnelManager {
     }
 
     private func buildSnapshot() -> EdgeTunnelSnapshot {
-        let pending = tunnels.values
+        let pendingRecords = tunnels.values
             .filter { $0.state == .pendingApproval }
             .sorted { $0.createdBootMonoMs < $1.createdBootMonoMs }
-            .map(\.request)
+        let pending = pendingRecords.map(\.request)
+        var pendingModes: [String: EdgeTunnelEgressMode] = [:]
+        for rec in pendingRecords {
+            pendingModes[rec.request.tunnelId] = rec.egressMode
+        }
         // Only truly `.active` tunnels appear in `activeTunnels` (never `.accepted`/`.opening` before WS 101 completes, #8029 ①).
         // `stopAllTunnels()` / `revokeAll()` still cover ALL non-terminal records in `self.tunnels`.
         let active = tunnels.values
@@ -306,16 +332,35 @@ public actor EdgeTunnelManager {
             .map { $0.makeSummary() }
         return EdgeTunnelSnapshot(
             pendingRequests: pending,
+            pendingModes: pendingModes,
             activeTunnels: active,
             lastCloseReason: lastCloseReason,
             inBackgroundGrace: !gate.isForeground && backgroundGraceDeadlineMonoMs != nil && !active.isEmpty,
-            graceEndsAtWallMs: (!gate.isForeground && !active.isEmpty) ? backgroundGraceEndsAtWallMs : nil
+            graceEndsAtWallMs: (!gate.isForeground && !active.isEmpty) ? backgroundGraceEndsAtWallMs : nil,
+            allowPublicEgress: allowPublicEgress,
+            publicEgressEpoch: publicEgressEpoch
         )
     }
 
-    private var canActiveTunnelOperate: Bool {
-        !invalidated && !disabledByMac && gate.edgeEnabled && gate.isDeviceUnlocked && gate.isAppUnlocked
-            && localNetwork != .denied && (gate.isForeground || backgroundGraceDeadlineMonoMs != nil)
+    private var isVpnLockdown: Bool {
+        vpnLockdownActive || wifiInfo?.vpnLockdown == true
+    }
+
+    private func canActiveTunnelOperate(for rec: TunnelRecord) -> Bool {
+        guard !invalidated, !disabledByMac, !isVpnLockdown,
+              gate.edgeEnabled, gate.isDeviceUnlocked, gate.isAppUnlocked,
+              (gate.isForeground || backgroundGraceDeadlineMonoMs != nil) else {
+            return false
+        }
+        if rec.egressMode.allowsLan && localNetwork == .denied {
+            return false
+        }
+        if rec.egressMode.allowsPublic {
+            guard allowPublicEgress && publicEgressEpoch == rec.publicEgressEpochAtApprove else {
+                return false
+            }
+        }
+        return true
     }
 
     private func emitSnapshot() {
@@ -472,39 +517,80 @@ public actor EdgeTunnelManager {
         revokeAll(reason: reason, notifyRemote: true)
     }
 
+    /// Updates Layer-1 master switch (`allowPublicTunnelEgress`, default `false`, `#8076 §0.1`, `#8081 ①`, `#8083 #5`).
+    /// Turning `true -> false` immediately bumps `publicEgressEpoch` and revokes ALL pending/accepted/opening/active
+    /// tunnels whose `egressMode != .lanOnly` (`reason = "egress_disabled"`), leaving `.lanOnly` tunnels untouched.
+    public func updateAllowPublicEgress(_ enabled: Bool) {
+        _ = assertFresh()
+        let prev = allowPublicEgress
+        allowPublicEgress = enabled
+        if prev && !enabled {
+            publicEgressEpoch += 1
+            let nonLanIds = tunnels.values
+                .filter { $0.egressMode != .lanOnly }
+                .map { $0.request.tunnelId }
+            for id in nonLanIds {
+                closeTunnelInternal(tunnelId: id, reason: "egress_disabled", notifyRemote: true, emitSnapshotAfter: false)
+            }
+            stopSweepTimerIfIdle()
+            emitSnapshot()
+        } else if !prev && enabled {
+            emitSnapshot()
+        }
+    }
+
     public func updateNetwork(
         localNetwork: EdgeLocalNetworkAvailability? = nil,
         networkEpoch nextEpoch: String?,
-        wifiInfo nextWifi: EdgeWifiInterfaceInfo?
+        wifiInfo nextWifi: EdgeWifiInterfaceInfo?,
+        vpnLockdown nextVpnLockdown: Bool? = nil
     ) {
         _ = assertFresh()
-        var revoked = false
-        var reason = "network_changed"
+        var revokeAllReason: String?
+        var revokeLanOnlyReason: String?
         if let localNetwork {
             self.localNetwork = localNetwork
             if localNetwork == .denied {
-                revoked = true
-                reason = "permission_denied"
+                revokeLanOnlyReason = "permission_denied"
             }
+        }
+        if let nextVpnLockdown {
+            self.vpnLockdownActive = nextVpnLockdown
         }
         let prevSubnet = EdgeTunnelACL.computeAllowedSubnet(wifi: self.wifiInfo)
         let nextSubnet = EdgeTunnelACL.computeAllowedSubnet(wifi: nextWifi)
+        let effectiveVpnLockdown = self.vpnLockdownActive || nextWifi?.vpnLockdown == true
         if self.networkEpoch != nextEpoch {
-            revoked = true
-            reason = "network_changed"
-        } else if prevSubnet != nextSubnet || nextWifi?.available != true || nextWifi?.vpnLockdown == true {
+            // Any networkEpoch change (Wi-Fi <-> Cellular or cellular/Wi-Fi bounce) ALWAYS revokes all tunnels (§2.2)
+            revokeAllReason = "network_changed"
+        } else if effectiveVpnLockdown {
             if !tunnels.isEmpty {
-                revoked = true
-                reason = (nextWifi?.vpnLockdown == true) ? "vpn_lockdown" : "wifi_unavailable"
+                revokeAllReason = "vpn_lockdown"
+            }
+        } else if prevSubnet != nextSubnet || nextWifi?.available != true {
+            if tunnels.values.contains(where: { $0.egressMode.allowsLan }) {
+                revokeLanOnlyReason = "wifi_unavailable"
             }
         }
         self.networkEpoch = nextEpoch
         self.wifiInfo = nextWifi
-        if revoked {
+        if let reason = revokeAllReason {
             networkRevocationEpoch += 1
             backgroundGraceDeadlineMonoMs = nil
             backgroundGraceEndsAtWallMs = nil
             revokeAll(reason: reason, notifyRemote: true)
+        } else if let lanReason = revokeLanOnlyReason {
+            let lanIds = tunnels.values
+                .filter { $0.egressMode.allowsLan }
+                .map { $0.request.tunnelId }
+            if !lanIds.isEmpty {
+                networkRevocationEpoch += 1
+                for id in lanIds {
+                    closeTunnelInternal(tunnelId: id, reason: lanReason, notifyRemote: true, emitSnapshotAfter: false)
+                }
+                stopSweepTimerIfIdle()
+                emitSnapshot()
+            }
         }
     }
 
@@ -572,10 +658,6 @@ public actor EdgeTunnelManager {
             fireAndForgetDeny(req: req, errorCode: .approvalUnavailable)
             return
         }
-        guard localNetwork != .denied else {
-            fireAndForgetDeny(req: req, errorCode: .edgePermissionDenied)
-            return
-        }
         guard let curNet = networkEpoch, !curNet.isEmpty else {
             fireAndForgetDeny(req: req, errorCode: .edgeStaleEpoch)
             return
@@ -584,32 +666,49 @@ public actor EdgeTunnelManager {
             fireAndForgetDeny(req: req, errorCode: .edgeStaleEpoch)
             return
         }
-        guard let wifi = wifiInfo, wifi.available else {
-            fireAndForgetDeny(req: req, errorCode: .edgeWifiUnavailable)
-            return
-        }
-        if wifi.vpnLockdown {
+        if isVpnLockdown {
             fireAndForgetDeny(req: req, errorCode: .edgeVpnLockdown)
             return
         }
-        guard let allowedSubnet = EdgeTunnelACL.computeAllowedSubnet(wifi: wifi) else {
-            fireAndForgetDeny(req: req, errorCode: .edgeWifiUnavailable)
-            return
-        }
 
-        // Validate optional `dnsServer` against active private Wi-Fi subnet Hard ACL (§1.5)
+        let allowedSubnet: String?
+        let initialEgressMode: EdgeTunnelEgressMode
         let validatedDns: String?
-        if let rawDns = req.dnsServer, !rawDns.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let trimmedDns = rawDns.trimmingCharacters(in: .whitespacesAndNewlines)
-            if testAllowLoopbackHosts.contains("\(trimmedDns):53") {
-                validatedDns = trimmedDns
-            } else if let valid = EdgeTunnelACL.validateDnsServerIp(trimmedDns, wifi: wifi, localIps: localInterfaceIps()) {
-                validatedDns = valid
-            } else {
-                fireAndForgetDeny(req: req, errorCode: .edgeSSRFBlocked)
+
+        if let wifi = wifiInfo, wifi.available, let computedSubnet = EdgeTunnelACL.computeAllowedSubnet(wifi: wifi) {
+            // Active private Wi-Fi path: defaults strictly to `.lanOnly` (user may opt into `.lanAndPublic` per-request if master switch ON)
+            guard localNetwork != .denied else {
+                fireAndForgetDeny(req: req, errorCode: .edgePermissionDenied)
                 return
             }
+            if let rawDns = req.dnsServer, !rawDns.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let trimmedDns = rawDns.trimmingCharacters(in: .whitespacesAndNewlines)
+                if testAllowLoopbackHosts.contains("\(trimmedDns):53") {
+                    validatedDns = trimmedDns
+                } else if let valid = EdgeTunnelACL.validateDnsServerIp(trimmedDns, wifi: wifi, localIps: localInterfaceIps()) {
+                    validatedDns = valid
+                } else {
+                    fireAndForgetDeny(req: req, errorCode: .edgeSSRFBlocked)
+                    return
+                }
+            } else {
+                validatedDns = nil
+            }
+            allowedSubnet = computedSubnet
+            initialEgressMode = .lanOnly
         } else {
+            // Non-Wi-Fi / Cellular path (#8076 §0.2, §2.2)
+            guard allowPublicEgress else {
+                fireAndForgetDeny(req: req, errorCode: .edgeWifiUnavailable)
+                return
+            }
+            // Reject explicit private LAN DNS server when no active Wi-Fi is present (§0.3, §2.2, #8083 #3/#4)
+            if let rawDns = req.dnsServer, !rawDns.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                fireAndForgetDeny(req: req, errorCode: .edgeBadRequest)
+                return
+            }
+            allowedSubnet = nil
+            initialEgressMode = .publicOnly
             validatedDns = nil
         }
 
@@ -622,6 +721,7 @@ public actor EdgeTunnelManager {
         let record = TunnelRecord(
             request: req,
             allowedSubnet: allowedSubnet,
+            egressMode: initialEgressMode,
             effectiveDnsServer: validatedDns,
             pairingEpoch: curPairing,
             networkEpoch: curNet,
@@ -629,6 +729,7 @@ public actor EdgeTunnelManager {
             gateEpochAtCreate: gateEpoch,
             netRevEpochAtCreate: networkRevocationEpoch,
             pairRevEpochAtCreate: pairingRevocationEpoch,
+            publicEgressEpochAtCreate: publicEgressEpoch,
             nowBootMonoMs: now,
             nowWallMs: wallNowMsProvider()
         )
@@ -653,22 +754,30 @@ public actor EdgeTunnelManager {
 
     // MARK: - Explicit Foreground User Actions (Allow / Deny / Stop)
 
-    /// Explicit foreground user **Allow** action (§1.1, §1.3, §3.2).
-    /// Runs inline `assertFresh()` first; verifies non-reusable epochs before & after `/accept` and WS attach.
-    public func approve(tunnelId: String) async throws {
+    /// Explicit foreground user **Allow** action (§1.1, §1.3, §3.2, `#8076`, `#8081 ①③`, `#8083 #4/#5`).
+    /// Runs inline `assertFresh()` first; verifies non-reusable epochs (including `publicEgressEpoch`) before & after
+    /// `/accept` and WS attach, and reconciles server `reply.egressMode` fail-closed for older Daemons.
+    public func approve(
+        tunnelId: String,
+        allowPublicEgress optInPublic: Bool = false,
+        expectedPublicEgressEpoch: Int? = nil
+    ) async throws {
         guard let now = assertFresh() else {
             throw EdgeFailure(.edgeExpired, localDetail: "monotonic clock untrusted")
         }
         guard !invalidated, !disabledByMac, gate.canAcceptNewJob else {
             throw EdgeFailure(.approvalUnavailable, localDetail: "foreground unlocked state required")
         }
-        guard localNetwork != .denied else {
-            throw EdgeFailure(.edgePermissionDenied, localDetail: "local network permission denied")
+        guard !isVpnLockdown else {
+            throw EdgeFailure(.edgeVpnLockdown, localDetail: "VPN lockdown active")
         }
         guard !stoppedTunnelIds.contains(tunnelId) else {
             throw EdgeFailure(.edgeDenied, localDetail: "tunnel already stopped")
         }
         guard let rec = tunnels[tunnelId], rec.state == .pendingApproval else {
+            if localNetwork == .denied && wifiInfo?.available == true {
+                throw EdgeFailure(.edgePermissionDenied, localDetail: "local network permission denied")
+            }
             throw EdgeFailure(.edgeExpired, localDetail: "tunnel approval request no longer pending")
         }
         // Reject expired or non-compliant consent requests before issuing /accept (#7938 ①)
@@ -681,12 +790,48 @@ public actor EdgeTunnelManager {
               rec.netRevEpochAtCreate == networkRevocationEpoch,
               rec.pairRevEpochAtCreate == pairingRevocationEpoch,
               rec.pairingEpoch == pairingEpoch,
-              rec.networkEpoch == networkEpoch,
-              let wifi = wifiInfo, wifi.available, !wifi.vpnLockdown,
-              EdgeTunnelACL.computeAllowedSubnet(wifi: wifi) == rec.allowedSubnet else {
+              rec.networkEpoch == networkEpoch else {
             closeTunnelInternal(tunnelId: tunnelId, reason: "revoked_before_accept", notifyRemote: false)
-            throw EdgeFailure(.edgeStaleEpoch, localDetail: "gate, pairing, or Wi-Fi state changed before approval")
+            throw EdgeFailure(.edgeStaleEpoch, localDetail: "gate, pairing, or network state changed before approval")
         }
+
+        let targetMode: EdgeTunnelEgressMode
+        switch rec.egressMode {
+        case .publicOnly:
+            guard allowPublicEgress,
+                  rec.publicEgressEpochAtCreate == publicEgressEpoch,
+                  (expectedPublicEgressEpoch == nil || expectedPublicEgressEpoch == publicEgressEpoch),
+                  EdgeTunnelACL.computeAllowedSubnet(wifi: wifiInfo) == nil else {
+                closeTunnelInternal(tunnelId: tunnelId, reason: "egress_disabled", notifyRemote: false)
+                throw EdgeFailure(.edgeStaleEpoch, localDetail: "public egress setting or network changed before approval")
+            }
+            targetMode = .publicOnly
+
+        case .lanOnly, .lanAndPublic:
+            guard localNetwork != .denied else {
+                throw EdgeFailure(.edgePermissionDenied, localDetail: "local network permission denied")
+            }
+            guard let wifi = wifiInfo, wifi.available, !wifi.vpnLockdown,
+                  let computed = EdgeTunnelACL.computeAllowedSubnet(wifi: wifi),
+                  computed == rec.allowedSubnet else {
+                closeTunnelInternal(tunnelId: tunnelId, reason: "revoked_before_accept", notifyRemote: false)
+                throw EdgeFailure(.edgeStaleEpoch, localDetail: "Wi-Fi subnet changed before approval")
+            }
+            if optInPublic {
+                // Fail closed if master switch was turned OFF or cycled OFF->ON since checkbox was ticked (#8081 ①, #8083 #5)
+                guard allowPublicEgress,
+                      (expectedPublicEgressEpoch == nil || expectedPublicEgressEpoch == publicEgressEpoch) else {
+                    throw EdgeFailure(.edgeStaleEpoch, localDetail: "公网出口总开关已变更，请重新确认授权范围")
+                }
+                targetMode = .lanAndPublic
+            } else {
+                targetMode = .lanOnly
+            }
+        }
+
+        let egressEpochAtApprove = publicEgressEpoch
+        rec.egressMode = targetMode
+        rec.publicEgressEpochAtApprove = egressEpochAtApprove
 
         // Transition pending_approval -> accepted synchronously BEFORE awaiting network
         rec.state = .accepted
@@ -701,7 +846,8 @@ public actor EdgeTunnelManager {
             errorCode: nil,
             pairingEpoch: rec.pairingEpoch,
             networkEpoch: rec.networkEpoch,
-            allowedSubnet: rec.allowedSubnet
+            allowedSubnet: rec.allowedSubnet,
+            egressMode: targetMode.rawValue
         )
 
         let reply: EdgeTunnelAcceptReply
@@ -716,11 +862,13 @@ public actor EdgeTunnelManager {
             throw error
         }
 
-        // Post-await inline freshness & revocation epoch check BEFORE opening WebSocket (§1.3, §4.2)
+        // Post-await inline freshness & revocation epoch check BEFORE opening WebSocket (§1.3, §4.2, #8081 ①, #8083 #5)
+        let publicStillValid = !targetMode.allowsPublic || (allowPublicEgress && publicEgressEpoch == egressEpochAtApprove)
+        let lanStillValid = !targetMode.allowsLan || (localNetwork != .denied)
         guard let afterAcceptNow = assertFresh(),
               tunnels[tunnelId] === rec,
-              !invalidated, !disabledByMac, gate.canAcceptNewJob,
-              localNetwork != .denied,
+              !invalidated, !disabledByMac, !isVpnLockdown, gate.canAcceptNewJob,
+              lanStillValid, publicStillValid,
               rec.state == .accepted,
               rec.approvalGateEpochAtCreate == approvalGateEpoch,
               rec.gateEpochAtCreate == gateEpoch,
@@ -746,6 +894,51 @@ public actor EdgeTunnelManager {
             closeTunnelInternal(tunnelId: tunnelId, reason: "invalid_accept_reply", notifyRemote: true)
             throw EdgeFailure(.edgeConflict, localDetail: "invalid accept reply or missing attachToken")
         }
+
+        // Strict bidirectional backward-compat check on `reply.egressMode` (#8081 ③, #8083 #4):
+        // Never display or dial public egress when an older Daemon omits `egressMode` or confirms only `lan_only`.
+        let confirmedMode: EdgeTunnelEgressMode
+        if let rawServerMode = reply.egressMode {
+            guard let parsed = EdgeTunnelEgressMode(rawValue: rawServerMode) else {
+                closeTunnelInternal(tunnelId: tunnelId, reason: "invalid_egress_mode", notifyRemote: true)
+                throw EdgeFailure(.edgeConflict, localDetail: "server returned unknown egressMode")
+            }
+            switch targetMode {
+            case .lanOnly:
+                guard parsed == .lanOnly else {
+                    closeTunnelInternal(tunnelId: tunnelId, reason: "egress_mode_mismatch", notifyRemote: true)
+                    throw EdgeFailure(.edgeConflict, localDetail: "server escalated egressMode beyond lan_only")
+                }
+                confirmedMode = .lanOnly
+            case .publicOnly:
+                guard parsed == .publicOnly else {
+                    closeTunnelInternal(tunnelId: tunnelId, reason: "egress_mode_mismatch", notifyRemote: true)
+                    throw EdgeFailure(.edgeConflict, localDetail: "Mac Daemon 未确认公网出口授权")
+                }
+                confirmedMode = .publicOnly
+            case .lanAndPublic:
+                if parsed == .lanAndPublic {
+                    confirmedMode = .lanAndPublic
+                } else if parsed == .lanOnly {
+                    confirmedMode = .lanOnly
+                } else {
+                    closeTunnelInternal(tunnelId: tunnelId, reason: "egress_mode_mismatch", notifyRemote: true)
+                    throw EdgeFailure(.edgeConflict, localDetail: "server returned mismatched egressMode")
+                }
+            }
+        } else {
+            // Older v1.8.8 Daemon omitting `egressMode`:
+            // - `public_only` (no LAN subnet) CANNOT operate safely -> fail closed!
+            // - `lan_and_public` / `lan_only` -> strictly narrow to `.lanOnly`!
+            switch targetMode {
+            case .publicOnly:
+                closeTunnelInternal(tunnelId: tunnelId, reason: "egress_unsupported", notifyRemote: true)
+                throw EdgeFailure(.edgeConflict, localDetail: "Mac Daemon 版本过旧，不支持仅公网/蜂窝跳板出口")
+            case .lanOnly, .lanAndPublic:
+                confirmedMode = .lanOnly
+            }
+        }
+        rec.egressMode = confirmedMode
 
         if let serverIdle = reply.idleTimeoutSec, serverIdle > 0 {
             // Only narrow (never exceed what the user consented to, #7938 ①)
@@ -795,11 +988,13 @@ public actor EdgeTunnelManager {
             throw error
         }
 
-        // Post-connect inline freshness & revocation epoch check BEFORE activating (§1.3, §4.2)
+        // Post-connect inline freshness & revocation epoch check BEFORE activating (§1.3, §4.2, #8081 ①, #8083 #5)
+        let publicStillValidPostWs = !rec.egressMode.allowsPublic || (allowPublicEgress && publicEgressEpoch == egressEpochAtApprove)
+        let lanStillValidPostWs = !rec.egressMode.allowsLan || (localNetwork != .denied)
         guard let afterWsNow = assertFresh(),
               tunnels[tunnelId] === rec,
-              !invalidated, !disabledByMac, gate.canAcceptNewJob,
-              localNetwork != .denied,
+              !invalidated, !disabledByMac, !isVpnLockdown, gate.canAcceptNewJob,
+              lanStillValidPostWs, publicStillValidPostWs,
               rec.state == .opening,
               rec.approvalGateEpochAtCreate == approvalGateEpoch,
               rec.gateEpochAtCreate == gateEpoch,
@@ -978,17 +1173,21 @@ public actor EdgeTunnelManager {
             return
         }
 
-        // Snapshot current Wi-Fi, ports, local IPs, and revocation epochs for independent phone-side ACL & dial
+        // Snapshot current Wi-Fi, egress mode, ports, local IPs, and revocation epochs for independent phone-side ACL & dial
         let wifiSnap = self.wifiInfo
+        let egressModeSnap = rec.egressMode
+        let vpnLockdownSnap = self.isVpnLockdown
         let dnsServer = rec.effectiveDnsServer
         let localIps = self.localInterfaceIps()
         let blockedPorts = self.forbiddenPorts()
         let loopbackAllow = self.testAllowLoopbackHosts
         let resolver = self.dnsResolver
+        let sysResolver = self.systemDnsResolver
         let dialer = self.dialer
         let expectedGate = rec.gateEpochAtCreate
         let expectedNetRev = rec.netRevEpochAtCreate
         let expectedPairRev = rec.pairRevEpochAtCreate
+        let expectedPublicEpoch = rec.publicEgressEpochAtApprove
         let recInstanceId = rec.instanceId
 
         let task = Task { [weak self] in
@@ -996,11 +1195,14 @@ public actor EdgeTunnelManager {
             let aclResult = await EdgeTunnelACL.resolveAndVerifyOpen(
                 openPayload,
                 wifi: wifiSnap,
+                egressMode: egressModeSnap,
+                vpnLockdown: vpnLockdownSnap,
                 explicitDnsServer: dnsServer,
                 localIps: localIps,
                 forbiddenPorts: blockedPorts,
                 testAllowLoopbackHosts: loopbackAllow,
-                dnsResolver: resolver
+                dnsResolver: resolver,
+                systemDnsResolver: sysResolver
             )
             switch aclResult {
             case .failure(let errCode):
@@ -1009,14 +1211,16 @@ public actor EdgeTunnelManager {
                 }
                 await self.finishOpeningWithError(tunnelId: tunnelId, instanceId: recInstanceId, streamId: sid, code: errCode)
             case .success(let target):
-                // Mandatory post-DNS / pre-dial freshness & revocation epoch check BEFORE opening any new LAN socket (#7848 ①, #7939 I4)
+                // Mandatory post-DNS / pre-dial freshness & revocation epoch check BEFORE opening any new socket (#7848 ①, #7939 I4, #8076)
                 let stillAllowed = await self.canProceedToDial(
                     tunnelId: tunnelId,
                     instanceId: recInstanceId,
                     streamId: sid,
+                    isPublicTarget: target.isPublicTarget,
                     expectedGate: expectedGate,
                     expectedNetRev: expectedNetRev,
-                    expectedPairRev: expectedPairRev
+                    expectedPairRev: expectedPairRev,
+                    expectedPublicEpoch: expectedPublicEpoch
                 )
                 guard stillAllowed, !Task.isCancelled else { return }
 
@@ -1036,9 +1240,11 @@ public actor EdgeTunnelManager {
                         instanceId: recInstanceId,
                         streamId: sid,
                         conn: conn,
+                        isPublicTarget: target.isPublicTarget,
                         expectedGate: expectedGate,
                         expectedNetRev: expectedNetRev,
-                        expectedPairRev: expectedPairRev
+                        expectedPairRev: expectedPairRev,
+                        expectedPublicEpoch: expectedPublicEpoch
                     )
                 }
             }
@@ -1050,20 +1256,29 @@ public actor EdgeTunnelManager {
         tunnelId: String,
         instanceId: UUID,
         streamId: UInt32,
+        isPublicTarget: Bool,
         expectedGate: Int,
         expectedNetRev: Int,
-        expectedPairRev: Int
+        expectedPairRev: Int,
+        expectedPublicEpoch: Int
     ) -> Bool {
         guard assertFresh() != nil,
-              canActiveTunnelOperate,
               gateEpoch == expectedGate,
               networkRevocationEpoch == expectedNetRev,
               pairingRevocationEpoch == expectedPairRev,
               let rec = tunnels[tunnelId],
               rec.instanceId == instanceId,
               rec.state == .active,
+              canActiveTunnelOperate(for: rec),
               rec.openingStreams[streamId] != nil else {
             return false
+        }
+        if isPublicTarget {
+            guard rec.egressMode.allowsPublic,
+                  allowPublicEgress,
+                  publicEgressEpoch == expectedPublicEpoch else {
+                return false
+            }
         }
         return true
     }
@@ -1148,16 +1363,19 @@ public actor EdgeTunnelManager {
         instanceId: UUID,
         streamId: UInt32,
         conn: any EdgeTunnelStreamConnection,
+        isPublicTarget: Bool,
         expectedGate: Int,
         expectedNetRev: Int,
-        expectedPairRev: Int
+        expectedPairRev: Int,
+        expectedPublicEpoch: Int
     ) {
-        // Inline freshness & revocation epoch check BEFORE replying OPEN_OK or forwarding a single byte (§1.5, §4.2)
+        // Inline freshness & revocation epoch check BEFORE replying OPEN_OK or forwarding a single byte (§1.5, §4.2, #8076)
         guard let now = assertFresh(),
               let rec = tunnels[tunnelId],
               rec.instanceId == instanceId,
               rec.state == .active,
-              canActiveTunnelOperate,
+              canActiveTunnelOperate(for: rec),
+              (!isPublicTarget || (rec.egressMode.allowsPublic && allowPublicEgress && publicEgressEpoch == expectedPublicEpoch)),
               gateEpoch == expectedGate,
               networkRevocationEpoch == expectedNetRev,
               pairingRevocationEpoch == expectedPairRev,

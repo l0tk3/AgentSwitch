@@ -1777,6 +1777,523 @@ final class EdgeV1bTunnelTests: XCTestCase {
         await mgr.invalidate()
     }
 
+    func testPublicEgressDefaultOffPreservesWifiUnavailableAndBlocksPublicTargetsOnWifi() async throws {
+        // Default `allowPublicEgress == false`: cellular (no Wi-Fi) immediately denies `edge_wifi_unavailable`
+        let clock = MutableMonoClock(initial: 100_000)
+        let api = MockTunnelAPI()
+        let dialer = FakeTunnelDialer()
+        let cellMgr = EdgeTunnelManager(
+            deviceId: "dev-1",
+            api: api,
+            gate: openGate(),
+            localNetwork: .denied,
+            networkEpoch: "net-A",
+            wifiInfo: nil,
+            pairingEpoch: "pe-1",
+            dialer: dialer,
+            bootMonoMs: { try clock.now() },
+            wallNowMs: { 50_000 },
+            sweepIntervalNs: 60_000_000_000
+        )
+        await cellMgr.handleOpenRequested(makeOpenRequest(id: "tun-cell-default-off"))
+        try await waitUntil(timeoutMs: 1_000) { !api.acceptCalls.isEmpty }
+        XCTAssertEqual(api.acceptCalls.last?.body.decision, "deny")
+        XCTAssertEqual(api.acceptCalls.last?.body.errorCode, EdgeErrorCode.edgeWifiUnavailable.rawValue)
+        let cellSnap = await cellMgr.currentSnapshot
+        XCTAssertTrue(cellSnap.pendingRequests.isEmpty)
+        XCTAssertFalse(cellSnap.allowPublicEgress)
+        await cellMgr.invalidate()
+
+        // Wi-Fi with default OFF: opt-in public approval fails closed; plain LAN approval blocks public targets
+        let wifiApi = MockTunnelAPI()
+        let wifiDialer = FakeTunnelDialer()
+        let wifiMgr = EdgeTunnelManager(
+            deviceId: "dev-1",
+            api: wifiApi,
+            gate: openGate(),
+            localNetwork: .granted,
+            networkEpoch: "net-A",
+            wifiInfo: sampleWifi,
+            pairingEpoch: "pe-1",
+            dialer: wifiDialer,
+            localInterfaceIps: { ["192.168.31.42"] },
+            bootMonoMs: { try clock.now() },
+            wallNowMs: { 50_000 },
+            sweepIntervalNs: 60_000_000_000
+        )
+        await wifiMgr.handleOpenRequested(makeOpenRequest(id: "tun-wifi-default-off"))
+        do {
+            try await wifiMgr.approve(tunnelId: "tun-wifi-default-off", allowPublicEgress: true)
+            XCTFail("Public opt-in must fail closed when Layer-1 master switch is OFF")
+        } catch let err as EdgeFailure {
+            XCTAssertEqual(err.code, .edgeStaleEpoch)
+        }
+        try await wifiMgr.approve(tunnelId: "tun-wifi-default-off")
+        XCTAssertEqual(wifiApi.acceptCalls.last?.body.egressMode, "lan_only")
+        for (idx, pubHost) in [("1.1.1.1", "ipv4"), ("2606:4700:4700::1111", "ipv6")].enumerated() {
+            let sid = UInt32(idx + 1)
+            let p = try JSONEncoder().encode(EdgeTunnelOpenPayload(host: pubHost.0, port: 443, hostType: pubHost.1))
+            await wifiMgr.handleIncomingBinaryFrame(try EdgeTunnelMuxFrame(type: .open, streamId: sid, payload: p).encode(), tunnelId: "tun-wifi-default-off")
+        }
+        try await waitUntil(timeoutMs: 1_000) {
+            (wifiApi.lastWs?.decodedSentFrames().filter { $0.type == .openErr }.count ?? 0) == 2
+        }
+        XCTAssertEqual(wifiDialer.dialCalls.withLock { $0 }, 0)
+        await wifiMgr.invalidate()
+    }
+
+    func testPublicOnlyCellularOptInACLsDnsRebindingAndVpnLockdown() async throws {
+        let clock = MutableMonoClock(initial: 100_000)
+        let api = MockTunnelAPI()
+        let dialer = FakeTunnelDialer()
+        let dnsOverride = OSAllocatedUnfairLock<[EdgeResolvedAddress]>(initialState: [
+            EdgeResolvedAddress(address: "1.1.1.1", family: 4),
+            EdgeResolvedAddress(address: "8.8.8.8", family: 4),
+        ])
+        let mgr = EdgeTunnelManager(
+            deviceId: "dev-1",
+            api: api,
+            gate: openGate(),
+            localNetwork: .denied, // Cellular public_only does NOT require Local Network permission (§2.2)
+            networkEpoch: "net-A",
+            wifiInfo: nil,
+            pairingEpoch: "pe-1",
+            allowPublicEgress: true,
+            dialer: dialer,
+            forbiddenPorts: { [4713, 4714] },
+            localInterfaceIps: { ["10.200.1.5", "198.51.100.9", "203.0.113.5", "1.2.3.4"] }, // includes synthetic cellular self IP "1.2.3.4"
+            systemDnsResolver: { _ in dnsOverride.withLock { $0 } },
+            bootMonoMs: { try clock.now() },
+            wallNowMs: { 50_000 },
+            sweepIntervalNs: 60_000_000_000
+        )
+
+        // Explicit LAN dnsServer on cellular public_only MUST be denied immediately with `edge_bad_request` (#8083 #3/#4)
+        await mgr.handleOpenRequested(makeOpenRequest(id: "tun-cell-bad-dns", dnsServer: "192.168.31.1"))
+        try await waitUntil(timeoutMs: 1_000) { !api.acceptCalls.isEmpty }
+        XCTAssertEqual(api.acceptCalls.last?.body.decision, "deny")
+        XCTAssertEqual(api.acceptCalls.last?.body.errorCode, EdgeErrorCode.edgeBadRequest.rawValue)
+
+        // Valid cellular open enters pending_approval with mode .publicOnly and allowedSubnet == nil
+        await mgr.handleOpenRequested(makeOpenRequest(id: "tun-cell-ok"))
+        let pendingSnap = await mgr.currentSnapshot
+        XCTAssertEqual(pendingSnap.pendingRequests.count, 1)
+        XCTAssertEqual(pendingSnap.pendingModes["tun-cell-ok"], .publicOnly)
+
+        try await mgr.approve(tunnelId: "tun-cell-ok")
+        XCTAssertEqual(api.acceptCalls.last?.body.egressMode, "public_only")
+        XCTAssertNil(api.acceptCalls.last?.body.allowedSubnet)
+        let activeSnap = await mgr.currentSnapshot
+        XCTAssertEqual(activeSnap.activeTunnels.first?.egressMode, .publicOnly)
+        XCTAssertNil(activeSnap.activeTunnels.first?.allowedSubnet)
+
+        // All blocked destinations in public_only (loopback, metadata, CGNAT, Fake-IP, RFC1918/ULA, multicast,
+        // broadcast, IPv4-mapped IPv6, ambiguous IP, own cellular IP, forbiddenPort, localhost, .local)
+        let blocked: [(String, Int, String)] = [
+            ("127.0.0.1", 80, "ipv4"),
+            ("::1", 80, "ipv6"),
+            ("169.254.169.254", 80, "ipv4"),
+            ("fd00:ec2::254", 80, "ipv6"),
+            ("100.64.0.1", 80, "ipv4"),
+            ("198.18.0.1", 80, "ipv4"),
+            ("10.0.0.1", 80, "ipv4"),
+            ("192.168.31.10", 22, "ipv4"),
+            ("172.16.0.1", 80, "ipv4"),
+            ("fd00::10", 22, "ipv6"),
+            ("224.0.0.1", 80, "ipv4"),
+            ("255.255.255.255", 80, "ipv4"),
+            ("::ffff:1.1.1.1", 443, "ipv6"),
+            ("0177.0.0.1", 80, "ipv4"),
+            ("1.2.3.4", 443, "ipv4"), // phone's own cellular IP (#8083 #2)
+            ("1.1.1.1", 4714, "ipv4"), // forbidden paired Mac control port
+            ("localhost", 80, "domain"),
+            ("sub.localhost", 80, "domain"),
+            ("printer.local", 9100, "domain"), // .local rejected in public_only (#8083 #3)
+        ]
+        var nextSid: UInt32 = 1
+        for b in blocked {
+            let p = try JSONEncoder().encode(EdgeTunnelOpenPayload(host: b.0, port: b.1, hostType: b.2))
+            await mgr.handleIncomingBinaryFrame(try EdgeTunnelMuxFrame(type: .open, streamId: nextSid, payload: p).encode(), tunnelId: "tun-cell-ok")
+            nextSid += 1
+        }
+        // Full-set DNS rebinding defense (#8083 #3): mixed [1.1.1.1, 198.18.0.5] and [1.1.1.1, 192.168.1.1] MUST fail entire OPEN!
+        dnsOverride.withLock {
+            $0 = [EdgeResolvedAddress(address: "1.1.1.1", family: 4), EdgeResolvedAddress(address: "198.18.0.5", family: 4)]
+        }
+        let rebind1 = try JSONEncoder().encode(EdgeTunnelOpenPayload(host: "fakeip.example.com", port: 443, hostType: "domain"))
+        await mgr.handleIncomingBinaryFrame(try EdgeTunnelMuxFrame(type: .open, streamId: nextSid, payload: rebind1).encode(), tunnelId: "tun-cell-ok")
+        nextSid += 1
+
+        dnsOverride.withLock {
+            $0 = [EdgeResolvedAddress(address: "1.1.1.1", family: 4), EdgeResolvedAddress(address: "192.168.1.1", family: 4)]
+        }
+        let rebind2 = try JSONEncoder().encode(EdgeTunnelOpenPayload(host: "privrebind.example.com", port: 443, hostType: "domain"))
+        await mgr.handleIncomingBinaryFrame(try EdgeTunnelMuxFrame(type: .open, streamId: nextSid, payload: rebind2).encode(), tunnelId: "tun-cell-ok")
+        nextSid += 1
+
+        let expectedBlockedCount = blocked.count + 2
+        try await waitUntil(timeoutMs: 1_500) {
+            (api.lastWs?.decodedSentFrames().filter { $0.type == .openErr }.count ?? 0) == expectedBlockedCount
+        }
+        XCTAssertEqual(dialer.dialCalls.withLock { $0 }, 0, "Zero blocked/rebound public_only targets may dial")
+
+        // Allowed public IPv4, public IPv6, and clean public domain -> all dial with `requireWifi == false`
+        let okV4 = try JSONEncoder().encode(EdgeTunnelOpenPayload(host: "1.1.1.1", port: 443, hostType: "ipv4"))
+        await mgr.handleIncomingBinaryFrame(try EdgeTunnelMuxFrame(type: .open, streamId: nextSid, payload: okV4).encode(), tunnelId: "tun-cell-ok")
+        nextSid += 1
+        try await waitUntil(timeoutMs: 1_000) { dialer.dialCalls.withLock { $0 } == 1 }
+        XCTAssertEqual(dialer.lastTarget.withLock { $0 }?.requireWifi, false)
+        XCTAssertEqual(dialer.lastTarget.withLock { $0 }?.isPublicTarget, true)
+
+        let okV6 = try JSONEncoder().encode(EdgeTunnelOpenPayload(host: "2606:4700:4700::1111", port: 443, hostType: "ipv6"))
+        await mgr.handleIncomingBinaryFrame(try EdgeTunnelMuxFrame(type: .open, streamId: nextSid, payload: okV6).encode(), tunnelId: "tun-cell-ok")
+        nextSid += 1
+        try await waitUntil(timeoutMs: 1_000) { dialer.dialCalls.withLock { $0 } == 2 }
+        XCTAssertEqual(dialer.lastTarget.withLock { $0 }?.requireWifi, false)
+
+        dnsOverride.withLock {
+            $0 = [EdgeResolvedAddress(address: "1.1.1.1", family: 4), EdgeResolvedAddress(address: "8.8.8.8", family: 4)]
+        }
+        let okDom = try JSONEncoder().encode(EdgeTunnelOpenPayload(host: "api.example.com", port: 443, hostType: "domain"))
+        await mgr.handleIncomingBinaryFrame(try EdgeTunnelMuxFrame(type: .open, streamId: nextSid, payload: okDom).encode(), tunnelId: "tun-cell-ok")
+        nextSid += 1
+        try await waitUntil(timeoutMs: 1_000) { dialer.dialCalls.withLock { $0 } == 3 }
+        XCTAssertEqual(dialer.lastTarget.withLock { $0 }?.pinnedIp, "1.1.1.1")
+        XCTAssertEqual(dialer.lastTarget.withLock { $0 }?.requireWifi, false)
+
+        // VPN lockdown on cellular (wifiInfo == nil) MUST immediately revoke active public_only tunnel (#8083 #1)
+        await mgr.updateNetwork(networkEpoch: "net-A", wifiInfo: nil, vpnLockdown: true)
+        let lockedSnap = await mgr.currentSnapshot
+        XCTAssertTrue(lockedSnap.activeTunnels.isEmpty)
+        XCTAssertEqual(lockedSnap.lastCloseReason, "vpn_lockdown")
+
+        // Subsequent cellular request under VPN lockdown MUST be denied `edge_vpn_lockdown`
+        let priorAccepts = api.acceptCalls.count
+        await mgr.handleOpenRequested(makeOpenRequest(id: "tun-cell-vpn-locked"))
+        try await waitUntil(timeoutMs: 1_000) { api.acceptCalls.count > priorAccepts }
+        XCTAssertEqual(api.acceptCalls.last?.body.errorCode, EdgeErrorCode.edgeVpnLockdown.rawValue)
+        await mgr.invalidate()
+    }
+
+    func testLanAndPublicWifiOptInRoutingAndHardACLs() async throws {
+        let clock = MutableMonoClock(initial: 100_000)
+        let api = MockTunnelAPI()
+        let dialer = FakeTunnelDialer()
+        let rfcCalls = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let rfcAnswer = OSAllocatedUnfairLock<[EdgeResolvedAddress]>(initialState: [
+            EdgeResolvedAddress(address: "1.1.1.1", family: 4)
+        ])
+        let mgr = EdgeTunnelManager(
+            deviceId: "dev-1",
+            api: api,
+            gate: openGate(),
+            localNetwork: .granted,
+            networkEpoch: "net-A",
+            wifiInfo: sampleWifi,
+            pairingEpoch: "pe-1",
+            allowPublicEgress: true,
+            dialer: dialer,
+            forbiddenPorts: { [4713, 4714] },
+            localInterfaceIps: { ["192.168.31.42"] },
+            dnsResolver: { _, _ in
+                rfcCalls.withLock { $0 += 1 }
+                return rfcAnswer.withLock { $0 }
+            },
+            systemDnsResolver: { _ in
+                XCTFail("Wi-Fi RFC 1035 DNS should be preferred first when gateway/Wi-Fi DNS is present")
+                return []
+            },
+            bootMonoMs: { try clock.now() },
+            wallNowMs: { 50_000 },
+            sweepIntervalNs: 60_000_000_000
+        )
+
+        await mgr.handleOpenRequested(makeOpenRequest(id: "tun-wifi-both"))
+        try await mgr.approve(tunnelId: "tun-wifi-both", allowPublicEgress: true)
+        XCTAssertEqual(api.acceptCalls.last?.body.egressMode, "lan_and_public")
+        XCTAssertEqual(api.acceptCalls.last?.body.allowedSubnet, "192.168.31.0/24")
+
+        // 1) Active Wi-Fi LAN IP -> dials bound to physical Wi-Fi (`requireWifi == true`)
+        let lanOpen = try JSONEncoder().encode(EdgeTunnelOpenPayload(host: "192.168.31.10", port: 22, hostType: "ipv4"))
+        await mgr.handleIncomingBinaryFrame(try EdgeTunnelMuxFrame(type: .open, streamId: 1, payload: lanOpen).encode(), tunnelId: "tun-wifi-both")
+        try await waitUntil(timeoutMs: 1_000) { dialer.dialCalls.withLock { $0 } == 1 }
+        XCTAssertEqual(dialer.lastTarget.withLock { $0 }?.requireWifi, true)
+        XCTAssertEqual(dialer.lastTarget.withLock { $0 }?.isPublicTarget, false)
+
+        // 2) Public unicast IP -> dials via default route (`requireWifi == false`)
+        let pubOpen = try JSONEncoder().encode(EdgeTunnelOpenPayload(host: "1.1.1.1", port: 443, hostType: "ipv4"))
+        await mgr.handleIncomingBinaryFrame(try EdgeTunnelMuxFrame(type: .open, streamId: 2, payload: pubOpen).encode(), tunnelId: "tun-wifi-both")
+        try await waitUntil(timeoutMs: 1_000) { dialer.dialCalls.withLock { $0 } == 2 }
+        XCTAssertEqual(dialer.lastTarget.withLock { $0 }?.requireWifi, false)
+        XCTAssertEqual(dialer.lastTarget.withLock { $0 }?.isPublicTarget, true)
+
+        // 3) Out-of-subnet private, loopback, metadata, CGNAT, Fake-IP, own Wi-Fi IP -> ALL blocked (`acl_denied`)
+        let blocked: [(String, Int, String)] = [
+            ("192.168.99.10", 22, "ipv4"),
+            ("10.0.0.5", 22, "ipv4"),
+            ("100.64.0.1", 80, "ipv4"),
+            ("198.18.0.1", 80, "ipv4"),
+            ("127.0.0.1", 80, "ipv4"),
+            ("169.254.169.254", 80, "ipv4"),
+            ("192.168.31.42", 80, "ipv4"),
+            ("1.1.1.1", 4714, "ipv4"),
+        ]
+        var sid: UInt32 = 3
+        for b in blocked {
+            let p = try JSONEncoder().encode(EdgeTunnelOpenPayload(host: b.0, port: b.1, hostType: b.2))
+            await mgr.handleIncomingBinaryFrame(try EdgeTunnelMuxFrame(type: .open, streamId: sid, payload: p).encode(), tunnelId: "tun-wifi-both")
+            sid += 1
+        }
+        // Mixed DNS rebinding [1.1.1.1, 10.0.0.5] (out-of-subnet private) -> ENTIRE OPEN rejected
+        rfcAnswer.withLock {
+            $0 = [EdgeResolvedAddress(address: "1.1.1.1", family: 4), EdgeResolvedAddress(address: "10.0.0.5", family: 4)]
+        }
+        let badDom = try JSONEncoder().encode(EdgeTunnelOpenPayload(host: "mixed.example.com", port: 443, hostType: "domain"))
+        await mgr.handleIncomingBinaryFrame(try EdgeTunnelMuxFrame(type: .open, streamId: sid, payload: badDom).encode(), tunnelId: "tun-wifi-both")
+        sid += 1
+        try await waitUntil(timeoutMs: 1_500) {
+            (api.lastWs?.decodedSentFrames().filter { $0.type == .openErr }.count ?? 0) == blocked.count + 1
+        }
+        XCTAssertEqual(dialer.dialCalls.withLock { $0 }, 2)
+        XCTAssertEqual(rfcCalls.withLock { $0 }, 1)
+
+        // Clean public domain via Wi-Fi RFC 1035 -> dials default route (`requireWifi == false`)
+        rfcAnswer.withLock { $0 = [EdgeResolvedAddress(address: "1.1.1.1", family: 4)] }
+        let goodPubDom = try JSONEncoder().encode(EdgeTunnelOpenPayload(host: "pub.example.com", port: 443, hostType: "domain"))
+        await mgr.handleIncomingBinaryFrame(try EdgeTunnelMuxFrame(type: .open, streamId: sid, payload: goodPubDom).encode(), tunnelId: "tun-wifi-both")
+        sid += 1
+        try await waitUntil(timeoutMs: 1_000) { dialer.dialCalls.withLock { $0 } == 3 }
+        XCTAssertEqual(dialer.lastTarget.withLock { $0 }?.requireWifi, false)
+        XCTAssertEqual(rfcCalls.withLock { $0 }, 2)
+        await mgr.invalidate()
+    }
+
+    func testMasterSwitchDisableRevokesPublicTunnelsSparesLanOnlyAndBlocksStaleCycles() async throws {
+        // #8076 §0.1, #8081 ①, #8083 #5:
+        // 1) Turning master switch OFF immediately revokes `lan_and_public` while leaving `lan_only` active & untouched!
+        let clock = MutableMonoClock(initial: 100_000)
+        let api = MockTunnelAPI()
+        let dialer = FakeTunnelDialer()
+        let mgr = EdgeTunnelManager(
+            deviceId: "dev-1",
+            api: api,
+            gate: openGate(),
+            localNetwork: .granted,
+            networkEpoch: "net-A",
+            wifiInfo: sampleWifi,
+            pairingEpoch: "pe-1",
+            allowPublicEgress: true,
+            dialer: dialer,
+            localInterfaceIps: { ["192.168.31.42"] },
+            bootMonoMs: { try clock.now() },
+            wallNowMs: { 50_000 },
+            sweepIntervalNs: 60_000_000_000
+        )
+
+        await mgr.handleOpenRequested(makeOpenRequest(id: "tun-lan-keep"))
+        try await mgr.approve(tunnelId: "tun-lan-keep", allowPublicEgress: false)
+        await mgr.handleOpenRequested(makeOpenRequest(id: "tun-pub-revoke"))
+        try await mgr.approve(tunnelId: "tun-pub-revoke", allowPublicEgress: true)
+        let bothActiveSnap = await mgr.currentSnapshot
+        XCTAssertEqual(bothActiveSnap.activeTunnels.count, 2)
+
+        let epochBeforeOff = await mgr.currentSnapshot.publicEgressEpoch
+        await mgr.updateAllowPublicEgress(false)
+        let snapAfterOff = await mgr.currentSnapshot
+        XCTAssertEqual(snapAfterOff.activeTunnels.map(\.tunnelId), ["tun-lan-keep"], "Disabling public egress MUST revoke public tunnel while sparing lan_only")
+        XCTAssertEqual(snapAfterOff.lastCloseReason, "egress_disabled")
+        XCTAssertGreaterThan(snapAfterOff.publicEgressEpoch, epochBeforeOff)
+
+        // 2) Pending Wi-Fi tunnel: user ticked checkbox at `epochBeforeOff`, master switch cycled OFF -> ON;
+        //    stale delayed tap with `expectedPublicEgressEpoch == epochBeforeOff` MUST be rejected (#8081 ①),
+        //    while pure `lan_only` approval still succeeds!
+        await mgr.updateAllowPublicEgress(true)
+        let snapReEnabled = await mgr.currentSnapshot
+        let epochBeforeCycle = snapReEnabled.publicEgressEpoch
+        await mgr.handleOpenRequested(makeOpenRequest(id: "tun-wifi-pending-cycle"))
+        await mgr.updateAllowPublicEgress(false)
+        await mgr.updateAllowPublicEgress(true)
+        do {
+            try await mgr.approve(
+                tunnelId: "tun-wifi-pending-cycle",
+                allowPublicEgress: true,
+                expectedPublicEgressEpoch: epochBeforeCycle
+            )
+            XCTFail("Delayed tap carrying pre-OFF->ON publicEgressEpoch MUST fail closed (#8081 ①)")
+        } catch let err as EdgeFailure {
+            XCTAssertEqual(err.code, .edgeStaleEpoch)
+        }
+        // Pure lan_only approval of the same pending Wi-Fi request still works
+        try await mgr.approve(tunnelId: "tun-wifi-pending-cycle", allowPublicEgress: false)
+        let afterLanOnlySnap = await mgr.currentSnapshot
+        XCTAssertEqual(afterLanOnlySnap.activeTunnels.count, 2)
+        await mgr.invalidate()
+
+        // 3) In-flight approve (both during /accept AND during WS open): master switch OFF -> ON MUST prevent activation (#8081 ①, #8083 #5)
+        for phase in ["during_accept", "during_ws_open"] {
+            let api2 = MockTunnelAPI()
+            let mgr2 = EdgeTunnelManager(
+                deviceId: "dev-1",
+                api: api2,
+                gate: openGate(),
+                localNetwork: .granted,
+                networkEpoch: "net-A",
+                wifiInfo: sampleWifi,
+                pairingEpoch: "pe-1",
+                allowPublicEgress: true,
+                dialer: FakeTunnelDialer(),
+                localInterfaceIps: { ["192.168.31.42"] },
+                bootMonoMs: { try clock.now() },
+                wallNowMs: { 50_000 },
+                sweepIntervalNs: 60_000_000_000
+            )
+            let hook: @Sendable () async -> Void = {
+                await mgr2.updateAllowPublicEgress(false)
+                await mgr2.updateAllowPublicEgress(true)
+            }
+            if phase == "during_accept" {
+                api2.onAcceptHook.withLock { $0 = hook }
+            } else {
+                api2.onWsOpenHook.withLock { $0 = hook }
+            }
+            await mgr2.handleOpenRequested(makeOpenRequest(id: "tun-inflight-\(phase)"))
+            do {
+                try await mgr2.approve(tunnelId: "tun-inflight-\(phase)", allowPublicEgress: true)
+                XCTFail("In-flight public approval (\(phase)) across OFF->ON switch cycle MUST fail closed")
+            } catch let err as EdgeFailure {
+                XCTAssertEqual(err.code, .edgeStaleEpoch)
+            }
+            let inFlightSnap = await mgr2.currentSnapshot
+            XCTAssertTrue(inFlightSnap.activeTunnels.isEmpty)
+            await mgr2.invalidate()
+        }
+
+        // 4) Network change (Wi-Fi -> Cellular) MUST immediately revoke active tunnel (never silently morph)
+        let api3 = MockTunnelAPI()
+        let mgr3 = EdgeTunnelManager(
+            deviceId: "dev-1",
+            api: api3,
+            gate: openGate(),
+            localNetwork: .granted,
+            networkEpoch: "net-A",
+            wifiInfo: sampleWifi,
+            pairingEpoch: "pe-1",
+            allowPublicEgress: true,
+            dialer: FakeTunnelDialer(),
+            localInterfaceIps: { ["192.168.31.42"] },
+            bootMonoMs: { try clock.now() },
+            wallNowMs: { 50_000 },
+            sweepIntervalNs: 60_000_000_000
+        )
+        await mgr3.handleOpenRequested(makeOpenRequest(id: "tun-morph-check"))
+        try await mgr3.approve(tunnelId: "tun-morph-check", allowPublicEgress: true)
+        await mgr3.updateNetwork(networkEpoch: "net-cell-B", wifiInfo: nil)
+        let morphSnap = await mgr3.currentSnapshot
+        XCTAssertTrue(morphSnap.activeTunnels.isEmpty)
+        XCTAssertEqual(morphSnap.lastCloseReason, "network_changed")
+        await mgr3.invalidate()
+    }
+
+    func testBidirectionalBackwardCompatibilityWithOlderDaemonOmittingEgressMode() async throws {
+        // #8081 ③, #8083 #4: Older v1.8.8 Daemon omits `egressMode` in `/accept` reply.
+        let clock = MutableMonoClock(initial: 100_000)
+
+        // 1) Cellular `public_only` against old Daemon omitting `egressMode` -> MUST fail closed (never display public approved!)
+        let oldApiCell = MockTunnelAPI()
+        oldApiCell.overrideReplyEgressMode.withLock { $0 = .some(nil) }
+        let cellMgr = EdgeTunnelManager(
+            deviceId: "dev-1",
+            api: oldApiCell,
+            gate: openGate(),
+            localNetwork: .denied,
+            networkEpoch: "net-A",
+            wifiInfo: nil,
+            pairingEpoch: "pe-1",
+            allowPublicEgress: true,
+            dialer: FakeTunnelDialer(),
+            bootMonoMs: { try clock.now() },
+            wallNowMs: { 50_000 },
+            sweepIntervalNs: 60_000_000_000
+        )
+        await cellMgr.handleOpenRequested(makeOpenRequest(id: "tun-old-daemon-cell"))
+        do {
+            try await cellMgr.approve(tunnelId: "tun-old-daemon-cell")
+            XCTFail("public_only MUST fail closed when older Daemon omits egressMode")
+        } catch let err as EdgeFailure {
+            XCTAssertEqual(err.code, .edgeConflict)
+        }
+        let oldCellSnap = await cellMgr.currentSnapshot
+        XCTAssertTrue(oldCellSnap.activeTunnels.isEmpty)
+        await cellMgr.invalidate()
+
+        // 2) Wi-Fi `lan_and_public` against old Daemon omitting `egressMode` -> MUST downgrade strictly to `.lanOnly`!
+        let oldApiWifi = MockTunnelAPI()
+        oldApiWifi.overrideReplyEgressMode.withLock { $0 = .some(nil) }
+        let dialerWifi = FakeTunnelDialer()
+        let wifiMgr = EdgeTunnelManager(
+            deviceId: "dev-1",
+            api: oldApiWifi,
+            gate: openGate(),
+            localNetwork: .granted,
+            networkEpoch: "net-A",
+            wifiInfo: sampleWifi,
+            pairingEpoch: "pe-1",
+            allowPublicEgress: true,
+            dialer: dialerWifi,
+            localInterfaceIps: { ["192.168.31.42"] },
+            bootMonoMs: { try clock.now() },
+            wallNowMs: { 50_000 },
+            sweepIntervalNs: 60_000_000_000
+        )
+        await wifiMgr.handleOpenRequested(makeOpenRequest(id: "tun-old-daemon-wifi"))
+        try await wifiMgr.approve(tunnelId: "tun-old-daemon-wifi", allowPublicEgress: true)
+        let downgradedSnap = await wifiMgr.currentSnapshot
+        XCTAssertEqual(downgradedSnap.activeTunnels.first?.egressMode, .lanOnly, "Missing server egressMode MUST downgrade lan_and_public to lan_only")
+        XCTAssertEqual(downgradedSnap.activeTunnels.first?.egressMode.displayScope(allowedSubnet: downgradedSnap.activeTunnels.first?.allowedSubnet), "192.168.31.0/24")
+
+        // Public target MUST be rejected after downgrade, while LAN target still works
+        let pubOpen = try JSONEncoder().encode(EdgeTunnelOpenPayload(host: "1.1.1.1", port: 443, hostType: "ipv4"))
+        await wifiMgr.handleIncomingBinaryFrame(try EdgeTunnelMuxFrame(type: .open, streamId: 1, payload: pubOpen).encode(), tunnelId: "tun-old-daemon-wifi")
+        try await waitUntil(timeoutMs: 1_000) {
+            (oldApiWifi.lastWs?.decodedSentFrames().filter { $0.type == .openErr }.count ?? 0) == 1
+        }
+        XCTAssertEqual(dialerWifi.dialCalls.withLock { $0 }, 0)
+
+        let lanOpen = try JSONEncoder().encode(EdgeTunnelOpenPayload(host: "192.168.31.10", port: 22, hostType: "ipv4"))
+        await wifiMgr.handleIncomingBinaryFrame(try EdgeTunnelMuxFrame(type: .open, streamId: 2, payload: lanOpen).encode(), tunnelId: "tun-old-daemon-wifi")
+        try await waitUntil(timeoutMs: 1_000) { dialerWifi.dialCalls.withLock { $0 } == 1 }
+        await wifiMgr.invalidate()
+
+        // 3) Server attempting unauthorized escalation (`lan_only` request -> server replies `public_only`) -> MUST fail closed!
+        let rogueApi = MockTunnelAPI()
+        rogueApi.overrideReplyEgressMode.withLock { $0 = .some("public_only") }
+        let rogueMgr = EdgeTunnelManager(
+            deviceId: "dev-1",
+            api: rogueApi,
+            gate: openGate(),
+            localNetwork: .granted,
+            networkEpoch: "net-A",
+            wifiInfo: sampleWifi,
+            pairingEpoch: "pe-1",
+            allowPublicEgress: true,
+            dialer: FakeTunnelDialer(),
+            localInterfaceIps: { ["192.168.31.42"] },
+            bootMonoMs: { try clock.now() },
+            wallNowMs: { 50_000 },
+            sweepIntervalNs: 60_000_000_000
+        )
+        await rogueMgr.handleOpenRequested(makeOpenRequest(id: "tun-rogue-escalate"))
+        do {
+            try await rogueMgr.approve(tunnelId: "tun-rogue-escalate", allowPublicEgress: false)
+            XCTFail("Server escalation beyond lan_only MUST fail closed")
+        } catch let err as EdgeFailure {
+            XCTAssertEqual(err.code, .edgeConflict)
+        }
+        let rogueSnap = await rogueMgr.currentSnapshot
+        XCTAssertTrue(rogueSnap.activeTunnels.isEmpty)
+        await rogueMgr.invalidate()
+    }
+
     // MARK: - Helpers
 
     private func waitUntil(timeoutMs: Int, _ predicate: @escaping @Sendable () async -> Bool) async throws {
@@ -1889,6 +2406,8 @@ private final class MockTunnelAPI: EdgeTunnelAPI, @unchecked Sendable {
     let onAcceptHook = OSAllocatedUnfairLock<(@Sendable () async -> Void)?>(initialState: nil)
     let onWsOpenHook = OSAllocatedUnfairLock<(@Sendable () async -> Void)?>(initialState: nil)
     let overrideWsPath = OSAllocatedUnfairLock<String?>(initialState: nil)
+    /// `nil` = echo `body.egressMode`; `.some(nil)` = simulate old v1.8.8 Daemon omitting `egressMode`; `.some(mode)` = force mode.
+    let overrideReplyEgressMode = OSAllocatedUnfairLock<String??>(initialState: nil)
 
     private let state = OSAllocatedUnfairLock<(accepts: [AcceptCall], closes: [String], wsOpens: [WsOpenCall], lastWs: FakeWebSocket?, seq: Int)>(
         initialState: ([], [], [], nil, 0)
@@ -1907,13 +2426,20 @@ private final class MockTunnelAPI: EdgeTunnelAPI, @unchecked Sendable {
         let hook = onAcceptHook.withLock { $0 }
         await hook?()
         let path = overrideWsPath.withLock { $0 } ?? "/edge/tunnel/ws"
+        let replyMode: String?
+        if let override = overrideReplyEgressMode.withLock({ $0 }) {
+            replyMode = override
+        } else {
+            replyMode = body.egressMode
+        }
         return EdgeTunnelAcceptReply(
             ok: true,
             tunnelId: tunnelId,
             attachToken: body.decision == "approve" ? "secret-attach-tok-\(seq)" : nil,
             wsPath: path,
             expiresAt: 1_000_000,
-            idleTimeoutSec: 180
+            idleTimeoutSec: 180,
+            egressMode: replyMode
         )
     }
 
@@ -1998,6 +2524,7 @@ private final class FakeStreamConn: EdgeTunnelStreamConnection, @unchecked Senda
 private final class FakeTunnelDialer: EdgeTunnelDialer, @unchecked Sendable {
     let dialCalls = OSAllocatedUnfairLock(initialState: 0)
     let pauseWrites = OSAllocatedUnfairLock(initialState: false)
+    let lastTarget = OSAllocatedUnfairLock<EdgeTunnelDialTarget?>(initialState: nil)
     private let activeCount = OSAllocatedUnfairLock(initialState: 0)
 
     func activeConnectionsCount() -> Int { activeCount.withLock { $0 } }
@@ -2007,6 +2534,7 @@ private final class FakeTunnelDialer: EdgeTunnelDialer, @unchecked Sendable {
         timeoutSec: TimeInterval,
         onPolicyDenied: @escaping @Sendable () -> Void
     ) async -> Result<any EdgeTunnelStreamConnection, EdgeTunnelOpenErrCode> {
+        lastTarget.withLock { $0 = target }
         dialCalls.withLock { $0 += 1 }
         activeCount.withLock { $0 += 1 }
         let counter = activeCount

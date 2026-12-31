@@ -19,8 +19,8 @@ struct EdgeTunnelBanner: View {
                     .frame(width: 8, height: 8)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(tunnels.count > 1
-                         ? "LAN Jump Tunnels Active (\(tunnels.count))"
-                         : "LAN Jump Tunnel · \(primary.allowedSubnet)")
+                         ? "Jump Tunnels Active (\(tunnels.count))"
+                         : "Jump Tunnel · \(primary.egressMode.displayScope(allowedSubnet: primary.allowedSubnet))")
                         .font(look.isClassic ? .caption.weight(.semibold) : .system(size: 12, weight: .semibold, design: .monospaced))
                         .foregroundStyle(Theme.ink)
                         .lineLimit(1)
