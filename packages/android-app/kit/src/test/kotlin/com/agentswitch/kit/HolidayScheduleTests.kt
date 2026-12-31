@@ -223,4 +223,47 @@ class HolidayScheduleTests {
         assertEquals(HolidayTheme.None, HolidayTheme.load(store.getString(HolidaySchedule.activeKey)))
         assertEquals(DarkPaletteId.MidnightSlate.rawValue, store.getString(DarkPaletteId.key))
     }
+
+    @Test
+    fun skippedAutoChristmasColdStartOnNewYearEveTransitionsDirectlyToNewYear() {
+        val store = MemoryStore()
+        // Auto Christmas activates on Dec 25; app stays closed across Dec 26..Dec 30.
+        assertTrue(HolidaySchedule.reconcile(store, at(2026, 12, 25, 9, 0, 0)))
+        assertEquals(HolidayTheme.Christmas, HolidayTheme.load(store.getString(HolidaySchedule.activeKey)))
+        assertEquals(HolidayTheme.Christmas.rawValue, store.getString(HolidaySchedule.autoAppliedKey))
+
+        // Cold start directly on Dec 31 21:00 must expire Christmas AND activate New Year 2027 in one reconcile.
+        assertTrue(HolidaySchedule.reconcile(store, at(2026, 12, 31, 21, 0, 0)))
+        assertEquals(HolidayTheme.NewYear, HolidayTheme.load(store.getString(HolidaySchedule.activeKey)))
+        assertEquals(HolidayTheme.NewYear.rawValue, store.getString(HolidaySchedule.autoAppliedKey))
+        assertEquals(2027, store.getInt(HolidaySchedule.appliedYearKey(HolidayTheme.NewYear), 0))
+
+        // Auto-exits cleanly on Jan 2 00:00.
+        assertTrue(HolidaySchedule.reconcile(store, at(2027, 1, 2, 0, 0, 0)))
+        assertEquals(HolidayTheme.None, HolidayTheme.load(store.getString(HolidaySchedule.activeKey)))
+        assertNull(store.getString(HolidaySchedule.autoAppliedKey))
+    }
+
+    @Test
+    fun manualPinnedHolidayIsNeverOverwrittenByAnotherHolidayAutoWindow() {
+        // Manual pinned Christmas across New Year's Eve & Jan 2.
+        val storeXmas = MemoryStore()
+        HolidaySchedule.userChoseHoliday(HolidayTheme.Christmas, storeXmas, at(2026, 12, 20, 12, 0, 0))
+        assertFalse(HolidaySchedule.reconcile(storeXmas, at(2026, 12, 31, 21, 0, 0)))
+        assertEquals(HolidayTheme.Christmas, HolidayTheme.load(storeXmas.getString(HolidaySchedule.activeKey)))
+        assertNull(storeXmas.getString(HolidaySchedule.autoAppliedKey))
+        assertEquals(0, storeXmas.getInt(HolidaySchedule.appliedYearKey(HolidayTheme.NewYear), 0))
+        assertFalse(HolidaySchedule.reconcile(storeXmas, at(2027, 1, 2, 0, 0, 0)))
+        assertEquals(HolidayTheme.Christmas, HolidayTheme.load(storeXmas.getString(HolidaySchedule.activeKey)))
+
+        // Reverse: manual pinned New Year across Christmas & Dec 26.
+        val storeNy = MemoryStore()
+        HolidaySchedule.userChoseHoliday(HolidayTheme.NewYear, storeNy, at(2026, 12, 1, 12, 0, 0))
+        assertFalse(HolidaySchedule.reconcile(storeNy, at(2026, 12, 25, 10, 0, 0)))
+        assertEquals(HolidayTheme.NewYear, HolidayTheme.load(storeNy.getString(HolidaySchedule.activeKey)))
+        assertNull(storeNy.getString(HolidaySchedule.autoAppliedKey))
+        assertEquals(0, storeNy.getInt(HolidaySchedule.appliedYearKey(HolidayTheme.Christmas), 0))
+        assertFalse(HolidaySchedule.reconcile(storeNy, at(2026, 12, 26, 0, 0, 0)))
+        assertEquals(HolidayTheme.NewYear, HolidayTheme.load(storeNy.getString(HolidaySchedule.activeKey)))
+    }
 }

@@ -147,31 +147,34 @@ object HolidaySchedule {
      */
     fun reconcile(store: HolidayStore, now: ZonedDateTime = ZonedDateTime.now()): Boolean {
         migrateLegacy(store)
-        val active = HolidayTheme.load(store.getString(activeKey))
+        var active = HolidayTheme.load(store.getString(activeKey))
         val auto = store.getBool(autoKey, true)
+        var changed = false
 
-        if (auto) {
-            for (h in HolidayTheme.seasonal) {
-                val windowYear = h.activeWindowYear(now) ?: continue
-                if (store.getInt(appliedYearKey(h), 0) != windowYear) {
-                    store.putInt(appliedYearKey(h), windowYear)
-                    if (active == HolidayTheme.None) {
-                        store.putString(activeKey, h.rawValue)
-                        store.putString(autoAppliedKey, h.rawValue)
-                        return true
-                    }
-                }
-            }
-        }
-
+        // 1. Clear expired auto-applied holidays first so a skipped transition (e.g. auto Christmas
+        //    unopened until Dec 31 20:00) cleanly frees the slot without consuming the next holiday.
         if (active != HolidayTheme.None && !active.isActiveAt(now)) {
             if (store.getString(autoAppliedKey) == active.rawValue) {
                 store.putString(activeKey, HolidayTheme.None.rawValue)
                 store.putString(autoAppliedKey, null)
-                return true
+                active = HolidayTheme.None
+                changed = true
             }
         }
-        return false
+
+        // 2. Preserve manual selections; only auto-enter a new holiday when idle (`active == None`).
+        if (auto && active == HolidayTheme.None) {
+            for (h in HolidayTheme.seasonal) {
+                val windowYear = h.activeWindowYear(now) ?: continue
+                if (store.getInt(appliedYearKey(h), 0) != windowYear) {
+                    store.putInt(appliedYearKey(h), windowYear)
+                    store.putString(activeKey, h.rawValue)
+                    store.putString(autoAppliedKey, h.rawValue)
+                    return true
+                }
+            }
+        }
+        return changed
     }
 
     /** Exact next holiday schedule transition strictly after [after] across all registered seasonal holidays. */
