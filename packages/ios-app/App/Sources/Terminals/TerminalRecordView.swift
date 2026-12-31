@@ -163,7 +163,7 @@ struct TerminalRecordView: View {
                 }
             }
         }
-        .background { ChristmasPageBackground(scanlines: false) }
+        .background { ChristmasPageBackground(scanlines: false, fireworks: false) }
         .christmasTopAtmosphere()
         .sheet(item: $changes) { request in
             if let session = terminal.agentSessionId {

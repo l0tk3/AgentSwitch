@@ -114,7 +114,7 @@ struct TerminalsTab: View {
             .padding(.horizontal, Theme.Space.l)
             .padding(.vertical, Theme.Space.m)
         }
-        .background { ChristmasPageBackground() }
+        .background { ChristmasPageBackground(fireworks: false) }
         .christmasTopAtmosphere()
         .safeAreaInset(edge: .top, spacing: 0) { HairRule() }
         .navigationTitle("Terminals")

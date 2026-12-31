@@ -496,7 +496,7 @@ struct RoomTopicPage: View {
                 thread(detail)
             } else { Spacer(minLength: 0) }
         }
-        .background { ChristmasPageBackground() }
+        .background { ChristmasPageBackground(fireworks: false) }
         .christmasTopAtmosphere()
         .safeAreaInset(edge: .bottom, spacing: 0) { writer }
         // What was said above the box goes with the page; the words and files stay in the box (lead #3215).

@@ -379,7 +379,7 @@ struct RoomPage: View {
         // `#1572` in what is said, a link to it (lead #1582).
         .environment(\.roomRefs, refsKnown(detail))
         .modifier(RoomRefTaps { go(to: $0) })
-        .background { ChristmasPageBackground() }
+        .background { ChristmasPageBackground(fireworks: false) }
         .christmasTopAtmosphere()
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if let detail, model.choice.picks != nil {

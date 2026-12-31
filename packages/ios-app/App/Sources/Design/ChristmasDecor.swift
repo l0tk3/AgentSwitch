@@ -50,6 +50,7 @@ enum ChristmasPalette {
     fileprivate static var isDemoSnapshot: Bool {
         #if DEBUG
         return UserDefaults.standard.bool(forKey: "uiDemo")
+            && !UserDefaults.standard.bool(forKey: "uiDemoAnimate")
         #else
         return false
         #endif
@@ -953,7 +954,7 @@ private enum NewYearFireworkSpriteCache {
                 drawClassicBurst(cg, center: center, radius: r, dark: dark, palette: pal, alpha: 1.0)
             } else {
                 cg.setShouldAntialias(false)
-                let px: CGFloat = r >= 18 ? 2.0 : 1.5
+                let px: CGFloat = r >= 16 ? 2.0 : 1.5
                 drawPixelBurst(cg, center: center, px: px, dark: dark, palette: pal, alpha: 1.0)
             }
         }.cgImage
@@ -1057,7 +1058,7 @@ private enum NewYearFireworkSpriteCache {
 }
 
 private final class NewYearFireworksUIView: UIView {
-    private struct BurstSpec {
+    struct BurstSpec {
         let xFraction: CGFloat
         let yFraction: CGFloat
         let scale: CGFloat
@@ -1065,11 +1066,16 @@ private final class NewYearFireworksUIView: UIView {
         let timeOffset: CFTimeInterval
     }
 
-    private static let specs: [BurstSpec] = [
-        BurstSpec(xFraction: 0.28, yFraction: 0.44, scale: 0.96, paletteIndex: 0, timeOffset: 0.0),
-        BurstSpec(xFraction: 0.74, yFraction: 0.44, scale: 0.92, paletteIndex: 1, timeOffset: 1.6),
-        BurstSpec(xFraction: 0.51, yFraction: 0.26, scale: 0.74, paletteIndex: 2, timeOffset: 3.2),
+    // Two flanking bursts tucked strictly into the open corridors between leading pill/back button,
+    // centered nav title, and trailing action button (shared with `staticCanvas` so live & static match).
+    static let specs: [BurstSpec] = [
+        BurstSpec(xFraction: 0.265, yFraction: 0.43, scale: 0.94, paletteIndex: 0, timeOffset: 0.0),
+        BurstSpec(xFraction: 0.755, yFraction: 0.43, scale: 0.90, paletteIndex: 1, timeOffset: 2.2),
     ]
+
+    static func baseRadius(for height: CGFloat) -> CGFloat {
+        min(18.0, max(14.0, height * 0.17))
+    }
 
     private let fadeMask = CAGradientLayer()
     private var rocketLayers: [CALayer] = []
@@ -1096,12 +1102,13 @@ private final class NewYearFireworksUIView: UIView {
             UIColor.white.withAlphaComponent(0.94).cgColor,
             UIColor.white.withAlphaComponent(0.0).cgColor,
         ]
-        fadeMask.locations = [0.0, 0.08, 0.82, 1.0]
+        fadeMask.locations = [0.0, 0.08, 0.78, 1.0]
         layer.mask = fadeMask
 
         for _ in Self.specs {
             let rocket = CALayer()
             rocket.contentsGravity = .resizeAspect
+            rocket.anchorPoint = CGPoint(x: 0.5, y: 0.0)
             rocket.opacity = 0
             layer.addSublayer(rocket)
             rocketLayers.append(rocket)
@@ -1139,6 +1146,7 @@ private final class NewYearFireworksUIView: UIView {
         fadeMask.frame = bounds
         CATransaction.commit()
         rebuildIfNeeded()
+        syncPlayback()
     }
 
     private func rebuildIfNeeded() {
@@ -1149,7 +1157,7 @@ private final class NewYearFireworksUIView: UIView {
         guard sig != lastSignature else { return }
         lastSignature = sig
 
-        let baseRadius = min(21.0, max(15.0, bounds.height * 0.19))
+        let baseRadius = Self.baseRadius(for: bounds.height)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         for (idx, spec) in Self.specs.enumerated() {
@@ -1181,15 +1189,14 @@ private final class NewYearFireworksUIView: UIView {
             sub.removeAnimation(forKey: Self.bloomKey)
         }
         CATransaction.commit()
-        syncPlayback()
     }
 
     private func syncPlayback() {
-        let shouldRun = window != nil && !externallyPaused && bounds.width > 24
+        let shouldRun = window != nil && !externallyPaused && bounds.width > 24 && bounds.height > 12
         let dur: CFTimeInterval = 4.8
         let peak: Float = dark ? 0.92 : 0.82
-        let droop: CGFloat = 9.0
-        let rise: CGFloat = 34.0
+        let droop: CGFloat = 6.0
+        let rise: CGFloat = 24.0
         for (idx, spec) in Self.specs.enumerated() {
             let rocket = rocketLayers[idx]
             let sub = burstLayers[idx]
@@ -1209,7 +1216,7 @@ private final class NewYearFireworksUIView: UIView {
                     rocketOpacity.duration = dur
 
                     let rocketScale = CAKeyframeAnimation(keyPath: "transform.scale.y")
-                    rocketScale.values = [0.45, 1.10, 0.30, 0.30]
+                    rocketScale.values = [0.45, 1.05, 0.30, 0.30]
                     rocketScale.keyTimes = [0.0, 0.10, 0.20, 1.0]
                     rocketScale.duration = dur
 
@@ -1223,7 +1230,7 @@ private final class NewYearFireworksUIView: UIView {
                 }
                 if sub.animation(forKey: Self.bloomKey) == nil {
                     let scaleAnim = CAKeyframeAnimation(keyPath: "transform.scale")
-                    scaleAnim.values = [0.12, 0.12, 0.82, 1.06, 1.16, 1.18]
+                    scaleAnim.values = [0.12, 0.12, 0.82, 1.04, 1.14, 1.16]
                     scaleAnim.keyTimes = [0.0, 0.16, 0.28, 0.56, 0.84, 1.0]
                     scaleAnim.timingFunction = CAMediaTimingFunction(name: .easeOut)
                     scaleAnim.duration = dur
@@ -1313,25 +1320,22 @@ struct NewYearFireworksLayer: View {
     private var staticCanvas: some View {
         let dark = scheme == .dark
         let classic = look.isClassic
-        let bursts: [(CGFloat, CGFloat, CGFloat, Int)] = [
-            (0.28, 0.44, 0.96, 0),
-            (0.74, 0.44, 0.92, 1),
-        ]
+        let specs = NewYearFireworksUIView.specs
         return Canvas { context, size in
             guard size.width > 24, size.height > 12 else { return }
-            let baseRadius = min(21.0, max(15.0, size.height * 0.19))
+            let baseRadius = NewYearFireworksUIView.baseRadius(for: size.height)
             let alpha: CGFloat = dark ? 0.80 : 0.72
-            for (xf, yf, sc, palIdx) in bursts {
-                let c = CGPoint(x: size.width * xf, y: size.height * yf)
-                let pal = NewYearFireworkSpriteCache.palette(index: palIdx, dark: dark)
+            for spec in specs {
+                let c = CGPoint(x: size.width * spec.xFraction, y: size.height * spec.yFraction)
+                let pal = NewYearFireworkSpriteCache.palette(index: spec.paletteIndex, dark: dark)
                 if classic {
-                    drawStaticClassicBurst(&context, center: c, radius: baseRadius * sc, dark: dark, palette: pal, alpha: alpha)
+                    drawStaticClassicBurst(&context, center: c, radius: baseRadius * spec.scale, dark: dark, palette: pal, alpha: alpha)
                 } else {
                     drawStaticPixelBurst(&context, center: c, px: 2.0, dark: dark, palette: pal, alpha: alpha)
                 }
             }
             let gold = Color(uiColor: UIColor(rgb: dark ? NewYearPalette.fireworkGoldDarkRGB : NewYearPalette.fireworkGoldLightRGB))
-            let stars: [(CGFloat, CGFloat, CGFloat)] = [(0.08, 0.24, 3.0), (0.35, 0.26, 3.2), (0.68, 0.24, 3.2), (0.93, 0.27, 2.8)]
+            let stars: [(CGFloat, CGFloat, CGFloat)] = [(0.205, 0.24, 2.8), (0.325, 0.25, 2.6), (0.695, 0.25, 2.6), (0.825, 0.24, 2.8)]
             for (xf, yf, sr) in stars {
                 let sx = size.width * xf, sy = size.height * yf
                 if classic {
@@ -1569,6 +1573,7 @@ extension View {
 /// optional seasonal sky wash (skipped in `decorationsOnly` mode so custom palettes stay clean) + GPU snowfall/fireworks.
 struct ChristmasPageBackground: View {
     var scanlines = true
+    var fireworks = true
     @Environment(\.interfaceLook) private var look
     @Environment(\.activeHoliday) private var activeHoliday
     @Environment(\.holidayDecorationsOnly) private var decorationsOnly
@@ -1584,8 +1589,10 @@ struct ChristmasPageBackground: View {
                     ChristmasWinterSky(height: 200)
                 }
                 if activeHoliday.isNewYear {
-                    NewYearFireworksLayer(height: 108)
-                        .padding(.top, 42)
+                    if fireworks {
+                        NewYearFireworksLayer(height: 108)
+                            .padding(.top, 42)
+                    }
                 } else {
                     ChristmasSnowflakesLayer(height: 150, density: 26)
                         .padding(.top, 56)
