@@ -1,11 +1,12 @@
 import AgentSwitchKit
 import SwiftUI
 
-/// Persistent active-tunnel status bar with an immediate one-tap **Stop** kill-switch (Rev 5 §1.1).
-/// Tapping Stop immediately closes the tunnel and never auto-reopens it.
+/// Persistent active-tunnel status bar with an immediate one-tap **Stop** kill-switch (Rev 5 §1.1, #8047 ②).
+/// Tapping Stop immediately invokes unified `stopAllTunnels()` (closing all active & establishing tunnels, matching
+/// the Lock Screen / Dynamic Island kill-switch) and never auto-reopens them.
 struct EdgeTunnelBanner: View {
     let tunnels: [EdgeTunnelSummary]
-    let onStop: (String) -> Void
+    let onStopAll: () -> Void
     @Environment(\.interfaceLook) private var look
     @Environment(\.paletteSignature) private var paletteSignature
 
@@ -30,9 +31,7 @@ struct EdgeTunnelBanner: View {
                 }
                 Spacer(minLength: 8)
                 Button(role: .destructive) {
-                    for t in tunnels {
-                        onStop(t.tunnelId)
-                    }
+                    onStopAll()
                 } label: {
                     Text(tunnels.count > 1 ? "全部停止" : "停止")
                         .font(look.isClassic ? .caption.weight(.semibold) : .system(size: 12, weight: .semibold, design: .monospaced))

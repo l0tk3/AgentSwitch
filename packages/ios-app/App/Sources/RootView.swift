@@ -87,8 +87,8 @@ struct RootView: View {
             }
             .safeAreaInset(edge: .top, spacing: 0) {
                 if !edge.tunnelSnapshot.activeTunnels.isEmpty {
-                    EdgeTunnelBanner(tunnels: edge.tunnelSnapshot.activeTunnels) { tunnelId in
-                        Task { await edge.stopTunnel(tunnelId: tunnelId) }
+                    EdgeTunnelBanner(tunnels: edge.tunnelSnapshot.activeTunnels) {
+                        Task { await edge.stopAllTunnels() }
                     }
                 }
             }

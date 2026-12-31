@@ -1523,7 +1523,8 @@ public actor EdgeTunnelManager {
         tunnelId: String,
         reason: String,
         notifyRemote: Bool,
-        wsCloseCode: URLSessionWebSocketTask.CloseCode = .goingAway
+        wsCloseCode: URLSessionWebSocketTask.CloseCode = .goingAway,
+        emitSnapshotAfter: Bool = true
     ) {
         guard let rec = tunnels.removeValue(forKey: tunnelId) else {
             stopSweepTimerIfIdle()
@@ -1573,7 +1574,9 @@ public actor EdgeTunnelManager {
             backgroundGraceEndsAtWallMs = nil
         }
         stopSweepTimerIfIdle()
-        emitSnapshot()
+        if emitSnapshotAfter {
+            emitSnapshot()
+        }
 
         if notifyRemote && wasActiveOrOpening {
             let api = self.api
@@ -1591,7 +1594,8 @@ public actor EdgeTunnelManager {
     private func revokeAll(reason: String, notifyRemote: Bool) {
         let ids = Array(tunnels.keys)
         for id in ids {
-            closeTunnelInternal(tunnelId: id, reason: reason, notifyRemote: notifyRemote)
+            // Suppress per-tunnel intermediate snapshots (2->1->0) during bulk revoke (#8047 ①)
+            closeTunnelInternal(tunnelId: id, reason: reason, notifyRemote: notifyRemote, emitSnapshotAfter: false)
         }
         stopSweepTimerIfIdle()
         if !ids.isEmpty {

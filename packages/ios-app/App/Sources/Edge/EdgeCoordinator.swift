@@ -69,6 +69,7 @@ final class EdgeCoordinator {
     /// Per-request opted-in active tunnel IDs (always defaults to false per request, zero carryover, #8010 §2.2, #8016 ①).
     @ObservationIgnored private var keepAwakeTunnelIds: Set<String> = []
     @ObservationIgnored private var backgroundTaskReleaser: EdgeTunnelOneShotRelease<UIBackgroundTaskIdentifier>?
+    @ObservationIgnored private var fullTeardownInFlightCount: Int = 0
     @ObservationIgnored private var backgroundGraceActiveDeadlineMonoMs: Int64?
     @ObservationIgnored private var backgroundGraceTimerTask: Task<Void, Never>?
     @ObservationIgnored private var streamTask: Task<Void, Never>?
@@ -1230,9 +1231,14 @@ final class EdgeCoordinator {
         reconcileIdleTimer()
         let releaser = takeBackgroundTaskReleaser()
         let endGen = tunnelLiveActivity.reserveEndGeneration()
+        fullTeardownInFlightCount += 1
         if let mgr = tunnelManager {
             await mgr.stopAllTunnels(reason: "user_stopped")
         }
+        // Drain any pre-revoke MainActor snapshot while suppressed, then reopen BEFORE `endAllWithShortTimeout` so an
+        // independent brand-new tunnel approved during slow dismissal can still sync and remain protected (#8047 ①, #8049).
+        await Task.yield()
+        fullTeardownInFlightCount = max(0, fullTeardownInFlightCount - 1)
         tunnelSnapshot = EdgeTunnelSnapshot(lastCloseReason: "user_stopped")
         await tunnelLiveActivity.endAllWithShortTimeout(generation: endGen, timeoutSeconds: 1.0)
         releaser?.releaseOnce()
@@ -1270,9 +1276,14 @@ final class EdgeCoordinator {
         let releaser = takeBackgroundTaskReleaser()
         let liveCtrl = tunnelLiveActivity
         let endGen = liveCtrl.reserveEndGeneration()
-        Task { @MainActor in
+        fullTeardownInFlightCount += 1
+        Task { @MainActor [weak self] in
             if let manager {
                 await revoke(manager)
+            }
+            await Task.yield()
+            if let self {
+                self.fullTeardownInFlightCount = max(0, self.fullTeardownInFlightCount - 1)
             }
             await liveCtrl.endAllWithShortTimeout(generation: endGen, timeoutSeconds: 1.0)
             releaser?.releaseOnce()
@@ -1290,8 +1301,13 @@ final class EdgeCoordinator {
     }
 
     private func applyTunnelSnapshot(_ next: EdgeTunnelSnapshot) {
-        tunnelSnapshot = next
         let liveActive = next.activeTunnels.filter { $0.state == .active }
+        // Ignore stale pre-revoke active snapshots arriving while a full teardown is in flight so they never
+        // reserve a bogus `sync` generation that would invalidate the teardown holding `bgTask` (#8047 ①).
+        if fullTeardownInFlightCount > 0 && !liveActive.isEmpty {
+            return
+        }
+        tunnelSnapshot = next
         var retainedIds = Set(liveActive.map(\.tunnelId))
         if let inFlight = busyTunnelId {
             retainedIds.insert(inFlight)

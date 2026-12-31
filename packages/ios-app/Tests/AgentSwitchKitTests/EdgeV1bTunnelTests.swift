@@ -1585,6 +1585,153 @@ final class EdgeV1bTunnelTests: XCTestCase {
         }
     }
 
+    func testTwoTunnelRevokeAllEmitsZeroIntermediateSnapshotAndStopsActivePlusInFlightTogether() async throws {
+        // #8047 ①: Stopping 2 active tunnels simultaneously (stopAllTunnels / expireBackgroundGrace / device lock)
+        // MUST emit directly 2 -> 0 with ZERO intermediate `1 active` snapshot, so Live Activity teardown holding
+        // `bgTask` is never invalidated by a bogus `sync` reservation.
+        for trigger in ["stop_all", "grace_expire", "device_lock"] {
+            let clock = MutableMonoClock(initial: 100_000)
+            let api = MockTunnelAPI()
+            let emittedCounts = OSAllocatedUnfairLock<[Int]>(initialState: [])
+            let recording = OSAllocatedUnfairLock<Bool>(initialState: false)
+            let gate = EdgeTunnelLiveActivityEpochGate()
+            let mgr = EdgeTunnelManager(
+                deviceId: "dev-1",
+                api: api,
+                gate: openGate(),
+                localNetwork: .granted,
+                networkEpoch: "net-A",
+                wifiInfo: sampleWifi,
+                pairingEpoch: "pe-1",
+                dialer: FakeTunnelDialer(),
+                localInterfaceIps: { ["192.168.31.42"] },
+                bootMonoMs: { try clock.now() },
+                wallNowMs: { 50_000 },
+                sweepIntervalNs: 60_000_000_000,
+                onSnapshot: { snap in
+                    guard recording.withLock({ $0 }) else { return }
+                    let liveCount = snap.activeTunnels.filter { $0.state == .active }.count
+                    emittedCounts.withLock { $0.append(liveCount) }
+                    if liveCount == 0 {
+                        _ = gate.beginEndAll()
+                    } else {
+                        _ = gate.beginSync()
+                    }
+                }
+            )
+
+            await mgr.handleOpenRequested(makeOpenRequest(id: "tun-2a-\(trigger)", ttlSec: 300, idleTimeoutSec: 180))
+            try await mgr.approve(tunnelId: "tun-2a-\(trigger)")
+            await mgr.handleOpenRequested(makeOpenRequest(id: "tun-2b-\(trigger)", ttlSec: 300, idleTimeoutSec: 180))
+            try await mgr.approve(tunnelId: "tun-2b-\(trigger)")
+            let before = await mgr.currentSnapshot
+            XCTAssertEqual(before.activeTunnels.count, 2)
+
+            if trigger == "grace_expire" {
+                let bg = EdgeExecutionGate(isForeground: false, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true)
+                await mgr.updateGate(bg, backgroundGraceDeadlineMonoMs: 125_000)
+            }
+
+            _ = gate.beginSync()
+            let endA = gate.beginEndAll()
+            recording.withLock { $0 = true }
+            switch trigger {
+            case "stop_all":
+                await mgr.stopAllTunnels(reason: "user_stopped")
+            case "grace_expire":
+                await mgr.expireBackgroundGrace()
+            default:
+                let locked = EdgeExecutionGate(isForeground: false, isDeviceUnlocked: false, isAppUnlocked: true, edgeEnabled: true)
+                await mgr.updateGate(locked, backgroundGraceDeadlineMonoMs: nil)
+            }
+            recording.withLock { $0 = false }
+
+            let counts = emittedCounts.withLock { $0 }
+            XCTAssertFalse(counts.contains(1), "\(trigger) MUST NOT emit intermediate 1-active snapshot (got \(counts))")
+            XCTAssertEqual(counts.last, 0, "\(trigger) must emit final 0-active snapshot (got \(counts))")
+            XCTAssertTrue(gate.isCurrentEnd(endA), "endA holding bgTask MUST remain valid after bulk revoke (\(trigger))")
+
+            let events = OSAllocatedUnfairLock<[String]>(initialState: [])
+            let rel = EdgeTunnelOneShotRelease<Int>(handle: 9, invalid: 0) { _ in
+                events.withLock { $0.append("release") }
+            }
+            await EdgeTunnelBoundedWait.runWithTimeout(timeoutSeconds: 0.5) {
+                guard gate.isCurrentEnd(endA), gate.shouldEnd(activityId: "card-2", forEndGen: endA) else { return }
+                events.withLock { $0.append("end-start") }
+                await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+                    DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(50)) { c.resume() }
+                }
+                events.withLock { $0.append("end-done") }
+            }
+            XCTAssertTrue(rel.releaseOnce())
+            XCTAssertEqual(events.withLock { $0 }, ["end-start", "end-done", "release"], "Dismissal must complete BEFORE bgTask release (\(trigger))")
+            await mgr.invalidate()
+        }
+
+        // #8047 ②: Unified `stopAllTunnels` (used by BOTH top banner and Lock Screen Stop) with 1 active + 1 in-flight
+        // opening tunnel revokes BOTH immediately and prevents the in-flight tunnel from activating.
+        let clock = MutableMonoClock(initial: 100_000)
+        let api = MockTunnelAPI()
+        let mgr = EdgeTunnelManager(
+            deviceId: "dev-1",
+            api: api,
+            gate: openGate(),
+            localNetwork: .granted,
+            networkEpoch: "net-A",
+            wifiInfo: sampleWifi,
+            pairingEpoch: "pe-1",
+            dialer: FakeTunnelDialer(),
+            localInterfaceIps: { ["192.168.31.42"] },
+            bootMonoMs: { try clock.now() },
+            wallNowMs: { 50_000 },
+            sweepIntervalNs: 60_000_000_000
+        )
+        await mgr.handleOpenRequested(makeOpenRequest(id: "tun-active-1"))
+        try await mgr.approve(tunnelId: "tun-active-1")
+        let activeSnap = await mgr.currentSnapshot
+        XCTAssertEqual(activeSnap.activeTunnels.count, 1)
+
+        await mgr.handleOpenRequested(makeOpenRequest(id: "tun-opening-2"))
+        api.onWsOpenHook.withLock {
+            $0 = {
+                await mgr.stopAllTunnels(reason: "user_stopped")
+            }
+        }
+        do {
+            try await mgr.approve(tunnelId: "tun-opening-2")
+            XCTFail("In-flight opening tunnel must fail closed when unified stopAllTunnels fires")
+        } catch let err as EdgeFailure {
+            XCTAssertEqual(err.code, .edgeStaleEpoch)
+        }
+        let finalSnap = await mgr.currentSnapshot
+        XCTAssertTrue(finalSnap.activeTunnels.isEmpty, "Unified stopAllTunnels must close active tunnel AND abort establishing tunnel")
+        XCTAssertTrue(finalSnap.pendingRequests.isEmpty)
+
+        // #8049 reverse control: while an older teardown `oldEnd` is still in flight, an independent new round
+        // starts a fresh Live Activity ("new-round-card"). When `oldEnd` iterates or finishes, it MUST NOT kill
+        // "new-round-card", which must remain alive!
+        let revGate = EdgeTunnelLiveActivityEpochGate()
+        let oldEnd = revGate.beginEndAll()
+        let endedIds = OSAllocatedUnfairLock<[String]>(initialState: [])
+        let oldEndTask = Task {
+            await EdgeTunnelBoundedWait.runWithTimeout(timeoutSeconds: 0.5) {
+                try? await Task.sleep(for: .milliseconds(80))
+                guard revGate.isCurrentEnd(oldEnd) else { return }
+                for id in ["old-card", "new-round-card"] {
+                    guard revGate.shouldEnd(activityId: id, forEndGen: oldEnd) else { continue }
+                    endedIds.withLock { $0.append(id) }
+                }
+            }
+        }
+        try? await Task.sleep(for: .milliseconds(20))
+        let newRoundSync = revGate.beginSync()
+        XCTAssertTrue(revGate.registerStartedActivity(id: "new-round-card", for: newRoundSync))
+        await oldEndTask.value
+        XCTAssertFalse(endedIds.withLock { $0.contains("new-round-card") }, "In-flight oldEnd MUST NOT kill independent new round's card (#8049)")
+        XCTAssertTrue(revGate.isCurrentSync(newRoundSync), "New round's card must remain current after oldEnd completes")
+        await mgr.invalidate()
+    }
+
     // MARK: - Helpers
 
     private func waitUntil(timeoutMs: Int, _ predicate: @escaping @Sendable () async -> Bool) async throws {
