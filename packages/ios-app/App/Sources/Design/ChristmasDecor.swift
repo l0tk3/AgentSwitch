@@ -941,6 +941,32 @@ private enum NewYearFireworkSpriteCache {
     }
 }
 
+/// Process-wide continuous phase & rolling seed generator for newly created or rebuilt `CAEmitterLayer`s.
+/// Keeps initial prewarm strictly bounded in `[minPrewarm, minPrewarm + phaseSpan)` so switching tabs or
+/// pushing/popping routes picks up smoothly mid-show without fast-forwarding unbounded elapsed time on frame 1.
+@MainActor
+private enum NewYearFireworksClock {
+    static let processStart: CFTimeInterval = CACurrentMediaTime()
+    static let phaseSpan: CFTimeInterval = 6.0
+
+    static func initialPhase(
+        now: CFTimeInterval = CACurrentMediaTime(),
+        referenceStart: CFTimeInterval? = nil,
+        minPrewarm: CFTimeInterval,
+        channelOffset: CFTimeInterval,
+        baseSeed: UInt32
+    ) -> (beginTime: CFTimeInterval, seed: UInt32) {
+        let elapsed = max(0.0, now - (referenceStart ?? processStart))
+        let total = elapsed + channelOffset
+        let cycle = UInt64(floor(total / phaseSpan))
+        let offsetInCycle = total.truncatingRemainder(dividingBy: phaseSpan)
+        let prewarm = minPrewarm + offsetInCycle
+        let mixed = UInt32(truncatingIfNeeded: UInt64(baseSeed) &+ cycle &* 0x9E37_79B9)
+        let seed = mixed == 0 ? (baseSeed | 1) : mixed
+        return (beginTime: now - prewarm, seed: seed)
+    }
+}
+
 private final class NewYearFireworksUIView: UIView {
     struct CorridorSpec {
         let xFraction: CGFloat
@@ -948,6 +974,12 @@ private final class NewYearFireworksUIView: UIView {
         let paletteIndex: Int
         let phaseOffset: CFTimeInterval
         let seed: UInt32
+    }
+
+    private enum PlaybackState: Equatable {
+        case uninitialized
+        case running
+        case paused
     }
 
     // Two flanking corridors tucked strictly between leading pill/back button, centered nav title, and trailing action button.
@@ -973,7 +1005,9 @@ private final class NewYearFireworksUIView: UIView {
     private var classic = true
     private var dark = true
     private var externallyPaused = false
-    private var lastSignature = ""
+    private var playbackState: PlaybackState = .uninitialized
+    private var lastCellsSignature = ""
+    private var nowProvider: () -> CFTimeInterval = { CACurrentMediaTime() }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -1010,15 +1044,23 @@ private final class NewYearFireworksUIView: UIView {
         self.classic = classic
         self.dark = dark
         self.externallyPaused = paused
-        if changed { lastSignature = "" }
-        let rebuilt = rebuildIfNeeded()
-        syncPlayback(prewarm: rebuilt)
+        if changed { lastCellsSignature = "" }
+        syncPresentation()
+    }
+
+    override func willMove(toWindow newWindow: UIWindow?) {
+        super.willMove(toWindow: newWindow)
+        if newWindow == nil {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            pauseEmitters(at: nowProvider())
+            CATransaction.commit()
+        }
     }
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
-        let rebuilt = rebuildIfNeeded()
-        syncPlayback(prewarm: rebuilt)
+        syncPresentation()
     }
 
     override func layoutSubviews() {
@@ -1027,18 +1069,47 @@ private final class NewYearFireworksUIView: UIView {
         CATransaction.setDisableActions(true)
         fadeMask.frame = bounds
         CATransaction.commit()
-        let rebuilt = rebuildIfNeeded()
-        syncPlayback(prewarm: rebuilt)
+        syncPresentation()
+    }
+
+    private func syncPresentation() {
+        let now = nowProvider()
+        let shouldRun = window != nil && !externallyPaused && bounds.width > 24 && bounds.height > 12
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+
+        guard shouldRun else {
+            pauseEmitters(at: now)
+            return
+        }
+
+        updateEmitterGeometry()
+        let rebuilt = rebuildCellsIfNeeded(now: now)
+        startOrResumeEmitters(rebuilt: rebuilt, now: now)
+    }
+
+    private func updateEmitterGeometry() {
+        let h = bounds.height
+        let launchY = h * 0.78
+        for (idx, spec) in Self.corridors.enumerated() {
+            let em = emitterLayers[idx]
+            em.frame = bounds
+            em.emitterShape = .rectangle
+            em.emitterPosition = CGPoint(x: bounds.width * spec.xFraction, y: launchY)
+            em.emitterSize = CGSize(width: min(14.0, bounds.width * 0.036), height: 2.0)
+        }
     }
 
     @discardableResult
-    private func rebuildIfNeeded() -> Bool {
+    private func rebuildCellsIfNeeded(now: CFTimeInterval) -> Bool {
         guard bounds.width > 24, bounds.height > 12 else { return false }
         let scale = window?.screen.scale ?? traitCollection.displayScale
         let effectiveScale = CGFloat(max(1, Int((scale > 0 ? scale : 2.0).rounded())))
-        let sig = "\(classic)|\(dark)|\(Int(bounds.width.rounded()))|\(Int(bounds.height.rounded()))|\(Int(effectiveScale))"
-        guard sig != lastSignature else { return false }
-        lastSignature = sig
+        let sig = "\(classic)|\(dark)|\(Int(bounds.height.rounded()))|\(Int(effectiveScale))"
+        guard sig != lastCellsSignature || emitterLayers.first?.emitterCells == nil else { return false }
+        lastCellsSignature = sig
 
         guard let sprite = NewYearFireworkSpriteCache.sparkSprite(classic: classic, dark: dark, scale: effectiveScale) else {
             return false
@@ -1046,7 +1117,6 @@ private final class NewYearFireworksUIView: UIView {
 
         let h = bounds.height
         let flyLife: Float = 0.40
-        let launchY = h * 0.78
         let rocketVel = h * 1.22
         let rocketVelRange = h * 0.14
         // UIKit Y-down coordinates: UP is `-.pi / 2`, gravity (downward) is POSITIVE!
@@ -1057,19 +1127,18 @@ private final class NewYearFireworksUIView: UIView {
         let rocketScale: CGFloat = classic ? 0.15 : 0.34
         let alphaFactor: CGFloat = dark ? 0.94 : 0.84
 
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
         for (idx, spec) in Self.corridors.enumerated() {
             let em = emitterLayers[idx]
             let pal = NewYearFireworkSpriteCache.palette(index: spec.paletteIndex, dark: dark)
-            let corridorX = bounds.width * spec.xFraction
+            let phase = NewYearFireworksClock.initialPhase(
+                now: now,
+                minPrewarm: 1.9,
+                channelOffset: spec.phaseOffset,
+                baseSeed: spec.seed
+            )
 
-            em.frame = bounds
-            em.emitterShape = .rectangle
-            em.emitterPosition = CGPoint(x: corridorX, y: launchY)
-            em.emitterSize = CGSize(width: min(14.0, bounds.width * 0.036), height: 2.0)
             em.renderMode = (dark && classic) ? .additive : .unordered
-            em.seed = spec.seed
+            em.seed = phase.seed
 
             // Level 1: Ascending rocket strictly within the corridor (fixed lifetime -> 100% apex detonation).
             let rocket = CAEmitterCell()
@@ -1165,30 +1234,71 @@ private final class NewYearFireworksUIView: UIView {
 
             em.emitterCells = [rocket]
         }
-        CATransaction.commit()
         return true
     }
 
-    private func syncPlayback(prewarm: Bool = false) {
-        let shouldRun = window != nil && !externallyPaused && bounds.width > 24 && bounds.height > 12
-        let now = CACurrentMediaTime()
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        for (idx, em) in emitterLayers.enumerated() {
-            if shouldRun {
-                if prewarm || em.isHidden || em.birthRate == 0 {
-                    em.beginTime = now - (1.9 + Self.corridors[idx].phaseOffset)
+    /// QA1673 pause: freezes each emitter's local clock via `speed = 0` + `timeOffset` and hides the layer
+    /// so app switches / backgrounding stop all GPU work while preserving exact mid-air particle positions for resume.
+    private func pauseEmitters(at now: CFTimeInterval) {
+        switch playbackState {
+        case .running:
+            for em in emitterLayers {
+                if em.speed != 0.0 {
+                    let pausedTime = em.convertTime(now, from: nil)
+                    em.speed = 0.0
+                    em.timeOffset = pausedTime
                 }
-                em.speed = 1.0
-                em.birthRate = 1.0
-                em.isHidden = false
-            } else {
+                em.birthRate = 0.0
+                em.isHidden = true
+            }
+            playbackState = .paused
+        case .paused, .uninitialized:
+            for em in emitterLayers {
                 em.birthRate = 0.0
                 em.speed = 0.0
                 em.isHidden = true
             }
         }
-        CATransaction.commit()
+    }
+
+    private func startOrResumeEmitters(rebuilt: Bool, now: CFTimeInterval) {
+        if rebuilt || playbackState == .uninitialized {
+            for (idx, em) in emitterLayers.enumerated() {
+                let spec = Self.corridors[idx]
+                let phase = NewYearFireworksClock.initialPhase(
+                    now: now,
+                    minPrewarm: 1.9,
+                    channelOffset: spec.phaseOffset,
+                    baseSeed: spec.seed
+                )
+                if !rebuilt {
+                    em.seed = phase.seed
+                }
+                em.speed = 1.0
+                em.timeOffset = 0.0
+                em.beginTime = phase.beginTime
+                em.birthRate = 1.0
+                em.isHidden = false
+            }
+            playbackState = .running
+        } else if playbackState == .paused {
+            // QA1673 resume: advance `beginTime` by pause duration (`convertTime - pausedTime`) so particles continue seamlessly.
+            for em in emitterLayers {
+                let pausedTime = em.timeOffset
+                em.speed = 1.0
+                em.timeOffset = 0.0
+                em.beginTime = 0.0
+                let timeSincePause = em.convertTime(now, from: nil) - pausedTime
+                em.beginTime = timeSincePause
+                em.birthRate = 1.0
+                em.isHidden = false
+            }
+            playbackState = .running
+        } else {
+            for em in emitterLayers {
+                em.isHidden = false
+            }
+        }
     }
 }
 
@@ -1225,10 +1335,17 @@ struct NewYearFireworksLayer: View {
 
     var body: some View {
         Group {
-            if animate {
-                NewYearFireworksRepresentable(classic: look.isClassic, dark: scheme == .dark, paused: !animate)
-            } else {
+            if ChristmasPalette.isDemoSnapshot {
                 staticCanvas
+            } else {
+                // Keep `NewYearFireworksRepresentable` alive across transient `scenePhase` / foreground pauses so
+                // QA1673 resumes mid-air particles seamlessly instead of tearing down and rebuilding the UIView.
+                ZStack {
+                    if !animate {
+                        staticCanvas
+                    }
+                    NewYearFireworksRepresentable(classic: look.isClassic, dark: scheme == .dark, paused: !animate)
+                }
             }
         }
         .frame(height: height)
