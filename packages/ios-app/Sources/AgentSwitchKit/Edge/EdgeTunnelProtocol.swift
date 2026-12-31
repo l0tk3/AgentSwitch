@@ -1,0 +1,801 @@
+import Darwin
+import Foundation
+
+// MARK: - Sleep-Inclusive Monotonic Clock (Rev 5 §4.2)
+
+/// Hardware sleep-inclusive, NTP-immune monotonic clock (`CLOCK_MONOTONIC_RAW`) in milliseconds.
+/// Continues incrementing during system sleep and is unaffected by NTP/wall-clock steps (NEVER `ProcessInfo.systemUptime`).
+public enum EdgeTunnelClock {
+    public typealias BootMonoMsProvider = @Sendable () throws -> Int64
+
+    /// Reads `CLOCK_MONOTONIC_RAW` in whole milliseconds. Throws if the clock syscall fails or returns 0.
+    public static func bootMonoMs() throws -> Int64 {
+        let ns = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)
+        guard ns > 0 else {
+            throw EdgeFailure(.edgeInternalError, localDetail: "CLOCK_MONOTONIC_RAW unavailable")
+        }
+        return Int64(ns / 1_000_000)
+    }
+}
+
+// MARK: - Tunnel Constants (Rev 5 §1.5, §2.2, §4.2)
+
+public enum EdgeTunnelConstants {
+    public static let protocolVersion: UInt8 = 0x01
+    public static let headerSize = 9
+    public static let maxFramePayload = 32_768       // 32 KiB max DATA payload
+    public static let maxWsMessageBytes = 65_536     // 64 KiB max WS message
+    public static let initialWindowBytes = 65_536    // 64 KiB initial per-stream window
+    public static let maxWindowBytes = 262_144       // 256 KiB tight window overflow cap
+    public static let windowReplenishThreshold = 16_384 // >= 16 KiB batched WINDOW credit
+    public static let maxConcurrentStreams = 16
+    public static let maxNonTerminalTunnels = 2
+    public static let approvalTimeoutMs: Int64 = 30_000
+    public static let attachTimeoutMs: Int64 = 10_000
+    public static let pingIntervalMs: Int64 = 10_000
+    public static let pongDeadlineMs: Int64 = 25_000
+    public static let openConnectTimeoutSec: TimeInterval = 10.0
+    public static let minTtlSec = 60
+    public static let maxTtlSec = 900
+    public static let minIdleTimeoutSec = 30
+    public static let maxIdleTimeoutSec = 600
+}
+
+// MARK: - Control-Plane Wire Types (Non-Secret SSE & Phone-Only Routes, Rev 5 §1.2 & §3.2)
+
+public enum EdgeTunnelState: String, Codable, Sendable, Equatable, Hashable {
+    case pendingApproval = "pending_approval"
+    case accepted
+    case opening
+    case active
+    case closing
+    case closed
+
+    public var isTerminal: Bool { self == .closed }
+}
+
+/// Non-secret SSE `tunnel_open_requested` payload. NEVER contains `attachToken` (§1.2).
+public struct EdgeTunnelOpenRequest: Codable, Sendable, Equatable, Identifiable {
+    public var id: String { tunnelId }
+    public let tunnelId: String
+    public let deviceId: String?
+    public let pairingEpoch: String
+    public let networkEpoch: String?
+    public let requesterName: String
+    public let requesterLabel: String
+    public let ttlSec: Int
+    public let idleTimeoutSec: Int
+    public let expiresAt: Int64
+    public let dnsServer: String?
+
+    public init(
+        tunnelId: String,
+        deviceId: String? = nil,
+        pairingEpoch: String,
+        networkEpoch: String? = nil,
+        requesterName: String,
+        requesterLabel: String,
+        ttlSec: Int,
+        idleTimeoutSec: Int,
+        expiresAt: Int64,
+        dnsServer: String? = nil
+    ) {
+        self.tunnelId = tunnelId
+        self.deviceId = deviceId
+        self.pairingEpoch = pairingEpoch
+        self.networkEpoch = networkEpoch
+        self.requesterName = requesterName
+        self.requesterLabel = requesterLabel
+        self.ttlSec = ttlSec
+        self.idleTimeoutSec = idleTimeoutSec
+        self.expiresAt = expiresAt
+        self.dnsServer = dnsServer
+    }
+}
+
+/// Non-secret tunnel close/cancel SSE event payload.
+public struct EdgeTunnelRemoteCloseEvent: Codable, Sendable, Equatable {
+    public let tunnelId: String
+    public let deviceId: String?
+    public let pairingEpoch: String?
+    public let reason: String?
+
+    public init(tunnelId: String, deviceId: String? = nil, pairingEpoch: String? = nil, reason: String? = nil) {
+        self.tunnelId = tunnelId
+        self.deviceId = deviceId
+        self.pairingEpoch = pairingEpoch
+        self.reason = reason
+    }
+}
+
+/// `POST /edge/tunnels/:id/accept` request body (§3.2).
+public struct EdgeTunnelAcceptBody: Encodable, Sendable, Equatable {
+    public let decision: String // "approve" | "deny"
+    public let errorCode: String?
+    public let pairingEpoch: String
+    public let networkEpoch: String?
+    public let allowedSubnet: String?
+
+    public init(
+        decision: String,
+        errorCode: String? = nil,
+        pairingEpoch: String,
+        networkEpoch: String? = nil,
+        allowedSubnet: String? = nil
+    ) {
+        self.decision = decision
+        self.errorCode = errorCode
+        self.pairingEpoch = pairingEpoch
+        self.networkEpoch = networkEpoch
+        self.allowedSubnet = allowedSubnet
+    }
+}
+
+/// `POST /edge/tunnels/:id/accept` response body (§3.2).
+/// `attachToken` exists strictly in memory and is NEVER persisted, logged, or surfaced in UI/summaries.
+public struct EdgeTunnelAcceptReply: Decodable, Sendable, Equatable {
+    public let ok: Bool
+    public let tunnelId: String
+    public let attachToken: String?
+    public let wsPath: String?
+    public let expiresAt: Int64?
+    public let idleTimeoutSec: Int?
+
+    public init(
+        ok: Bool,
+        tunnelId: String,
+        attachToken: String? = nil,
+        wsPath: String? = nil,
+        expiresAt: Int64? = nil,
+        idleTimeoutSec: Int? = nil
+    ) {
+        self.ok = ok
+        self.tunnelId = tunnelId
+        self.attachToken = attachToken
+        self.wsPath = wsPath
+        self.expiresAt = expiresAt
+        self.idleTimeoutSec = idleTimeoutSec
+    }
+}
+
+/// `POST /edge/tunnels/:id/close` request body (§3.2).
+public struct EdgeTunnelCloseBody: Encodable, Sendable, Equatable {
+    public let reason: String?
+    public let pairingEpoch: String?
+    public let networkEpoch: String?
+
+    public init(reason: String? = nil, pairingEpoch: String? = nil, networkEpoch: String? = nil) {
+        self.reason = reason
+        self.pairingEpoch = pairingEpoch
+        self.networkEpoch = networkEpoch
+    }
+}
+
+public struct EdgeTunnelCloseReply: Decodable, Sendable, Equatable {
+    public let ok: Bool
+    public init(ok: Bool = true) { self.ok = ok }
+}
+
+/// Strictly non-secret active/non-terminal tunnel summary for UI & state snapshots (§1.2).
+public struct EdgeTunnelSummary: Sendable, Equatable, Identifiable {
+    public var id: String { tunnelId }
+    public let tunnelId: String
+    public let state: EdgeTunnelState
+    public let requesterName: String
+    public let requesterLabel: String
+    public let allowedSubnet: String
+    public let pairingEpoch: String
+    public let networkEpoch: String
+    public let ttlSec: Int
+    public let idleTimeoutSec: Int
+    public let expiresAtWallMs: Int64
+    public let activeStreams: Int
+    public let bytesIn: Int64
+    public let bytesOut: Int64
+    public let dnsServer: String?
+
+    public init(
+        tunnelId: String,
+        state: EdgeTunnelState,
+        requesterName: String,
+        requesterLabel: String,
+        allowedSubnet: String,
+        pairingEpoch: String,
+        networkEpoch: String,
+        ttlSec: Int,
+        idleTimeoutSec: Int,
+        expiresAtWallMs: Int64,
+        activeStreams: Int,
+        bytesIn: Int64,
+        bytesOut: Int64,
+        dnsServer: String? = nil
+    ) {
+        self.tunnelId = tunnelId
+        self.state = state
+        self.requesterName = requesterName
+        self.requesterLabel = requesterLabel
+        self.allowedSubnet = allowedSubnet
+        self.pairingEpoch = pairingEpoch
+        self.networkEpoch = networkEpoch
+        self.ttlSec = ttlSec
+        self.idleTimeoutSec = idleTimeoutSec
+        self.expiresAtWallMs = expiresAtWallMs
+        self.activeStreams = activeStreams
+        self.bytesIn = bytesIn
+        self.bytesOut = bytesOut
+        self.dnsServer = dnsServer
+    }
+}
+
+/// Strictly in-memory snapshot emitted to `@MainActor EdgeCoordinator`.
+public struct EdgeTunnelSnapshot: Sendable, Equatable {
+    public let pendingRequests: [EdgeTunnelOpenRequest]
+    public let activeTunnels: [EdgeTunnelSummary]
+    public let lastCloseReason: String?
+
+    public init(
+        pendingRequests: [EdgeTunnelOpenRequest] = [],
+        activeTunnels: [EdgeTunnelSummary] = [],
+        lastCloseReason: String? = nil
+    ) {
+        self.pendingRequests = pendingRequests
+        self.activeTunnels = activeTunnels
+        self.lastCloseReason = lastCloseReason
+    }
+}
+
+// MARK: - 9-Byte Binary Multiplex Framing Protocol (Rev 5 §2.2)
+
+public enum EdgeTunnelMuxFrameType: UInt8, Sendable, Equatable {
+    case open = 0x01
+    case openOk = 0x02
+    case openErr = 0x03
+    case data = 0x04
+    case window = 0x05
+    case fin = 0x06
+    case ping = 0x07
+    case pong = 0x08
+    case rst = 0x09
+}
+
+public enum EdgeTunnelRstReason: UInt8, Sendable, Equatable {
+    case eof = 0x00
+    case reset = 0x01
+    case idleTimeout = 0x02
+    case aclDenied = 0x03
+    case tunnelClosing = 0x04
+    case protocolError = 0x05
+}
+
+public enum EdgeTunnelOpenErrCode: String, Codable, Sendable, Equatable, Error {
+    case aclDenied = "acl_denied"
+    case wifiUnavailable = "wifi_unavailable"
+    case vpnLockdown = "vpn_lockdown"
+    case dnsFailed = "dns_failed"
+    case refused = "refused"
+    case timeout = "timeout"
+    case unreachable = "unreachable"
+    case permDenied = "perm_denied"
+    case limitExceeded = "limit_exceeded"
+    case `internal` = "internal"
+}
+
+public struct EdgeTunnelOpenPayload: Codable, Sendable, Equatable {
+    public let host: String
+    public let port: Int
+    public let hostType: String // "ipv4" | "ipv6" | "domain"
+
+    public init(host: String, port: Int, hostType: String) {
+        self.host = host
+        self.port = port
+        self.hostType = hostType
+    }
+}
+
+public struct EdgeTunnelOpenOkPayload: Codable, Sendable, Equatable {
+    public let connectedIp: String
+    public let connectedPort: Int
+
+    public init(connectedIp: String, connectedPort: Int) {
+        self.connectedIp = connectedIp
+        self.connectedPort = connectedPort
+    }
+}
+
+public struct EdgeTunnelOpenErrPayload: Codable, Sendable, Equatable {
+    public let code: EdgeTunnelOpenErrCode
+
+    public init(code: EdgeTunnelOpenErrCode) {
+        self.code = code
+    }
+}
+
+public enum EdgeTunnelMuxCodecError: Error, Equatable, Sendable {
+    case tooShort
+    case oversizedMessage
+    case unknownVersion(UInt8)
+    case unknownType(UInt8)
+    case payloadLengthMismatch
+    case payloadTooLarge
+    case invalidControlPayload
+}
+
+public struct EdgeTunnelMuxFrame: Sendable, Equatable {
+    public let version: UInt8
+    public let type: EdgeTunnelMuxFrameType
+    public let streamId: UInt32
+    public let payload: Data
+
+    public init(
+        version: UInt8 = EdgeTunnelConstants.protocolVersion,
+        type: EdgeTunnelMuxFrameType,
+        streamId: UInt32,
+        payload: Data = Data()
+    ) {
+        self.version = version
+        self.type = type
+        self.streamId = streamId
+        self.payload = payload
+    }
+
+    public func encode() throws -> Data {
+        let len = payload.count
+        guard len <= 0xFFFFFF, EdgeTunnelConstants.headerSize + len <= EdgeTunnelConstants.maxWsMessageBytes else {
+            throw EdgeTunnelMuxCodecError.payloadTooLarge
+        }
+        if type == .data && len > EdgeTunnelConstants.maxFramePayload {
+            throw EdgeTunnelMuxCodecError.payloadTooLarge
+        }
+        var out = Data(capacity: EdgeTunnelConstants.headerSize + len)
+        out.append(version)
+        out.append(type.rawValue)
+        out.append(UInt8((streamId >> 24) & 0xFF))
+        out.append(UInt8((streamId >> 16) & 0xFF))
+        out.append(UInt8((streamId >> 8) & 0xFF))
+        out.append(UInt8(streamId & 0xFF))
+        out.append(UInt8((len >> 16) & 0xFF))
+        out.append(UInt8((len >> 8) & 0xFF))
+        out.append(UInt8(len & 0xFF))
+        out.append(payload)
+        return out
+    }
+
+    public static func decode(_ data: Data) throws -> EdgeTunnelMuxFrame {
+        guard data.count <= EdgeTunnelConstants.maxWsMessageBytes else {
+            throw EdgeTunnelMuxCodecError.oversizedMessage
+        }
+        guard data.count >= EdgeTunnelConstants.headerSize else {
+            throw EdgeTunnelMuxCodecError.tooShort
+        }
+        let bytes = [UInt8](data)
+        let ver = bytes[0]
+        guard ver == EdgeTunnelConstants.protocolVersion else {
+            throw EdgeTunnelMuxCodecError.unknownVersion(ver)
+        }
+        guard let type = EdgeTunnelMuxFrameType(rawValue: bytes[1]) else {
+            throw EdgeTunnelMuxCodecError.unknownType(bytes[1])
+        }
+        let streamId: UInt32 = (UInt32(bytes[2]) << 24)
+            | (UInt32(bytes[3]) << 16)
+            | (UInt32(bytes[4]) << 8)
+            | UInt32(bytes[5])
+        let payloadLen: Int = (Int(bytes[6]) << 16)
+            | (Int(bytes[7]) << 8)
+            | Int(bytes[8])
+        guard data.count == EdgeTunnelConstants.headerSize + payloadLen else {
+            throw EdgeTunnelMuxCodecError.payloadLengthMismatch
+        }
+        let payload = payloadLen > 0 ? Data(bytes[EdgeTunnelConstants.headerSize..<(EdgeTunnelConstants.headerSize + payloadLen)]) : Data()
+        return EdgeTunnelMuxFrame(version: ver, type: type, streamId: streamId, payload: payload)
+    }
+
+    // Convenience builders & parsers
+    public static func openOk(streamId: UInt32, ip: String, port: Int) throws -> EdgeTunnelMuxFrame {
+        let json = try JSONEncoder().encode(EdgeTunnelOpenOkPayload(connectedIp: ip, connectedPort: port))
+        return EdgeTunnelMuxFrame(type: .openOk, streamId: streamId, payload: json)
+    }
+
+    public static func openErr(streamId: UInt32, code: EdgeTunnelOpenErrCode) throws -> EdgeTunnelMuxFrame {
+        let json = try JSONEncoder().encode(EdgeTunnelOpenErrPayload(code: code))
+        return EdgeTunnelMuxFrame(type: .openErr, streamId: streamId, payload: json)
+    }
+
+    public static func data(streamId: UInt32, bytes: Data) -> EdgeTunnelMuxFrame {
+        EdgeTunnelMuxFrame(type: .data, streamId: streamId, payload: bytes)
+    }
+
+    public static func window(streamId: UInt32, delta: UInt32) -> EdgeTunnelMuxFrame {
+        var d = Data(capacity: 4)
+        d.append(UInt8((delta >> 24) & 0xFF))
+        d.append(UInt8((delta >> 16) & 0xFF))
+        d.append(UInt8((delta >> 8) & 0xFF))
+        d.append(UInt8(delta & 0xFF))
+        return EdgeTunnelMuxFrame(type: .window, streamId: streamId, payload: d)
+    }
+
+    public static func fin(streamId: UInt32) -> EdgeTunnelMuxFrame {
+        EdgeTunnelMuxFrame(type: .fin, streamId: streamId)
+    }
+
+    public static func ping(nonce: UInt64) -> EdgeTunnelMuxFrame {
+        var d = Data(capacity: 8)
+        for shift in stride(from: 56, through: 0, by: -8) {
+            d.append(UInt8((nonce >> shift) & 0xFF))
+        }
+        return EdgeTunnelMuxFrame(type: .ping, streamId: 0, payload: d)
+    }
+
+    public static func pong(nonce: UInt64) -> EdgeTunnelMuxFrame {
+        var d = Data(capacity: 8)
+        for shift in stride(from: 56, through: 0, by: -8) {
+            d.append(UInt8((nonce >> shift) & 0xFF))
+        }
+        return EdgeTunnelMuxFrame(type: .pong, streamId: 0, payload: d)
+    }
+
+    public static func rst(streamId: UInt32, reason: EdgeTunnelRstReason) -> EdgeTunnelMuxFrame {
+        EdgeTunnelMuxFrame(type: .rst, streamId: streamId, payload: Data([reason.rawValue]))
+    }
+
+    public func decodeWindowDelta() -> UInt32? {
+        guard type == .window, payload.count == 4 else { return nil }
+        let b = [UInt8](payload)
+        return (UInt32(b[0]) << 24) | (UInt32(b[1]) << 16) | (UInt32(b[2]) << 8) | UInt32(b[3])
+    }
+
+    public func decodeNonce() -> UInt64? {
+        guard (type == .ping || type == .pong), streamId == 0, payload.count == 8 else { return nil }
+        let b = [UInt8](payload)
+        var out: UInt64 = 0
+        for byte in b {
+            out = (out << 8) | UInt64(byte)
+        }
+        return out
+    }
+
+    public func decodeRstReason() -> EdgeTunnelRstReason? {
+        guard type == .rst, payload.count == 1 else { return nil }
+        return EdgeTunnelRstReason(rawValue: payload[payload.startIndex])
+    }
+}
+
+// MARK: - Phone-Side Independent Hard ACL & DNS Rebinding Defense (Rev 5 §1.5)
+
+/// Injectable RFC 1035 DNS resolver (queries A and AAAA strictly against `serverIp` over physical Wi-Fi).
+/// NEVER uses system `getaddrinfo()`.
+public typealias EdgeTunnelDNSResolver = @Sendable (_ hostname: String, _ serverIp: String) async throws -> [EdgeResolvedAddress]
+
+public struct EdgeTunnelDialTarget: Sendable, Equatable {
+    public let pinnedIp: String
+    public let family: Int
+    public let port: Int
+    public let isTestLoopback: Bool
+
+    public init(pinnedIp: String, family: Int, port: Int, isTestLoopback: Bool = false) {
+        self.pinnedIp = pinnedIp
+        self.family = family
+        self.port = port
+        self.isTestLoopback = isTestLoopback
+    }
+}
+
+public enum EdgeTunnelACL {
+    /// Computes the exact active private Wi-Fi subnet displayed to the user & enforced on every `OPEN`:
+    /// - IPv4 RFC-1918: clamps prefix `< 24` to `/24` around phone's own IPv4 (§1.5).
+    /// - IPv6 ULA (`fc00::/7`, excluding `fd00:ec2::254`): `/64` prefix when no private IPv4 is present.
+    public static func computeAllowedSubnet(wifi: EdgeWifiInterfaceInfo?) -> String? {
+        guard let wifi, wifi.available else { return nil }
+        if let ip4 = wifi.ipv4,
+           let norm = EdgeSSRF.normalizeIp(ip4),
+           norm.family == 4,
+           !EdgeSSRF.isFakeIp(norm.ip),
+           EdgeSSRF.isPrivateRfc1918OrUlaIp(norm.ip) {
+            let effPrefix = max(min(wifi.prefixLength ?? 24, 30), 24)
+            if let range = EdgeSSRF.ipv4SubnetRange(ip: norm.ip, prefixLength: effPrefix) {
+                return "\(EdgeSSRF.uint32ToIpv4(range.network))/\(effPrefix)"
+            }
+        }
+        for rawV6 in wifi.ipv6 {
+            if let norm = EdgeSSRF.normalizeIp(rawV6),
+               norm.family == 6,
+               EdgeSSRF.isPrivateRfc1918OrUlaIp(norm.ip) {
+                let groups = norm.ip.split(separator: ":")
+                if groups.count == 8 {
+                    let prefix = groups[0..<4].joined(separator: ":")
+                    return "\(prefix)::/64"
+                }
+            }
+        }
+        return nil
+    }
+
+    /// Returns true strictly when `rawIp` is a valid non-self, non-network, non-broadcast, non-Fake-IP,
+    /// non-loopback, non-metadata, non-multicast, non-public target inside the phone's active private Wi-Fi subnet (§1.5).
+    public static func isAllowedIp(
+        _ rawIp: String,
+        wifi: EdgeWifiInterfaceInfo,
+        localIps: Set<String>
+    ) -> Bool {
+        guard wifi.available, !wifi.vpnLockdown else { return false }
+        guard let norm = EdgeSSRF.normalizeIp(rawIp) else { return false }
+        if EdgeSSRF.isFakeIp(norm.ip) { return false }
+        if EdgeSSRF.isBroadcastOrDisallowedUdpIp(norm.ip, wifi: wifi, localIps: localIps) { return false }
+
+        // Combine caller-supplied local IPs with active Wi-Fi interface IPs so phone's own IP is ALWAYS blocked
+        var ownIps = localIps
+        if let v4 = wifi.ipv4, let n4 = EdgeSSRF.normalizeIp(v4) { ownIps.insert(n4.ip) }
+        for v6 in wifi.ipv6 {
+            if let n6 = EdgeSSRF.normalizeIp(v6) { ownIps.insert(n6.ip) }
+        }
+        if ownIps.contains(norm.ip) { return false }
+
+        // Must classify strictly as private LAN (blocks loopback, link-local, metadata, multicast, transition/reserved, public)
+        guard EdgeSSRF.classifyIp(norm.ip, localIps: ownIps) == .privateLAN else { return false }
+        guard EdgeSSRF.isPrivateRfc1918OrUlaIp(norm.ip) else { return false }
+
+        if norm.family == 4 {
+            guard let wifiIp4 = wifi.ipv4,
+                  let wifiNorm4 = EdgeSSRF.normalizeIp(wifiIp4),
+                  wifiNorm4.family == 4,
+                  EdgeSSRF.isPrivateRfc1918OrUlaIp(wifiNorm4.ip),
+                  !EdgeSSRF.isFakeIp(wifiNorm4.ip),
+                  let targetInt = EdgeSSRF.ipv4ToUInt32(norm.ip) else {
+                return false
+            }
+            let rawPrefix = wifi.prefixLength ?? 24
+            let effectivePrefix = max(min(rawPrefix, 30), 24)
+            guard let clamped = EdgeSSRF.ipv4SubnetRange(ip: wifiNorm4.ip, prefixLength: effectivePrefix) else {
+                return false
+            }
+            // Must fall strictly inside clamped subnet AND exclude network & directed broadcast
+            guard targetInt > clamped.network && targetInt < clamped.broadcast else {
+                return false
+            }
+            // Also exclude actual wider subnet's network & broadcast if rawPrefix < effectivePrefix
+            if rawPrefix >= 1 && rawPrefix <= 30,
+               let actual = EdgeSSRF.ipv4SubnetRange(ip: wifiNorm4.ip, prefixLength: rawPrefix) {
+                guard targetInt > actual.network && targetInt < actual.broadcast else {
+                    return false
+                }
+            }
+            return true
+        } else {
+            // IPv6 ULA: must share the /64 prefix of one of the phone's active Wi-Fi ULA addresses
+            // and reject subnet-router anycast (::0)
+            let targetGroups = norm.ip.split(separator: ":").compactMap { UInt16($0, radix: 16) }
+            guard targetGroups.count == 8 else { return false }
+            if targetGroups[4..<8].allSatisfy({ $0 == 0 }) { return false }
+            for rawWifiV6 in wifi.ipv6 {
+                guard let wNorm = EdgeSSRF.normalizeIp(rawWifiV6),
+                      wNorm.family == 6,
+                      EdgeSSRF.isPrivateRfc1918OrUlaIp(wNorm.ip) else { continue }
+                let wGroups = wNorm.ip.split(separator: ":").compactMap { UInt16($0, radix: 16) }
+                if wGroups.count == 8 && wGroups[0..<4] == targetGroups[0..<4] {
+                    return true
+                }
+            }
+            return false
+        }
+    }
+
+    /// Validates optional `dnsServer` from `tunnel_open_requested` (or `wifi.gateway` fallback):
+    /// MUST be a strict literal IP (no hostname, no zone ID, no IPv4-mapped IPv6) inside the phone's active private Wi-Fi subnet.
+    public static func validateDnsServerIp(
+        _ raw: String,
+        wifi: EdgeWifiInterfaceInfo,
+        localIps: Set<String>
+    ) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains("%"), !trimmed.contains("[") else { return nil }
+        if EdgeSSRF.hasAmbiguousIpSpelling(trimmed) { return nil }
+        // Reject IPv4-mapped IPv6 spellings explicitly
+        var a4 = in_addr()
+        var a6 = in6_addr()
+        let isV4 = inet_pton(AF_INET, trimmed, &a4) == 1
+        let isV6 = !isV4 && inet_pton(AF_INET6, trimmed, &a6) == 1
+        guard isV4 || isV6 else { return nil }
+        guard let norm = EdgeSSRF.normalizeIp(trimmed) else { return nil }
+        if isV6 && norm.family != 6 { return nil } // rejects ::ffff:...
+        guard isAllowedIp(norm.ip, wifi: wifi, localIps: localIps) else { return nil }
+        return norm.ip
+    }
+
+    /// Validates strict ASCII DNS hostname (matches Daemon & `EdgeSSRF.parseHostPort`, rejects IP literals and numeric TLD).
+    public static func isValidDomainHostname(_ raw: String) -> Bool {
+        let lower = raw.lowercased()
+        guard !lower.isEmpty, lower.count <= 253, !lower.hasPrefix("."), !lower.hasSuffix(".") else {
+            return false
+        }
+        for scalar in lower.unicodeScalars {
+            if scalar.value <= 0x20 || scalar.value >= 0x7F { return false }
+        }
+        if EdgeSSRF.hasAmbiguousIpSpelling(lower) { return false }
+        if EdgeSSRF.normalizeIp(lower) != nil { return false }
+        let labels = lower.split(separator: ".", omittingEmptySubsequences: false)
+        for label in labels {
+            guard !label.isEmpty, label.count <= 63, label.first != "-", label.last != "-" else {
+                return false
+            }
+            guard label.allSatisfy({ ($0 >= "a" && $0 <= "z") || ($0 >= "0" && $0 <= "9") || $0 == "-" }) else {
+                return false
+            }
+        }
+        if let last = labels.last, last.allSatisfy({ $0 >= "0" && $0 <= "9" }) {
+            return false
+        }
+        return true
+    }
+
+    /// Independent phone-side validation + RFC 1035 resolution for a mux `OPEN` frame (§1.5).
+    /// NEVER calls system `getaddrinfo()`.
+    public static func resolveAndVerifyOpen(
+        _ open: EdgeTunnelOpenPayload,
+        wifi: EdgeWifiInterfaceInfo?,
+        explicitDnsServer: String?,
+        localIps: Set<String>,
+        forbiddenPorts: Set<Int>,
+        testAllowLoopbackHosts: Set<String> = [],
+        dnsResolver: EdgeTunnelDNSResolver? = nil
+    ) async -> Result<EdgeTunnelDialTarget, EdgeTunnelOpenErrCode> {
+        guard (1...65535).contains(open.port) else {
+            return .failure(.aclDenied)
+        }
+        guard !forbiddenPorts.contains(open.port) else {
+            return .failure(.aclDenied)
+        }
+        guard let wifi, wifi.available else {
+            return .failure(.wifiUnavailable)
+        }
+        if wifi.vpnLockdown {
+            return .failure(.vpnLockdown)
+        }
+
+        let rawHost = open.host
+        guard !rawHost.isEmpty, rawHost.count <= 253 else {
+            return .failure(.aclDenied)
+        }
+        for scalar in rawHost.unicodeScalars {
+            if scalar.value <= 0x20 || scalar.value >= 0x7F {
+                return .failure(.aclDenied)
+            }
+        }
+        if rawHost.contains("%") || rawHost.contains("[") || rawHost.contains("]") || rawHost.contains("/") {
+            return .failure(.aclDenied)
+        }
+
+        switch open.hostType {
+        case "ipv4":
+            if EdgeSSRF.hasAmbiguousIpSpelling(rawHost) {
+                return .failure(.aclDenied)
+            }
+            var addr4 = in_addr()
+            guard inet_pton(AF_INET, rawHost, &addr4) == 1,
+                  let norm = EdgeSSRF.normalizeIp(rawHost),
+                  norm.family == 4 else {
+                return .failure(.aclDenied)
+            }
+            if testAllowLoopbackHosts.contains("\(norm.ip):\(open.port)") {
+                return .success(EdgeTunnelDialTarget(pinnedIp: norm.ip, family: 4, port: open.port, isTestLoopback: true))
+            }
+            guard isAllowedIp(norm.ip, wifi: wifi, localIps: localIps) else {
+                return .failure(.aclDenied)
+            }
+            return .success(EdgeTunnelDialTarget(pinnedIp: norm.ip, family: 4, port: open.port, isTestLoopback: false))
+
+        case "ipv6":
+            var addr6 = in6_addr()
+            guard inet_pton(AF_INET6, rawHost.lowercased(), &addr6) == 1,
+                  let norm = EdgeSSRF.normalizeIp(rawHost),
+                  norm.family == 6 else {
+                // Rejects IPv4-mapped IPv6 (`::ffff:...`) and malformed IPv6
+                return .failure(.aclDenied)
+            }
+            if testAllowLoopbackHosts.contains("\(norm.ip):\(open.port)") {
+                return .success(EdgeTunnelDialTarget(pinnedIp: norm.ip, family: 6, port: open.port, isTestLoopback: true))
+            }
+            guard isAllowedIp(norm.ip, wifi: wifi, localIps: localIps) else {
+                return .failure(.aclDenied)
+            }
+            return .success(EdgeTunnelDialTarget(pinnedIp: norm.ip, family: 6, port: open.port, isTestLoopback: false))
+
+        case "domain":
+            let hostname = rawHost.lowercased()
+            guard isValidDomainHostname(hostname) else {
+                return .failure(.aclDenied)
+            }
+            // iOS §1.5: resolve ONLY via explicit `dnsServer` or `wifi.gateway` using RFC 1035 over `.wifi`.
+            // If NEITHER is available -> immediately return `dns_failed` (NEVER fall back to `getaddrinfo()`!).
+            let chosenDnsServer: String?
+            if let explicit = explicitDnsServer {
+                if testAllowLoopbackHosts.contains("\(explicit):53") {
+                    chosenDnsServer = explicit
+                } else {
+                    chosenDnsServer = validateDnsServerIp(explicit, wifi: wifi, localIps: localIps)
+                }
+            } else if let gw = wifi.gateway {
+                chosenDnsServer = validateDnsServerIp(gw, wifi: wifi, localIps: localIps)
+            } else {
+                chosenDnsServer = nil
+            }
+            guard let dnsServerIp = chosenDnsServer else {
+                return .failure(.dnsFailed)
+            }
+
+            let resolved: [EdgeResolvedAddress]
+            do {
+                if let dnsResolver {
+                    resolved = try await dnsResolver(hostname, dnsServerIp)
+                } else {
+                    resolved = try await Self.defaultWifiRfc1035Resolve(hostname: hostname, serverIp: dnsServerIp)
+                }
+            } catch is CancellationError {
+                return .failure(.timeout)
+            } catch let err as EdgeFailure where err.localNetworkPolicyDenied {
+                return .failure(.permDenied)
+            } catch let err as EdgeFailure where err.code == .edgeExpired {
+                return .failure(.timeout)
+            } catch {
+                return .failure(.dnsFailed)
+            }
+            guard !resolved.isEmpty else {
+                return .failure(.dnsFailed)
+            }
+
+            // Rebinding defense (§1.5): check EVERY resolved A/AAAA IP against the Hard ACL.
+            // If ANY resolved IP is disallowed -> reject ENTIRE OPEN with `acl_denied`!
+            var allowedTargets: [EdgeTunnelDialTarget] = []
+            for entry in resolved {
+                guard let norm = EdgeSSRF.normalizeIp(entry.address) else {
+                    return .failure(.aclDenied)
+                }
+                if testAllowLoopbackHosts.contains("\(norm.ip):\(open.port)") {
+                    allowedTargets.append(EdgeTunnelDialTarget(pinnedIp: norm.ip, family: norm.family, port: open.port, isTestLoopback: true))
+                    continue
+                }
+                guard isAllowedIp(norm.ip, wifi: wifi, localIps: localIps) else {
+                    return .failure(.aclDenied)
+                }
+                allowedTargets.append(EdgeTunnelDialTarget(pinnedIp: norm.ip, family: norm.family, port: open.port, isTestLoopback: false))
+            }
+            guard let first = allowedTargets.first else {
+                return .failure(.dnsFailed)
+            }
+            return .success(first)
+
+        default:
+            return .failure(.aclDenied)
+        }
+    }
+
+    /// Default iOS RFC 1035 A + AAAA resolution strictly over `.wifi` against `serverIp:53` (NEVER calls `getaddrinfo()`).
+    public static func defaultWifiRfc1035Resolve(hostname: String, serverIp: String) async throws -> [EdgeResolvedAddress] {
+        let client = EdgeFieldClient()
+        let out = try await client.dnsQuery(
+            name: hostname,
+            recordTypes: [.A, .AAAA],
+            serverIp: serverIp,
+            serverPort: 53,
+            transport: "udp",
+            perQueryTimeoutMs: 3_000,
+            totalBudgetSec: 5.0
+        )
+        var resolved: [EdgeResolvedAddress] = []
+        var seen = Set<String>()
+        if case .array(let queries) = out["queries"] {
+            for q in queries {
+                guard case .object(let qObj) = q,
+                      case .array(let answers) = qObj["answers"] else { continue }
+                for ans in answers {
+                    guard case .object(let aObj) = ans,
+                          case .string(let typeStr) = aObj["type"],
+                          case .string(let valStr) = aObj["value"],
+                          (typeStr == "A" || typeStr == "AAAA"),
+                          let norm = EdgeSSRF.normalizeIp(valStr),
+                          seen.insert(norm.ip).inserted else { continue }
+                    resolved.append(EdgeResolvedAddress(address: norm.ip, family: norm.family))
+                }
+            }
+        }
+        return resolved
+    }
+}

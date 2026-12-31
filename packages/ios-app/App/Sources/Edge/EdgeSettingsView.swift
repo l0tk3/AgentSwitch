@@ -57,6 +57,38 @@ struct EdgeSettingsView: View {
                 Text("Turning a Mac on lets it run this phone's Edge Tools automatically while AgentSwitch is open. Requests using local credentials still ask before running; turning a Mac off or re-pairing stops access immediately.")
             }
 
+            if !edge.tunnelSnapshot.activeTunnels.isEmpty {
+                Section {
+                    ForEach(edge.tunnelSnapshot.activeTunnels) { tunnel in
+                        HStack(spacing: 10) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("\(tunnel.requesterName) · \(tunnel.allowedSubnet)")
+                                    .mono(13, weight: .semibold)
+                                    .foregroundStyle(Theme.ink)
+                                    .lineLimit(1)
+                                Text("\(tunnel.requesterLabel) · \(tunnel.activeStreams) active stream\(tunnel.activeStreams == 1 ? "" : "s")")
+                                    .font(.footnote)
+                                    .foregroundStyle(Theme.secondaryInk)
+                                    .lineLimit(1)
+                            }
+                            Spacer(minLength: 8)
+                            Button(role: .destructive) {
+                                Task { await edge.stopTunnel(tunnelId: tunnel.tunnelId) }
+                            } label: {
+                                Text("Stop")
+                                    .mono(12.5, weight: .semibold)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(Theme.failed)
+                        }
+                    }
+                } header: {
+                    SectionLabel("Active Jump Tunnels")
+                } footer: {
+                    Text("Jump tunnels stay in memory only and close immediately when you tap Stop, lock your phone, leave the app, or change networks.")
+                }
+            }
+
             if !edge.remoteLocalApprovals.isEmpty {
                 Section {
                     let macName = edge.remoteLocalNodeName ?? model.profile?.name ?? "Mac"

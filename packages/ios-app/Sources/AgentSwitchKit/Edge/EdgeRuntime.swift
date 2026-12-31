@@ -85,6 +85,7 @@ public actor EdgeRuntime {
     private let onVerifyPairingEpoch: (@Sendable (String) -> Bool)?
     private let onSnapshot: (@Sendable (EdgeRuntimeSnapshot) -> Void)?
     private let onLocalNetworkPolicyDenied: (@Sendable () -> Void)?
+    private let onTunnelEvent: (@Sendable (_ eventType: String, _ payload: Data, _ pairingEpoch: String) -> Void)?
 
     private var gate: EdgeExecutionGate
     private var localNetwork: EdgeLocalNetworkAvailability
@@ -305,7 +306,8 @@ public actor EdgeRuntime {
         nowMs: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) },
         onVerifyPairingEpoch: (@Sendable (String) -> Bool)? = nil,
         onSnapshot: (@Sendable (EdgeRuntimeSnapshot) -> Void)? = nil,
-        onLocalNetworkPolicyDenied: (@Sendable () -> Void)? = nil
+        onLocalNetworkPolicyDenied: (@Sendable () -> Void)? = nil,
+        onTunnelEvent: (@Sendable (_ eventType: String, _ payload: Data, _ pairingEpoch: String) -> Void)? = nil
     ) {
         self.nodeFingerprint = nodeFingerprint.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         self.deviceId = deviceId
@@ -323,6 +325,7 @@ public actor EdgeRuntime {
         self.onVerifyPairingEpoch = onVerifyPairingEpoch
         self.onSnapshot = onSnapshot
         self.onLocalNetworkPolicyDenied = onLocalNetworkPolicyDenied
+        self.onTunnelEvent = onTunnelEvent
     }
 
     /// Synchronous immediate invalidation callable from any thread (e.g. `AppModel.forget()`),
@@ -1497,6 +1500,23 @@ public actor EdgeRuntime {
             emitSnapshot()
             _ = try? await registerAndReconcile()
 
+        case "tunnel_open_requested", "tunnel_closed", "tunnel_canceled", "tunnel_expired":
+            // Strictly in-memory reverse jump-host tunnel events (Edge v1b): NEVER persisted to EdgePartitionStore!
+            guard !invalidated, !disabledByMac, !gapPendingReconcile, let key = partitionKey else { return }
+            if let env = try? JSONDecoder().decode(EdgeEventEnvelope.self, from: data),
+               env.deviceId == deviceId,
+               env.pairingEpoch == key.pairingEpoch,
+               env.seq > state.cursor {
+                await applySequencedEvent(env)
+                return
+            }
+            // Direct unsequenced SSE tunnel event: validate pairingEpoch & optional deviceId before forwarding
+            if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                if let evDev = obj["deviceId"] as? String, evDev != deviceId { return }
+                if let evPair = obj["pairingEpoch"] as? String, evPair != key.pairingEpoch { return }
+                onTunnelEvent?(message.event, data, key.pairingEpoch)
+            }
+
         default:
             // All sequenced events (including `device_disabled`/`provider_disabled`/`revoked`) MUST pass full envelope
             // deviceId, pairingEpoch, and `seq > cursor` validation (#6728 ②, #6971 ③).
@@ -1591,6 +1611,15 @@ public actor EdgeRuntime {
                     recordRequiredGapCursor(env.seq, for: partitionKey)
                     return
                 }
+            }
+
+        case "tunnel_open_requested", "tunnel_closed", "tunnel_canceled", "tunnel_expired":
+            var nextState = state
+            nextState.cursor = env.seq
+            _ = try? commit(nextState)
+            if let payloadData = try? JSONEncoder().encode(env.payload),
+               let curPair = partitionKey?.pairingEpoch {
+                onTunnelEvent?(env.eventType, payloadData, curPair)
             }
 
         case "device_disabled", "provider_disabled", "revoked", "device_revoked":

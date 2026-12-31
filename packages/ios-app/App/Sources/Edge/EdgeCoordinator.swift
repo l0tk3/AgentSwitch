@@ -38,6 +38,17 @@ final class EdgeCoordinator {
     /// Pending mobile approval currently presented as a foreground sheet.
     var presentedApproval: EdgePendingJob?
 
+    // MARK: - Strictly In-Memory Reverse Jump-Host Tunnel State (Edge v1b, Rev 5)
+
+    private(set) var tunnelSnapshot = EdgeTunnelSnapshot()
+    private(set) var busyTunnelId: String?
+    private(set) var tunnelError: String?
+    var presentedTunnelApproval: EdgeTunnelOpenRequest?
+
+    var currentAllowedTunnelSubnet: String? {
+        EdgeTunnelACL.computeAllowedSubnet(wifi: pathSnapshot.wifi)
+    }
+
     // MARK: - Isolated Remote Mac Local Approvals (`GET /edge/local-approvals/pending`, `#7191`)
 
     /// Pending local PC (`pc.*`) approval requests on the currently connected Mac.
@@ -52,6 +63,7 @@ final class EdgeCoordinator {
     let localNetwork = LocalNetworkGate()
 
     @ObservationIgnored private var runtime: EdgeRuntime?
+    @ObservationIgnored private var tunnelManager: EdgeTunnelManager?
     @ObservationIgnored private var streamTask: Task<Void, Never>?
     @ObservationIgnored private var probeTask: Task<Void, Never>?
     @ObservationIgnored private var probeGen = 0
@@ -157,7 +169,16 @@ final class EdgeCoordinator {
             )
             if !on, let active = activeProfile, EdgeNodeAllowList.normalizeFingerprint(active.fingerprint) == norm {
                 snapshot = EdgeRuntimeSnapshot()
-                presentedApproval = nil
+                let oldTunnel = tunnelManager
+        tunnelManager = nil
+        if let oldTunnel {
+            Task { await oldTunnel.invalidate() }
+        }
+        tunnelSnapshot = EdgeTunnelSnapshot()
+        presentedTunnelApproval = nil
+        busyTunnelId = nil
+        tunnelError = nil
+        presentedApproval = nil
             }
             return
         }
@@ -337,6 +358,34 @@ final class EdgeCoordinator {
             pathProvider: { box.withLock { $0 } },
             forbiddenPorts: { pBox.withLock { $0 } }
         )
+        let tm = EdgeTunnelManager(
+            deviceId: devId,
+            api: api,
+            gate: currentGate,
+            localNetwork: localNetwork.state,
+            networkEpoch: pathSnapshot.networkEpoch,
+            wifiInfo: pathSnapshot.wifi,
+            pairingEpoch: snapshot.pairingEpoch,
+            forbiddenPorts: { pBox.withLock { $0 } },
+            onSnapshot: { [weak self] nextTunnelSnap in
+                Task { @MainActor [weak self] in
+                    guard let self, self.bindingGen == gen else { return }
+                    self.applyTunnelSnapshot(nextTunnelSnap)
+                }
+            },
+            onLocalNetworkPolicyDenied: { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, self.bindingGen == gen else { return }
+                    self.localNetwork.markPolicyDenied()
+                    self.syncPathSnapshotPermission()
+                    if let rt = self.runtime {
+                        await rt.updateNetwork(localNetwork: .denied, networkEpoch: self.pathSnapshot.networkEpoch)
+                    }
+                }
+            }
+        )
+        tunnelManager = tm
+
         let rt = EdgeRuntime(
             nodeFingerprint: normFp,
             deviceId: devId,
@@ -381,6 +430,19 @@ final class EdgeCoordinator {
                     guard let self, self.bindingGen == gen else { return }
                     self.localNetwork.markPolicyDenied()
                     self.syncPathSnapshotPermission()
+                    if let mgr = self.tunnelManager {
+                        await mgr.updateNetwork(
+                            localNetwork: .denied,
+                            networkEpoch: self.pathSnapshot.networkEpoch,
+                            wifiInfo: self.pathSnapshot.wifi
+                        )
+                    }
+                }
+            },
+            onTunnelEvent: { eventType, payload, verifiedPairingEpoch in
+                Task {
+                    await tm.updatePairingEpoch(verifiedPairingEpoch)
+                    await tm.handleSSEEvent(eventType: eventType, payload: payload)
                 }
             }
         )
@@ -478,6 +540,13 @@ final class EdgeCoordinator {
     func requestLocalNetworkPermission() async {
         await localNetwork.requestForegroundPermission()
         syncPathSnapshotPermission()
+        if let mgr = tunnelManager {
+            await mgr.updateNetwork(
+                localNetwork: localNetwork.state,
+                networkEpoch: pathSnapshot.networkEpoch,
+                wifiInfo: pathSnapshot.wifi
+            )
+        }
         if let rt = runtime {
             await rt.updateNetwork(localNetwork: localNetwork.state, networkEpoch: pathSnapshot.networkEpoch)
             _ = try? await rt.registerAndReconcile()
@@ -1040,6 +1109,91 @@ final class EdgeCoordinator {
         }
     }
 
+    // MARK: - Reverse Jump-Host Tunnel Foreground Actions (Edge v1b, Rev 5)
+
+    func approveTunnel(_ req: EdgeTunnelOpenRequest) async {
+        #if DEBUG
+        if isDemoMode {
+            if presentedTunnelApproval?.tunnelId == req.tunnelId {
+                presentedTunnelApproval = nil
+            }
+            return
+        }
+        #endif
+        guard let mgr = tunnelManager else {
+            tunnelError = "当前未连接到 Mac"
+            return
+        }
+        busyTunnelId = req.tunnelId
+        tunnelError = nil
+        defer { if busyTunnelId == req.tunnelId { busyTunnelId = nil } }
+        do {
+            try await mgr.approve(tunnelId: req.tunnelId)
+            if presentedTunnelApproval?.tunnelId == req.tunnelId {
+                presentedTunnelApproval = nil
+            }
+        } catch {
+            tunnelError = error.localizedDescription
+        }
+    }
+
+    func denyTunnel(_ req: EdgeTunnelOpenRequest) async {
+        #if DEBUG
+        if isDemoMode {
+            if presentedTunnelApproval?.tunnelId == req.tunnelId {
+                presentedTunnelApproval = nil
+            }
+            return
+        }
+        #endif
+        guard let mgr = tunnelManager else {
+            if presentedTunnelApproval?.tunnelId == req.tunnelId {
+                presentedTunnelApproval = nil
+            }
+            return
+        }
+        busyTunnelId = req.tunnelId
+        tunnelError = nil
+        defer { if busyTunnelId == req.tunnelId { busyTunnelId = nil } }
+        await mgr.deny(tunnelId: req.tunnelId)
+        if presentedTunnelApproval?.tunnelId == req.tunnelId {
+            presentedTunnelApproval = nil
+        }
+    }
+
+    func stopTunnel(tunnelId: String) async {
+        #if DEBUG
+        if isDemoMode {
+            tunnelSnapshot = EdgeTunnelSnapshot(
+                pendingRequests: tunnelSnapshot.pendingRequests,
+                activeTunnels: tunnelSnapshot.activeTunnels.filter { $0.tunnelId != tunnelId },
+                lastCloseReason: "user_stopped"
+            )
+            return
+        }
+        #endif
+        guard let mgr = tunnelManager else { return }
+        await mgr.stopTunnel(tunnelId: tunnelId, reason: "user_stopped")
+    }
+
+    private func applyTunnelSnapshot(_ next: EdgeTunnelSnapshot) {
+        tunnelSnapshot = next
+        if !currentGate.canAcceptNewJob || snapshot.disabledByMac {
+            presentedTunnelApproval = nil
+            return
+        }
+        if let shown = presentedTunnelApproval,
+           !next.pendingRequests.contains(where: { $0.tunnelId == shown.tunnelId }) {
+            presentedTunnelApproval = nil
+        }
+        if presentedTunnelApproval == nil,
+           let first = next.pendingRequests.first {
+            presentedApproval = nil
+            presentedRemoteLocalApproval = nil
+            presentedTunnelApproval = first
+        }
+    }
+
     // MARK: - Internals
 
     private func handlePairingEpochRotated(fingerprint: String, gen: Int) {
@@ -1077,6 +1231,15 @@ final class EdgeCoordinator {
                 }
             }
         }
+        let oldTunnel = tunnelManager
+        tunnelManager = nil
+        if let oldTunnel {
+            Task { await oldTunnel.invalidate() }
+        }
+        tunnelSnapshot = EdgeTunnelSnapshot()
+        presentedTunnelApproval = nil
+        busyTunnelId = nil
+        tunnelError = nil
         presentedApproval = nil
         probedCertByJob.removeAll()
         probingCertJobId = nil
@@ -1096,15 +1259,37 @@ final class EdgeCoordinator {
             supportsIPv6: cur.supportsIPv6,
             networkEpoch: cur.networkEpoch,
             observedAtMs: cur.observedAtMs,
-            backhaulReady: next.backhaulReady
+            backhaulReady: next.backhaulReady,
+            localNetworkPermission: cur.localNetworkPermission,
+            wifi: cur.wifi
         )
         pathSnapshot = updated
         pathBox.withLock { $0 = updated }
 
         let runtimeUnavailable = !next.canAcceptNewJob || next.disabledByMac || next.pairingEpoch == nil
+        if let mgr = tunnelManager {
+            let pairEpoch = next.pairingEpoch
+            let macDisabled = next.disabledByMac
+            Task {
+                await mgr.updatePairingEpoch(pairEpoch)
+                await mgr.updateDisabledByMac(macDisabled)
+            }
+        }
+        if runtimeUnavailable {
+            presentedTunnelApproval = nil
+        }
         if let shown = presentedApproval,
            (runtimeUnavailable || next.pairingEpoch != shown.pairingEpoch || !next.pendingApprovals.contains(where: { $0.jobId == shown.jobId })) {
-            presentedApproval = nil
+            let oldTunnel = tunnelManager
+        tunnelManager = nil
+        if let oldTunnel {
+            Task { await oldTunnel.invalidate() }
+        }
+        tunnelSnapshot = EdgeTunnelSnapshot()
+        presentedTunnelApproval = nil
+        busyTunnelId = nil
+        tunnelError = nil
+        presentedApproval = nil
         }
         if let probingId = probingCertJobId,
            (runtimeUnavailable || !next.pendingApprovals.contains(where: { $0.jobId == probingId })) {
@@ -1123,6 +1308,12 @@ final class EdgeCoordinator {
 
     private func syncGate() {
         let g = currentGate
+        if !g.canAcceptNewJob {
+            presentedTunnelApproval = nil
+        }
+        if let mgr = tunnelManager {
+            Task { await mgr.updateGate(g) }
+        }
         guard let rt = runtime else { return }
         Task { await rt.updateGate(g) }
     }
@@ -1177,10 +1368,16 @@ final class EdgeCoordinator {
             supportsIPv6: cur.supportsIPv6,
             networkEpoch: newEpoch,
             observedAtMs: Int64(Date().timeIntervalSince1970 * 1000),
-            backhaulReady: snapshot.backhaulReady
+            backhaulReady: snapshot.backhaulReady,
+            localNetworkPermission: cur.localNetworkPermission,
+            wifi: cur.wifi
         )
         pathSnapshot = updated
         pathBox.withLock { $0 = updated }
+        if let mgr = tunnelManager {
+            let wifi = updated.wifi
+            Task { await mgr.updateNetwork(networkEpoch: newEpoch, wifiInfo: wifi) }
+        }
         if let rt = runtime {
             Task { await rt.updateNetwork(networkEpoch: newEpoch) }
         }
@@ -1249,6 +1446,13 @@ final class EdgeCoordinator {
                 )
                 self.pathSnapshot = updated
                 self.pathBox.withLock { $0 = updated }
+                if let mgr = self.tunnelManager {
+                    await mgr.updateNetwork(
+                        localNetwork: self.localNetwork.state,
+                        networkEpoch: updated.networkEpoch,
+                        wifiInfo: updated.wifi
+                    )
+                }
                 if let rt = self.runtime {
                     await rt.updateNetwork(networkEpoch: updated.networkEpoch)
                 }

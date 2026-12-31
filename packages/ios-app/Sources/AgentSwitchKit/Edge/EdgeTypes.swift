@@ -23,6 +23,7 @@ public enum EdgeErrorCode: String, Codable, CaseIterable, Sendable, Hashable {
     case edgeWifiUnavailable = "edge_wifi_unavailable"
     case edgeVpnLockdown = "edge_vpn_lockdown"
     case edgePermissionDenied = "edge_permission_denied"
+    case edgeUnsupported = "edge_unsupported"
 }
 
 /// Fixed safe progress step codes (§1.3, #6637): arbitrary free-form step text is forbidden.

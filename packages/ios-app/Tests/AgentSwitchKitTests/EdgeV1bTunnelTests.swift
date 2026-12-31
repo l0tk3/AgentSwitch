@@ -1,0 +1,1190 @@
+import Darwin
+import Foundation
+import Network
+import os
+import XCTest
+@testable import AgentSwitchKit
+
+final class EdgeV1bTunnelTests: XCTestCase {
+    private let sampleWifi = EdgeWifiInterfaceInfo(
+        available: true,
+        interfaceName: "en0",
+        ipv4: "192.168.31.42",
+        prefixLength: 24,
+        cidr: "192.168.31.0/24",
+        ipv6: ["fd12:3456:789a:0001::42"],
+        gateway: "192.168.31.1",
+        dnsServers: ["192.168.31.1"],
+        vpnActive: false,
+        vpnLockdown: false
+    )
+
+    private func openGate() -> EdgeExecutionGate {
+        EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true)
+    }
+
+    private func makeOpenRequest(
+        id: String = "tun-1",
+        pairingEpoch: String = "pe-1",
+        networkEpoch: String? = "net-A",
+        ttlSec: Int = 300,
+        idleTimeoutSec: Int = 180,
+        dnsServer: String? = nil
+    ) -> EdgeTunnelOpenRequest {
+        EdgeTunnelOpenRequest(
+            tunnelId: id,
+            deviceId: "dev-1",
+            pairingEpoch: pairingEpoch,
+            networkEpoch: networkEpoch,
+            requesterName: "Studio Mac",
+            requesterLabel: "Terminal #1 · zsh",
+            ttlSec: ttlSec,
+            idleTimeoutSec: idleTimeoutSec,
+            expiresAt: 1_000_000,
+            dnsServer: dnsServer
+        )
+    }
+
+    // MARK: - 1. 9-Byte Binary Multiplex Codec & Strict Protocol Validation (§2.2)
+
+    func testMuxFrameCodecRoundTripAndRejections() throws {
+        // OPEN_OK
+        let ok = try EdgeTunnelMuxFrame.openOk(streamId: 7, ip: "192.168.31.10", port: 22)
+        let okBytes = try ok.encode()
+        XCTAssertEqual(okBytes[0], 0x01)
+        XCTAssertEqual(okBytes[1], 0x02)
+        let okDecoded = try EdgeTunnelMuxFrame.decode(okBytes)
+        XCTAssertEqual(okDecoded, ok)
+
+        // WINDOW
+        let win = EdgeTunnelMuxFrame.window(streamId: 9, delta: 32_768)
+        let winDecoded = try EdgeTunnelMuxFrame.decode(try win.encode())
+        XCTAssertEqual(winDecoded.decodeWindowDelta(), 32_768)
+
+        // PING / PONG
+        let ping = EdgeTunnelMuxFrame.ping(nonce: 0x0102030405060708)
+        let pingDecoded = try EdgeTunnelMuxFrame.decode(try ping.encode())
+        XCTAssertEqual(pingDecoded.streamId, 0)
+        XCTAssertEqual(pingDecoded.decodeNonce(), 0x0102030405060708)
+
+        // RST
+        let rst = EdgeTunnelMuxFrame.rst(streamId: 3, reason: .protocolError)
+        let rstDecoded = try EdgeTunnelMuxFrame.decode(try rst.encode())
+        XCTAssertEqual(rstDecoded.decodeRstReason(), .protocolError)
+
+        // Unknown version -> error
+        var badVer = okBytes
+        badVer[0] = 0x02
+        XCTAssertThrowsError(try EdgeTunnelMuxFrame.decode(badVer)) { err in
+            XCTAssertEqual(err as? EdgeTunnelMuxCodecError, .unknownVersion(0x02))
+        }
+
+        // Unknown type -> error
+        var badType = okBytes
+        badType[1] = 0x7F
+        XCTAssertThrowsError(try EdgeTunnelMuxFrame.decode(badType)) { err in
+            XCTAssertEqual(err as? EdgeTunnelMuxCodecError, .unknownType(0x7F))
+        }
+
+        // Length mismatch -> error
+        XCTAssertThrowsError(try EdgeTunnelMuxFrame.decode(okBytes.dropLast())) { err in
+            XCTAssertEqual(err as? EdgeTunnelMuxCodecError, .payloadLengthMismatch)
+        }
+
+        // DATA > 32 KiB rejected on encode
+        let bigData = EdgeTunnelMuxFrame.data(streamId: 1, bytes: Data(repeating: 0x41, count: 32_769))
+        XCTAssertThrowsError(try bigData.encode()) { err in
+            XCTAssertEqual(err as? EdgeTunnelMuxCodecError, .payloadTooLarge)
+        }
+    }
+
+    // MARK: - 2. Phone-Side Independent Hard ACL & DNS Rebinding Defense (§1.5)
+
+    func testHardACLBlocksForbiddenAndOutOfSubnetTargets() async {
+        // Wider /16 Wi-Fi must clamp to /24 around phone's own IPv4 (10.20.30.42 -> 10.20.30.0/24)
+        let wideWifi = EdgeWifiInterfaceInfo(
+            available: true,
+            interfaceName: "en0",
+            ipv4: "10.20.30.42",
+            prefixLength: 16,
+            cidr: "10.20.0.0/16",
+            ipv6: ["fd12:3456:789a:0001::42"],
+            gateway: "10.20.30.1",
+            dnsServers: ["10.20.30.1"],
+            vpnActive: false,
+            vpnLockdown: false
+        )
+        XCTAssertEqual(EdgeTunnelACL.computeAllowedSubnet(wifi: wideWifi), "10.20.30.0/24")
+
+        let localIps: Set<String> = ["10.20.30.42", "fd12:3456:789a:0001:0000:0000:0000:0042"]
+        let blockedPorts: Set<Int> = [4713, 4714, 9443]
+
+        // Allowed host inside clamped /24
+        let okV4 = await EdgeTunnelACL.resolveAndVerifyOpen(
+            EdgeTunnelOpenPayload(host: "10.20.30.10", port: 22, hostType: "ipv4"),
+            wifi: wideWifi, explicitDnsServer: nil, localIps: localIps, forbiddenPorts: blockedPorts
+        )
+        XCTAssertEqual(okV4, .success(EdgeTunnelDialTarget(pinnedIp: "10.20.30.10", family: 4, port: 22)))
+
+        // Allowed IPv6 ULA in same /64
+        let okV6 = await EdgeTunnelACL.resolveAndVerifyOpen(
+            EdgeTunnelOpenPayload(host: "fd12:3456:789a:1::10", port: 22, hostType: "ipv6"),
+            wifi: wideWifi, explicitDnsServer: nil, localIps: localIps, forbiddenPorts: blockedPorts
+        )
+        XCTAssertEqual(okV6, .success(EdgeTunnelDialTarget(pinnedIp: "fd12:3456:789a:0001:0000:0000:0000:0010", family: 6, port: 22)))
+
+        // Hard-blocked destinations
+        let deniedCases: [(String, Int, String)] = [
+            ("127.0.0.1", 22, "ipv4"),            // loopback
+            ("::1", 22, "ipv6"),                  // IPv6 loopback
+            ("10.20.30.42", 22, "ipv4"),          // phone's own IP
+            ("10.20.30.0", 22, "ipv4"),           // clamped /24 network
+            ("10.20.30.255", 22, "ipv4"),         // clamped /24 directed broadcast
+            ("10.20.31.10", 22, "ipv4"),          // outside clamped /24 even though inside /16
+            ("169.254.169.254", 80, "ipv4"),      // AWS metadata
+            ("100.100.100.200", 80, "ipv4"),      // Alibaba metadata
+            ("fd00:ec2::254", 80, "ipv6"),        // IPv6 AWS IMDS
+            ("198.18.0.5", 22, "ipv4"),           // Fake-IP
+            ("224.0.0.1", 22, "ipv4"),            // multicast
+            ("8.8.8.8", 53, "ipv4"),              // public IP
+            ("::ffff:10.20.30.10", 22, "ipv6"),   // IPv4-mapped IPv6
+            ("10.20.30.10", 4713, "ipv4"),        // daemon control port
+            ("10.20.30.10", 4714, "ipv4"),        // clash control port
+            ("10.20.30.10", 9443, "ipv4"),        // paired Mac port
+            ("0177.0.0.1", 22, "ipv4"),           // ambiguous octal IP
+            ("fd12:3456:789a:0002::10", 22, "ipv6"), // different /64 ULA
+            ("fd12:3456:789a:0001::", 22, "ipv6"),   // subnet-router anycast
+        ]
+        for (host, port, kind) in deniedCases {
+            let res = await EdgeTunnelACL.resolveAndVerifyOpen(
+                EdgeTunnelOpenPayload(host: host, port: port, hostType: kind),
+                wifi: wideWifi, explicitDnsServer: nil, localIps: localIps, forbiddenPorts: blockedPorts
+            )
+            XCTAssertEqual(res, .failure(.aclDenied), "Expected acl_denied for \(host):\(port) (\(kind))")
+        }
+
+        // Wi-Fi unavailable & VPN lockdown
+        let noWifi = await EdgeTunnelACL.resolveAndVerifyOpen(
+            EdgeTunnelOpenPayload(host: "10.20.30.10", port: 22, hostType: "ipv4"),
+            wifi: nil, explicitDnsServer: nil, localIps: localIps, forbiddenPorts: blockedPorts
+        )
+        XCTAssertEqual(noWifi, .failure(.wifiUnavailable))
+
+        let lockdownWifi = EdgeWifiInterfaceInfo(
+            available: true, interfaceName: "en0", ipv4: "10.20.30.42", prefixLength: 24,
+            cidr: "10.20.30.0/24", gateway: "10.20.30.1", vpnActive: true, vpnLockdown: true
+        )
+        let lockdown = await EdgeTunnelACL.resolveAndVerifyOpen(
+            EdgeTunnelOpenPayload(host: "10.20.30.10", port: 22, hostType: "ipv4"),
+            wifi: lockdownWifi, explicitDnsServer: nil, localIps: localIps, forbiddenPorts: blockedPorts
+        )
+        XCTAssertEqual(lockdown, .failure(.vpnLockdown))
+    }
+
+    func testDomainResolutionFailsWithoutExplicitOrGatewayDnsAndBlocksRebinding() async {
+        let localIps: Set<String> = ["192.168.31.42"]
+        let blockedPorts: Set<Int> = [4713, 4714]
+
+        // iOS without explicit dnsServer and without wifi.gateway -> dns_failed, NEVER calls resolver/getaddrinfo!
+        let wifiNoGateway = EdgeWifiInterfaceInfo(
+            available: true, interfaceName: "en0", ipv4: "192.168.31.42", prefixLength: 24,
+            cidr: "192.168.31.0/24", gateway: nil, dnsServers: [], vpnActive: false, vpnLockdown: false
+        )
+        let resolverCalls = OSAllocatedUnfairLock(initialState: 0)
+        let noDnsRes = await EdgeTunnelACL.resolveAndVerifyOpen(
+            EdgeTunnelOpenPayload(host: "nas.lan", port: 22, hostType: "domain"),
+            wifi: wifiNoGateway,
+            explicitDnsServer: nil,
+            localIps: localIps,
+            forbiddenPorts: blockedPorts,
+            dnsResolver: { _, _ in
+                resolverCalls.withLock { $0 += 1 }
+                return [EdgeResolvedAddress(address: "192.168.31.10", family: 4)]
+            }
+        )
+        XCTAssertEqual(noDnsRes, .failure(.dnsFailed))
+        XCTAssertEqual(resolverCalls.withLock { $0 }, 0, "Must never attempt DNS or getaddrinfo when neither explicit dnsServer nor gateway exists")
+
+        // Mixed-record DNS rebinding response [192.168.31.10, 127.0.0.1] -> acl_denied!
+        let rebindRes = await EdgeTunnelACL.resolveAndVerifyOpen(
+            EdgeTunnelOpenPayload(host: "rebind.lan", port: 22, hostType: "domain"),
+            wifi: sampleWifi,
+            explicitDnsServer: "192.168.31.1",
+            localIps: localIps,
+            forbiddenPorts: blockedPorts,
+            dnsResolver: { _, _ in
+                [
+                    EdgeResolvedAddress(address: "192.168.31.10", family: 4),
+                    EdgeResolvedAddress(address: "127.0.0.1", family: 4),
+                ]
+            }
+        )
+        XCTAssertEqual(rebindRes, .failure(.aclDenied))
+
+        // Clean LAN-only resolution -> pinned literal IP
+        let cleanRes = await EdgeTunnelACL.resolveAndVerifyOpen(
+            EdgeTunnelOpenPayload(host: "nas.lan", port: 22, hostType: "domain"),
+            wifi: sampleWifi,
+            explicitDnsServer: "192.168.31.1",
+            localIps: localIps,
+            forbiddenPorts: blockedPorts,
+            dnsResolver: { _, server in
+                XCTAssertEqual(server, "192.168.31.1")
+                return [EdgeResolvedAddress(address: "192.168.31.55", family: 4)]
+            }
+        )
+        XCTAssertEqual(cleanRes, .success(EdgeTunnelDialTarget(pinnedIp: "192.168.31.55", family: 4, port: 22)))
+    }
+
+    // MARK: - 3. Default OFF, Explicit Foreground Approval, Stop Never Reopens, Non-Disclosure (§1.1, §1.2)
+
+    func testDefaultOffDenyStopAndNoAttachTokenInSSEOrSummary() async throws {
+        let clock = MutableMonoClock(initial: 10_000)
+        let api = MockTunnelAPI()
+        let mgr = EdgeTunnelManager(
+            deviceId: "dev-1",
+            api: api,
+            gate: openGate(),
+            localNetwork: .granted,
+            networkEpoch: "net-A",
+            wifiInfo: sampleWifi,
+            pairingEpoch: "pe-1",
+            dialer: FakeTunnelDialer(),
+            localInterfaceIps: { ["192.168.31.42"] },
+            bootMonoMs: { try clock.now() },
+            wallNowMs: { 50_000 }
+        )
+
+        // Arrival of tunnel_open_requested MUST NOT auto-activate (default OFF)
+        let req = makeOpenRequest(id: "tun-default-off")
+        await mgr.handleOpenRequested(req)
+        let snap1 = await mgr.currentSnapshot
+        XCTAssertEqual(snap1.pendingRequests.count, 1)
+        XCTAssertTrue(snap1.activeTunnels.isEmpty)
+        XCTAssertEqual(api.acceptCalls.count, 0)
+        XCTAssertEqual(api.wsOpenCalls.count, 0)
+
+        // Explicit Deny sends deny and prevents re-opening
+        await mgr.deny(tunnelId: "tun-default-off")
+        let snap2 = await mgr.currentSnapshot
+        XCTAssertTrue(snap2.pendingRequests.isEmpty)
+        XCTAssertTrue(snap2.activeTunnels.isEmpty)
+        XCTAssertEqual(api.acceptCalls.last?.body.decision, "deny")
+
+        // Re-sending same stopped tunnelId is ignored
+        await mgr.handleOpenRequested(req)
+        let snap3 = await mgr.currentSnapshot
+        XCTAssertTrue(snap3.pendingRequests.isEmpty)
+
+        // Explicit Allow -> sends accept, attaches WS with attachToken strictly in header (never summary/URL)
+        let req2 = makeOpenRequest(id: "tun-allow-stop")
+        await mgr.handleOpenRequested(req2)
+        try await mgr.approve(tunnelId: "tun-allow-stop")
+
+        let snapActive = await mgr.currentSnapshot
+        XCTAssertEqual(snapActive.activeTunnels.count, 1)
+        XCTAssertEqual(snapActive.activeTunnels.first?.state, .active)
+        XCTAssertEqual(snapActive.activeTunnels.first?.allowedSubnet, "192.168.31.0/24")
+        XCTAssertEqual(api.wsOpenCalls.last?.attachToken, "secret-attach-tok-2")
+        XCTAssertFalse(api.wsOpenCalls.last?.wsPath.contains("secret-attach-tok") ?? true)
+        // Verify summary contains zero secret text
+        let summaryDesc = String(describing: snapActive)
+        XCTAssertFalse(summaryDesc.contains("secret-attach-tok"))
+
+        // Tap Stop -> closes immediately, closes WS, sends /close, NEVER auto-reopens!
+        await mgr.stopTunnel(tunnelId: "tun-allow-stop")
+        // Repeated Stop is idempotent
+        await mgr.stopTunnel(tunnelId: "tun-allow-stop")
+        let snapStopped = await mgr.currentSnapshot
+        XCTAssertTrue(snapStopped.activeTunnels.isEmpty)
+        XCTAssertEqual(api.lastWs?.closeCount, 1)
+        let hasTimer = await mgr.hasActiveSweepTimer()
+        XCTAssertFalse(hasTimer, "Sweep timer must stop when 0 tunnels remain")
+
+        // Re-sending stopped tunnelId after Stop MUST NOT re-queue
+        await mgr.handleOpenRequested(req2)
+        let snapAfterReplay = await mgr.currentSnapshot
+        XCTAssertTrue(snapAfterReplay.pendingRequests.isEmpty)
+        XCTAssertTrue(snapAfterReplay.activeTunnels.isEmpty)
+    }
+
+    // MARK: - 4. Full Revocation Matrix Across ALL Phases (pending_approval, accepted, opening, active) (§1.3, §4.3)
+
+    func testRevocationDuringAcceptAndWsOpenAcrossLockBgDisableAndNetBounce() async throws {
+        let modes = ["lock_unlock", "bg_fg", "disable_reenable", "net_ABA", "local_net_deny_restore", "pair_rotate"]
+        let phases = ["during_accept", "during_ws"]
+
+        for phase in phases {
+            for mode in modes {
+                let clock = MutableMonoClock(initial: 10_000)
+                let api = MockTunnelAPI()
+                let mgr = EdgeTunnelManager(
+                    deviceId: "dev-1",
+                    api: api,
+                    gate: openGate(),
+                    localNetwork: .granted,
+                    networkEpoch: "net-A",
+                    wifiInfo: sampleWifi,
+                    pairingEpoch: "pe-1",
+                    dialer: FakeTunnelDialer(),
+                    localInterfaceIps: { ["192.168.31.42"] },
+                    bootMonoMs: { try clock.now() },
+                    wallNowMs: { 50_000 }
+                )
+
+                let wifi = self.sampleWifi
+                let trigger: @Sendable () async -> Void = {
+                    switch mode {
+                    case "lock_unlock":
+                        await mgr.updateGate(EdgeExecutionGate(isForeground: true, isDeviceUnlocked: false, isAppUnlocked: true, edgeEnabled: true))
+                        await mgr.updateGate(EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true))
+                    case "bg_fg":
+                        await mgr.updateGate(EdgeExecutionGate(isForeground: false, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true))
+                        await mgr.updateGate(EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true))
+                    case "disable_reenable":
+                        await mgr.updateDisabledByMac(true)
+                        await mgr.updateDisabledByMac(false)
+                    case "net_ABA":
+                        await mgr.updateNetwork(localNetwork: .granted, networkEpoch: "net-B", wifiInfo: wifi)
+                        await mgr.updateNetwork(localNetwork: .granted, networkEpoch: "net-A", wifiInfo: wifi)
+                    case "local_net_deny_restore":
+                        await mgr.updateNetwork(localNetwork: .denied, networkEpoch: "net-A", wifiInfo: wifi)
+                        await mgr.updateNetwork(localNetwork: .granted, networkEpoch: "net-A", wifiInfo: wifi)
+                    case "pair_rotate":
+                        await mgr.updatePairingEpoch("pe-2")
+                        await mgr.updatePairingEpoch("pe-1")
+                    default:
+                        break
+                    }
+                }
+
+                if phase == "during_accept" {
+                    api.onAcceptHook.withLock { $0 = trigger }
+                } else {
+                    api.onWsOpenHook.withLock { $0 = trigger }
+                }
+
+                await mgr.handleOpenRequested(makeOpenRequest(id: "tun-\(phase)-\(mode)"))
+                do {
+                    try await mgr.approve(tunnelId: "tun-\(phase)-\(mode)")
+                    XCTFail("Expected stale/revoked error for \(phase)/\(mode)")
+                } catch let err as EdgeFailure {
+                    XCTAssertEqual(err.code, .edgeStaleEpoch, "\(phase)/\(mode)")
+                }
+
+                let snap = await mgr.currentSnapshot
+                XCTAssertTrue(snap.activeTunnels.isEmpty, "\(phase)/\(mode) must not activate")
+                XCTAssertTrue(snap.pendingRequests.isEmpty, "\(phase)/\(mode) must clear pending")
+                if phase == "during_accept" {
+                    XCTAssertEqual(api.wsOpenCalls.count, 0, "\(phase)/\(mode) must not open WS")
+                } else {
+                    XCTAssertEqual(api.lastWs?.closeCount, 1, "\(phase)/\(mode) must close just-opened WS")
+                }
+                let timerAlive = await mgr.hasActiveSweepTimer()
+                XCTAssertFalse(timerAlive, "\(phase)/\(mode) must leave 0 timers")
+            }
+        }
+    }
+
+    // MARK: - 5. Sleep + Exact-Cancelled Wall Clock + Ahead-of-Timers Wake Callback & Untrusted Clock (§4.2, §4.4 #7)
+
+    func testSleepBeyondDeadlineWithCancelledWallClockInPendingAndActive() async throws {
+        // Part A: `pending_approval` — bootMonoMs advances +31s while wall clock stays frozen at 50_000 (simulating sleep + -31s NTP step),
+        // zero timers fired, approve() arrives directly upon wake -> inline assertFresh() revokes immediately with 0 /accept calls!
+        do {
+            let clock = MutableMonoClock(initial: 100_000)
+            let api = MockTunnelAPI()
+            let mgr = EdgeTunnelManager(
+                deviceId: "dev-1",
+                api: api,
+                gate: openGate(),
+                localNetwork: .granted,
+                networkEpoch: "net-A",
+                wifiInfo: sampleWifi,
+                pairingEpoch: "pe-1",
+                dialer: FakeTunnelDialer(),
+                localInterfaceIps: { ["192.168.31.42"] },
+                bootMonoMs: { try clock.now() },
+                wallNowMs: { 50_000 }, // Wall clock did NOT advance!
+                sweepIntervalNs: 60_000_000_000 // Timer will NOT fire during test
+            )
+            await mgr.handleOpenRequested(makeOpenRequest(id: "tun-sleep-pending"))
+            // System sleeps 31s past 30s approval timeout while wall clock stays constant
+            clock.advance(by: 31_000)
+            // Wake callback (`approve`) arrives ahead of timers
+            do {
+                try await mgr.approve(tunnelId: "tun-sleep-pending")
+                XCTFail("Stale approval after sleep must fail closed")
+            } catch let err as EdgeFailure {
+                XCTAssertEqual(err.code, .edgeExpired)
+            }
+            XCTAssertEqual(api.acceptCalls.count, 0, "Zero /accept requests after sleep expiry")
+            let count = await mgr.nonTerminalTunnelCount()
+            XCTAssertEqual(count, 0)
+            let timerAlive = await mgr.hasActiveSweepTimer()
+            XCTAssertFalse(timerAlive)
+        }
+
+        // Part B: `active` — bootMonoMs advances past idleTimeoutSec (60s) while wall clock stays frozen,
+        // incoming OPEN/DATA frame arrives ahead of timers -> inline assertFresh() tears down BEFORE updating lastActivity or opening stream!
+        do {
+            let clock = MutableMonoClock(initial: 200_000)
+            let api = MockTunnelAPI()
+            let dialer = FakeTunnelDialer()
+            let mgr = EdgeTunnelManager(
+                deviceId: "dev-1",
+                api: api,
+                gate: openGate(),
+                localNetwork: .granted,
+                networkEpoch: "net-A",
+                wifiInfo: sampleWifi,
+                pairingEpoch: "pe-1",
+                dialer: dialer,
+                localInterfaceIps: { ["192.168.31.42"] },
+                bootMonoMs: { try clock.now() },
+                wallNowMs: { 50_000 }, // Frozen wall clock!
+                sweepIntervalNs: 60_000_000_000 // Timer will NOT fire
+            )
+            await mgr.handleOpenRequested(makeOpenRequest(id: "tun-sleep-active", ttlSec: 300, idleTimeoutSec: 60))
+            try await mgr.approve(tunnelId: "tun-sleep-active")
+
+            // Sleep 61s (> idleTimeoutSec 60s) while wall clock unchanged
+            clock.advance(by: 61_000)
+            let openPayload = try JSONEncoder().encode(EdgeTunnelOpenPayload(host: "192.168.31.10", port: 22, hostType: "ipv4"))
+            let openRaw = try EdgeTunnelMuxFrame(type: .open, streamId: 1, payload: openPayload).encode()
+            await mgr.handleIncomingBinaryFrame(openRaw, tunnelId: "tun-sleep-active")
+
+            XCTAssertEqual(dialer.dialCalls.withLock { $0 }, 0, "Expired tunnel must dial 0 streams on wake")
+            XCTAssertEqual(api.lastWs?.closeCount, 1, "WS must close immediately on inline expiry")
+            let count = await mgr.nonTerminalTunnelCount()
+            XCTAssertEqual(count, 0)
+            let snap = await mgr.currentSnapshot
+            XCTAssertEqual(snap.lastCloseReason, "idle_timeout")
+        }
+    }
+
+    func testUntrustedClockFailClosedInPendingAndActive() async throws {
+        // Test both backward jump AND throwing clock in both `pending_approval` and `active`
+        for mode in ["backward", "throw"] {
+            for state in ["pending", "active"] {
+                let clock = MutableMonoClock(initial: 50_000)
+                let api = MockTunnelAPI()
+                let dialer = FakeTunnelDialer()
+                let mgr = EdgeTunnelManager(
+                    deviceId: "dev-1",
+                    api: api,
+                    gate: openGate(),
+                    localNetwork: .granted,
+                    networkEpoch: "net-A",
+                    wifiInfo: sampleWifi,
+                    pairingEpoch: "pe-1",
+                    dialer: dialer,
+                    localInterfaceIps: { ["192.168.31.42"] },
+                    bootMonoMs: { try clock.now() },
+                    wallNowMs: { 50_000 },
+                    sweepIntervalNs: 60_000_000_000
+                )
+                await mgr.handleOpenRequested(makeOpenRequest(id: "tun-clk-\(mode)-\(state)"))
+                if state == "active" {
+                    try await mgr.approve(tunnelId: "tun-clk-\(mode)-\(state)")
+                }
+
+                if mode == "backward" {
+                    clock.set(49_999)
+                } else {
+                    clock.failNext(true)
+                }
+
+                if state == "pending" {
+                    _ = try? await mgr.approve(tunnelId: "tun-clk-\(mode)-\(state)")
+                    XCTAssertEqual(api.acceptCalls.count, 0, "\(mode)/\(state)")
+                } else {
+                    let openPayload = try JSONEncoder().encode(EdgeTunnelOpenPayload(host: "192.168.31.10", port: 22, hostType: "ipv4"))
+                    let openRaw = try EdgeTunnelMuxFrame(type: .open, streamId: 1, payload: openPayload).encode()
+                    await mgr.handleIncomingBinaryFrame(openRaw, tunnelId: "tun-clk-\(mode)-\(state)")
+                    XCTAssertEqual(dialer.dialCalls.withLock { $0 }, 0, "\(mode)/\(state)")
+                    XCTAssertEqual(api.lastWs?.closeCount, 1, "\(mode)/\(state)")
+                }
+                let snap = await mgr.currentSnapshot
+                XCTAssertEqual(snap.lastCloseReason, "clock_untrusted", "\(mode)/\(state)")
+                XCTAssertTrue(snap.activeTunnels.isEmpty)
+                XCTAssertTrue(snap.pendingRequests.isEmpty)
+                let timerAlive = await mgr.hasActiveSweepTimer()
+                XCTAssertFalse(timerAlive)
+            }
+        }
+    }
+
+    // MARK: - 6. Dead-Man PING/PONG Liveness & PING/PONG Must NEVER Reset Idle Timeout (§4.2, §4.3)
+
+    func testPingPongNeverResetsIdleAndBlackholePongTearsDown() async throws {
+        // Part A: PONG blackhole tears down after 25s
+        do {
+            let clock = MutableMonoClock(initial: 10_000)
+            let api = MockTunnelAPI()
+            let mgr = EdgeTunnelManager(
+                deviceId: "dev-1",
+                api: api,
+                gate: openGate(),
+                localNetwork: .granted,
+                networkEpoch: "net-A",
+                wifiInfo: sampleWifi,
+                pairingEpoch: "pe-1",
+                dialer: FakeTunnelDialer(),
+                localInterfaceIps: { ["192.168.31.42"] },
+                bootMonoMs: { try clock.now() },
+                wallNowMs: { 50_000 },
+                sweepIntervalNs: 60_000_000_000
+            )
+            await mgr.handleOpenRequested(makeOpenRequest(id: "tun-pong-blackhole", ttlSec: 300, idleTimeoutSec: 180))
+            try await mgr.approve(tunnelId: "tun-pong-blackhole")
+
+            // At +10s: sweep sends PING
+            clock.advance(by: 10_000)
+            _ = await mgr.runSweepTick()
+            try await Task.sleep(for: .milliseconds(20))
+            let sentFrames = api.lastWs?.decodedSentFrames() ?? []
+            XCTAssertTrue(sentFrames.contains(where: { $0.type == .ping && $0.streamId == 0 }))
+
+            // At +25s with no PONG: sweep tears down with pong_timeout
+            clock.advance(by: 15_000)
+            _ = await mgr.runSweepTick()
+            let snap = await mgr.currentSnapshot
+            XCTAssertTrue(snap.activeTunnels.isEmpty)
+            XCTAssertEqual(snap.lastCloseReason, "pong_timeout")
+        }
+
+        // Part B: Continuous PING/PONG every 10s keeps liveness alive, yet idle timeout (30s) STILL fires!
+        do {
+            let clock = MutableMonoClock(initial: 10_000)
+            let api = MockTunnelAPI()
+            let mgr = EdgeTunnelManager(
+                deviceId: "dev-1",
+                api: api,
+                gate: openGate(),
+                localNetwork: .granted,
+                networkEpoch: "net-A",
+                wifiInfo: sampleWifi,
+                pairingEpoch: "pe-1",
+                dialer: FakeTunnelDialer(),
+                localInterfaceIps: { ["192.168.31.42"] },
+                bootMonoMs: { try clock.now() },
+                wallNowMs: { 50_000 },
+                sweepIntervalNs: 60_000_000_000
+            )
+            await mgr.handleOpenRequested(makeOpenRequest(id: "tun-ping-idle", ttlSec: 300, idleTimeoutSec: 30))
+            try await mgr.approve(tunnelId: "tun-ping-idle")
+
+            for step in 1...2 {
+                clock.advance(by: 10_000)
+                let pongRaw = try EdgeTunnelMuxFrame.pong(nonce: UInt64(step)).encode()
+                await mgr.handleIncomingBinaryFrame(pongRaw, tunnelId: "tun-ping-idle")
+                let pingRaw = try EdgeTunnelMuxFrame.ping(nonce: UInt64(step)).encode()
+                await mgr.handleIncomingBinaryFrame(pingRaw, tunnelId: "tun-ping-idle")
+                let count = await mgr.nonTerminalTunnelCount()
+                XCTAssertEqual(count, 1)
+            }
+            // At +30s total with ZERO OPEN/DATA: idle timeout MUST fire despite fresh PONG!
+            clock.advance(by: 10_000)
+            _ = await mgr.runSweepTick()
+            let snap = await mgr.currentSnapshot
+            XCTAssertTrue(snap.activeTunnels.isEmpty)
+            XCTAssertEqual(snap.lastCloseReason, "idle_timeout")
+        }
+    }
+
+    // MARK: - 7. Real Loopback End-to-End: >256KB Backpressure, FIN Half-Close, WINDOW Overflow, 17th Stream Limit, 0 FD Leak (§2.2, §4.4 #5/#7)
+
+    func testLoopbackBackpressureOver256KBHalfCloseFinAndZeroFDLeaks() async throws {
+        let server = try LocalHalfCloseAndLargeReplyTCPServer()
+        defer { server.stop() }
+
+        let baselineFDs = Self.countOpenFDs()
+        let clock = MutableMonoClock(initial: 10_000)
+        let api = MockTunnelAPI()
+        let mgr = EdgeTunnelManager(
+            deviceId: "dev-1",
+            api: api,
+            gate: openGate(),
+            localNetwork: .granted,
+            networkEpoch: "net-A",
+            wifiInfo: sampleWifi,
+            pairingEpoch: "pe-1",
+            dialer: NWEdgeTunnelDialer(),
+            localInterfaceIps: { ["192.168.31.42"] },
+            testAllowLoopbackHosts: ["127.0.0.1:\(server.port)"],
+            bootMonoMs: { try clock.now() },
+            wallNowMs: { 50_000 },
+            sweepIntervalNs: 60_000_000_000
+        )
+
+        await mgr.handleOpenRequested(makeOpenRequest(id: "tun-loopback"))
+        try await mgr.approve(tunnelId: "tun-loopback")
+        let ws = try XCTUnwrap(api.lastWs)
+
+        // Open stream 1 to loopback server
+        let openPayload = try JSONEncoder().encode(EdgeTunnelOpenPayload(host: "127.0.0.1", port: server.port, hostType: "ipv4"))
+        await mgr.handleIncomingBinaryFrame(try EdgeTunnelMuxFrame(type: .open, streamId: 1, payload: openPayload).encode(), tunnelId: "tun-loopback")
+
+        // Wait for OPEN_OK
+        try await waitUntil(timeoutMs: 3_000) {
+            ws.decodedSentFrames().contains(where: { $0.streamId == 1 && $0.type == .openOk })
+        }
+
+        // Send 300 KiB of data in 32 KiB chunks + FIN half-close; server waits for client EOF (`SHUT_WR`),
+        // then replies with 270 KiB back! Exercises BOTH directions of 64KB window backpressure & >=16KB WINDOW replenishment!
+        let totalSend = 80_000 // > 64 KiB initial window -> requires Phone to send >=16 KiB WINDOW credits!
+        var sentOffset = 0
+        var peerRecvWindow = EdgeTunnelConstants.initialWindowBytes
+        var seenWindowCursor = 0
+        while sentOffset < totalSend {
+            // Pull any WINDOW credits sent by Phone
+            let frames = ws.decodedSentFrames()
+            if frames.count > seenWindowCursor {
+                for f in frames[seenWindowCursor...] where f.streamId == 1 && f.type == .window {
+                    if let delta = f.decodeWindowDelta() {
+                        peerRecvWindow += Int(delta)
+                    }
+                }
+                seenWindowCursor = frames.count
+            }
+            if peerRecvWindow == 0 {
+                try await Task.sleep(for: .milliseconds(10))
+                continue
+            }
+            let chunkLen = min(min(16_384, totalSend - sentOffset), peerRecvWindow)
+            let chunk = Data(repeating: 0x58, count: chunkLen)
+            peerRecvWindow -= chunkLen
+            sentOffset += chunkLen
+            await mgr.handleIncomingBinaryFrame(try EdgeTunnelMuxFrame.data(streamId: 1, bytes: chunk).encode(), tunnelId: "tun-loopback")
+        }
+        // Send FIN (half-close SHUT_WR): server MUST see EOF and reply with 270 KiB!
+        await mgr.handleIncomingBinaryFrame(try EdgeTunnelMuxFrame.fin(streamId: 1).encode(), tunnelId: "tun-loopback")
+
+        // Pump WINDOW credits to Phone as Phone sends 270 KiB back (64 KiB initial window -> needs multiple WINDOW frames)
+        var receivedBytes = 0
+        var receivedFin = false
+        var scanIdx = 0
+        var unacked = 0
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !receivedFin && ContinuousClock.now < deadline {
+            let frames = ws.decodedSentFrames()
+            if frames.count > scanIdx {
+                for f in frames[scanIdx...] where f.streamId == 1 {
+                    if f.type == .data {
+                        receivedBytes += f.payload.count
+                        unacked += f.payload.count
+                    } else if f.type == .fin {
+                        receivedFin = true
+                    }
+                }
+                scanIdx = frames.count
+            }
+            if unacked >= 16_384 {
+                let credit = UInt32(unacked)
+                unacked = 0
+                await mgr.handleIncomingBinaryFrame(try EdgeTunnelMuxFrame.window(streamId: 1, delta: credit).encode(), tunnelId: "tun-loopback")
+            }
+            if !receivedFin {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+        }
+
+        XCTAssertTrue(receivedFin, "Server response after SHUT_WR FIN must complete with peer FIN")
+        XCTAssertEqual(receivedBytes, LocalHalfCloseAndLargeReplyTCPServer.replySize, "Full >256KB reply must transfer cleanly across 64KB window backpressure")
+        XCTAssertTrue(ws.decodedSentFrames().contains(where: { $0.streamId == 1 && $0.type == .window }), "Phone must replenish >=16KB WINDOW credits")
+
+        // Stream 1 cleaned up cleanly after both sides FIN
+        try await waitUntil(timeoutMs: 2_000) {
+            await mgr.activeStreamCount(for: "tun-loopback") == 0
+        }
+
+        // Stop tunnel and stop loopback server, then verify 0 leaked FDs
+        await mgr.stopTunnel(tunnelId: "tun-loopback")
+        server.stop()
+        try await Task.sleep(for: .milliseconds(100))
+        let afterFDs = Self.countOpenFDs()
+        XCTAssertLessThanOrEqual(afterFDs, baselineFDs + 2, "Must not leak file descriptors (baseline=\(baselineFDs), after=\(afterFDs))")
+    }
+
+    func testWindowOverflowStreamLimitNonReusableStreamIdAndProtocolErrors() async throws {
+        let clock = MutableMonoClock(initial: 10_000)
+        let api = MockTunnelAPI()
+        let dialer = FakeTunnelDialer()
+        let mgr = EdgeTunnelManager(
+            deviceId: "dev-1",
+            api: api,
+            gate: openGate(),
+            localNetwork: .granted,
+            networkEpoch: "net-A",
+            wifiInfo: sampleWifi,
+            pairingEpoch: "pe-1",
+            dialer: dialer,
+            localInterfaceIps: { ["192.168.31.42"] },
+            bootMonoMs: { try clock.now() },
+            wallNowMs: { 50_000 },
+            sweepIntervalNs: 60_000_000_000
+        )
+
+        await mgr.handleOpenRequested(makeOpenRequest(id: "tun-limits"))
+        try await mgr.approve(tunnelId: "tun-limits")
+        let ws = try XCTUnwrap(api.lastWs)
+
+        let openPayload = try JSONEncoder().encode(EdgeTunnelOpenPayload(host: "192.168.31.10", port: 22, hostType: "ipv4"))
+
+        // Open 16 concurrent streams
+        for sid in UInt32(1)...UInt32(16) {
+            await mgr.handleIncomingBinaryFrame(try EdgeTunnelMuxFrame(type: .open, streamId: sid, payload: openPayload).encode(), tunnelId: "tun-limits")
+        }
+        try await waitUntil(timeoutMs: 2_000) {
+            await mgr.activeStreamCount(for: "tun-limits") == 16
+        }
+
+        // 17th concurrent stream -> OPEN_ERR(limit_exceeded)
+        await mgr.handleIncomingBinaryFrame(try EdgeTunnelMuxFrame(type: .open, streamId: 17, payload: openPayload).encode(), tunnelId: "tun-limits")
+        try await waitUntil(timeoutMs: 1_000) {
+            ws.decodedSentFrames().contains(where: { f in
+                f.streamId == 17 && f.type == .openErr
+                    && (try? JSONDecoder().decode(EdgeTunnelOpenErrPayload.self, from: f.payload))?.code == .limitExceeded
+            })
+        }
+
+        // Reusing old StreamId 10 -> RST(protocol_error)
+        await mgr.handleIncomingBinaryFrame(try EdgeTunnelMuxFrame(type: .open, streamId: 10, payload: openPayload).encode(), tunnelId: "tun-limits")
+        try await waitUntil(timeoutMs: 1_000) {
+            ws.decodedSentFrames().contains(where: { $0.streamId == 10 && $0.type == .rst && $0.decodeRstReason() == .protocolError })
+        }
+
+        // Stream 1: WINDOW delta == 0 -> RST(protocol_error)
+        await mgr.handleIncomingBinaryFrame(try EdgeTunnelMuxFrame.window(streamId: 1, delta: 0).encode(), tunnelId: "tun-limits")
+        try await waitUntil(timeoutMs: 1_000) {
+            ws.decodedSentFrames().contains(where: { $0.streamId == 1 && $0.type == .rst && $0.decodeRstReason() == .protocolError })
+        }
+
+        // Stream 2: WINDOW overflow (> 262_144) -> RST(protocol_error)
+        await mgr.handleIncomingBinaryFrame(try EdgeTunnelMuxFrame.window(streamId: 2, delta: 200_000).encode(), tunnelId: "tun-limits")
+        try await waitUntil(timeoutMs: 1_000) {
+            ws.decodedSentFrames().contains(where: { $0.streamId == 2 && $0.type == .rst && $0.decodeRstReason() == .protocolError })
+        }
+
+        // Stream 3: RST destroys stream immediately and cancels underlying connection
+        await mgr.handleIncomingBinaryFrame(try EdgeTunnelMuxFrame.rst(streamId: 3, reason: .eof).encode(), tunnelId: "tun-limits")
+        // Stream 4: DATA after FIN -> RST(protocol_error)
+        await mgr.handleIncomingBinaryFrame(try EdgeTunnelMuxFrame.fin(streamId: 4).encode(), tunnelId: "tun-limits")
+        await mgr.handleIncomingBinaryFrame(try EdgeTunnelMuxFrame.data(streamId: 4, bytes: Data("late".utf8)).encode(), tunnelId: "tun-limits")
+        try await waitUntil(timeoutMs: 1_000) {
+            ws.decodedSentFrames().contains(where: { $0.streamId == 4 && $0.type == .rst && $0.decodeRstReason() == .protocolError })
+        }
+
+        // Stream 5: DATA exceeding 64 KiB recvWindow -> RST(protocol_error)
+        let block32k = Data(repeating: 0x41, count: 32_768)
+        await mgr.handleIncomingBinaryFrame(try EdgeTunnelMuxFrame.data(streamId: 5, bytes: block32k).encode(), tunnelId: "tun-limits")
+        await mgr.handleIncomingBinaryFrame(try EdgeTunnelMuxFrame.data(streamId: 5, bytes: block32k).encode(), tunnelId: "tun-limits")
+        await mgr.handleIncomingBinaryFrame(try EdgeTunnelMuxFrame.data(streamId: 5, bytes: Data([0x42])).encode(), tunnelId: "tun-limits")
+        try await waitUntil(timeoutMs: 1_000) {
+            ws.decodedSentFrames().contains(where: { $0.streamId == 5 && $0.type == .rst && $0.decodeRstReason() == .protocolError })
+        }
+
+        let remaining = await mgr.activeStreamCount(for: "tun-limits")
+        XCTAssertEqual(remaining, 11)
+
+        // Unknown version frame -> closes WS with 1002 and destroys all remaining 11 connections
+        var badFrame = try EdgeTunnelMuxFrame.ping(nonce: 1).encode()
+        badFrame[0] = 0x99
+        await mgr.handleIncomingBinaryFrame(badFrame, tunnelId: "tun-limits")
+        XCTAssertEqual(ws.lastCloseCode, .protocolError)
+        let afterProtoErr = await mgr.nonTerminalTunnelCount()
+        XCTAssertEqual(afterProtoErr, 0)
+        XCTAssertEqual(dialer.activeConnectionsCount(), 0, "All stream connections must be cancelled on protocol error teardown")
+    }
+
+    // MARK: - 8. Independence From Short-Job EdgeRuntime & SSE Tunnel Forwarding (§1.5, §4.1)
+
+    func testActiveTunnelDoesNotOccupyShortJobSlotAndReceivesSSEEvents() async throws {
+        let fp = String(repeating: "c7", count: 32)
+        let tunnelApi = MockTunnelAPI()
+        let clock = MutableMonoClock(initial: 10_000)
+        let mgr = EdgeTunnelManager(
+            deviceId: "dev-1",
+            api: tunnelApi,
+            gate: openGate(),
+            localNetwork: .granted,
+            networkEpoch: "net-A",
+            wifiInfo: sampleWifi,
+            pairingEpoch: "pe-1",
+            dialer: FakeTunnelDialer(),
+            localInterfaceIps: { ["192.168.31.42"] },
+            bootMonoMs: { try clock.now() },
+            wallNowMs: { 50_000 },
+            sweepIntervalNs: 60_000_000_000
+        )
+
+        let backhaulApi = TunnelRuntimeMockAPI(epoch: "pe-1")
+        let store = MemoryEdgePartitionStore()
+        let rt = EdgeRuntime(
+            nodeFingerprint: fp,
+            deviceId: "dev-1",
+            api: backhaulApi,
+            store: store,
+            executor: TunnelDummyExecutor(),
+            gate: openGate(),
+            localNetwork: .granted,
+            networkEpoch: "net-A",
+            autoApproveNoCredential: false,
+            nowMs: { 50_000 },
+            onTunnelEvent: { eventType, payload, pairEpoch in
+                Task {
+                    await mgr.updatePairingEpoch(pairEpoch)
+                    await mgr.handleSSEEvent(eventType: eventType, payload: payload)
+                }
+            }
+        )
+
+        _ = try await rt.registerAndReconcile()
+
+        // Deliver direct SSE `tunnel_open_requested` event via EdgeRuntime
+        let reqData = try JSONEncoder().encode(makeOpenRequest(id: "tun-via-sse"))
+        await rt.handleSSEMessage(SSEMessage(id: nil, event: "tunnel_open_requested", data: String(decoding: reqData, as: UTF8.self)))
+
+        try await waitUntil(timeoutMs: 2_000) {
+            let snap = await mgr.currentSnapshot
+            return snap.pendingRequests.contains(where: { $0.tunnelId == "tun-via-sse" })
+        }
+
+        try await mgr.approve(tunnelId: "tun-via-sse")
+
+        // Verify EdgeRuntime short-job slot is completely untouched & zero tunnel state persisted to EdgePartitionStore
+        let rtSnap = await rt.currentSnapshot
+        XCTAssertTrue(rtSnap.canAcceptNewJob)
+        XCTAssertTrue(rtSnap.activeJobs.isEmpty)
+        XCTAssertTrue(rtSnap.pendingApprovals.isEmpty)
+
+        await mgr.invalidate()
+    }
+
+    // MARK: - Helpers
+
+    private func waitUntil(timeoutMs: Int, _ predicate: @escaping @Sendable () async -> Bool) async throws {
+        let deadline = ContinuousClock.now + .milliseconds(timeoutMs)
+        while ContinuousClock.now < deadline {
+            if await predicate() { return }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTFail("Timed out waiting for condition after \(timeoutMs)ms")
+    }
+
+    private static func countOpenFDs() -> Int {
+        var count = 0
+        for fd in Int32(0)..<Int32(256) {
+            if fcntl(fd, F_GETFD) != -1 { count += 1 }
+        }
+        return count
+    }
+}
+
+// MARK: - Test Doubles & Real Loopback Server
+
+private final class MutableMonoClock: @unchecked Sendable {
+    private struct State {
+        var value: Int64
+        var shouldThrow = false
+    }
+    private let box: OSAllocatedUnfairLock<State>
+
+    init(initial: Int64) {
+        self.box = OSAllocatedUnfairLock(initialState: State(value: initial))
+    }
+
+    func now() throws -> Int64 {
+        try box.withLock { s in
+            if s.shouldThrow {
+                throw EdgeFailure(.edgeInternalError, localDetail: "simulated clock failure")
+            }
+            return s.value
+        }
+    }
+
+    func advance(by delta: Int64) {
+        box.withLock { $0.value += delta }
+    }
+
+    func set(_ value: Int64) {
+        box.withLock { $0.value = value }
+    }
+
+    func failNext(_ flag: Bool) {
+        box.withLock { $0.shouldThrow = flag }
+    }
+}
+
+private final class FakeWebSocket: EdgeTunnelWebSocket, @unchecked Sendable {
+    private struct State {
+        var sent: [Data] = []
+        var closeCount = 0
+        var lastCloseCode: URLSessionWebSocketTask.CloseCode?
+        var closed = false
+        var receiveCont: CheckedContinuation<Data, Error>?
+    }
+    private let box = OSAllocatedUnfairLock(initialState: State())
+
+    var closeCount: Int { box.withLock { $0.closeCount } }
+    var lastCloseCode: URLSessionWebSocketTask.CloseCode? { box.withLock { $0.lastCloseCode } }
+
+    func decodedSentFrames() -> [EdgeTunnelMuxFrame] {
+        box.withLock { $0.sent }.compactMap { try? EdgeTunnelMuxFrame.decode($0) }
+    }
+
+    func sendBinary(_ data: Data) async throws {
+        let closed = box.withLock { s -> Bool in
+            if s.closed { return true }
+            s.sent.append(data)
+            return false
+        }
+        if closed { throw CancellationError() }
+    }
+
+    func receiveBinary() async throws -> Data {
+        try await withCheckedThrowingContinuation { cont in
+            let closed = box.withLock { s -> Bool in
+                if s.closed { return true }
+                s.receiveCont = cont
+                return false
+            }
+            if closed { cont.resume(throwing: CancellationError()) }
+        }
+    }
+
+    func close(code: URLSessionWebSocketTask.CloseCode, reason: String?) {
+        let cont = box.withLock { s -> CheckedContinuation<Data, Error>? in
+            s.closeCount += 1
+            s.lastCloseCode = code
+            s.closed = true
+            let c = s.receiveCont
+            s.receiveCont = nil
+            return c
+        }
+        cont?.resume(throwing: CancellationError())
+    }
+}
+
+private final class MockTunnelAPI: EdgeTunnelAPI, @unchecked Sendable {
+    struct AcceptCall { let tunnelId: String; let body: EdgeTunnelAcceptBody }
+    struct WsOpenCall { let tunnelId: String; let attachToken: String; let wsPath: String }
+
+    let onAcceptHook = OSAllocatedUnfairLock<(@Sendable () async -> Void)?>(initialState: nil)
+    let onWsOpenHook = OSAllocatedUnfairLock<(@Sendable () async -> Void)?>(initialState: nil)
+
+    private let state = OSAllocatedUnfairLock<(accepts: [AcceptCall], closes: [String], wsOpens: [WsOpenCall], lastWs: FakeWebSocket?, seq: Int)>(
+        initialState: ([], [], [], nil, 0)
+    )
+
+    var acceptCalls: [AcceptCall] { state.withLock { $0.accepts } }
+    var wsOpenCalls: [WsOpenCall] { state.withLock { $0.wsOpens } }
+    var lastWs: FakeWebSocket? { state.withLock { $0.lastWs } }
+
+    func edgeTunnelAccept(tunnelId: String, body: EdgeTunnelAcceptBody) async throws -> EdgeTunnelAcceptReply {
+        let seq = state.withLock { s -> Int in
+            s.accepts.append(AcceptCall(tunnelId: tunnelId, body: body))
+            s.seq += 1
+            return s.seq
+        }
+        let hook = onAcceptHook.withLock { $0 }
+        await hook?()
+        return EdgeTunnelAcceptReply(
+            ok: true,
+            tunnelId: tunnelId,
+            attachToken: body.decision == "approve" ? "secret-attach-tok-\(seq)" : nil,
+            wsPath: "/edge/tunnel/ws",
+            expiresAt: 1_000_000,
+            idleTimeoutSec: 180
+        )
+    }
+
+    func edgeTunnelClose(tunnelId: String, body: EdgeTunnelCloseBody) async throws -> EdgeTunnelCloseReply {
+        state.withLock { $0.closes.append(tunnelId) }
+        return EdgeTunnelCloseReply(ok: true)
+    }
+
+    func edgeTunnelOpenWebSocket(
+        tunnelId: String,
+        attachToken: String,
+        pairingEpoch: String,
+        networkEpoch: String,
+        wsPath: String
+    ) async throws -> any EdgeTunnelWebSocket {
+        let ws = FakeWebSocket()
+        state.withLock { s in
+            s.wsOpens.append(WsOpenCall(tunnelId: tunnelId, attachToken: attachToken, wsPath: wsPath))
+            s.lastWs = ws
+        }
+        let hook = onWsOpenHook.withLock { $0 }
+        await hook?()
+        return ws
+    }
+}
+
+private final class FakeStreamConn: EdgeTunnelStreamConnection, @unchecked Sendable {
+    let connectedIp: String
+    let connectedPort: Int
+    private let cancelledBox = OSAllocatedUnfairLock(initialState: false)
+    private let readCont = OSAllocatedUnfairLock<CheckedContinuation<(data: Data, isEOF: Bool), Error>?>(initialState: nil)
+    private let onCancelCb: @Sendable () -> Void
+
+    init(ip: String, port: Int, onCancel: @escaping @Sendable () -> Void) {
+        self.connectedIp = ip
+        self.connectedPort = port
+        self.onCancelCb = onCancel
+    }
+
+    func write(_ data: Data) async throws {
+        if cancelledBox.withLock({ $0 }) { throw CancellationError() }
+    }
+
+    func sendHalfClose() async throws {
+        if cancelledBox.withLock({ $0 }) { throw CancellationError() }
+    }
+
+    func read(maxLength: Int) async throws -> (data: Data, isEOF: Bool) {
+        try await withCheckedThrowingContinuation { cont in
+            let cancelled = cancelledBox.withLock { $0 }
+            if cancelled {
+                cont.resume(throwing: CancellationError())
+            } else {
+                readCont.withLock { $0 = cont }
+            }
+        }
+    }
+
+    func cancel() {
+        let first = cancelledBox.withLock { c -> Bool in
+            if c { return false }
+            c = true
+            return true
+        }
+        guard first else { return }
+        onCancelCb()
+        let c = readCont.withLock { r -> CheckedContinuation<(data: Data, isEOF: Bool), Error>? in
+            let out = r
+            r = nil
+            return out
+        }
+        c?.resume(throwing: CancellationError())
+    }
+}
+
+private final class FakeTunnelDialer: EdgeTunnelDialer, @unchecked Sendable {
+    let dialCalls = OSAllocatedUnfairLock(initialState: 0)
+    private let activeCount = OSAllocatedUnfairLock(initialState: 0)
+
+    func activeConnectionsCount() -> Int { activeCount.withLock { $0 } }
+
+    func dial(
+        target: EdgeTunnelDialTarget,
+        timeoutSec: TimeInterval,
+        onPolicyDenied: @escaping @Sendable () -> Void
+    ) async -> Result<any EdgeTunnelStreamConnection, EdgeTunnelOpenErrCode> {
+        dialCalls.withLock { $0 += 1 }
+        activeCount.withLock { $0 += 1 }
+        let counter = activeCount
+        let conn = FakeStreamConn(ip: target.pinnedIp, port: target.port) {
+            counter.withLock { $0 = max(0, $0 - 1) }
+        }
+        return .success(conn)
+    }
+}
+
+/// Real loopback TCP server: reads until client sends TCP FIN (`SHUT_WR`), then writes 270 KiB back and closes.
+private final class LocalHalfCloseAndLargeReplyTCPServer: @unchecked Sendable {
+    static let replySize = 270_000
+    private let listener: NWListener
+    private let queue = DispatchQueue(label: "test.v1b.halfclose.tcp")
+    private let conns = OSAllocatedUnfairLock<[NWConnection]>(initialState: [])
+    let port: Int
+
+    init() throws {
+        let params = NWParameters.tcp
+        params.requiredLocalEndpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: .any)
+        let l = try NWListener(using: params)
+        self.listener = l
+        let sem = DispatchSemaphore(value: 0)
+        let portBox = OSAllocatedUnfairLock(initialState: 0)
+        let q = self.queue
+        let connsBox = self.conns
+        l.stateUpdateHandler = { state in
+            if case .ready = state {
+                portBox.withLock { $0 = Int(l.port?.rawValue ?? 0) }
+                sem.signal()
+            }
+        }
+        l.newConnectionHandler = { conn in
+            conn.start(queue: q)
+            connsBox.withLock { $0.append(conn) }
+            @Sendable func drainUntilEOF() {
+                conn.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { _, _, isComplete, err in
+                    if err != nil {
+                        conn.cancel()
+                        return
+                    }
+                    if isComplete {
+                        let reply = Data(repeating: 0x59, count: LocalHalfCloseAndLargeReplyTCPServer.replySize)
+                        conn.send(content: reply, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
+                            conn.cancel()
+                        })
+                    } else {
+                        drainUntilEOF()
+                    }
+                }
+            }
+            drainUntilEOF()
+        }
+        l.start(queue: q)
+        _ = sem.wait(timeout: .now() + 5)
+        self.port = portBox.withLock { $0 }
+    }
+
+    func stop() {
+        listener.cancel()
+        let list = conns.withLock { c -> [NWConnection] in
+            let copy = c
+            c.removeAll()
+            return copy
+        }
+        for c in list { c.cancel() }
+    }
+}
+
+private final class TunnelRuntimeMockAPI: EdgeBackhaulAPI, @unchecked Sendable {
+    let epoch: String
+    init(epoch: String) { self.epoch = epoch }
+    func edgeRegisterProvider(_ body: EdgeRegisterBody) async throws -> EdgeRegisteredProvider {
+        EdgeRegisteredProvider(providerId: "device:dev-1", pairingEpoch: epoch, manifestHash: "mh-1")
+    }
+    func edgeHeartbeat(_ body: EdgeHeartbeatBody) async throws -> EdgeHeartbeatReply { EdgeHeartbeatReply(ok: true) }
+    func edgePendingJobs() async throws -> EdgePendingResponse {
+        EdgePendingResponse(snapshot: true, cursor: 10, pairingEpoch: epoch, jobs: [])
+    }
+    func edgeStream(after cursor: Int) async throws -> (HTTPURLResponse, AsyncThrowingStream<Data, Error>) {
+        throw APIError.http(status: 500, message: "unused")
+    }
+    func edgeNoticeAck(jobId: String) async throws -> EdgeNoticeAckReply {
+        EdgeNoticeAckReply(ok: true, jobId: jobId, deliveryState: .delivered)
+    }
+    func edgeSubmitApproval(jobId: String, body: EdgeApprovalBody) async throws -> EdgeApprovalReply {
+        throw APIError.http(status: 500, message: "unused")
+    }
+    func edgeClaimJob(jobId: String, dispatchEpoch: Int) async throws -> EdgeClaimReply {
+        throw APIError.http(status: 500, message: "unused")
+    }
+    func edgeReportProgress(jobId: String, dispatchEpoch: Int, step: EdgeProgressStep) async throws -> EdgeProgressReply {
+        EdgeProgressReply(ok: true, jobId: jobId, executionState: .running, lastCompletedStep: step.rawValue)
+    }
+    func edgeSubmitResult(jobId: String, body: EdgeResultBody) async throws -> EdgeResultReply {
+        EdgeResultReply(ok: true, deliveryAcked: true, alreadyTerminal: false, jobId: jobId, executionState: body.state)
+    }
+}
+
+private final class TunnelDummyExecutor: EdgeCapabilityExecuting, @unchecked Sendable {
+    func execute(_ ctx: EdgeExecutionContext, onStep: @escaping @Sendable (EdgeProgressStep) -> Void) async throws -> EdgeExecutionOutput {
+        EdgeExecutionOutput(result: ["ok": .bool(true)])
+    }
+}

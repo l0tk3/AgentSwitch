@@ -183,6 +183,14 @@ public final class PinnedSessionTransport: HTTPTransport {
         return (response, body)
     }
 
+    /// Creates a `URLSessionWebSocketTask` pinned to the paired Mac's SHA-256 certificate fingerprint (Edge v1b §2.1).
+    /// Zero cookies, zero URL cache, and `maximumMessageSize` capped at 64 KiB.
+    public func webSocket(_ request: URLRequest, maxMessageSize: Int = 65_536) -> URLSessionWebSocketTask {
+        let task = session.webSocketTask(with: request)
+        task.maximumMessageSize = maxMessageSize
+        return task
+    }
+
     /// A cancelled handshake after a pin mismatch becomes `.pinMismatch`; other URL errors become `.unsent` when nothing
     /// was sent yet, else `.transport`.
     private func mapped(_ error: Error, request: URLRequest) -> Error {

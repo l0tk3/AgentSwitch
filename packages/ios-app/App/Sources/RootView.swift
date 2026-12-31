@@ -74,6 +74,9 @@ struct RootView: View {
             .sheet(item: $edge.presentedApproval) { job in
                 EdgeApprovalSheet(job: job).followsLook()
             }
+            .sheet(item: $edge.presentedTunnelApproval) { req in
+                EdgeTunnelApprovalSheet(request: req).followsLook()
+            }
             .sheet(item: $edge.presentedRemoteLocalApproval) { item in
                 EdgeRemoteLocalApprovalSheet(
                     item: item,
@@ -81,6 +84,13 @@ struct RootView: View {
                     originBindingGen: edge.currentRemoteLocalBindingGen,
                     originFingerprint: edge.remoteLocalNodeFingerprint
                 ).followsLook()
+            }
+            .safeAreaInset(edge: .top, spacing: 0) {
+                if !edge.tunnelSnapshot.activeTunnels.isEmpty {
+                    EdgeTunnelBanner(tunnels: edge.tunnelSnapshot.activeTunnels) { tunnelId in
+                        Task { await edge.stopTunnel(tunnelId: tunnelId) }
+                    }
+                }
             }
             .task(id: EdgeSyncKey(
                 fingerprint: model.profile?.fingerprint,

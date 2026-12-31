@@ -409,7 +409,7 @@ public enum EdgeSSRF {
         return .public
     }
 
-    private static func ipv4ToUInt32(_ ip: String) -> UInt32? {
+    internal static func ipv4ToUInt32(_ ip: String) -> UInt32? {
         let parts = ip.split(separator: ".").compactMap { UInt32($0) }
         guard parts.count == 4, parts.allSatisfy({ $0 <= 255 }) else { return nil }
         return (parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3]
