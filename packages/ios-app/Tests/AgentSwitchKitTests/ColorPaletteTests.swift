@@ -116,6 +116,47 @@ final class ColorPaletteTests: XCTestCase {
         )
         XCTAssertEqual(decorOnlyLight, light)
         XCTAssertEqual(decorOnlyDark, dark)
+
+        // New Year's Day holiday overrides all 4 (Classic/Pixel × Dark/Light) palettes with WCAG AA+ tokens & respects Decorations Only.
+        for look in InterfaceLook.allCases {
+            let nyLight = ResolvedPalette.resolve(
+                dark: false, look: look,
+                lightPreset: .warmPaper, darkPreset: .midnightSlate,
+                activeHoliday: .newYear, decorationsOnly: false
+            )
+            let nyDark = ResolvedPalette.resolve(
+                dark: true, look: look,
+                lightPreset: .warmPaper, darkPreset: .midnightSlate,
+                activeHoliday: .newYear, decorationsOnly: false
+            )
+            XCTAssertGreaterThanOrEqual(nyLight.textContrast, 7.0)
+            XCTAssertGreaterThanOrEqual(nyLight.accentContrast, 4.5)
+            XCTAssertGreaterThanOrEqual(nyDark.textContrast, 7.0)
+            XCTAssertGreaterThanOrEqual(nyDark.accentContrast, 4.5)
+            XCTAssertGreaterThanOrEqual(RGBColor.contrastRatio(nyDark.onFill, nyDark.fill), 7.0)
+        }
+        let nyClassicDark = ResolvedPalette.newYear(dark: true, look: .classic)
+        XCTAssertEqual(nyClassicDark.ground.hex, 0x0B0F1A)
+        XCTAssertEqual(nyClassicDark.signal.hex, 0xE8B949)
+        XCTAssertEqual(nyClassicDark.onFill.hex, 0x0B0F1A)
+        let nyClassicLight = ResolvedPalette.newYear(dark: false, look: .classic)
+        XCTAssertEqual(nyClassicLight.ground.hex, 0xF7F9FC)
+        XCTAssertEqual(nyClassicLight.signal.hex, 0x24468E)
+        XCTAssertEqual(nyClassicLight.onFill.hex, 0xFFFFFF)
+        let nyPixelDark = ResolvedPalette.newYear(dark: true, look: .pixel)
+        XCTAssertEqual(nyPixelDark.ground.hex, 0x060810)
+        XCTAssertEqual(nyPixelDark.signal.hex, 0xF5C451)
+        XCTAssertEqual(nyPixelDark.busy.hex, 0x5AD2FF)
+        let nyPixelLight = ResolvedPalette.newYear(dark: false, look: .pixel)
+        XCTAssertEqual(nyPixelLight.ground.hex, 0xF5F7FB)
+        XCTAssertEqual(nyPixelLight.signal.hex, 0x1E3F8A)
+        XCTAssertEqual(nyPixelLight.busy.hex, 0x147299)
+        let nyDecorOnlyDark = ResolvedPalette.resolve(
+            dark: true, look: .classic,
+            lightPreset: .warmPaper, darkPreset: .midnightSlate,
+            activeHoliday: .newYear, decorationsOnly: true
+        )
+        XCTAssertEqual(nyDecorOnlyDark, dark)
     }
 
     func testCustomPaletteJSONPersistenceRoundTrip() throws {

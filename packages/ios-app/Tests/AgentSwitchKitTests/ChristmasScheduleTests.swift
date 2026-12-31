@@ -168,11 +168,45 @@ final class ChristmasScheduleTests: XCTestCase {
         )
         XCTAssertEqual(
             HolidaySchedule.nextBoundary(after: date(2026, 12, 26, 0, 0, 0), calendar: calendar),
-            date(2027, 12, 25, 8, 0, 0)
+            date(2026, 12, 31, 20, 0, 0)
+        )
+        XCTAssertEqual(
+            HolidaySchedule.nextBoundary(after: date(2026, 12, 31, 20, 0, 0), calendar: calendar),
+            date(2027, 1, 2, 0, 0, 0)
         )
         XCTAssertEqual(
             HolidaySchedule.nextBoundary(after: date(2027, 1, 2, 12, 0, 0), calendar: calendar),
             date(2027, 12, 25, 8, 0, 0)
         )
+    }
+
+    func testNewYearCrossYearWindowAndDismissDoesNotRetriggerAtMidnight() {
+        XCTAssertNil(HolidayTheme.newYear.activeWindowYear(at: date(2026, 12, 31, 19, 59, 59), calendar: calendar))
+        XCTAssertEqual(HolidayTheme.newYear.activeWindowYear(at: date(2026, 12, 31, 20, 0, 0), calendar: calendar), 2027)
+        XCTAssertEqual(HolidayTheme.newYear.activeWindowYear(at: date(2027, 1, 1, 0, 0, 0), calendar: calendar), 2027)
+        XCTAssertEqual(HolidayTheme.newYear.activeWindowYear(at: date(2027, 1, 1, 23, 59, 59), calendar: calendar), 2027)
+        XCTAssertNil(HolidayTheme.newYear.activeWindowYear(at: date(2027, 1, 2, 0, 0, 0), calendar: calendar))
+
+        // Auto-enables on Dec 31 20:00 and stamps occurrence year 2027.
+        XCTAssertTrue(HolidaySchedule.reconcile(now: date(2026, 12, 31, 20, 0, 0), defaults: defaults, calendar: calendar))
+        XCTAssertEqual(HolidayTheme.currentActive(defaults: defaults), .newYear)
+        XCTAssertEqual(defaults.integer(forKey: HolidayTheme.appliedYearKey(for: .newYear)), 2027)
+
+        // User dismisses at Dec 31 21:00 -> MUST NOT re-trigger at Jan 1 00:00.
+        HolidaySchedule.userChose(.none, now: date(2026, 12, 31, 21, 0, 0), defaults: defaults, calendar: calendar)
+        XCTAssertEqual(HolidayTheme.currentActive(defaults: defaults), .none)
+        XCTAssertFalse(HolidaySchedule.reconcile(now: date(2027, 1, 1, 0, 0, 0), defaults: defaults, calendar: calendar))
+        XCTAssertEqual(HolidayTheme.currentActive(defaults: defaults), .none)
+
+        // Next New Year's Eve (Dec 31, 2027 20:00) auto-enables cleanly (2028) and restores Jan 2, 2028.
+        XCTAssertTrue(HolidaySchedule.reconcile(now: date(2027, 12, 31, 20, 0, 0), defaults: defaults, calendar: calendar))
+        XCTAssertEqual(HolidayTheme.currentActive(defaults: defaults), .newYear)
+        XCTAssertEqual(defaults.integer(forKey: HolidayTheme.appliedYearKey(for: .newYear)), 2028)
+        XCTAssertTrue(HolidaySchedule.reconcile(now: date(2028, 1, 2, 0, 0, 0), defaults: defaults, calendar: calendar))
+        XCTAssertEqual(HolidayTheme.currentActive(defaults: defaults), .none)
+
+        XCTAssertEqual(HolidayTheme.newYearDisplayYear(at: date(2026, 12, 31, 20, 0, 0), calendar: calendar), 2027)
+        XCTAssertEqual(HolidayTheme.newYearDisplayYear(at: date(2027, 1, 1, 12, 0, 0), calendar: calendar), 2027)
+        XCTAssertTrue(HolidayTheme.newYear.decorationsActive)
     }
 }

@@ -36,7 +36,7 @@ struct HolidayThemesView: View {
             } header: {
                 SectionLabel("Schedule")
             } footer: {
-                Text("Automatically activates on Dec 25 at 08:00 local time and restores your palette on Dec 26 at 00:00. Manual switches are always respected.")
+                Text("Automatically activates on holiday dates (Christmas Dec 25, New Year's Day Dec 31 20:00 – Jan 2) and restores your palette afterward. Manual switches are always respected.")
             }
             Section {
                 ForEach(HolidayTheme.allCases) { holiday in
@@ -50,7 +50,7 @@ struct HolidayThemesView: View {
             } header: {
                 SectionLabel("Color Behavior")
             } footer: {
-                Text("Keep your chosen Light & Dark color palettes and only add seasonal decorations. Want Christmas colors year-round without snow? Pick Winter Frost or Pine Night under Color Palettes.")
+                Text("Keep your chosen Light & Dark color palettes and only add seasonal decorations and avatar accents.")
             }
         }
         .navigationTitle("Holiday Themes")
@@ -59,12 +59,20 @@ struct HolidayThemesView: View {
 
     private var bannerCard: some View {
         let dark = scheme == .dark
-        let bulbs = dark ? ChristmasPalette.bulbsDarkRGB : ChristmasPalette.bulbsLightRGB
+        let showNewYear = activeHoliday.isNewYear || (activeHoliday == .none && HolidayTheme.newYear.isWindow())
+        let dots = showNewYear
+            ? (dark ? NewYearPalette.charmsDarkRGB : NewYearPalette.charmsLightRGB)
+            : (dark ? ChristmasPalette.bulbsDarkRGB : ChristmasPalette.bulbsLightRGB)
         return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 10) {
                 ForEach(0..<10, id: \.self) { idx in
-                    let color = Color(uiColor: UIColor(rgb: bulbs[idx % bulbs.count]))
-                    if look.isClassic {
+                    let color = Color(uiColor: UIColor(rgb: dots[idx % dots.count]))
+                    if showNewYear {
+                        Image(systemName: idx % 2 == 0 ? "sparkle" : "circle.fill")
+                            .font(.system(size: idx % 2 == 0 ? 8 : 5, weight: .semibold))
+                            .foregroundStyle(color)
+                            .frame(width: 8, height: 8)
+                    } else if look.isClassic {
                         Circle().fill(color).frame(width: 6, height: 6)
                     } else {
                         Rectangle().fill(color).frame(width: 5, height: 5)
@@ -74,15 +82,17 @@ struct HolidayThemesView: View {
             }
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("Christmas Edition")
+                    Text(showNewYear ? "New Year's Day Edition" : "Christmas Edition")
                         .font(look.isClassic ? .headline : .system(size: 15, weight: .semibold, design: .monospaced))
                         .foregroundStyle(Theme.ink)
-                    Text("Snowfall, fairy lights, Santa hats & festive palette")
+                    Text(showNewYear
+                        ? "Aerial fireworks, champagne garland, avatar starlight & midnight gold palette"
+                        : "Snowfall, fairy lights, Santa hats & festive palette")
                         .font(.footnote)
                         .foregroundStyle(Theme.secondaryInk)
                 }
                 Spacer(minLength: 8)
-                Image(systemName: "snowflake")
+                Image(systemName: showNewYear ? "sparkles" : "snowflake")
                     .font(.system(size: 22, weight: .semibold))
                     .foregroundStyle(Theme.signal)
             }

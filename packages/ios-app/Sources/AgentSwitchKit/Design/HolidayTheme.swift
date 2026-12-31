@@ -5,6 +5,7 @@ import Foundation
 public enum HolidayTheme: String, CaseIterable, Codable, Sendable, Identifiable {
     case none
     case christmas
+    case newYear = "new_year"
 
     /// Shared cross-platform storage keys (Mac / iOS / Android).
     public static let autoKey = "holiday.auto"
@@ -29,6 +30,7 @@ public enum HolidayTheme: String, CaseIterable, Codable, Sendable, Identifiable 
         switch self {
         case .none: "Off"
         case .christmas: "Christmas"
+        case .newYear: "New Year's Day"
         }
     }
 
@@ -36,15 +38,25 @@ public enum HolidayTheme: String, CaseIterable, Codable, Sendable, Identifiable 
         switch self {
         case .none: "Use your chosen Light & Dark palettes"
         case .christmas: "Dec 25 · Festive palette & seasonal decorations"
+        case .newYear: "Dec 31 – Jan 1 · Fireworks, champagne gold & starlight"
         }
     }
 
     public var isChristmas: Bool { self == .christmas }
+    public var isNewYear: Bool { self == .newYear }
 
-    /// Whether seasonal decorations (winter sky, snowfall, fairy lights, snowdrifts, Santa hats) should render.
-    public var decorationsActive: Bool { self == .christmas }
+    /// Whether seasonal decorations (sky wash, snowfall/fireworks, garland, card caps, avatar hats) should render.
+    public var decorationsActive: Bool { self != .none }
+
+    /// Calendar year displayed on New Year's Day badges (e.g. `2027` on both Dec 31, 2026 evening and Jan 1, 2027).
+    public static func newYearDisplayYear(at now: Date = Date(), calendar: Calendar = .current) -> Int {
+        let year = calendar.component(.year, from: now)
+        let month = calendar.component(.month, from: now)
+        return month >= 11 ? year + 1 : year
+    }
 
     /// Local-time active window for this holiday in `year`, or `nil` for `.none`.
+    /// For `.newYear`, `year` is the celebrated New Year (e.g. `2027` spans Dec 31, 2026 20:00 ..< Jan 2, 2027 00:00).
     public func window(in year: Int, calendar: Calendar = .current) -> DateInterval? {
         switch self {
         case .none:
@@ -54,22 +66,46 @@ public enum HolidayTheme: String, CaseIterable, Codable, Sendable, Identifiable 
                   let end = calendar.date(from: DateComponents(year: year, month: 12, day: 26, hour: 0, minute: 0, second: 0))
             else { return nil }
             return DateInterval(start: start, end: end)
+        case .newYear:
+            guard let start = calendar.date(from: DateComponents(year: year - 1, month: 12, day: 31, hour: 20, minute: 0, second: 0)),
+                  let end = calendar.date(from: DateComponents(year: year, month: 1, day: 2, hour: 0, minute: 0, second: 0))
+            else { return nil }
+            return DateInterval(start: start, end: end)
         }
+    }
+
+    /// Returns the celebrated occurrence year if `now` falls within `[start, end)` of this holiday's window, or `nil`.
+    /// For cross-year windows such as `.newYear`, both Dec 31 evening and Jan 1 return the same occurrence year.
+    public func activeWindowYear(at now: Date = Date(), calendar: Calendar = .current) -> Int? {
+        let year = calendar.component(.year, from: now)
+        for candidate in [year - 1, year, year + 1] {
+            if let interval = window(in: candidate, calendar: calendar), now >= interval.start && now < interval.end {
+                return candidate
+            }
+        }
+        return nil
     }
 
     /// True when `now` falls within `[start, end)` of this holiday's window in `calendar`.
     public func isWindow(now: Date = Date(), calendar: Calendar = .current) -> Bool {
-        let year = calendar.component(.year, from: now)
-        for candidate in [year - 1, year, year + 1] {
-            if let interval = window(in: candidate, calendar: calendar), now >= interval.start && now < interval.end {
-                return true
-            }
-        }
-        return false
+        activeWindowYear(at: now, calendar: calendar) != nil
     }
 
     public static func load(_ raw: String?) -> HolidayTheme {
         raw.flatMap(HolidayTheme.init(rawValue:)) ?? .none
+    }
+
+    /// Launch CLI / preview override (`-holiday.active <id>` or legacy `-appTheme christmas`/`new_year`) in `NSArgumentDomain`.
+    public static func launchHolidayOverride(defaults: UserDefaults = .standard) -> HolidayTheme? {
+        guard defaults === UserDefaults.standard else { return nil }
+        let args = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
+        if let explicit = args[activeKey] as? String, let parsed = HolidayTheme(rawValue: explicit) {
+            return parsed
+        }
+        if let themeArg = args[AppTheme.key] as? String, let parsed = HolidayTheme(rawValue: themeArg), parsed != .none {
+            return parsed
+        }
+        return nil
     }
 
     /// True when launched with legacy CLI / preview override `-appTheme christmas` in `NSArgumentDomain`.
@@ -79,14 +115,10 @@ public enum HolidayTheme: String, CaseIterable, Codable, Sendable, Identifiable 
         return (args[AppTheme.key] as? String) == HolidayTheme.christmas.rawValue
     }
 
-    /// Effective active holiday, honoring legacy `-appTheme christmas` launch overrides without mutating storage.
+    /// Effective active holiday, honoring CLI / preview launch overrides without mutating storage.
     public static func currentActive(defaults: UserDefaults = .standard) -> HolidayTheme {
-        if isLaunchChristmasOverride(defaults: defaults) {
-            let args = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
-            if let explicit = args[activeKey] as? String {
-                return load(explicit)
-            }
-            return .christmas
+        if let override = launchHolidayOverride(defaults: defaults) {
+            return override
         }
         return load(defaults.string(forKey: activeKey))
     }
@@ -159,14 +191,15 @@ public enum HolidaySchedule {
     ) {
         defaults.set(holiday.rawValue, forKey: HolidayTheme.activeKey)
         defaults.removeObject(forKey: HolidayTheme.autoAppliedKey)
-        let year = calendar.component(.year, from: now)
         if holiday == .none {
-            // Dismissing during an active holiday window prevents auto-enabling it again this year.
-            for seasonal in HolidayTheme.seasonalCases where seasonal.isWindow(now: now, calendar: calendar) {
-                defaults.set(year, forKey: HolidayTheme.appliedYearKey(for: seasonal))
+            // Dismissing during an active holiday window prevents auto-enabling it again for that occurrence year.
+            for seasonal in HolidayTheme.seasonalCases {
+                if let occurrenceYear = seasonal.activeWindowYear(at: now, calendar: calendar) {
+                    defaults.set(occurrenceYear, forKey: HolidayTheme.appliedYearKey(for: seasonal))
+                }
             }
-        } else if holiday.isWindow(now: now, calendar: calendar) {
-            defaults.set(year, forKey: HolidayTheme.appliedYearKey(for: holiday))
+        } else if let occurrenceYear = holiday.activeWindowYear(at: now, calendar: calendar) {
+            defaults.set(occurrenceYear, forKey: HolidayTheme.appliedYearKey(for: holiday))
         }
     }
 
@@ -180,12 +213,15 @@ public enum HolidaySchedule {
     ) -> Bool {
         let migrated = migrateLegacyIfNeeded(defaults: defaults)
 
-        if let activeWindowHoliday = HolidayTheme.seasonalCases.first(where: { $0.isWindow(now: now, calendar: calendar) }) {
+        if let match = HolidayTheme.seasonalCases.compactMap({ seasonal -> (HolidayTheme, Int)? in
+            guard let occurrenceYear = seasonal.activeWindowYear(at: now, calendar: calendar) else { return nil }
+            return (seasonal, occurrenceYear)
+        }).first {
+            let (activeWindowHoliday, occurrenceYear) = match
             guard HolidayTheme.isAutoEnabled(defaults: defaults) else { return migrated }
-            let year = calendar.component(.year, from: now)
             let yearKey = HolidayTheme.appliedYearKey(for: activeWindowHoliday)
-            guard defaults.integer(forKey: yearKey) != year else { return migrated }
-            defaults.set(year, forKey: yearKey)
+            guard defaults.integer(forKey: yearKey) != occurrenceYear else { return migrated }
+            defaults.set(occurrenceYear, forKey: yearKey)
             let current = HolidayTheme.currentActive(defaults: defaults)
             if current == .none {
                 defaults.set(activeWindowHoliday.rawValue, forKey: HolidayTheme.activeKey)

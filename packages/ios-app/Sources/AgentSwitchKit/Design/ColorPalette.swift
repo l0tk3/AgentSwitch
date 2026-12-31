@@ -4,7 +4,7 @@ import Foundation
 // - Independent Light (6 curated + Custom) and Dark (6 curated + Custom) color palettes
 // - Telegram-style 4-slot CustomPalette (`accent`, `ground`, `chrome`, `said`) with JSON persistence
 // - Pure token derivation & WCAG AA contrast guard (`ink` >= 7.0:1, `ink2` >= 4.5:1, `inkDim` >= 3.5:1, `accent` >= 4.5:1)
-// - Holiday palette precedence (`activeHoliday == .christmas && !decorationsOnly` overrides colors; `decorationsOnly` preserves user palette)
+// - Holiday palette precedence (`activeHoliday != .none && !decorationsOnly` overrides colors; `decorationsOnly` preserves user palette)
 // - Raw terminal canvas & ANSI colors stay completely outside this system.
 
 /// Pure sRGB 24-bit color value with HSL transforms and WCAG 2.1 contrast math.
@@ -355,7 +355,7 @@ public struct ResolvedPalette: Equatable, Sendable {
     // MARK: - Resolution Precedence (spec §1.5)
 
     /// Resolves the active palette for `(dark, look)`:
-    /// 1) If `activeHoliday == .christmas && !decorationsOnly`: apply Christmas holiday palette.
+    /// 1) If `activeHoliday != .none && !decorationsOnly`: apply the active holiday palette.
     /// 2) Otherwise: apply the independent `lightPreset` (`!dark`) or `darkPreset` (`dark`), deriving custom tokens if `.custom`.
     public static func resolve(
         dark: Bool,
@@ -367,8 +367,15 @@ public struct ResolvedPalette: Equatable, Sendable {
         activeHoliday: HolidayTheme,
         decorationsOnly: Bool
     ) -> ResolvedPalette {
-        if activeHoliday == .christmas, !decorationsOnly {
-            return christmas(dark: dark, look: look)
+        if !decorationsOnly {
+            switch activeHoliday {
+            case .christmas:
+                return christmas(dark: dark, look: look)
+            case .newYear:
+                return newYear(dark: dark, look: look)
+            case .none:
+                break
+            }
         }
         if dark {
             if darkPreset == .custom {
@@ -681,6 +688,56 @@ public struct ResolvedPalette: Equatable, Sendable {
                     signal: RGBColor(hex: 0xC81E38), busy: RGBColor(hex: 0x1E874B),
                     waiting: RGBColor(hex: 0xB87000), done: RGBColor(hex: 0x1E874B), failed: RGBColor(hex: 0xD9381E),
                     fill: RGBColor(hex: 0x151B22), onFill: RGBColor(hex: 0xF3F7FB), accentClamped: false
+                )
+            }
+        }
+    }
+
+    // MARK: - New Year's Day Holiday Palettes (Dark: Midnight Champagne Gold; Light L1: Morning Frost & Midnight Blue)
+
+    public static func newYear(dark: Bool, look: InterfaceLook) -> ResolvedPalette {
+        if look.isClassic {
+            if dark {
+                return ResolvedPalette(
+                    ground: RGBColor(hex: 0x0B0F1A), chrome: RGBColor(hex: 0x121829), panel: RGBColor(hex: 0x151D30),
+                    deck: RGBColor(hex: 0x151D30), raised: RGBColor(hex: 0x1E2840), said: RGBColor(hex: 0x222A42),
+                    line: RGBColor(hex: 0x283450), pixelShadow: RGBColor(hex: 0x080B14),
+                    ink: RGBColor(hex: 0xF4EFE6), ink2: RGBColor(hex: 0xAEB5C7), inkDim: RGBColor(hex: 0x7A839B),
+                    signal: RGBColor(hex: 0xE8B949), busy: RGBColor(hex: 0xE8B949),
+                    waiting: RGBColor(hex: 0xF58B2E), done: RGBColor(hex: 0x38C985), failed: RGBColor(hex: 0xF25C54),
+                    fill: RGBColor(hex: 0xE8B949), onFill: RGBColor(hex: 0x0B0F1A), accentClamped: false
+                )
+            } else {
+                return ResolvedPalette(
+                    ground: RGBColor(hex: 0xF7F9FC), chrome: RGBColor(hex: 0xEEF2F8), panel: RGBColor(hex: 0xFFFFFF),
+                    deck: RGBColor(hex: 0xFFFFFF), raised: RGBColor(hex: 0xE4EAF4), said: RGBColor(hex: 0xF0F4FA),
+                    line: RGBColor(hex: 0xD5DFEE), pixelShadow: RGBColor(hex: 0xC4D1E4),
+                    ink: RGBColor(hex: 0x151B28), ink2: RGBColor(hex: 0x465066), inkDim: RGBColor(hex: 0x626E85),
+                    signal: RGBColor(hex: 0x24468E), busy: RGBColor(hex: 0x24468E),
+                    waiting: RGBColor(hex: 0xB85E0B), done: RGBColor(hex: 0x1B7F4B), failed: RGBColor(hex: 0xC9352E),
+                    fill: RGBColor(hex: 0x24468E), onFill: RGBColor(hex: 0xFFFFFF), accentClamped: false
+                )
+            }
+        } else {
+            if dark {
+                return ResolvedPalette(
+                    ground: RGBColor(hex: 0x060810), chrome: RGBColor(hex: 0x0E1322), panel: RGBColor(hex: 0x111728),
+                    deck: RGBColor(hex: 0x0E1322), raised: RGBColor(hex: 0x192138), said: RGBColor(hex: 0x1A223A),
+                    line: RGBColor(hex: 0x26314C), pixelShadow: RGBColor(hex: 0x080B14),
+                    ink: RGBColor(hex: 0xF2EDE4), ink2: RGBColor(hex: 0xA8B0C4), inkDim: RGBColor(hex: 0x76809A),
+                    signal: RGBColor(hex: 0xF5C451), busy: RGBColor(hex: 0x5AD2FF),
+                    waiting: RGBColor(hex: 0xFFB020), done: RGBColor(hex: 0x5EE088), failed: RGBColor(hex: 0xFF5A52),
+                    fill: RGBColor(hex: 0xF2EDE4), onFill: RGBColor(hex: 0x060810), accentClamped: false
+                )
+            } else {
+                return ResolvedPalette(
+                    ground: RGBColor(hex: 0xF5F7FB), chrome: RGBColor(hex: 0xEBF0F7), panel: RGBColor(hex: 0xFCFDFE),
+                    deck: RGBColor(hex: 0xEBF0F7), raised: RGBColor(hex: 0xE1E8F3), said: RGBColor(hex: 0xEDF2F9),
+                    line: RGBColor(hex: 0xCCD7E8), pixelShadow: RGBColor(hex: 0xBCC9DC),
+                    ink: RGBColor(hex: 0x141926), ink2: RGBColor(hex: 0x444E63), inkDim: RGBColor(hex: 0x606B82),
+                    signal: RGBColor(hex: 0x1E3F8A), busy: RGBColor(hex: 0x147299),
+                    waiting: RGBColor(hex: 0xB55808), done: RGBColor(hex: 0x1C7D47), failed: RGBColor(hex: 0xC72E28),
+                    fill: RGBColor(hex: 0x141926), onFill: RGBColor(hex: 0xF5F7FB), accentClamped: false
                 )
             }
         }

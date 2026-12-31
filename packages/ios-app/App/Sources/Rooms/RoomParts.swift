@@ -85,7 +85,7 @@ struct RoomFaceView: View {
     private var youMark: some View {
         Text("YOU")
             .font(.system(size: side * 0.38, weight: .bold, design: look.isClassic ? .default : .monospaced))
-            .foregroundStyle(look.isClassic ? Color.white : Theme.base)
+            .foregroundStyle(look.isClassic ? Theme.onFill : Theme.base)
             .frame(width: side, height: side)
             .background(look.isClassic ? Theme.signal : Theme.ink, in: RoundedRectangle(cornerRadius: look.isClassic ? side * 0.3 : 0, style: .continuous))
             .accessibilityLabel(RoomSeat.youWord)
@@ -299,7 +299,7 @@ enum RoomWords {
         let bold = around.contains(.stronglyEmphasized), italic = around.contains(.emphasized)
         if look.isClassic {
             run.font = .system(size: size, weight: bold ? .bold : .medium)
-            run.foregroundColor = me ? .white : Theme.signal
+            run.foregroundColor = me ? Theme.onFill : Theme.signal
             if me { run.backgroundColor = Theme.signal }
         } else {
             run.font = .system(size: size - 1, weight: bold ? .heavy : .semibold, design: .monospaced)

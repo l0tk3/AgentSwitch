@@ -278,7 +278,7 @@ private struct AppearanceEntrySection: View {
     @Environment(\.paletteSignature) private var paletteSignature
 
     private var summary: String {
-        let paletteName: String = if activeHoliday == .christmas, !decorationsOnly {
+        let paletteName: String = if activeHoliday != .none, !decorationsOnly {
             activeHoliday.displayName
         } else if scheme == .dark {
             DarkPalettePreset.load(darkPaletteRaw).label

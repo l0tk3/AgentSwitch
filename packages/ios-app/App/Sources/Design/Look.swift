@@ -75,16 +75,7 @@ private struct FollowsLook: ViewModifier {
     func body(content: Content) -> some View {
         let look = InterfaceLook.load(raw)
         let theme = AppTheme.load(themeRaw)
-        let holiday: HolidayTheme = {
-            if HolidayTheme.isLaunchChristmasOverride() {
-                let args = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)
-                if let explicit = args[HolidayTheme.activeKey] as? String {
-                    return HolidayTheme.load(explicit)
-                }
-                return .christmas
-            }
-            return HolidayTheme.load(holidayRaw)
-        }()
+        let holiday: HolidayTheme = HolidayTheme.launchHolidayOverride() ?? HolidayTheme.load(holidayRaw)
         let signature = "\(look.rawValue)|\(lightPaletteRaw)|\(darkPaletteRaw)|\(customLightRaw)|\(customDarkRaw)|\(holiday.rawValue)|\(decorationsOnly ? "1" : "0")"
         let preferredScheme: ColorScheme? = switch theme {
         case .system: nil
