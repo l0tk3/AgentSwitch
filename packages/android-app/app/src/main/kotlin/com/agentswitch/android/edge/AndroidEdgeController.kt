@@ -99,6 +99,12 @@ class AndroidEdgeController(
     )
         private set
 
+    /** Master Settings opt-in allowing jump tunnels on cellular/public egress (`Edge-Public-Egress-Spec-8076.md` §0, §3; default false). */
+    var allowPublicTunnelEgress: Boolean by mutableStateOf(
+        readSetting(KEY_ALLOW_PUBLIC_TUNNEL_EGRESS) == "true",
+    )
+        private set
+
     var activeNodeFingerprint: String? by mutableStateOf(null)
         private set
     var activeNodeDeviceId: String? by mutableStateOf(null)
@@ -178,7 +184,7 @@ class AndroidEdgeController(
             ?: boundNotifier?.allowed
             ?: false
 
-    /** Strictly in-memory reverse jump-host L4 TCP tunnel manager (`Edge-v1b-Contract-7846.md` Rev 5, `#8010`). */
+    /** Strictly in-memory reverse jump-host L4 TCP tunnel manager (`Edge-v1b-Contract-7846.md` Rev 5, `#8010`, `#8076`). */
     val tunnelManager: EdgeTunnelManager = EdgeTunnelManager(
         scope = scope,
         networkProvider = { networkProviderOverride?.invoke() ?: network?.currentBinding() },
@@ -189,7 +195,17 @@ class AndroidEdgeController(
             tunnelSnapshot = next
             syncTunnelKeepAliveService(next)
         },
-    )
+    ).also { mgr ->
+        mgr.updateAllowPublicEgress(allowPublicTunnelEgress)
+    }
+
+    /** Toggle phone Settings master switch for cellular/public tunnel egress; turning OFF immediately revokes non-LAN tunnels (§0, §3). */
+    fun updateAllowPublicTunnelEgress(on: Boolean) {
+        if (allowPublicTunnelEgress == on) return
+        allowPublicTunnelEgress = on
+        writeSetting(KEY_ALLOW_PUBLIC_TUNNEL_EGRESS, if (on) "true" else "false")
+        tunnelManager.updateAllowPublicEgress(on)
+    }
 
     fun attachFollower(follower: Follower?) {
         boundFollower?.let { prev ->
@@ -455,11 +471,11 @@ class AndroidEdgeController(
         startStream(api, profile.fingerprint, profile.deviceId)
     }
 
-    /** Handle Android 17 (`targetSdk >= 37`) `ACCESS_LOCAL_NETWORK` permission result & re-register capabilities (#6706, #7938). */
+    /** Handle Android 17 (`targetSdk >= 37`) `ACCESS_LOCAL_NETWORK` permission result & re-register capabilities (#6706, #7938, #8076). */
     fun onLocalNetworkPermissionResult(granted: Boolean, permanentlyDenied: Boolean) {
         network?.markLocalNetworkPermissionDenied(!granted && permanentlyDenied)
         if (!granted) {
-            tunnelManager.closeAll(com.agentswitch.kit.edge.EdgeErrorCode.EDGE_PERMISSION_DENIED.wire, notifyServer = true)
+            tunnelManager.onLocalNetworkPermissionDenied()
         }
         scope.launch { coordinator.onCapabilitiesChanged() }
     }
@@ -577,12 +593,24 @@ class AndroidEdgeController(
     }
 
     /**
-     * Explicit foreground user approval (`Allow` button) for a pending jump tunnel (§1.1).
-     * Forces [keepAliveInBackground] to `false` when notification permission is not granted (fail-closed).
+     * Explicit foreground user approval (`Allow` button) for a pending jump tunnel (§1.1, `#8076`).
+     * - Forces [keepAliveInBackground] to `false` when notification permission is not granted (fail-closed).
+     * - Passes [allowPublicEgress] and [expectedPublicEgressEpoch] directly to [EdgeTunnelManager.approveTunnel] so
+     *   stale UI clicks after a Settings toggle bounce are rejected rather than silently downgraded (`#8081 ①`).
      */
-    fun approveTunnel(tunnelId: String, keepAliveInBackground: Boolean = false): Boolean {
+    fun approveTunnel(
+        tunnelId: String,
+        keepAliveInBackground: Boolean = false,
+        allowPublicEgress: Boolean = false,
+        expectedPublicEgressEpoch: Long? = null,
+    ): Boolean {
         val effectiveKeepAlive = keepAliveInBackground && canKeepTunnelAliveInBackground
-        return tunnelManager.approveTunnel(tunnelId, keepAliveInBackground = effectiveKeepAlive)
+        return tunnelManager.approveTunnel(
+            tunnelId = tunnelId,
+            keepAliveInBackground = effectiveKeepAlive,
+            allowPublicEgress = allowPublicEgress,
+            expectedPublicEgressEpoch = expectedPublicEgressEpoch,
+        )
     }
 
     /** Explicit foreground user denial (`Deny` button) for a pending jump tunnel (§1.1). */
@@ -986,6 +1014,7 @@ class AndroidEdgeController(
 
     companion object {
         const val KEY_NODE_ALLOW_LIST = "edge.nodeAllowList"
+        const val KEY_ALLOW_PUBLIC_TUNNEL_EGRESS = "edge.allowPublicTunnelEgress"
         const val LOCAL_NETWORK_PERMISSION = "android.permission.ACCESS_LOCAL_NETWORK"
         private const val MOBILE_DISABLED_RETRY_MS = 30_000L
         private const val REMOTE_LOCAL_POLL_MS = 4_000L

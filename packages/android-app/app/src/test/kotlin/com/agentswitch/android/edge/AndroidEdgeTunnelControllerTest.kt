@@ -9,8 +9,10 @@ import com.agentswitch.kit.api.HTTPResponse
 import com.agentswitch.kit.api.HTTPTransport
 import com.agentswitch.kit.edge.EdgeNetworkBinding
 import com.agentswitch.kit.edge.EdgeSsrfGuard
+import com.agentswitch.kit.edge.EdgeTunnelEgressMode
 import com.agentswitch.kit.edge.EdgeTunnelOpenRequest
 import com.agentswitch.kit.edge.EdgeTunnelState
+import com.agentswitch.kit.edge.EdgeTunnelUiItem
 import com.agentswitch.kit.edge.EdgeTunnelWebSocket
 import com.agentswitch.kit.edge.EdgeTunnelWebSocketConnector
 import com.agentswitch.kit.edge.EdgeTunnelWebSocketListener
@@ -398,7 +400,7 @@ class AndroidEdgeTunnelControllerTest {
             assertEquals(1, notice1.activeCount)
             assertEquals(1, notice1.stopCount)
             val copy1 = com.agentswitch.android.platform.Follower.tunnelNotificationCopy(notice1)
-            assertEquals("LAN 跳板活跃", copy1.title)
+            assertEquals("跳板隧道活跃", copy1.title)
             assertEquals("停止", copy1.actionLabel)
             val serialized1 = "${notice1}|${copy1.title}|${copy1.text}|${copy1.actionLabel}"
             assertFalse(serialized1.contains(canaryMac), "lock-screen notification must NEVER contain requesterName")
@@ -409,7 +411,7 @@ class AndroidEdgeTunnelControllerTest {
             assertFalse(follower.shouldPollTerminals, "must NOT poll terminals when shown == null")
 
             // Open a 2nd FOREGROUND-ONLY tunnel alongside the 1st keep-alive tunnel (#8023 K3 ② / #8024 ① / #8035):
-            // 1) While 2nd is still OPENING: truly active = 1 ("LAN 跳板活跃"), stop scope = 2 ("全部停止")!
+            // 1) While 2nd is still OPENING: truly active = 1 ("跳板隧道活跃"), stop scope = 2 ("全部停止")!
             controller.tunnelManager.onTunnelOpenRequested(
                 api, macA.fingerprint, "pe-a",
                 EdgeTunnelOpenRequest("tun-fg-mixed", "pe-a", "net:wifi:ka-app", canaryMac, "T2b", 300, 180, exp),
@@ -420,16 +422,16 @@ class AndroidEdgeTunnelControllerTest {
             assertEquals(1, noticeActiveAndOpening.activeCount, "1 ACTIVE + 1 OPENING must report activeCount=1 (#8035)")
             assertEquals(2, noticeActiveAndOpening.stopCount, "1 ACTIVE + 1 OPENING must report stopCount=2")
             val copyActiveAndOpening = com.agentswitch.android.platform.Follower.tunnelNotificationCopy(noticeActiveAndOpening)
-            assertEquals("LAN 跳板活跃", copyActiveAndOpening.title)
+            assertEquals("跳板隧道活跃", copyActiveAndOpening.title)
             assertEquals("全部停止", copyActiveAndOpening.actionLabel)
 
-            // 2) Once 2nd becomes ACTIVE: truly active = 2 ("LAN 跳板活跃 (2)"), stop scope = 2 ("全部停止")!
+            // 2) Once 2nd becomes ACTIVE: truly active = 2 ("跳板隧道活跃 (2)"), stop scope = 2 ("全部停止")!
             listenersById["tun-fg-mixed"]!!.onOpen(socketsById["tun-fg-mixed"]!!)
             val notice2 = follower.edgeTunnel.value!!
             assertEquals(2, notice2.activeCount, "mixed 1 keep-alive + 1 fg-only ACTIVE must report activeCount=2")
             assertEquals(2, notice2.stopCount)
             val copy2 = com.agentswitch.android.platform.Follower.tunnelNotificationCopy(notice2)
-            assertEquals("LAN 跳板活跃 (2)", copy2.title)
+            assertEquals("跳板隧道活跃 (2)", copy2.title)
             assertEquals("全部停止", copy2.actionLabel)
             val serialized2 = "${notice2}|${copy2.title}|${copy2.text}|${copy2.actionLabel}"
             assertFalse(serialized2.contains(canaryMac))
@@ -575,6 +577,215 @@ class AndroidEdgeTunnelControllerTest {
             assertTrue(wsClosedById["tun-ka-failstart"]!!.get())
             assertTrue(controller.tunnelSnapshot.activeTunnels.isEmpty())
             assertFalse(controller.tunnelManager.hasWatchdogRunning)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun publicEgressSettingsPersistenceKeepAlivePrivacyAndApprovalCopy(): Unit = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val settings = HashMap<String, String>()
+        val mono = AtomicLong(10_000L)
+        val wsClosedById = java.util.concurrent.ConcurrentHashMap<String, AtomicBoolean>()
+        val listenersById = java.util.concurrent.ConcurrentHashMap<String, EdgeTunnelWebSocketListener>()
+        val socketsById = java.util.concurrent.ConcurrentHashMap<String, EdgeTunnelWebSocket>()
+
+        val fakeConnector = EdgeTunnelWebSocketConnector { _, _, headers, _, listener ->
+            val id = headers["X-Edge-Tunnel-Id"].orEmpty()
+            val closedFlag = AtomicBoolean(false)
+            wsClosedById[id] = closedFlag
+            val ws = object : EdgeTunnelWebSocket {
+                override fun sendBinary(bytes: ByteArray): Boolean = !closedFlag.get()
+                override fun close(code: Int, reason: String): Boolean { closedFlag.set(true); return true }
+                override fun cancel() { closedFlag.set(true) }
+            }
+            listenersById[id] = listener
+            socketsById[id] = ws
+            ws
+        }
+
+        val cellularBinding = object : EdgeNetworkBinding {
+            override val networkEpoch: String = "net:cellular:app-cell"
+            override val socketFactory: SocketFactory = SocketFactory.getDefault()
+            override val wifiSocketFactory: SocketFactory? = null
+            override fun resolveAll(hostname: String): List<InetAddress> = emptyList()
+            override fun isLost(): Boolean = false
+            override fun isWifiLost(): Boolean = true
+            override fun networkTransport(): String = "cellular"
+            override fun localNetworkPermission(): String = "denied"
+            override fun observeNetPath(): JsonObject = buildJsonObject {}
+            override fun wifiInfo(): EdgeWifiInfo? = null
+        }
+
+        val http = object : HTTPTransport {
+            override suspend fun send(request: HTTPRequest): Pair<ByteArray, HTTPResponse> {
+                val id = request.url.substringAfter("/edge/tunnels/").substringBefore("/")
+                val body = if (request.url.endsWith("/accept")) {
+                    val reqStr = request.body?.let { String(it) }.orEmpty()
+                    val mode = when {
+                        "\"public_only\"" in reqStr -> "public_only"
+                        "\"lan_and_public\"" in reqStr -> "lan_and_public"
+                        else -> "lan_only"
+                    }
+                    """{"ok":true,"tunnelId":"$id","attachToken":"tok-$id","wsPath":"/edge/tunnel/ws","expiresAt":0,"idleTimeoutSec":180,"egressMode":"$mode"}"""
+                } else {
+                    """{"ok":true,"tunnelId":"$id","state":"closed"}"""
+                }
+                return body.toByteArray() to HTTPResponse(200)
+            }
+
+            override suspend fun <T> stream(request: HTTPRequest, read: suspend (HTTPResponse, Flow<ByteArray>) -> T): T =
+                read(HTTPResponse(200), emptyFlow())
+        }
+        val api = AgentSwitchAPI(
+            endpoints = object : EndpointProviding {
+                override suspend fun endpoint(): APIEndpoint = APIEndpoint("127.0.0.1", 4713, EndpointKind.Lan)
+                override suspend fun reportFailure(endpoint: APIEndpoint) {}
+            },
+            transport = http,
+            token = "dev-tok",
+        )
+        val macA = ServerProfile("Mac A", 4713, "aa".repeat(32), listOf("192.168.50.2"), emptyList(), "", "dev-a", 0L)
+
+        try {
+            val follower = com.agentswitch.android.platform.Follower(
+                context = null,
+                settings = null,
+                notifier = null,
+                notifierAllowed = { true },
+                startService = { true },
+            )
+            val controller = AndroidEdgeController(
+                context = null,
+                settings = null,
+                scope = scope,
+                readSetting = { settings[it] },
+                writeSetting = { k, v -> if (v == null) settings.remove(k) else settings[k] = v },
+                bootMonoMs = { mono.get() },
+                tunnelWsConnector = fakeConnector,
+                networkProviderOverride = { cellularBinding },
+            )
+            controller.attachFollower(follower)
+            controller.updateNodeEnabled(macA.fingerprint, macA.deviceId, true)
+            controller.syncRuntime(api = api, profile = macA, connected = true, inFront = true, locked = false, pairedPorts = setOf(4713))
+
+            // 1) Default OFF persisted setting
+            assertFalse(controller.allowPublicTunnelEgress)
+            controller.updateAllowPublicTunnelEgress(true)
+            assertTrue(controller.allowPublicTunnelEgress)
+            assertEquals("true", settings[AndroidEdgeController.KEY_ALLOW_PUBLIC_TUNNEL_EGRESS])
+
+            // New controller restores persisted master switch
+            val restored = AndroidEdgeController(
+                context = null,
+                settings = null,
+                scope = scope,
+                readSetting = { settings[it] },
+                writeSetting = { k, v -> if (v == null) settings.remove(k) else settings[k] = v },
+                bootMonoMs = { mono.get() },
+                tunnelWsConnector = fakeConnector,
+                networkProviderOverride = { cellularBinding },
+            )
+            assertTrue(restored.allowPublicTunnelEgress)
+
+            // 2) Cellular PUBLIC_ONLY works with FollowService keep-alive & preserves lock-screen privacy minimization!
+            val exp = System.currentTimeMillis() + 300_000L
+            val canaryMac = "CANARY_CELL_MAC_BOB"
+            controller.tunnelManager.onTunnelOpenRequested(
+                api, macA.fingerprint, "pe-a",
+                EdgeTunnelOpenRequest("tun-cell-ka", "pe-a", "net:cellular:app-cell", canaryMac, "T-cell", 300, 180, exp),
+            )
+            val pending = controller.tunnelSnapshot.pendingApproval!!
+            assertEquals(EdgeTunnelEgressMode.PUBLIC_ONLY, pending.egressMode)
+            assertNull(pending.allowedSubnet)
+            assertTrue(controller.approveTunnel("tun-cell-ka", keepAliveInBackground = true, expectedPublicEgressEpoch = pending.publicEgressEpoch))
+            repeat(50) { if (socketsById["tun-cell-ka"] != null) return@repeat; delay(20L) }
+            listenersById["tun-cell-ka"]!!.onOpen(socketsById["tun-cell-ka"]!!)
+            val svcTok = follower.onServiceForegroundStarted()
+
+            // Local network permission denial does NOT kill pure cellular PUBLIC_ONLY!
+            controller.onLocalNetworkPermissionResult(granted = false, permanentlyDenied = true)
+            assertFalse(wsClosedById["tun-cell-ka"]!!.get())
+
+            // Backgrounding keeps opted-in cellular PUBLIC_ONLY alive with privacy-minimized lock-screen notification
+            controller.syncRuntime(api = api, profile = macA, connected = true, inFront = false, locked = false, pairedPorts = setOf(4713))
+            assertFalse(wsClosedById["tun-cell-ka"]!!.get())
+            val notice = follower.edgeTunnel.value!!
+            val copy = com.agentswitch.android.platform.Follower.tunnelNotificationCopy(notice)
+            assertEquals("跳板隧道活跃", copy.title)
+            assertEquals("停止", copy.actionLabel)
+            val serialized = "${notice}|${copy.title}|${copy.text}|${copy.actionLabel}"
+            assertFalse(serialized.contains(canaryMac))
+            assertFalse(serialized.contains("公网"))
+            assertFalse(serialized.contains("蜂窝"))
+            assertFalse(serialized.contains("终端"))
+
+            // Turning Settings master switch OFF immediately revokes cellular PUBLIC_ONLY!
+            controller.updateAllowPublicTunnelEgress(false)
+            assertTrue(wsClosedById["tun-cell-ka"]!!.get())
+            assertTrue(controller.tunnelSnapshot.activeTunnels.isEmpty())
+            assertEquals("egress_disabled", controller.tunnelSnapshot.lastCloseReason)
+            assertNull(follower.edgeTunnel.value)
+            follower.onServiceStopping(svcTok)
+            follower.onServiceDestroyed(svcTok)
+
+            // 3) Honest approval copy & scope formatting (#8081 ②, ③):
+            val longRequester = "VeryLongCustomMacStudioName_" + "X".repeat(80)
+            val cellularUi = EdgeTunnelUiItem(
+                tunnelId = "t-copy-cell",
+                state = EdgeTunnelState.PENDING_APPROVAL,
+                requesterName = longRequester,
+                requesterLabel = "Term",
+                allowedSubnet = null,
+                egressMode = EdgeTunnelEgressMode.PUBLIC_ONLY,
+                canOptIntoPublicEgress = false,
+                publicEgressEpoch = 1L,
+                networkTransport = "cellular",
+                networkEpoch = "net:cellular:1",
+                ttlSec = 300,
+                idleTimeoutSec = 180,
+                dnsServer = null,
+                activeStreams = 0,
+                bytesIn = 0L,
+                bytesOut = 0L,
+                approvalRemainingMs = 25_000L,
+                expiresAt = exp,
+            )
+            val cellCopy = tunnelApprovalCopy(cellularUi, allowPublicChecked = false)
+            assertTrue(cellCopy.includesPublic)
+            assertTrue(cellCopy.badge.contains("蜂窝网络"))
+            assertTrue(cellCopy.costNotice!!.contains("移动流量费用"))
+            assertTrue(cellCopy.pinnedSummary.contains("仅公网出口") && cellCopy.pinnedSummary.contains("停止"))
+            assertTrue(cellCopy.headline.length < longRequester.length + 60, "long requester name must be bounded so scope/cost stays readable")
+            assertEquals("仅公网出口", formatTunnelScope(cellularUi))
+
+            // Unconfirmed non-Wi-Fi transport MUST NOT falsely claim confirmed cellular (#8081 ②)!
+            val unknownUi = cellularUi.copy(networkTransport = "unknown")
+            val unknownCopy = tunnelApprovalCopy(unknownUi, allowPublicChecked = false)
+            assertTrue(unknownCopy.includesPublic)
+            assertTrue(unknownCopy.badge.contains("非 Wi-Fi"))
+            assertFalse(unknownCopy.badge.contains("蜂窝网络"), "unconfirmed transport must not be labeled as confirmed cellular")
+            assertTrue(unknownCopy.costNotice!!.contains("未确认"))
+
+            // Wi-Fi unchecked (LAN_ONLY) vs checked (LAN_AND_PUBLIC)
+            val wifiUi = cellularUi.copy(
+                allowedSubnet = "192.168.50.0/24",
+                egressMode = EdgeTunnelEgressMode.LAN_ONLY,
+                canOptIntoPublicEgress = true,
+                networkTransport = "wifi",
+            )
+            val lanOnlyCopy = tunnelApprovalCopy(wifiUi, allowPublicChecked = false)
+            assertFalse(lanOnlyCopy.includesPublic)
+            assertNull(lanOnlyCopy.costNotice)
+            assertTrue(lanOnlyCopy.scopeDetail.contains("不含公网"))
+            assertEquals("192.168.50.0/24", formatTunnelScope(wifiUi))
+
+            val lanAndPubCopy = tunnelApprovalCopy(wifiUi, allowPublicChecked = true)
+            assertTrue(lanAndPubCopy.includesPublic)
+            assertNotNull(lanAndPubCopy.costNotice)
+            assertTrue(lanAndPubCopy.scopeDetail.contains("192.168.50.0/24") && lanAndPubCopy.scopeDetail.contains("公网"))
+            assertEquals("192.168.50.0/24 + 公网", formatTunnelScope(wifiUi.copy(egressMode = EdgeTunnelEgressMode.LAN_AND_PUBLIC)))
         } finally {
             scope.cancel()
         }

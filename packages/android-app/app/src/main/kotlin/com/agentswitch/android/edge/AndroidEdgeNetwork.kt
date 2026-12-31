@@ -441,7 +441,11 @@ class AndroidEdgeNetwork(
                 }
             }
 
-        override val socketFactory: SocketFactory = createNetworkBoundSocketFactory(network, detectLockdown = false)
+        private val networkIsVpn: Boolean = runCatching {
+            cm.getNetworkCapabilities(network)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+        }.getOrDefault(false)
+
+        override val socketFactory: SocketFactory = createNetworkBoundSocketFactory(network, detectLockdown = !networkIsVpn)
 
         override val wifiSocketFactory: SocketFactory? = wifiNetwork?.let { wn ->
             createNetworkBoundSocketFactory(wn, detectLockdown = true)
@@ -478,6 +482,13 @@ class AndroidEdgeNetwork(
         override fun isLost(): Boolean = lost.get()
 
         override fun isWifiLost(): Boolean = lost.get() || wifiLost.get()
+
+        override fun isVpnLockdown(): Boolean = vpnLockdownObserved.get()
+
+        override fun networkTransport(): String {
+            val caps = runCatching { cm.getNetworkCapabilities(network) }.getOrNull()
+            return transportLabel(caps)
+        }
 
         override fun localNetworkPermission(): String = permissionProvider()
 

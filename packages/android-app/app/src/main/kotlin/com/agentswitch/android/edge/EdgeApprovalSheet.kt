@@ -71,6 +71,7 @@ import com.agentswitch.kit.edge.EdgeNodeAllowList
 import com.agentswitch.kit.edge.EdgePendingJob
 import com.agentswitch.kit.edge.EdgeRiskLevel
 import com.agentswitch.kit.edge.EdgeRuntimeStatus
+import com.agentswitch.kit.edge.EdgeTunnelEgressMode
 import com.agentswitch.kit.edge.EdgeTunnelState
 import com.agentswitch.kit.edge.EdgeTunnelUiItem
 import com.agentswitch.kit.edge.EdgeUiSnapshot
@@ -162,6 +163,25 @@ internal fun EdgeSettingsPage(
                 ) {
                     askLocalNetwork.launch(AndroidEdgeController.LOCAL_NETWORK_PERMISSION)
                 }
+            }
+        }
+
+        FormSection(
+            "Jump Tunnel Egress",
+            footer = "默认关闭（仅限当前 Wi-Fi 局域网段）。开启后可在每次前台授权时放行蜂窝或公网出口；始终拦截回环、本机 IP、云元数据、Fake-IP 与配对控制口。",
+        ) {
+            ToggleRow(
+                label = "允许跳板隧道访问公网 / 蜂窝网络",
+                checked = edge.allowPublicTunnelEgress,
+                first = true,
+            ) { on ->
+                edge.updateAllowPublicTunnelEgress(on)
+            }
+            if (edge.tunnelSnapshot.lastCloseReason == "egress_unsupported") {
+                NoteRow(
+                    "Mac 端版本过旧，暂不支持蜂窝/公网跳板出口，请升级 Mac 端后重试。",
+                    color = Theme.failed,
+                )
             }
         }
 
@@ -285,22 +305,34 @@ internal fun EdgeSettingsPage(
 
         val activeTunnels = edge.tunnelSnapshot.activeTunnels
         if (activeTunnels.isNotEmpty()) {
+            val activeCount = activeTunnels.count { it.state == EdgeTunnelState.ACTIVE }
+            val connectingCount = activeTunnels.size - activeCount
+            val sectionTitle = when {
+                connectingCount == 0 -> "Active Jump Tunnels ($activeCount)"
+                activeCount == 0 -> "Connecting Jump Tunnels ($connectingCount)"
+                else -> "Jump Tunnels ($activeCount active · $connectingCount connecting)"
+            }
             FormSection(
-                "Active Jump Tunnels (${activeTunnels.size})",
-                footer = "Stopping a jump tunnel closes all proxied LAN connections immediately and never auto-reopens.",
+                sectionTitle,
+                footer = "Stopping a jump tunnel closes all proxied connections immediately and never auto-reopens.",
             ) {
                 activeTunnels.forEachIndexed { idx, tunnel ->
+                    val stateLabel = if (tunnel.state == EdgeTunnelState.ACTIVE) {
+                        "${tunnel.activeStreams} stream${if (tunnel.activeStreams == 1) "" else "s"}"
+                    } else {
+                        "Connecting…"
+                    }
                     FormRow(first = idx == 0) {
                         Column(Modifier.weight(1f).padding(end = 10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text(
-                                "${tunnel.requesterName} · ${tunnel.allowedSubnet}",
+                                "${tunnel.requesterName} · ${formatTunnelScope(tunnel)}",
                                 color = Theme.ink,
                                 style = code(13, FontWeight.SemiBold),
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
                             Text(
-                                "${tunnel.requesterLabel} · ${tunnel.activeStreams} stream${if (tunnel.activeStreams == 1) "" else "s"}" +
+                                "${tunnel.requesterLabel} · $stateLabel" +
                                     if (tunnel.keepAliveInBackground) " · Keep-Alive" else "",
                                 color = Theme.secondaryInk,
                                 style = mono(12),
@@ -695,17 +727,18 @@ fun RemoteMacApprovalSheet(
 }
 
 /**
- * Foreground Jump Tunnel Approval Sheet (`Edge-v1b-Contract-7846.md` §1.1, Classic + Pixel dual-theme).
+ * Foreground Jump Tunnel Approval Sheet (`Edge-v1b-Contract-7846.md` §1.1, `Edge-Public-Egress-Spec-8076.md` §0/§3,
+ * `#8081 ①–②`, Classic + Pixel dual-theme).
  *
- * Jump tunnels are default OFF / never auto-accepted. Displays requesting Mac name & terminal/session label,
- * exact allowed private Wi-Fi subnet, requested duration (`ttlSec`) & idle timeout (`idleTimeoutSec`), optional
- * DNS server, live approval countdown, and explicit **Allow** / **Deny** buttons.
+ * Jump tunnels are default OFF / never auto-accepted. Clearly displays requesting Mac name & session, whether public
+ * egress is included (with honest network-type wording and potential mobile-data cost notice), duration & idle timeout,
+ * how to stop immediately, and explicit **Allow** / **Deny** controls.
  */
 @Composable
 fun EdgeTunnelApprovalSheet(
     tunnel: EdgeTunnelUiItem,
     notificationsAllowed: Boolean = false,
-    onAllow: (keepAliveInBackground: Boolean) -> Unit,
+    onAllow: (keepAliveInBackground: Boolean, allowPublicEgress: Boolean, publicEgressEpoch: Long) -> Unit,
     onDeny: () -> Unit,
 ) {
     val classic = LocalLook.current.isClassic
@@ -714,6 +747,14 @@ fun EdgeTunnelApprovalSheet(
     LaunchedEffect(notificationsAllowed) {
         if (!notificationsAllowed) keepAliveInBackground = false
     }
+    // Always defaults to `false` per `(tunnelId, publicEgressEpoch)` so turning master switch OFF -> ON clears prior opt-in (#8081 ①).
+    var allowPublicThisTunnel by remember(tunnel.tunnelId, tunnel.publicEgressEpoch) { mutableStateOf(false) }
+    LaunchedEffect(tunnel.canOptIntoPublicEgress, tunnel.publicEgressEpoch) {
+        if (!tunnel.canOptIntoPublicEgress) allowPublicThisTunnel = false
+    }
+    val effectivePublicOptIn = allowPublicThisTunnel && tunnel.canOptIntoPublicEgress
+    val copy = tunnelApprovalCopy(tunnel, allowPublicChecked = effectivePublicOptIn, classic = classic)
+
     var remainingMs by remember(tunnel.tunnelId) { mutableLongStateOf(tunnel.approvalRemainingMs.coerceAtLeast(0L)) }
     LaunchedEffect(tunnel.tunnelId) {
         while (remainingMs > 0L) {
@@ -738,33 +779,64 @@ fun EdgeTunnelApprovalSheet(
                 .padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 16.dp),
         ) {
             FormSection(
-                footer = "Jump tunnels are off by default. Nothing opens until you tap Allow; without background keep-alive, locking or leaving AgentSwitch stops the tunnel immediately.",
+                footer = copy.stopInstruction,
             ) {
                 FormRow(first = true) {
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text(
-                            if (classic) "Temporary Wi-Fi Jump Tunnel" else "[JUMP TUNNEL REQUEST]",
-                            color = Theme.waiting,
+                            copy.badge,
+                            color = if (copy.includesPublic) Theme.failed else Theme.waiting,
                             style = mono(12, FontWeight.SemiBold),
                         )
                         Text(
-                            "${tunnel.requesterName} requests TCP access to ${tunnel.allowedSubnet} over this phone's Wi-Fi.",
+                            copy.headline,
                             color = Theme.ink,
                             style = plain(15, FontWeight.Medium),
+                            maxLines = 4,
+                            overflow = TextOverflow.Ellipsis,
                         )
+                        copy.costNotice?.let { notice ->
+                            Text(
+                                notice,
+                                color = Theme.failed,
+                                style = plain(13, FontWeight.Medium),
+                            )
+                        }
                     }
+                }
+            }
+
+            if (tunnel.egressMode == EdgeTunnelEgressMode.LAN_ONLY && tunnel.canOptIntoPublicEgress) {
+                FormSection(
+                    footer = "默认关闭，仅对本次隧道生效。开启后本次允许同时访问公网地址（如经热点或计费网络可能产生流量费用）；始终拦截回环、本机 IP、云元数据、Fake-IP 与非当前子网私网。",
+                ) {
+                    ToggleRow(
+                        label = "本次同时放行公网出口",
+                        checked = effectivePublicOptIn,
+                        first = true,
+                        onChange = { allowPublicThisTunnel = it && tunnel.canOptIntoPublicEgress },
+                    )
                 }
             }
 
             FormSection("Tunnel Scope") {
                 DetailField("Requesting Mac", tunnel.requesterName, first = true)
                 DetailField("Terminal / Session", tunnel.requesterLabel, monospace = true)
-                DetailField("Allowed Wi-Fi Subnet", tunnel.allowedSubnet, valueColor = Theme.ink, monospace = true)
+                DetailField(
+                    "Allowed Scope",
+                    copy.scopeDetail,
+                    valueColor = if (copy.includesPublic) Theme.failed else Theme.ink,
+                    monospace = true,
+                )
                 tunnel.dnsServer?.let { dns ->
                     DetailField("Wi-Fi DNS Server", dns, monospace = true)
                 }
                 DetailField("Duration Limit", formatSeconds(tunnel.ttlSec), monospace = true)
                 DetailField("Idle Timeout", formatSeconds(tunnel.idleTimeoutSec), monospace = true)
+                DetailField(
+                    "How to Stop",
+                    "随时可在应用顶栏、设置 › Edge Tools 或保活通知栏点击「停止」立即断开",
+                )
                 DetailField(
                     "Approval Expires",
                     if (expired) "Expired" else "${remainingSec}s remaining",
@@ -804,7 +876,15 @@ fun EdgeTunnelApprovalSheet(
                 .navigationBarsPadding()
                 .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
                 .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
+            Text(
+                copy.pinnedSummary,
+                color = if (copy.includesPublic) Theme.failed else Theme.secondaryInk,
+                style = mono(11, FontWeight.SemiBold),
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 SquareButton(
                     word = "Deny",
@@ -814,7 +894,13 @@ fun EdgeTunnelApprovalSheet(
                 )
                 SquareButton(
                     word = if (expired) "Expired" else "Allow",
-                    onClick = { onAllow(keepAliveInBackground && notificationsAllowed) },
+                    onClick = {
+                        onAllow(
+                            keepAliveInBackground && notificationsAllowed,
+                            effectivePublicOptIn,
+                            tunnel.publicEgressEpoch,
+                        )
+                    },
                     modifier = Modifier.weight(1f),
                     prominent = true,
                     enabled = !expired,
@@ -922,7 +1008,7 @@ fun EdgeActiveTunnelBanner(
                                 overflow = TextOverflow.Ellipsis,
                             )
                             Text(
-                                "${tunnel.allowedSubnet} · $stateLabel" +
+                                "${formatTunnelScope(tunnel)} · $stateLabel" +
                                     if (tunnel.keepAliveInBackground) " · Keep-Alive" else "",
                                 color = if (multiple) Theme.secondaryInk else Theme.ink,
                                 style = code(12),
@@ -966,6 +1052,96 @@ private fun TunnelStopChip(
             style = mono(12, FontWeight.SemiBold),
         )
     }
+}
+
+internal data class TunnelApprovalCopy(
+    val badge: String,
+    val headline: String,
+    val costNotice: String?,
+    val scopeDetail: String,
+    val stopInstruction: String,
+    val pinnedSummary: String,
+    val includesPublic: Boolean,
+)
+
+/**
+ * Pure, unit-testable consent copy builder (`Edge-Public-Egress-Spec-8076.md` §0/§3, `#8081 ②`):
+ * - Never labels an unconfirmed non-Wi-Fi network as confirmed cellular.
+ * - Keeps scope, public-egress status, potential data cost, duration, and stop instructions unambiguous even with long
+ *   custom requester names or large system font sizes.
+ */
+internal fun tunnelApprovalCopy(
+    tunnel: EdgeTunnelUiItem,
+    allowPublicChecked: Boolean,
+    classic: Boolean = true,
+): TunnelApprovalCopy {
+    val requesterShort = tunnel.requesterName.trim().let { if (it.length > 36) "${it.take(35)}…" else it }
+    val ttlText = formatSeconds(tunnel.ttlSec)
+    val stopLine = "默认关闭；点击 Allow 前不会建立连接。未开后台保活时切后台或锁屏立即断开，随时可在应用顶栏或设置一键停止。"
+
+    if (tunnel.egressMode == EdgeTunnelEgressMode.PUBLIC_ONLY) {
+        val isConfirmedCellular = tunnel.networkTransport == "cellular"
+        val badge = when {
+            isConfirmedCellular && classic -> "蜂窝网络 · 仅公网出口（可能消耗移动流量）"
+            isConfirmedCellular -> "[蜂窝网络 · 仅公网出口 · 可能计费]"
+            classic -> "非 Wi-Fi 网络 · 仅公网出口（如经移动网络可能产生流量费用）"
+            else -> "[非 Wi-Fi · 仅公网出口 · 可能计费]"
+        }
+        val headline = if (isConfirmedCellular) {
+            "$requesterShort 请求通过本机蜂窝网络访问公网地址（不含局域网），最长 $ttlText。"
+        } else {
+            "$requesterShort 请求通过本机非 Wi-Fi 网络访问公网地址（不含局域网），最长 $ttlText。"
+        }
+        val costNotice = if (isConfirmedCellular) {
+            "当前为移动蜂窝网络，放行公网出口可能产生移动流量费用；始终拦截回环、本机 IP、云元数据、Fake-IP 与私网。"
+        } else {
+            "当前未连接私有 Wi-Fi（未确认为蜂窝或以太网，如经移动网络或热点可能产生流量费用）；始终拦截回环、本机 IP、云元数据、Fake-IP 与私网。"
+        }
+        val pinned = if (isConfirmedCellular) {
+            "本次范围：仅公网出口（蜂窝 · 可能计费）· 最长 $ttlText · 顶栏可随时停止"
+        } else {
+            "本次范围：仅公网出口（非 Wi-Fi · 可能计费）· 最长 $ttlText · 顶栏可随时停止"
+        }
+        return TunnelApprovalCopy(
+            badge = badge,
+            headline = headline,
+            costNotice = costNotice,
+            scopeDetail = "仅公网出口（无局域网访问）",
+            stopInstruction = stopLine,
+            pinnedSummary = pinned,
+            includesPublic = true,
+        )
+    }
+
+    val subnet = tunnel.allowedSubnet ?: "当前 Wi-Fi 局域网"
+    val includesPublic = allowPublicChecked && tunnel.canOptIntoPublicEgress
+    return if (includesPublic) {
+        TunnelApprovalCopy(
+            badge = if (classic) "Wi-Fi 局域网 + 公网出口" else "[WI-FI 局域网 + 公网出口]",
+            headline = "$requesterShort 请求访问 $subnet 并同时放行公网出口，最长 $ttlText。",
+            costNotice = "已勾选本次放行公网出口：如当前 Wi-Fi 为个人热点或计费网络可能产生流量费用；仍严格拦截非当前子网私网、回环、云元数据与 Fake-IP。",
+            scopeDetail = "$subnet + 公网出口",
+            stopInstruction = stopLine,
+            pinnedSummary = "本次范围：$subnet + 公网出口（可能计费）· 最长 $ttlText · 顶栏可随时停止",
+            includesPublic = true,
+        )
+    } else {
+        TunnelApprovalCopy(
+            badge = if (classic) "Temporary Wi-Fi Jump Tunnel" else "[JUMP TUNNEL REQUEST]",
+            headline = "$requesterShort 请求仅访问当前 Wi-Fi 局域网 $subnet（不含公网），最长 $ttlText。",
+            costNotice = null,
+            scopeDetail = "$subnet（仅当前 Wi-Fi 局域网，不含公网）",
+            stopInstruction = stopLine,
+            pinnedSummary = "本次范围：仅局域网 $subnet（不含公网）· 最长 $ttlText · 顶栏可随时停止",
+            includesPublic = false,
+        )
+    }
+}
+
+internal fun formatTunnelScope(tunnel: EdgeTunnelUiItem): String = when (tunnel.egressMode) {
+    EdgeTunnelEgressMode.LAN_ONLY -> tunnel.allowedSubnet ?: "LAN"
+    EdgeTunnelEgressMode.PUBLIC_ONLY -> "仅公网出口"
+    EdgeTunnelEgressMode.LAN_AND_PUBLIC -> "${tunnel.allowedSubnet ?: "LAN"} + 公网"
 }
 
 private fun formatSeconds(sec: Int): String = when {

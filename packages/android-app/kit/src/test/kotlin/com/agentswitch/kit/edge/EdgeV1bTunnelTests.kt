@@ -1552,6 +1552,384 @@ class EdgeV1bTunnelTests {
     }
 
     // =========================================================================
+    // 10. Opt-In Cellular / Public Egress (`#8076`, `#8081 ①–③`, `#8083 1)–5)`)
+    // =========================================================================
+
+    @Test
+    fun publicEgressDefaultOffAndCellularPublicOnlyAclsAndDial(): Unit = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val echoServer = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
+        val echoPort = echoServer.localPort
+        val echoThread = Thread {
+            while (!echoServer.isClosed) {
+                val client = try { echoServer.accept() } catch (_: Throwable) { break }
+                Thread {
+                    client.use { s ->
+                        val buf = ByteArray(1024)
+                        val n = s.getInputStream().read(buf)
+                        if (n > 0) {
+                            s.getOutputStream().write(buf, 0, n)
+                            s.getOutputStream().flush()
+                        }
+                    }
+                }.start()
+            }
+        }.apply { isDaemon = true; start() }
+
+        try {
+            val clock = FakeBootClock(10_000L)
+            val wall = AtomicLong(System.currentTimeMillis())
+            val fakeHttp = FakeTunnelHttpTransport(echoEgressMode = true)
+            val fakeWsConnector = FakeWsConnector()
+            val api = makeApi(fakeHttp)
+
+            val defaultFactory = TrackingSocketFactory()
+            val lockdown = AtomicBoolean(false)
+            val dnsResults = java.util.concurrent.atomic.AtomicReference<List<InetAddress>>(emptyList())
+            val cellularBinding = FakeCellularBinding(
+                networkEpoch = "net:cellular:cell-1",
+                socketFactory = defaultFactory,
+                localIps = setOf("100.70.1.9", "198.51.100.77", "203.0.113.5", "8.8.4.4"),
+                vpnLockdownProvider = { lockdown.get() },
+                resolveProvider = { dnsResults.get() },
+                transport = "cellular",
+            )
+
+            val manager = EdgeTunnelManager(
+                scope = scope,
+                networkProvider = { cellularBinding },
+                forbiddenPortsProvider = { setOf(4713, 4714) },
+                bootMonoMs = clock::now,
+                wallNowMs = wall::get,
+                wsConnector = fakeWsConnector,
+                watchdogIntervalMs = 60_000L,
+                testAllowedPublicLoopbackTargets = setOf("127.0.0.1"),
+            )
+            manager.onGateChanged(EdgeGateState(enabled = true, isForeground = true, isDeviceUnlocked = true, isAppUnlocked = true))
+
+            // 1) Default OFF: cellular request is immediately denied `edge_wifi_unavailable` (exact v1.8.8 behavior).
+            manager.onTunnelOpenRequested(
+                api, "fp1", "pe-1",
+                EdgeTunnelOpenRequest("tun-cell-off", "pe-1", "net:cellular:cell-1", "Mac", "Term", 300, 180, wall.get() + 60_000L),
+            )
+            assertNull(manager.snapshot().pendingApproval)
+            waitUntil { fakeHttp.acceptCalls.any { it.first == "tun-cell-off" && it.second["errorCode"]?.jsonPrimitive?.content == "edge_wifi_unavailable" } }
+
+            // 2) Enable Settings master switch -> cellular with explicit dnsServer MUST fail `edge_bad_request` (#8083 3).
+            manager.updateAllowPublicEgress(true)
+            manager.onTunnelOpenRequested(
+                api, "fp1", "pe-1",
+                EdgeTunnelOpenRequest("tun-cell-dns", "pe-1", "net:cellular:cell-1", "Mac", "Term", 300, 180, wall.get() + 60_000L, dnsServer = "192.168.1.1"),
+            )
+            assertNull(manager.snapshot().pendingApproval)
+            waitUntil { fakeHttp.acceptCalls.any { it.first == "tun-cell-dns" && it.second["errorCode"]?.jsonPrimitive?.content == "edge_bad_request" } }
+
+            // 3) Cellular VPN lockdown (with wifiInfo == null) MUST immediately fail `edge_vpn_lockdown` (#8083 1).
+            lockdown.set(true)
+            manager.onTunnelOpenRequested(
+                api, "fp1", "pe-1",
+                EdgeTunnelOpenRequest("tun-cell-lockdown", "pe-1", "net:cellular:cell-1", "Mac", "Term", 300, 180, wall.get() + 60_000L),
+            )
+            assertNull(manager.snapshot().pendingApproval)
+            waitUntil { fakeHttp.acceptCalls.any { it.first == "tun-cell-lockdown" && it.second["errorCode"]?.jsonPrimitive?.content == "edge_vpn_lockdown" } }
+            lockdown.set(false)
+
+            // 4) Cellular request succeeds even with localNetworkPermission="denied" -> enters PUBLIC_ONLY pending with allowedSubnet=null!
+            manager.onTunnelOpenRequested(
+                api, "fp1", "pe-1",
+                EdgeTunnelOpenRequest("tun-cell-ok", "pe-1", "net:cellular:cell-1", "Mac Studio", "ssh-pub", 300, 180, wall.get() + 60_000L),
+            )
+            val pending = manager.snapshot().pendingApproval
+            assertNotNull(pending)
+            assertEquals(EdgeTunnelEgressMode.PUBLIC_ONLY, pending.egressMode)
+            assertNull(pending.allowedSubnet)
+            assertEquals("cellular", pending.networkTransport)
+            assertFalse(pending.canOptIntoPublicEgress)
+
+            assertTrue(manager.approveTunnel("tun-cell-ok", expectedPublicEgressEpoch = pending.publicEgressEpoch))
+            waitUntil { fakeWsConnector.connectCount.get() == 1 }
+            val acceptBody = fakeHttp.acceptCalls.last { it.first == "tun-cell-ok" }.second
+            assertEquals("public_only", acceptBody["egressMode"]?.jsonPrimitive?.content)
+            assertNull(acceptBody["allowedSubnet"], "public_only must NOT send a fake allowedSubnet")
+            val ws = fakeWsConnector.openLast()
+            assertEquals(EdgeTunnelEgressMode.PUBLIC_ONLY, manager.snapshot().primaryActive?.egressMode)
+
+            // 5) Live TCP dial over default socketFactory + round-trip data + peer IP/port check!
+            ws.deliverFromServer(EdgeTunnelCodec.encodeOpen(1L, EdgeTunnelOpenPayload("127.0.0.1", echoPort, "ipv4")))
+            val okFrame = assertIs<EdgeTunnelCodec.Frame.OpenOk>(ws.awaitFrame(1L))
+            assertEquals("127.0.0.1", okFrame.payload.connectedIp)
+            assertEquals(echoPort, okFrame.payload.connectedPort)
+            assertTrue(defaultFactory.createdCount.get() >= 1)
+            ws.deliverFromServer(EdgeTunnelCodec.encodeData(1L, "hello-public".toByteArray()))
+            val dataFrame = assertIs<EdgeTunnelCodec.Frame.Data>(ws.awaitFrame(1L))
+            assertEquals("hello-public", String(dataFrame.data))
+            ws.deliverFromServer(EdgeTunnelCodec.encodeRst(1L, EdgeTunnelRstReason.EOF))
+
+            // 6) Hard ACLs on PUBLIC_ONLY: block RFC1918, ULA, metadata, CGNAT, Fake-IP, multicast, broadcast, own localIps, forbiddenPorts, .localhost, .local, ::ffff:
+            val blockedOpens = listOf(
+                EdgeTunnelOpenPayload("192.168.1.1", 80, "ipv4"),
+                EdgeTunnelOpenPayload("10.0.0.1", 22, "ipv4"),
+                EdgeTunnelOpenPayload("172.16.0.1", 443, "ipv4"),
+                EdgeTunnelOpenPayload("fd00::10", 80, "ipv6"),
+                EdgeTunnelOpenPayload("169.254.169.254", 80, "ipv4"),
+                EdgeTunnelOpenPayload("100.100.100.200", 80, "ipv4"),
+                EdgeTunnelOpenPayload("fd00:ec2::254", 80, "ipv6"),
+                EdgeTunnelOpenPayload("fe80::1", 80, "ipv6"),
+                EdgeTunnelOpenPayload("100.64.0.1", 80, "ipv4"),
+                EdgeTunnelOpenPayload("198.18.0.1", 443, "ipv4"),
+                EdgeTunnelOpenPayload("224.0.0.1", 80, "ipv4"),
+                EdgeTunnelOpenPayload("255.255.255.255", 80, "ipv4"),
+                EdgeTunnelOpenPayload("::ffff:1.1.1.1", 443, "ipv6"),
+                EdgeTunnelOpenPayload("8.8.4.4", 443, "ipv4"), // in cellular localInterfaceIps (#8083 2)
+                EdgeTunnelOpenPayload("1.1.1.1", 4713, "ipv4"), // paired control port
+                EdgeTunnelOpenPayload("localhost", 80, "domain"),
+                EdgeTunnelOpenPayload("api.localhost", 80, "domain"),
+                EdgeTunnelOpenPayload("printer.local", 9100, "domain"),
+            )
+            var sid = 2L
+            for (payload in blockedOpens) {
+                ws.deliverFromServer(EdgeTunnelCodec.encodeOpen(sid, payload))
+                val err = assertIs<EdgeTunnelCodec.Frame.OpenErr>(ws.awaitFrame(sid), "expected acl_denied for $payload")
+                assertEquals(EdgeTunnelOpenErrorCode.ACL_DENIED.wire, err.payload.code, "payload=$payload")
+                sid++
+            }
+
+            // 7) Mixed DNS answers (public + Fake-IP or public + RFC1918) MUST reject entire OPEN with acl_denied (#8083 3).
+            dnsResults.set(listOf(InetAddress.getByName("1.1.1.1"), InetAddress.getByName("198.18.0.2")))
+            ws.deliverFromServer(EdgeTunnelCodec.encodeOpen(sid, EdgeTunnelOpenPayload("mixed-fake.example.com", 443, "domain")))
+            assertEquals(EdgeTunnelOpenErrorCode.ACL_DENIED.wire, assertIs<EdgeTunnelCodec.Frame.OpenErr>(ws.awaitFrame(sid)).payload.code)
+            sid++
+
+            dnsResults.set(listOf(InetAddress.getByName("1.1.1.1"), InetAddress.getByName("192.168.1.5")))
+            ws.deliverFromServer(EdgeTunnelCodec.encodeOpen(sid, EdgeTunnelOpenPayload("mixed-lan.example.com", 443, "domain")))
+            assertEquals(EdgeTunnelOpenErrorCode.ACL_DENIED.wire, assertIs<EdgeTunnelCodec.Frame.OpenErr>(ws.awaitFrame(sid)).payload.code)
+            sid++
+
+            // Pure public DNS answer pointing at test loopback server succeeds!
+            dnsResults.set(listOf(InetAddress.getByName("127.0.0.1")))
+            ws.deliverFromServer(EdgeTunnelCodec.encodeOpen(sid, EdgeTunnelOpenPayload("ok.example.com", echoPort, "domain")))
+            assertIs<EdgeTunnelCodec.Frame.OpenOk>(ws.awaitFrame(sid))
+            ws.deliverFromServer(EdgeTunnelCodec.encodeRst(sid, EdgeTunnelRstReason.EOF))
+
+            // 8) Same cellular networkEpoch refresh does NOT spuriously drop PUBLIC_ONLY; VPN lockdown mid-session revokes immediately (#8083 1).
+            manager.onNetworkChanged()
+            assertEquals(1, manager.activeNonTerminalCount)
+            lockdown.set(true)
+            manager.onWake()
+            assertEquals(0, manager.activeNonTerminalCount)
+            assertEquals(EdgeErrorCode.EDGE_VPN_LOCKDOWN.wire, manager.snapshot().lastCloseReason)
+            assertTrue(ws.closed.get())
+            waitUntil { defaultFactory.openCount.get() == 0 }
+        } finally {
+            runCatching { echoServer.close() }
+            echoThread.interrupt()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun wifiLanAndPublicDualRoutingSettingsRevocationEpochGuardAndBackwardCompat(): Unit = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val echoServer = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
+        val echoPort = echoServer.localPort
+        val echoThread = Thread {
+            while (!echoServer.isClosed) {
+                val client = try { echoServer.accept() } catch (_: Throwable) { break }
+                Thread {
+                    client.use { s ->
+                        val buf = ByteArray(1024)
+                        val n = s.getInputStream().read(buf)
+                        if (n > 0) {
+                            s.getOutputStream().write(buf, 0, n)
+                            s.getOutputStream().flush()
+                        }
+                    }
+                }.start()
+            }
+        }.apply { isDaemon = true; start() }
+
+        try {
+            val clock = FakeBootClock(10_000L)
+            val wall = AtomicLong(System.currentTimeMillis())
+            val fakeHttp = FakeTunnelHttpTransport(echoEgressMode = true)
+            val fakeWsConnector = FakeWsConnector()
+            val api = makeApi(fakeHttp)
+
+            val wifiFactory = TrackingSocketFactory()
+            val publicFactory = TrackingSocketFactory()
+            val dualBinding = FakeDualRouteWifiBinding(
+                networkEpoch = "net:wifi:dual-1",
+                defaultSocketFactory = publicFactory,
+                wifiOnlySocketFactory = wifiFactory,
+            )
+
+            val manager = EdgeTunnelManager(
+                scope = scope,
+                networkProvider = { dualBinding },
+                forbiddenPortsProvider = { setOf(4713, 4714) },
+                bootMonoMs = clock::now,
+                wallNowMs = wall::get,
+                wsConnector = fakeWsConnector,
+                watchdogIntervalMs = 60_000L,
+                testAllowedLoopbackTargets = emptySet(),
+                testAllowedPublicLoopbackTargets = setOf("127.0.0.1"),
+            )
+            manager.onGateChanged(EdgeGateState(enabled = true, isForeground = true, isDeviceUnlocked = true, isAppUnlocked = true))
+            manager.updateAllowPublicEgress(true)
+
+            // 1) Epoch bounce guard (#8081 ①, #8083 5): Wi-Fi pending tunnel + OFF -> ON invalidates stale opt-in click!
+            manager.onTunnelOpenRequested(api, "fp1", "pe-1", sampleRequest("tun-wifi-epoch", "net:wifi:dual-1"))
+            val p0 = manager.snapshot().pendingApproval!!
+            assertEquals(EdgeTunnelEgressMode.LAN_ONLY, p0.egressMode)
+            assertTrue(p0.canOptIntoPublicEgress)
+            val staleEpoch = p0.publicEgressEpoch
+
+            manager.updateAllowPublicEgress(false)
+            val pOff = manager.snapshot().pendingApproval!!
+            assertFalse(pOff.canOptIntoPublicEgress)
+            assertTrue(pOff.publicEgressEpoch > staleEpoch)
+
+            manager.updateAllowPublicEgress(true)
+            val pOnAgain = manager.snapshot().pendingApproval!!
+            assertTrue(pOnAgain.canOptIntoPublicEgress)
+            assertTrue(pOnAgain.publicEgressEpoch > pOff.publicEgressEpoch)
+
+            // Stale delayed click with old epoch MUST return false and NOT activate!
+            assertFalse(manager.approveTunnel("tun-wifi-epoch", allowPublicEgress = true, expectedPublicEgressEpoch = staleEpoch))
+            assertEquals(EdgeTunnelState.PENDING_APPROVAL, manager.snapshot().pendingApproval?.state)
+
+            // Fresh approval with current epoch activates LAN_AND_PUBLIC!
+            assertTrue(manager.approveTunnel("tun-wifi-epoch", allowPublicEgress = true, expectedPublicEgressEpoch = pOnAgain.publicEgressEpoch))
+            waitUntil { fakeWsConnector.connectCount.get() == 1 }
+            val wsDual = fakeWsConnector.openLast()
+            assertEquals(EdgeTunnelEgressMode.LAN_AND_PUBLIC, manager.snapshot().activeTunnels.first { it.tunnelId == "tun-wifi-epoch" }.egressMode)
+
+            // Verify LAN_AND_PUBLIC routes public IP over default socketFactory (NOT wifiFactory!) and blocks out-of-subnet private IP (10.0.0.5) & CGNAT & Fake-IP!
+            assertEquals(true, manager.classifyAllowedTargetRoute(EdgeSsrfGuard.normalizeIp("192.168.31.10")!!, EdgeTunnelEgressMode.LAN_AND_PUBLIC, dualBinding.wifiInfo(), setOf("192.168.31.42")))
+            assertEquals(false, manager.classifyAllowedTargetRoute(EdgeSsrfGuard.normalizeIp("1.1.1.1")!!, EdgeTunnelEgressMode.LAN_AND_PUBLIC, dualBinding.wifiInfo(), setOf("192.168.31.42")))
+            assertNull(manager.classifyAllowedTargetRoute(EdgeSsrfGuard.normalizeIp("10.0.0.5")!!, EdgeTunnelEgressMode.LAN_AND_PUBLIC, dualBinding.wifiInfo(), setOf("192.168.31.42")))
+            assertNull(manager.classifyAllowedTargetRoute(EdgeSsrfGuard.normalizeIp("100.64.0.1")!!, EdgeTunnelEgressMode.LAN_AND_PUBLIC, dualBinding.wifiInfo(), setOf("192.168.31.42")))
+            assertNull(manager.classifyAllowedTargetRoute(EdgeSsrfGuard.normalizeIp("198.18.0.1")!!, EdgeTunnelEgressMode.LAN_AND_PUBLIC, dualBinding.wifiInfo(), setOf("192.168.31.42")))
+
+            val beforeWifiCreates = wifiFactory.createdCount.get()
+            wsDual.deliverFromServer(EdgeTunnelCodec.encodeOpen(1L, EdgeTunnelOpenPayload("127.0.0.1", echoPort, "ipv4")))
+            assertIs<EdgeTunnelCodec.Frame.OpenOk>(wsDual.awaitFrame(1L))
+            assertEquals(beforeWifiCreates, wifiFactory.createdCount.get(), "public target must dial via default route, NOT wifiSocketFactory")
+            assertTrue(publicFactory.createdCount.get() >= 1)
+            wsDual.deliverFromServer(EdgeTunnelCodec.encodeRst(1L, EdgeTunnelRstReason.EOF))
+
+            // 2) Coexist 1 LAN_ONLY active tunnel + 1 LAN_AND_PUBLIC active tunnel -> master switch OFF revokes ONLY LAN_AND_PUBLIC, sparing LAN_ONLY!
+            manager.onTunnelOpenRequested(api, "fp1", "pe-1", sampleRequest("tun-lan-only", "net:wifi:dual-1"))
+            assertTrue(manager.approveTunnel("tun-lan-only", allowPublicEgress = false))
+            waitUntil { fakeWsConnector.connectCount.get() == 2 }
+            val wsLanOnly = fakeWsConnector.openLast()
+            assertEquals(2, manager.snapshot().activeTunnels.size)
+
+            manager.updateAllowPublicEgress(false)
+            assertTrue(wsDual.closed.get(), "LAN_AND_PUBLIC must close immediately when master switch turns OFF")
+            assertFalse(wsLanOnly.closed.get(), "LAN_ONLY tunnel must stay untouched when master switch turns OFF")
+            assertEquals(listOf("tun-lan-only"), manager.snapshot().activeTunnels.map { it.tunnelId })
+            assertEquals("egress_disabled", manager.snapshot().lastCloseReason)
+            waitUntil { fakeHttp.closeCalls.any { it.first == "tun-wifi-epoch" && it.second["reason"]?.jsonPrimitive?.content == "egress_disabled" } }
+            manager.closeTunnel("tun-lan-only")
+
+            // 3) In-flight ACCEPTED revocation across OFF -> ON bounce (#8081 ①, #8083 5): late /accept MUST NOT activate!
+            val acceptEntered = java.util.concurrent.CountDownLatch(1)
+            val acceptRelease = java.util.concurrent.CountDownLatch(1)
+            val pausedHttp = FakeTunnelHttpTransport(echoEgressMode = true, onAcceptPause = {
+                acceptEntered.countDown()
+                acceptRelease.await(3, TimeUnit.SECONDS)
+            })
+            val pausedApi = makeApi(pausedHttp)
+            manager.updateAllowPublicEgress(true)
+            manager.onTunnelOpenRequested(pausedApi, "fp1", "pe-1", sampleRequest("tun-inflight-bounce", "net:wifi:dual-1"))
+            val pBounce = manager.snapshot().pendingApproval!!
+            assertTrue(manager.approveTunnel("tun-inflight-bounce", allowPublicEgress = true, expectedPublicEgressEpoch = pBounce.publicEgressEpoch))
+            assertTrue(acceptEntered.await(3, TimeUnit.SECONDS))
+            // Bounce OFF -> ON while /accept is in flight!
+            manager.updateAllowPublicEgress(false)
+            manager.updateAllowPublicEgress(true)
+            val wsCountBeforeRelease = fakeWsConnector.connectCount.get()
+            acceptRelease.countDown()
+            waitUntil { pausedHttp.closeCalls.any { it.first == "tun-inflight-bounce" } }
+            assertEquals(wsCountBeforeRelease, fakeWsConnector.connectCount.get(), "late /accept callback after OFF->ON bounce must NEVER attach WS")
+            assertEquals(0, manager.activeNonTerminalCount)
+
+            // 4) Two-way backward compatibility (#8081 ③, #8083 4):
+            // 4a) New phone -> Old v1.8.8 Daemon (omits egressMode): LAN_AND_PUBLIC downgrades to LAN_ONLY & blocks public!
+            val oldDaemonHttp = FakeTunnelHttpTransport(echoEgressMode = false)
+            val oldDaemonApi = makeApi(oldDaemonHttp)
+            manager.onTunnelOpenRequested(oldDaemonApi, "fp1", "pe-1", sampleRequest("tun-old-daemon-wifi", "net:wifi:dual-1"))
+            val pOld = manager.snapshot().pendingApproval!!
+            assertTrue(manager.approveTunnel("tun-old-daemon-wifi", allowPublicEgress = true, expectedPublicEgressEpoch = pOld.publicEgressEpoch))
+            waitUntil { fakeWsConnector.connectCount.get() == wsCountBeforeRelease + 1 }
+            val wsOld = fakeWsConnector.openLast()
+            assertEquals(EdgeTunnelEgressMode.LAN_ONLY, manager.snapshot().primaryActive?.egressMode, "missing egressMode from old Daemon must downgrade LAN_AND_PUBLIC -> LAN_ONLY")
+            wsOld.deliverFromServer(EdgeTunnelCodec.encodeOpen(1L, EdgeTunnelOpenPayload("1.1.1.1", 443, "ipv4")))
+            assertEquals(EdgeTunnelOpenErrorCode.ACL_DENIED.wire, assertIs<EdgeTunnelCodec.Frame.OpenErr>(wsOld.awaitFrame(1L)).payload.code)
+            manager.closeTunnel("tun-old-daemon-wifi")
+
+            // 4b) #8084: PUBLIC_ONLY approved + old v1.8.8 Daemon reply (omits egressMode) -> MUST abort with `egress_unsupported`, NEVER open WS or fall back to LAN!
+            val cellularOnlyBinding = FakeCellularBinding(
+                networkEpoch = "net:cellular:old-daemon",
+                socketFactory = publicFactory,
+                transport = "cellular",
+            )
+            val oldCellManager = EdgeTunnelManager(
+                scope = scope,
+                networkProvider = { cellularOnlyBinding },
+                bootMonoMs = clock::now,
+                wallNowMs = wall::get,
+                wsConnector = fakeWsConnector,
+                watchdogIntervalMs = 60_000L,
+            )
+            oldCellManager.onGateChanged(EdgeGateState(enabled = true, isForeground = true, isDeviceUnlocked = true, isAppUnlocked = true))
+            oldCellManager.updateAllowPublicEgress(true)
+            val wsBeforeOldCell = fakeWsConnector.connectCount.get()
+            oldCellManager.onTunnelOpenRequested(
+                oldDaemonApi, "fp1", "pe-1",
+                EdgeTunnelOpenRequest("tun-old-daemon-cell", "pe-1", "net:cellular:old-daemon", "Mac", "Term", 300, 180, wall.get() + 60_000L),
+            )
+            val pOldCell = oldCellManager.snapshot().pendingApproval!!
+            assertEquals(EdgeTunnelEgressMode.PUBLIC_ONLY, pOldCell.egressMode)
+            assertTrue(oldCellManager.approveTunnel("tun-old-daemon-cell", expectedPublicEgressEpoch = pOldCell.publicEgressEpoch))
+            waitUntil { oldCellManager.activeNonTerminalCount == 0 && oldDaemonHttp.closeCalls.any { it.first == "tun-old-daemon-cell" } }
+            assertEquals("egress_unsupported", oldCellManager.snapshot().lastCloseReason)
+            assertEquals(wsBeforeOldCell, fakeWsConnector.connectCount.get(), "#8084: PUBLIC_ONLY + old Daemon must NEVER attach WS")
+            assertTrue(oldCellManager.snapshot().activeTunnels.isEmpty())
+
+            // 4c) #8087: Denied PUBLIC_ONLY request never appears in activeTunnels or claims public egress approved.
+            oldCellManager.onTunnelOpenRequested(
+                oldDaemonApi, "fp1", "pe-1",
+                EdgeTunnelOpenRequest("tun-cell-denied", "pe-1", "net:cellular:old-daemon", "Mac", "Term", 300, 180, wall.get() + 60_000L),
+            )
+            assertEquals(EdgeTunnelEgressMode.PUBLIC_ONLY, oldCellManager.snapshot().pendingApproval?.egressMode)
+            oldCellManager.denyTunnel("tun-cell-denied")
+            assertNull(oldCellManager.snapshot().pendingApproval)
+            assertTrue(oldCellManager.snapshot().activeTunnels.isEmpty())
+            assertEquals(EdgeErrorCode.EDGE_DENIED.wire, oldCellManager.snapshot().lastCloseReason)
+            waitUntil { oldDaemonHttp.acceptCalls.any { it.first == "tun-cell-denied" && it.second["decision"]?.jsonPrimitive?.content == "deny" } }
+
+            // 4d) Reconcile matrix: old Daemon omitting egressMode rejects PUBLIC_ONLY; server cannot escalate LAN_ONLY -> LAN_AND_PUBLIC!
+            assertEquals(EdgeTunnelEgressMode.LAN_ONLY, EdgeTunnelManager.reconcileServerEgressMode(EdgeTunnelEgressMode.LAN_ONLY, null))
+            assertEquals(EdgeTunnelEgressMode.LAN_ONLY, EdgeTunnelManager.reconcileServerEgressMode(EdgeTunnelEgressMode.LAN_AND_PUBLIC, null))
+            assertNull(EdgeTunnelManager.reconcileServerEgressMode(EdgeTunnelEgressMode.PUBLIC_ONLY, null))
+            assertNull(EdgeTunnelManager.reconcileServerEgressMode(EdgeTunnelEgressMode.LAN_ONLY, "lan_and_public"))
+            assertNull(EdgeTunnelManager.reconcileServerEgressMode(EdgeTunnelEgressMode.LAN_ONLY, "public_only"))
+            assertNull(EdgeTunnelManager.reconcileServerEgressMode(EdgeTunnelEgressMode.PUBLIC_ONLY, "lan_only"))
+            assertNull(EdgeTunnelManager.reconcileServerEgressMode(EdgeTunnelEgressMode.LAN_AND_PUBLIC, "bogus"))
+            assertEquals(EdgeTunnelEgressMode.LAN_AND_PUBLIC, EdgeTunnelManager.reconcileServerEgressMode(EdgeTunnelEgressMode.LAN_AND_PUBLIC, "lan_and_public"))
+            assertEquals(EdgeTunnelEgressMode.PUBLIC_ONLY, EdgeTunnelManager.reconcileServerEgressMode(EdgeTunnelEgressMode.PUBLIC_ONLY, "public_only"))
+
+            waitUntil { publicFactory.openCount.get() == 0 && wifiFactory.openCount.get() == 0 }
+        } finally {
+            runCatching { echoServer.close() }
+            echoThread.interrupt()
+            scope.cancel()
+        }
+    }
+
+    // =========================================================================
     // Test Helpers & Fakes
     // =========================================================================
 
@@ -1661,7 +2039,61 @@ class EdgeV1bTunnelTests {
         }
     }
 
-    private class FakeTunnelHttpTransport : HTTPTransport {
+    private class FakeCellularBinding(
+        override val networkEpoch: String?,
+        override val socketFactory: SocketFactory,
+        private val localIps: Set<String> = emptySet(),
+        private val vpnLockdownProvider: () -> Boolean = { false },
+        private val resolveProvider: (String) -> List<InetAddress> = { emptyList() },
+        private val transport: String = "cellular",
+    ) : EdgeNetworkBinding {
+        private val lost = AtomicBoolean(false)
+        override val wifiSocketFactory: SocketFactory? = null
+        override fun resolveAll(hostname: String): List<InetAddress> = resolveProvider(hostname)
+        override fun isLost(): Boolean = lost.get()
+        override fun isWifiLost(): Boolean = true
+        override fun isVpnLockdown(): Boolean = vpnLockdownProvider()
+        override fun networkTransport(): String = transport
+        override fun localNetworkPermission(): String = "denied"
+        override fun localInterfaceIps(): Set<String> = localIps
+        override fun observeNetPath(): JsonObject = buildJsonObject {}
+        override fun wifiInfo(): EdgeWifiInfo? = null
+    }
+
+    private class FakeDualRouteWifiBinding(
+        override val networkEpoch: String?,
+        private val defaultSocketFactory: SocketFactory,
+        private val wifiOnlySocketFactory: SocketFactory,
+        private val wifiIpv4: String = "192.168.31.42",
+        private val wifiPrefix: Int = 24,
+    ) : EdgeNetworkBinding {
+        override val socketFactory: SocketFactory get() = defaultSocketFactory
+        override val wifiSocketFactory: SocketFactory get() = wifiOnlySocketFactory
+        override fun resolveAll(hostname: String): List<InetAddress> = emptyList()
+        override fun isLost(): Boolean = false
+        override fun isWifiLost(): Boolean = false
+        override fun networkTransport(): String = "wifi"
+        override fun localNetworkPermission(): String = "granted"
+        override fun localInterfaceIps(): Set<String> = setOf(wifiIpv4)
+        override fun observeNetPath(): JsonObject = buildJsonObject {}
+        override fun wifiInfo(): EdgeWifiInfo = EdgeWifiInfo(
+            available = true,
+            interfaceName = "wlan0",
+            ipv4 = wifiIpv4,
+            prefixLength = wifiPrefix,
+            cidr = EdgeSsrfGuard.ipv4SubnetCidr(wifiIpv4, wifiPrefix),
+            ipv6 = emptyList(),
+            gateway = "192.168.31.1",
+            dnsServers = emptyList(),
+            vpnActive = false,
+            vpnLockdown = false,
+        )
+    }
+
+    private class FakeTunnelHttpTransport(
+        private val echoEgressMode: Boolean = false,
+        private val onAcceptPause: (() -> Unit)? = null,
+    ) : HTTPTransport {
         val acceptCalls = CopyOnWriteArrayList<Pair<String, JsonObject>>()
         val closeCalls = CopyOnWriteArrayList<Pair<String, JsonObject>>()
 
@@ -1674,7 +2106,16 @@ class EdgeV1bTunnelTests {
             if (parts.size == 4 && parts[0] == "edge" && parts[1] == "tunnels" && parts[3] == "accept") {
                 val id = parts[2]
                 acceptCalls.add(id to bodyObj)
-                val reply = """{"ok":true,"tunnelId":"$id","attachToken":"tok-$id","wsPath":"/edge/tunnel/ws","expiresAt":0,"idleTimeoutSec":180}"""
+                if (bodyObj["decision"]?.jsonPrimitive?.content == "approve") {
+                    onAcceptPause?.invoke()
+                }
+                val modeField = if (echoEgressMode) {
+                    val reqMode = bodyObj["egressMode"]?.jsonPrimitive?.content
+                    if (reqMode != null) ""","egressMode":"$reqMode"""" else ""
+                } else {
+                    ""
+                }
+                val reply = """{"ok":true,"tunnelId":"$id","attachToken":"tok-$id","wsPath":"/edge/tunnel/ws","expiresAt":0,"idleTimeoutSec":180$modeField}"""
                 return reply.toByteArray() to HTTPResponse(200)
             }
             if (parts.size == 4 && parts[0] == "edge" && parts[1] == "tunnels" && parts[3] == "close") {

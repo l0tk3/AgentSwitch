@@ -34,6 +34,22 @@ enum class EdgeTunnelOpenErrorCode(val wire: String) {
     }
 }
 
+/** Allowed destination egress scope for an in-memory jump-host tunnel (`Edge-Public-Egress-Spec-8076.md` §0, §3). */
+enum class EdgeTunnelEgressMode(val wire: String) {
+    LAN_ONLY("lan_only"),
+    PUBLIC_ONLY("public_only"),
+    LAN_AND_PUBLIC("lan_and_public"),
+    ;
+
+    val allowsPublic: Boolean get() = this != LAN_ONLY
+    val allowsLan: Boolean get() = this != PUBLIC_ONLY
+
+    companion object {
+        private val byWire = entries.associateBy { it.wire }
+        fun fromWire(value: String?): EdgeTunnelEgressMode? = value?.trim()?.let(byWire::get)
+    }
+}
+
 /** Fixed 1-byte reason codes for `0x09 RST` frames (`Edge-v1b-Contract-7846.md` §2.2). */
 enum class EdgeTunnelRstReason(val byteValue: Byte, val wire: String) {
     EOF(0x00, "eof"),
@@ -74,6 +90,7 @@ data class EdgeTunnelAcceptRequest(
     val pairingEpoch: String,
     val networkEpoch: String? = null,
     val allowedSubnet: String? = null,
+    val egressMode: String? = null,
 )
 
 /**
@@ -88,9 +105,10 @@ data class EdgeTunnelAcceptReply(
     val wsPath: String = "/edge/tunnel/ws",
     val expiresAt: Long = 0L,
     val idleTimeoutSec: Int = 0,
+    val egressMode: String? = null,
 ) {
     override fun toString(): String =
-        "EdgeTunnelAcceptReply(ok=$ok, tunnelId=$tunnelId, wsPath=$wsPath, expiresAt=$expiresAt, idleTimeoutSec=$idleTimeoutSec)"
+        "EdgeTunnelAcceptReply(ok=$ok, tunnelId=$tunnelId, wsPath=$wsPath, expiresAt=$expiresAt, idleTimeoutSec=$idleTimeoutSec, egressMode=$egressMode)"
 }
 
 @Serializable
@@ -130,7 +148,11 @@ data class EdgeTunnelUiItem(
     val state: EdgeTunnelState,
     val requesterName: String,
     val requesterLabel: String,
-    val allowedSubnet: String,
+    val allowedSubnet: String?,
+    val egressMode: EdgeTunnelEgressMode = EdgeTunnelEgressMode.LAN_ONLY,
+    val canOptIntoPublicEgress: Boolean = false,
+    val publicEgressEpoch: Long = 0L,
+    val networkTransport: String = "unknown",
     val networkEpoch: String,
     val ttlSec: Int,
     val idleTimeoutSec: Int,

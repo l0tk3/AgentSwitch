@@ -81,6 +81,10 @@ interface EdgeNetworkBinding {
     fun observeNetPath(): JsonObject
     /** Non-PII physical `TRANSPORT_WIFI` snapshot (`null` when no active Wi-Fi interface). */
     fun wifiInfo(): EdgeWifiInfo? = null
+    /** Whether OS VPN lockdown has refused direct non-VPN socket binding on this network (#8083). */
+    fun isVpnLockdown(): Boolean = wifiInfo()?.vpnLockdown == true
+    /** Non-PII OS transport label for the bound network (`"wifi"`, `"cellular"`, `"ethernet"`, `"vpn"`, `"other"`, `"none"`, or `"unknown"`). */
+    fun networkTransport(): String = "unknown"
     /** OS local-network permission state: `"granted" | "undetermined" | "denied"`. */
     fun localNetworkPermission(): String = "granted"
     /** Physical `TRANSPORT_WIFI` socket factory bypassing VPN/Fake-IP (`null` if Wi-Fi unavailable). */

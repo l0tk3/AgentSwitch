@@ -149,6 +149,8 @@ class EdgeTunnelManager(
     private val dnsQueryTimeoutMs: Int = DEFAULT_DNS_QUERY_TIMEOUT_MS,
     /** Tests ONLY: allow dialing local loopback test servers on non-control ports (empty in production). */
     private val testAllowedLoopbackTargets: Set<String> = emptySet(),
+    /** Tests ONLY: allow dialing local loopback test servers as simulated public unicast targets (empty in production). */
+    private val testAllowedPublicLoopbackTargets: Set<String> = emptySet(),
     /** Tests ONLY: optional override for DNS server port (default 53). */
     private val testDnsPort: Int = 53,
     /** Tests ONLY: optional explicit DNS server override when testing local loopback DNS servers. */
@@ -165,6 +167,10 @@ class EdgeTunnelManager(
     private var gate: EdgeGateState = EdgeGateState()
     /** True ONLY while Android's `FollowService` foreground hold is actively running (`Edge-Tunnel-Keepalive-Spec-8010.md` §1.2). */
     private var backgroundServiceActive: Boolean = false
+    /** Master Settings opt-in (`Edge-Public-Egress-Spec-8076.md` §0; default false). */
+    private var allowPublicEgress: Boolean = false
+    /** Monotonic toggle epoch incremented on every master-switch transition to invalidate stale UI callbacks (#8081 ①, #8083 5). */
+    private var publicEgressEpoch: Long = 0L
     private val tunnels = LinkedHashMap<String, TunnelSession>()
     // Bounded in-memory tombstones so stopped/denied/closed tunnelIds can never be re-queued on duplicate SSE (#7947 A1).
     private val closedTunnelIds = LinkedHashSet<String>()
@@ -262,6 +268,74 @@ class EdgeTunnelManager(
         if (changed) onStateChanged(snap)
     }
 
+    /**
+     * Update the phone Settings master switch for cellular/public tunnel egress (`Edge-Public-Egress-Spec-8076.md` §0, §3).
+     * - Increments [publicEgressEpoch] on every transition so stale UI toggles or delayed click callbacks can NEVER
+     *   silently re-authorize public egress after an OFF -> ON bounce (`#8081 ①`, `#8083 5)`).
+     * - Turning `true -> false` immediately revokes ALL pending, in-flight (`ACCEPTED`/`OPENING`), and `ACTIVE` tunnels
+     *   whose `egressMode != LAN_ONLY` with `reason = "egress_disabled"` (`notifyServer = true`), leaving `LAN_ONLY`
+     *   tunnels untouched.
+     */
+    fun updateAllowPublicEgress(enabled: Boolean) {
+        val (plans, changed, snap) = synchronized(stateLock) {
+            if (allowPublicEgress == enabled) {
+                return@synchronized Triple(emptyList<TeardownPlan>(), false, buildSnapshotLocked(sampleBootMonoNoMutateLocked()))
+            }
+            allowPublicEgress = enabled
+            publicEgressEpoch += 1L
+            val nowMono = sampleBootMonoLocked()
+            val td = ArrayList(assertFreshLocked(nowMono))
+            if (!enabled) {
+                val iter = tunnels.values.iterator()
+                while (iter.hasNext()) {
+                    val s = iter.next()
+                    if (s.egressMode != EdgeTunnelEgressMode.LAN_ONLY) {
+                        iter.remove()
+                        td.add(
+                            detachSessionLocked(
+                                session = s,
+                                reason = "egress_disabled",
+                                notifyServer = true,
+                                sendDenyDecision = s.state == EdgeTunnelState.PENDING_APPROVAL,
+                            ),
+                        )
+                    }
+                }
+                if (tunnels.isEmpty()) stopWatchdogLocked()
+            }
+            Triple(td, true, buildSnapshotLocked(nowMono))
+        }
+        executeTeardowns(plans)
+        if (changed) onStateChanged(snap)
+    }
+
+    /** Revoke all LAN-capable tunnels (`LAN_ONLY` / `LAN_AND_PUBLIC`) when OS local-network permission is denied, sparing pure `PUBLIC_ONLY`. */
+    fun onLocalNetworkPermissionDenied() {
+        val (plans, changed, snap) = synchronized(stateLock) {
+            val nowMono = sampleBootMonoLocked()
+            val td = ArrayList(assertFreshLocked(nowMono))
+            val iter = tunnels.values.iterator()
+            while (iter.hasNext()) {
+                val s = iter.next()
+                if (s.egressMode.allowsLan) {
+                    iter.remove()
+                    td.add(
+                        detachSessionLocked(
+                            session = s,
+                            reason = EdgeErrorCode.EDGE_PERMISSION_DENIED.wire,
+                            notifyServer = true,
+                            sendDenyDecision = s.state == EdgeTunnelState.PENDING_APPROVAL,
+                        ),
+                    )
+                }
+            }
+            if (tunnels.isEmpty()) stopWatchdogLocked()
+            Triple(td, td.isNotEmpty(), buildSnapshotLocked(nowMono))
+        }
+        executeTeardowns(plans)
+        if (changed) onStateChanged(snap)
+    }
+
     /** Called on any network change or Wi-Fi loss; immediately revokes tunnels bound to a lost or different networkEpoch (§4.3). */
     fun onNetworkChanged() {
         val currentBinding = networkProvider()
@@ -273,13 +347,23 @@ class EdgeTunnelManager(
             val iter = tunnels.values.iterator()
             while (iter.hasNext()) {
                 val s = iter.next()
-                val drifted = s.binding.isLost() ||
-                    s.binding.isWifiLost() ||
-                    currentBinding == null ||
-                    curEpoch != s.networkEpoch ||
-                    curWifi == null ||
-                    !curWifi.available ||
-                    curWifi.vpnLockdown
+                val drifted = if (s.egressMode == EdgeTunnelEgressMode.PUBLIC_ONLY) {
+                    s.binding.isLost() ||
+                        currentBinding == null ||
+                        currentBinding.isLost() ||
+                        curEpoch != s.networkEpoch ||
+                        currentBinding.isVpnLockdown()
+                } else {
+                    s.binding.isLost() ||
+                        s.binding.isWifiLost() ||
+                        currentBinding == null ||
+                        currentBinding.isLost() ||
+                        curEpoch != s.networkEpoch ||
+                        curWifi == null ||
+                        !curWifi.available ||
+                        curWifi.vpnLockdown ||
+                        currentBinding.isVpnLockdown()
+                }
                 if (drifted) {
                     iter.remove()
                     td.add(detachSessionLocked(s, reason = "network_changed", notifyServer = true))
@@ -399,15 +483,11 @@ class EdgeTunnelManager(
                 immediateDenyCode = EdgeErrorCode.APPROVAL_UNAVAILABLE.wire
                 return@synchronized Triple(td, td.isNotEmpty(), buildSnapshotLocked(nowMono))
             }
-            if (binding == null || binding.isLost() || binding.isWifiLost() || wifi == null || !wifi.available) {
+            if (binding == null || binding.isLost()) {
                 immediateDenyCode = EdgeErrorCode.EDGE_WIFI_UNAVAILABLE.wire
                 return@synchronized Triple(td, td.isNotEmpty(), buildSnapshotLocked(nowMono))
             }
-            if (binding.localNetworkPermission() != "granted") {
-                immediateDenyCode = EdgeErrorCode.EDGE_PERMISSION_DENIED.wire
-                return@synchronized Triple(td, td.isNotEmpty(), buildSnapshotLocked(nowMono))
-            }
-            if (wifi.vpnLockdown) {
+            if (binding.isVpnLockdown()) {
                 immediateDenyCode = EdgeErrorCode.EDGE_VPN_LOCKDOWN.wire
                 return@synchronized Triple(td, td.isNotEmpty(), buildSnapshotLocked(nowMono))
             }
@@ -416,19 +496,44 @@ class EdgeTunnelManager(
                 immediateDenyCode = EdgeErrorCode.EDGE_STALE_EPOCH.wire
                 return@synchronized Triple(td, td.isNotEmpty(), buildSnapshotLocked(nowMono))
             }
-            val allowedSubnet = computeAllowedSubnet(wifi)
-            if (allowedSubnet == null) {
-                immediateDenyCode = EdgeErrorCode.EDGE_WIFI_UNAVAILABLE.wire
-                return@synchronized Triple(td, td.isNotEmpty(), buildSnapshotLocked(nowMono))
+
+            val activeWifi = wifi?.takeIf { !binding.isWifiLost() && it.available }
+            val wifiAllowedSubnet = computeAllowedSubnet(activeWifi)
+            val initialMode: EdgeTunnelEgressMode
+            val allowedSubnet: String?
+            val validatedDns: String?
+
+            if (activeWifi != null && wifiAllowedSubnet != null) {
+                if (binding.localNetworkPermission() != "granted") {
+                    immediateDenyCode = EdgeErrorCode.EDGE_PERMISSION_DENIED.wire
+                    return@synchronized Triple(td, td.isNotEmpty(), buildSnapshotLocked(nowMono))
+                }
+                val localIps = collectOwnIps(binding, activeWifi)
+                validatedDns = request.dnsServer?.let { rawDns ->
+                    validateExplicitDnsServer(rawDns, activeWifi, localIps)
+                }
+                if (request.dnsServer != null && validatedDns == null) {
+                    immediateDenyCode = EdgeErrorCode.EDGE_SSRF_BLOCKED.wire
+                    return@synchronized Triple(td, td.isNotEmpty(), buildSnapshotLocked(nowMono))
+                }
+                initialMode = EdgeTunnelEgressMode.LAN_ONLY
+                allowedSubnet = wifiAllowedSubnet
+            } else {
+                // No active private Wi-Fi: fail closed with `edge_wifi_unavailable` unless Settings opt-in is enabled.
+                if (!allowPublicEgress) {
+                    immediateDenyCode = EdgeErrorCode.EDGE_WIFI_UNAVAILABLE.wire
+                    return@synchronized Triple(td, td.isNotEmpty(), buildSnapshotLocked(nowMono))
+                }
+                // Private LAN DNS server is meaningless without Wi-Fi -> reject `edge_bad_request` (§0.3, #8083 3).
+                if (request.dnsServer != null) {
+                    immediateDenyCode = EdgeErrorCode.EDGE_BAD_REQUEST.wire
+                    return@synchronized Triple(td, td.isNotEmpty(), buildSnapshotLocked(nowMono))
+                }
+                initialMode = EdgeTunnelEgressMode.PUBLIC_ONLY
+                allowedSubnet = null
+                validatedDns = null
             }
-            val localIps = collectOwnIps(binding, wifi)
-            val validatedDns = request.dnsServer?.let { rawDns ->
-                validateExplicitDnsServer(rawDns, wifi, localIps)
-            }
-            if (request.dnsServer != null && validatedDns == null) {
-                immediateDenyCode = EdgeErrorCode.EDGE_SSRF_BLOCKED.wire
-                return@synchronized Triple(td, td.isNotEmpty(), buildSnapshotLocked(nowMono))
-            }
+
             if (tunnelId in tunnels || tunnelId in closedTunnelIds || tunnels.size >= MAX_NON_TERMINAL_TUNNELS) {
                 immediateDenyCode = EdgeErrorCode.EDGE_CONFLICT.wire
                 return@synchronized Triple(td, td.isNotEmpty(), buildSnapshotLocked(nowMono))
@@ -442,6 +547,7 @@ class EdgeTunnelManager(
                 nodeFingerprint = nodeFingerprint,
                 pairingEpoch = pairingEpoch,
                 networkEpoch = currentNetEpoch,
+                networkTransport = binding.networkTransport(),
                 requesterName = requesterName,
                 requesterLabel = requesterLabel,
                 ttlSec = request.ttlSec,
@@ -449,6 +555,8 @@ class EdgeTunnelManager(
                 expiresAtWall = request.expiresAt,
                 dnsServer = validatedDns,
                 allowedSubnet = allowedSubnet,
+                egressMode = initialMode,
+                approvedPublicEgressEpoch = publicEgressEpoch,
                 binding = binding,
                 state = EdgeTunnelState.PENDING_APPROVAL,
                 createdMonoMs = nowMono,
@@ -479,12 +587,19 @@ class EdgeTunnelManager(
     /**
      * Explicit foreground user approval (`Allow` button tap).
      * Runs synchronous inline `assertFresh()` FIRST; returns `false` without activating if expired, locked,
-     * backgrounded, network-drifted, or clock-untrusted.
+     * backgrounded, network-drifted, clock-untrusted, or carrying a stale [expectedPublicEgressEpoch] (`#8081 ①`).
      *
-     * [keepAliveInBackground] defaults to `false` (fail-closed) and only takes effect when opted in on the approval UI
-     * AND `FollowService` is actively running (`Edge-Tunnel-Keepalive-Spec-8010.md` §1.1–§1.2).
+     * - [keepAliveInBackground] defaults to `false` (fail-closed) and only takes effect when opted in on the approval UI
+     *   AND `FollowService` is actively running (`Edge-Tunnel-Keepalive-Spec-8010.md` §1.1–§1.2).
+     * - [allowPublicEgress] defaults to `false` (fail-closed); on Wi-Fi, upgrades `LAN_ONLY` -> `LAN_AND_PUBLIC` ONLY when
+     *   both the phone Settings master switch is ON and [expectedPublicEgressEpoch] (if supplied) matches current epoch.
      */
-    fun approveTunnel(tunnelId: String, keepAliveInBackground: Boolean = false): Boolean {
+    fun approveTunnel(
+        tunnelId: String,
+        keepAliveInBackground: Boolean = false,
+        allowPublicEgress: Boolean = false,
+        expectedPublicEgressEpoch: Long? = null,
+    ): Boolean {
         var acceptArgs: AcceptDispatch? = null
         val (plans, changed, snap) = synchronized(stateLock) {
             val nowMono = sampleBootMonoLocked()
@@ -506,18 +621,14 @@ class EdgeTunnelManager(
             val curBinding = networkProvider()
             val curWifi = curBinding?.wifiInfo()
             if (session.binding.isLost() ||
-                session.binding.isWifiLost() ||
                 curBinding == null ||
-                curBinding.localNetworkPermission() != "granted" ||
+                curBinding.isLost() ||
                 curBinding.networkEpoch != session.networkEpoch ||
-                curWifi == null ||
-                !curWifi.available ||
-                curWifi.vpnLockdown ||
-                computeAllowedSubnet(curWifi) != session.allowedSubnet
+                curBinding.isVpnLockdown()
             ) {
                 tunnels.remove(tunnelId)
-                val reason = if (curBinding?.localNetworkPermission() != "granted") {
-                    EdgeErrorCode.EDGE_PERMISSION_DENIED.wire
+                val reason = if (curBinding?.isVpnLockdown() == true) {
+                    EdgeErrorCode.EDGE_VPN_LOCKDOWN.wire
                 } else {
                     EdgeErrorCode.EDGE_STALE_EPOCH.wire
                 }
@@ -530,6 +641,57 @@ class EdgeTunnelManager(
                 td.add(detachSessionLocked(session, reason = EdgeErrorCode.EDGE_EXPIRED.wire, notifyServer = false))
                 if (tunnels.isEmpty()) stopWatchdogLocked()
                 return@synchronized Triple(td, true, buildSnapshotLocked(nowMono))
+            }
+
+            if (session.egressMode == EdgeTunnelEgressMode.PUBLIC_ONLY) {
+                if (!this.allowPublicEgress) {
+                    tunnels.remove(tunnelId)
+                    td.add(detachSessionLocked(session, reason = "egress_disabled", notifyServer = true, sendDenyDecision = true))
+                    if (tunnels.isEmpty()) stopWatchdogLocked()
+                    return@synchronized Triple(td, true, buildSnapshotLocked(nowMono))
+                }
+                if (expectedPublicEgressEpoch != null && expectedPublicEgressEpoch != this.publicEgressEpoch) {
+                    return@synchronized Triple(td, td.isNotEmpty(), buildSnapshotLocked(nowMono))
+                }
+                // Re-verify network did not morph into a private Wi-Fi network without an epoch change.
+                val curHasPrivateWifi = !curBinding.isWifiLost() && curWifi != null && curWifi.available && computeAllowedSubnet(curWifi) != null
+                if (curHasPrivateWifi) {
+                    tunnels.remove(tunnelId)
+                    td.add(detachSessionLocked(session, reason = EdgeErrorCode.EDGE_STALE_EPOCH.wire, notifyServer = true, sendDenyDecision = true))
+                    if (tunnels.isEmpty()) stopWatchdogLocked()
+                    return@synchronized Triple(td, true, buildSnapshotLocked(nowMono))
+                }
+                session.approvedPublicEgressEpoch = this.publicEgressEpoch
+            } else {
+                if (session.binding.isWifiLost() ||
+                    curBinding.localNetworkPermission() != "granted" ||
+                    curWifi == null ||
+                    !curWifi.available ||
+                    curWifi.vpnLockdown ||
+                    computeAllowedSubnet(curWifi) != session.allowedSubnet
+                ) {
+                    tunnels.remove(tunnelId)
+                    val reason = if (curBinding.localNetworkPermission() != "granted") {
+                        EdgeErrorCode.EDGE_PERMISSION_DENIED.wire
+                    } else {
+                        EdgeErrorCode.EDGE_STALE_EPOCH.wire
+                    }
+                    td.add(detachSessionLocked(session, reason = reason, notifyServer = true))
+                    if (tunnels.isEmpty()) stopWatchdogLocked()
+                    return@synchronized Triple(td, true, buildSnapshotLocked(nowMono))
+                }
+                if (allowPublicEgress) {
+                    // Reject stale UI callback if master switch was toggled OFF (or OFF -> ON) since the sheet rendered (#8081 ①, #8083 5).
+                    if (!this.allowPublicEgress ||
+                        (expectedPublicEgressEpoch != null && expectedPublicEgressEpoch != this.publicEgressEpoch)
+                    ) {
+                        return@synchronized Triple(td, td.isNotEmpty(), buildSnapshotLocked(nowMono))
+                    }
+                    session.egressMode = EdgeTunnelEgressMode.LAN_AND_PUBLIC
+                    session.approvedPublicEgressEpoch = this.publicEgressEpoch
+                } else {
+                    session.egressMode = EdgeTunnelEgressMode.LAN_ONLY
+                }
             }
 
             session.state = EdgeTunnelState.ACCEPTED
@@ -610,6 +772,7 @@ class EdgeTunnelManager(
     // -------------------------------------------------------------------------
 
     private suspend fun runAcceptAndConnect(session: TunnelSession) {
+        val approvedMode = synchronized(stateLock) { session.egressMode }
         val reply = try {
             session.api.edgeTunnelAccept(
                 tunnelId = session.tunnelId,
@@ -618,6 +781,7 @@ class EdgeTunnelManager(
                     pairingEpoch = session.pairingEpoch,
                     networkEpoch = session.networkEpoch,
                     allowedSubnet = session.allowedSubnet,
+                    egressMode = approvedMode.wire,
                 ),
             )
         } catch (e: CancellationException) {
@@ -641,6 +805,27 @@ class EdgeTunnelManager(
                 if (tunnels.isEmpty()) stopWatchdogLocked()
                 return@synchronized false to td
             }
+            // Reconcile server-confirmed egressMode (#8081 ③, #8083 4): older v1.8.8 Daemons omit `egressMode`
+            // -> safely downgrade `LAN_AND_PUBLIC` to `LAN_ONLY`, reject `PUBLIC_ONLY`, and NEVER allow server escalation.
+            val confirmedMode = reconcileServerEgressMode(session.egressMode, reply.egressMode)
+            if (confirmedMode == null) {
+                tunnels.remove(session.tunnelId)
+                val reason = if (session.egressMode == EdgeTunnelEgressMode.PUBLIC_ONLY && reply.egressMode == null) {
+                    "egress_unsupported"
+                } else {
+                    "accept_rejected"
+                }
+                td.add(detachSessionLocked(session, reason = reason, notifyServer = false))
+                if (tunnels.isEmpty()) stopWatchdogLocked()
+                return@synchronized false to td
+            }
+            if (confirmedMode.allowsPublic && (!allowPublicEgress || session.approvedPublicEgressEpoch != publicEgressEpoch)) {
+                tunnels.remove(session.tunnelId)
+                td.add(detachSessionLocked(session, reason = "egress_disabled", notifyServer = false))
+                if (tunnels.isEmpty()) stopWatchdogLocked()
+                return@synchronized false to td
+            }
+            session.egressMode = confirmedMode
             // Apply server-clamped idleTimeoutSec/expiresAt if smaller; NEVER extend beyond approved TTL!
             if (reply.idleTimeoutSec in MIN_IDLE_TIMEOUT_SEC until session.idleTimeoutSec) {
                 session.idleTimeoutSec = reply.idleTimeoutSec
@@ -1046,17 +1231,29 @@ class EdgeTunnelManager(
             return
         }
 
-        // Re-check inline freshness & stream still open after DNS resolution.
+        // Re-check inline freshness, stream liveness, and public egress authorization after DNS resolution.
         if (!isStreamStillAlive(session, stream)) {
+            return
+        }
+        val publicStillAllowed = synchronized(stateLock) {
+            resolved.useWifiSocket ||
+                (session.egressMode.allowsPublic && allowPublicEgress && session.approvedPublicEgressEpoch == publicEgressEpoch)
+        }
+        if (!publicStillAllowed) {
+            failOpenAndRemove(session, stream, EdgeTunnelOpenErrorCode.ACL_DENIED)
             return
         }
 
         val binding = session.binding
-        val wifiFactory = binding.wifiSocketFactory
-            ?: run {
-                failOpenAndRemove(session, stream, EdgeTunnelOpenErrorCode.WIFI_UNAVAILABLE)
-                return
-            }
+        val dialFactory = if (resolved.useWifiSocket) {
+            binding.wifiSocketFactory
+                ?: run {
+                    failOpenAndRemove(session, stream, EdgeTunnelOpenErrorCode.WIFI_UNAVAILABLE)
+                    return
+                }
+        } else {
+            binding.socketFactory
+        }
 
         var sock: Socket? = null
         val closeSock = { runCatching { sock?.close() }; Unit }
@@ -1064,12 +1261,12 @@ class EdgeTunnelManager(
         try {
             val connectedSock: Socket = withCancellableClose(onClose = closeSock) {
                 val created = try {
-                    EdgeFieldTransport.createDirectSocket(wifiFactory)
+                    EdgeFieldTransport.createDirectSocket(dialFactory)
                 } catch (e: EdgeException) {
                     if (e.code == EdgeErrorCode.EDGE_VPN_LOCKDOWN) {
                         throw OpenFailException(EdgeTunnelOpenErrorCode.VPN_LOCKDOWN)
                     }
-                    throw OpenFailException(EdgeTunnelOpenErrorCode.WIFI_UNAVAILABLE)
+                    throw OpenFailException(if (resolved.useWifiSocket) EdgeTunnelOpenErrorCode.WIFI_UNAVAILABLE else EdgeTunnelOpenErrorCode.UNREACHABLE)
                 } catch (t: Throwable) {
                     if (EdgeNetPrimitives.isVpnLockdownFailure(t)) {
                         throw OpenFailException(EdgeTunnelOpenErrorCode.VPN_LOCKDOWN)
@@ -1100,9 +1297,12 @@ class EdgeTunnelManager(
                 }
                 runCatching { created.tcpNoDelay = true }
 
-                // Re-verify connected peer IP & port BEFORE replying OPEN_OK or forwarding a single byte (§1.5)!
-                if (binding.isLost() || binding.isWifiLost()) {
-                    throw OpenFailException(EdgeTunnelOpenErrorCode.WIFI_UNAVAILABLE)
+                // Re-verify connected peer IP & port BEFORE replying OPEN_OK or forwarding a single byte (§1.5, #8083 3)!
+                if (binding.isVpnLockdown()) {
+                    throw OpenFailException(EdgeTunnelOpenErrorCode.VPN_LOCKDOWN)
+                }
+                if (binding.isLost() || (resolved.useWifiSocket && binding.isWifiLost())) {
+                    throw OpenFailException(if (resolved.useWifiSocket) EdgeTunnelOpenErrorCode.WIFI_UNAVAILABLE else EdgeTunnelOpenErrorCode.UNREACHABLE)
                 }
                 val actualIp = created.inetAddress?.let { EdgeSsrfGuard.normalizeIp(it)?.ip }
                 if (actualIp != resolved.pinnedNorm.ip || created.port != resolved.port) {
@@ -1346,7 +1546,7 @@ class EdgeTunnelManager(
     }
 
     // -------------------------------------------------------------------------
-    // Phone-side Independent Hard ACL + Physical Wi-Fi RFC 1035 DNS (§1.5)
+    // Phone-side Independent Hard ACL + Mode-Specific DNS & Dial Selection (§1.5, #8076, #8083)
     // -------------------------------------------------------------------------
 
     private data class ResolvedDialTarget(
@@ -1354,6 +1554,7 @@ class EdgeTunnelManager(
         val displayIp: String,
         val pinnedNorm: EdgeSsrfGuard.NormalizedIp,
         val port: Int,
+        val useWifiSocket: Boolean,
     )
 
     private class OpenFailException(val code: EdgeTunnelOpenErrorCode) : Exception(code.wire)
@@ -1362,6 +1563,15 @@ class EdgeTunnelManager(
         session: TunnelSession,
         payload: EdgeTunnelOpenPayload,
     ): ResolvedDialTarget {
+        val (mode, publicAuthorized) = synchronized(stateLock) {
+            val m = session.egressMode
+            val ok = !m.allowsPublic || (allowPublicEgress && session.approvedPublicEgressEpoch == publicEgressEpoch)
+            m to ok
+        }
+        if (!publicAuthorized) {
+            throw OpenFailException(EdgeTunnelOpenErrorCode.ACL_DENIED)
+        }
+
         val port = payload.port
         if (port !in 1..65535) {
             throw OpenFailException(EdgeTunnelOpenErrorCode.ACL_DENIED)
@@ -1382,13 +1592,13 @@ class EdgeTunnelManager(
 
         val binding = session.binding
         val wifi = binding.wifiInfo()
-        if (binding.isLost() || binding.isWifiLost() || wifi == null || !wifi.available) {
-            throw OpenFailException(EdgeTunnelOpenErrorCode.WIFI_UNAVAILABLE)
-        }
-        if (wifi.vpnLockdown) {
+        if (binding.isVpnLockdown()) {
             throw OpenFailException(EdgeTunnelOpenErrorCode.VPN_LOCKDOWN)
         }
-        if (binding.networkEpoch != session.networkEpoch) {
+        if (binding.isLost() || binding.networkEpoch != session.networkEpoch) {
+            throw OpenFailException(if (mode.allowsLan) EdgeTunnelOpenErrorCode.WIFI_UNAVAILABLE else EdgeTunnelOpenErrorCode.UNREACHABLE)
+        }
+        if (mode.allowsLan && (binding.isWifiLost() || wifi == null || !wifi.available)) {
             throw OpenFailException(EdgeTunnelOpenErrorCode.WIFI_UNAVAILABLE)
         }
 
@@ -1402,14 +1612,14 @@ class EdgeTunnelManager(
                 val norm = EdgeSsrfGuard.normalizeIp(rawHost)
                     ?.takeIf { it.family == 4 }
                     ?: throw OpenFailException(EdgeTunnelOpenErrorCode.ACL_DENIED)
-                if (!isAllowedTunnelIp(norm, wifi, localIps)) {
-                    throw OpenFailException(EdgeTunnelOpenErrorCode.ACL_DENIED)
-                }
+                val useWifi = classifyAllowedTargetRoute(norm, mode, wifi, localIps)
+                    ?: throw OpenFailException(EdgeTunnelOpenErrorCode.ACL_DENIED)
                 ResolvedDialTarget(
                     pinnedIp = norm.ip,
                     displayIp = norm.ip,
                     pinnedNorm = norm,
                     port = port,
+                    useWifiSocket = useWifi,
                 )
             }
             "ipv6" -> {
@@ -1421,9 +1631,8 @@ class EdgeTunnelManager(
                     // Reject IPv4-mapped IPv6 (`::ffff:...`, which normalizeIp maps to family == 4) (§1.5)!
                     ?.takeIf { it.family == 6 }
                     ?: throw OpenFailException(EdgeTunnelOpenErrorCode.ACL_DENIED)
-                if (!isAllowedTunnelIp(norm, wifi, localIps)) {
-                    throw OpenFailException(EdgeTunnelOpenErrorCode.ACL_DENIED)
-                }
+                val useWifi = classifyAllowedTargetRoute(norm, mode, wifi, localIps)
+                    ?: throw OpenFailException(EdgeTunnelOpenErrorCode.ACL_DENIED)
                 val groups = norm.ip.split(':').map { it.toInt(16) }.toIntArray()
                 val canonicalV6 = EdgeSsrfGuard.formatCanonicalIpv6(groups)
                 ResolvedDialTarget(
@@ -1431,19 +1640,26 @@ class EdgeTunnelManager(
                     displayIp = canonicalV6,
                     pinnedNorm = norm,
                     port = port,
+                    useWifiSocket = useWifi,
                 )
             }
             "domain" -> {
                 val hostLower = rawHost.lowercase()
+                if (hostLower == "localhost" || hostLower.endsWith(".localhost")) {
+                    throw OpenFailException(EdgeTunnelOpenErrorCode.ACL_DENIED)
+                }
+                if (mode == EdgeTunnelEgressMode.PUBLIC_ONLY && (hostLower == "local" || hostLower.endsWith(".local"))) {
+                    throw OpenFailException(EdgeTunnelOpenErrorCode.ACL_DENIED)
+                }
                 if (EdgeSsrfGuard.hasAmbiguousIpSpelling(hostLower) || !EdgeSsrfGuard.isValidAsciiHostname(hostLower)) {
                     throw OpenFailException(EdgeTunnelOpenErrorCode.ACL_DENIED)
                 }
-                val resolvedIps = resolveDomainViaPhysicalWifiDns(session, hostLower, binding, wifi, localIps)
+                val resolvedIps = resolveDomainForMode(session, mode, hostLower, binding, wifi, localIps)
                 if (resolvedIps.isEmpty()) {
                     throw OpenFailException(EdgeTunnelOpenErrorCode.DNS_FAILED)
                 }
-                // Validate EVERY resolved A/AAAA IP against Hard ACL: if ANY is disallowed -> ACL_DENIED (§1.5)!
-                val normalizedList = ArrayList<EdgeSsrfGuard.NormalizedIp>(resolvedIps.size)
+                // Validate EVERY resolved A/AAAA IP against mode Hard ACL: if ANY is disallowed -> ACL_DENIED (§1.5, #8083 3)!
+                val validatedList = ArrayList<Pair<EdgeSsrfGuard.NormalizedIp, Boolean>>(resolvedIps.size)
                 for (rawIp in resolvedIps) {
                     val norm = EdgeSsrfGuard.normalizeIp(rawIp)
                         ?: throw OpenFailException(EdgeTunnelOpenErrorCode.ACL_DENIED)
@@ -1451,12 +1667,11 @@ class EdgeTunnelManager(
                     if (':' in rawIp && norm.family != 6) {
                         throw OpenFailException(EdgeTunnelOpenErrorCode.ACL_DENIED)
                     }
-                    if (!isAllowedTunnelIp(norm, wifi, localIps)) {
-                        throw OpenFailException(EdgeTunnelOpenErrorCode.ACL_DENIED)
-                    }
-                    normalizedList.add(norm)
+                    val useWifi = classifyAllowedTargetRoute(norm, mode, wifi, localIps)
+                        ?: throw OpenFailException(EdgeTunnelOpenErrorCode.ACL_DENIED)
+                    validatedList.add(norm to useWifi)
                 }
-                val chosen = normalizedList.first()
+                val (chosen, useWifi) = validatedList.first()
                 val display = if (chosen.family == 6) {
                     EdgeSsrfGuard.formatCanonicalIpv6(chosen.ip.split(':').map { it.toInt(16) }.toIntArray())
                 } else {
@@ -1467,10 +1682,70 @@ class EdgeTunnelManager(
                     displayIp = display,
                     pinnedNorm = chosen,
                     port = port,
+                    useWifiSocket = useWifi,
                 )
             }
             else -> throw OpenFailException(EdgeTunnelOpenErrorCode.ACL_DENIED)
         }
+    }
+
+    private suspend fun resolveDomainForMode(
+        session: TunnelSession,
+        mode: EdgeTunnelEgressMode,
+        hostname: String,
+        binding: EdgeNetworkBinding,
+        wifi: EdgeWifiInfo?,
+        localIps: Set<String>,
+    ): List<String> = when (mode) {
+        EdgeTunnelEgressMode.LAN_ONLY -> {
+            val w = wifi ?: throw OpenFailException(EdgeTunnelOpenErrorCode.WIFI_UNAVAILABLE)
+            resolveDomainViaPhysicalWifiDns(session, hostname, binding, w, localIps)
+        }
+        EdgeTunnelEgressMode.PUBLIC_ONLY -> {
+            resolveDomainViaBoundSystemDns(hostname, binding)
+        }
+        EdgeTunnelEgressMode.LAN_AND_PUBLIC -> {
+            val w = wifi ?: throw OpenFailException(EdgeTunnelOpenErrorCode.WIFI_UNAVAILABLE)
+            val wifiServers = selectPhysicalWifiDnsServers(session.dnsServer, w, localIps)
+            if (wifiServers.isNotEmpty()) {
+                val viaWifi = try {
+                    resolveDomainViaPhysicalWifiDns(session, hostname, binding, w, localIps)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: OpenFailException) {
+                    if (e.code == EdgeTunnelOpenErrorCode.VPN_LOCKDOWN ||
+                        e.code == EdgeTunnelOpenErrorCode.WIFI_UNAVAILABLE ||
+                        e.code == EdgeTunnelOpenErrorCode.ACL_DENIED ||
+                        session.dnsServer != null
+                    ) {
+                        throw e
+                    }
+                    emptyList()
+                }
+                if (viaWifi.isNotEmpty()) return viaWifi
+            }
+            if (session.dnsServer != null) {
+                throw OpenFailException(EdgeTunnelOpenErrorCode.DNS_FAILED)
+            }
+            resolveDomainViaBoundSystemDns(hostname, binding)
+        }
+    }
+
+    private suspend fun resolveDomainViaBoundSystemDns(
+        hostname: String,
+        binding: EdgeNetworkBinding,
+    ): List<String> = withContext(ioDispatcher) {
+        val addrs = try {
+            binding.resolveAll(hostname)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            throw OpenFailException(EdgeTunnelOpenErrorCode.DNS_FAILED)
+        }
+        if (addrs.isEmpty()) {
+            throw OpenFailException(EdgeTunnelOpenErrorCode.DNS_FAILED)
+        }
+        addrs.mapNotNull { it.hostAddress }
     }
 
     /**
@@ -1655,6 +1930,48 @@ class EdgeTunnelManager(
         }
     }
 
+    /**
+     * Decide whether [norm] is permitted under [mode] and which socket route it must use:
+     * - Returns `true` -> allowed LAN target (MUST dial bound to physical Wi-Fi `wifiSocketFactory`)
+     * - Returns `false` -> allowed public unicast target (MUST dial via default `binding.socketFactory`)
+     * - Returns `null` -> FORBIDDEN (`OPEN_ERR(acl_denied)`)
+     */
+    internal fun classifyAllowedTargetRoute(
+        norm: EdgeSsrfGuard.NormalizedIp,
+        mode: EdgeTunnelEgressMode,
+        wifi: EdgeWifiInfo?,
+        localIps: Set<String>,
+    ): Boolean? = when (mode) {
+        EdgeTunnelEgressMode.LAN_ONLY ->
+            if (wifi != null && isAllowedTunnelIp(norm, wifi, localIps)) true else null
+        EdgeTunnelEgressMode.PUBLIC_ONLY ->
+            if (isAllowedPublicTunnelIp(norm, localIps)) false else null
+        EdgeTunnelEgressMode.LAN_AND_PUBLIC -> when {
+            wifi != null && isAllowedTunnelIp(norm, wifi, localIps) -> true
+            isAllowedPublicTunnelIp(norm, localIps) -> false
+            else -> null
+        }
+    }
+
+    internal fun isAllowedPublicTunnelIp(
+        norm: EdgeSsrfGuard.NormalizedIp,
+        localIps: Set<String>,
+    ): Boolean {
+        if (norm.ip in testAllowedPublicLoopbackTargets &&
+            (norm.ip == "127.0.0.1" || norm.ip == "0000:0000:0000:0000:0000:0000:0000:0001")
+        ) {
+            return true
+        }
+        if (norm.ip in localIps) return false
+        if (norm.ip == "255.255.255.255") return false
+        if (EdgeSsrfGuard.isFakeIp(norm.ip)) return false
+        if (EdgeSsrfGuard.isPrivateRfc1918OrUla(norm.ip)) return false
+        // EdgeSsrfGuard.classifyIp returns PUBLIC ONLY for routable public unicast IPv4/IPv6 (rejects loopback,
+        // link-local/metadata, 100.100.100.200, CGNAT 100.64/10, Fake-IP 198.18/15, RFC1918, ULA, multicast,
+        // broadcast, unspecified, reserved, NAT64, 6to4, Teredo, etc.).
+        return EdgeSsrfGuard.classifyIp(norm.ip, localIps) == EdgeSsrfGuard.IpClass.PUBLIC
+    }
+
     internal fun isAllowedTunnelIp(
         norm: EdgeSsrfGuard.NormalizedIp,
         wifi: EdgeWifiInfo,
@@ -1727,11 +2044,13 @@ class EdgeTunnelManager(
         return out.toList()
     }
 
-    private fun collectOwnIps(binding: EdgeNetworkBinding, wifi: EdgeWifiInfo): Set<String> {
+    private fun collectOwnIps(binding: EdgeNetworkBinding, wifi: EdgeWifiInfo?): Set<String> {
         val out = LinkedHashSet<String>(binding.localInterfaceIps())
-        wifi.ipv4?.let { EdgeSsrfGuard.normalizeIp(it)?.ip?.let(out::add) }
-        for (v6 in wifi.ipv6) {
-            EdgeSsrfGuard.normalizeIp(v6)?.ip?.let(out::add)
+        wifi?.ipv4?.let { EdgeSsrfGuard.normalizeIp(it)?.ip?.let(out::add) }
+        if (wifi != null) {
+            for (v6 in wifi.ipv6) {
+                EdgeSsrfGuard.normalizeIp(v6)?.ip?.let(out::add)
+            }
         }
         return out
     }
@@ -1770,14 +2089,20 @@ class EdgeTunnelManager(
         while (iter.hasNext()) {
             val s = iter.next()
             val wifi = s.binding.wifiInfo()
+            val needsLanWifi = s.egressMode.allowsLan
             val reason: String? = when {
                 nowMono == null -> "clock_untrusted"
                 !gate.enabled -> EdgeErrorCode.EDGE_DISABLED.wire
                 !gate.isAppUnlocked -> "device_locked"
-                s.binding.isLost() || s.binding.isWifiLost() || wifi == null || !wifi.available ->
+                s.egressMode.allowsPublic && (!allowPublicEgress || s.approvedPublicEgressEpoch != publicEgressEpoch) ->
+                    "egress_disabled"
+                s.binding.isVpnLockdown() -> EdgeErrorCode.EDGE_VPN_LOCKDOWN.wire
+                s.binding.isLost() ->
+                    if (needsLanWifi) EdgeErrorCode.EDGE_WIFI_UNAVAILABLE.wire else "network_changed"
+                needsLanWifi && (s.binding.isWifiLost() || wifi == null || !wifi.available) ->
                     EdgeErrorCode.EDGE_WIFI_UNAVAILABLE.wire
-                wifi.vpnLockdown -> EdgeErrorCode.EDGE_VPN_LOCKDOWN.wire
-                s.binding.localNetworkPermission() != "granted" -> EdgeErrorCode.EDGE_PERMISSION_DENIED.wire
+                needsLanWifi && s.binding.localNetworkPermission() != "granted" ->
+                    EdgeErrorCode.EDGE_PERMISSION_DENIED.wire
                 s.state == EdgeTunnelState.PENDING_APPROVAL -> when {
                     !inForegroundAndUnlocked -> EdgeErrorCode.APPROVAL_UNAVAILABLE.wire
                     nowMono >= s.approvalDeadlineMonoMs -> EdgeErrorCode.EDGE_EXPIRED.wire
@@ -1817,7 +2142,8 @@ class EdgeTunnelManager(
                         session = s,
                         reason = reason,
                         notifyServer = reason != EdgeErrorCode.EDGE_EXPIRED.wire,
-                        sendDenyDecision = s.state == EdgeTunnelState.PENDING_APPROVAL && reason == EdgeErrorCode.APPROVAL_UNAVAILABLE.wire,
+                        sendDenyDecision = s.state == EdgeTunnelState.PENDING_APPROVAL &&
+                            (reason == EdgeErrorCode.APPROVAL_UNAVAILABLE.wire || reason == "egress_disabled"),
                     ),
                 )
             }
@@ -2023,6 +2349,13 @@ class EdgeTunnelManager(
                 requesterName = s.requesterName,
                 requesterLabel = s.requesterLabel,
                 allowedSubnet = s.allowedSubnet,
+                egressMode = s.egressMode,
+                canOptIntoPublicEgress = allowPublicEgress &&
+                    s.state == EdgeTunnelState.PENDING_APPROVAL &&
+                    s.egressMode == EdgeTunnelEgressMode.LAN_ONLY &&
+                    s.allowedSubnet != null,
+                publicEgressEpoch = publicEgressEpoch,
+                networkTransport = s.networkTransport,
                 networkEpoch = s.networkEpoch,
                 ttlSec = s.ttlSec,
                 idleTimeoutSec = s.idleTimeoutSec,
@@ -2172,13 +2505,16 @@ class EdgeTunnelManager(
         val nodeFingerprint: String,
         val pairingEpoch: String,
         val networkEpoch: String,
+        val networkTransport: String,
         val requesterName: String,
         val requesterLabel: String,
         val ttlSec: Int,
         var idleTimeoutSec: Int,
         val expiresAtWall: Long,
         val dnsServer: String?,
-        val allowedSubnet: String,
+        val allowedSubnet: String?,
+        var egressMode: EdgeTunnelEgressMode,
+        var approvedPublicEgressEpoch: Long,
         val binding: EdgeNetworkBinding,
         var state: EdgeTunnelState,
         val createdMonoMs: Long,
@@ -2235,6 +2571,41 @@ class EdgeTunnelManager(
         const val DEFAULT_WATCHDOG_INTERVAL_MS: Long = 1_000L
         const val DEFAULT_DIAL_CONNECT_TIMEOUT_MS: Int = 10_000
         const val DEFAULT_DNS_QUERY_TIMEOUT_MS: Int = 3_000
+
+        /**
+         * Reconcile the phone's user-approved [approved] egress mode with the Daemon's `/accept` reply [rawServerMode]
+         * (`#8081 ③`, `#8083 4)`):
+         * - Older `v1.8.8` Daemons omit `egressMode` (`null`) and only enforce `lan_only`:
+         *   - `LAN_ONLY` -> `LAN_ONLY`
+         *   - `LAN_AND_PUBLIC` -> safely downgrades to `LAN_ONLY` (phone enforces LAN-only & UI never claims public!)
+         *   - `PUBLIC_ONLY` -> rejected (`null`)
+         * - New Daemons echo `egressMode`: NEVER allows server escalation above user approval and rejects unknown values.
+         */
+        internal fun reconcileServerEgressMode(
+            approved: EdgeTunnelEgressMode,
+            rawServerMode: String?,
+        ): EdgeTunnelEgressMode? {
+            if (rawServerMode == null) {
+                return when (approved) {
+                    EdgeTunnelEgressMode.LAN_ONLY,
+                    EdgeTunnelEgressMode.LAN_AND_PUBLIC,
+                    -> EdgeTunnelEgressMode.LAN_ONLY
+                    EdgeTunnelEgressMode.PUBLIC_ONLY -> null
+                }
+            }
+            val serverMode = EdgeTunnelEgressMode.fromWire(rawServerMode) ?: return null
+            return when (approved) {
+                EdgeTunnelEgressMode.LAN_ONLY ->
+                    if (serverMode == EdgeTunnelEgressMode.LAN_ONLY) EdgeTunnelEgressMode.LAN_ONLY else null
+                EdgeTunnelEgressMode.PUBLIC_ONLY ->
+                    if (serverMode == EdgeTunnelEgressMode.PUBLIC_ONLY) EdgeTunnelEgressMode.PUBLIC_ONLY else null
+                EdgeTunnelEgressMode.LAN_AND_PUBLIC -> when (serverMode) {
+                    EdgeTunnelEgressMode.LAN_AND_PUBLIC -> EdgeTunnelEgressMode.LAN_AND_PUBLIC
+                    EdgeTunnelEgressMode.LAN_ONLY -> EdgeTunnelEgressMode.LAN_ONLY
+                    EdgeTunnelEgressMode.PUBLIC_ONLY -> null
+                }
+            }
+        }
 
         /**
          * Compute the phone's effective allowed private Wi-Fi subnet (`Edge-v1b-Contract-7846.md` §1.5):

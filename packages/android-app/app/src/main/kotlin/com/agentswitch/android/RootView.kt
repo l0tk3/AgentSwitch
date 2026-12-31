@@ -234,7 +234,14 @@ fun RootView(model: AppModel, settings: AppSettings) {
                     com.agentswitch.android.edge.EdgeTunnelApprovalSheet(
                         tunnel = pendingTunnel,
                         notificationsAllowed = demo || model.edge.canKeepTunnelAliveInBackground,
-                        onAllow = { keepAlive -> model.edge.approveTunnel(pendingTunnel.tunnelId, keepAliveInBackground = keepAlive) },
+                        onAllow = { keepAlive, allowPublic, publicEpoch ->
+                            model.edge.approveTunnel(
+                                tunnelId = pendingTunnel.tunnelId,
+                                keepAliveInBackground = keepAlive,
+                                allowPublicEgress = allowPublic,
+                                expectedPublicEgressEpoch = publicEpoch,
+                            )
+                        },
                         onDeny = { model.edge.denyTunnel(pendingTunnel.tunnelId) },
                     )
                 }

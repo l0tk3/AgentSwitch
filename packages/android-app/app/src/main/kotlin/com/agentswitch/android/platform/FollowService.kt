@@ -401,7 +401,7 @@ class Follower internal constructor(
         internal fun tunnelNotificationCopy(tunnel: EdgeTunnelNotice): TunnelNotificationCopy {
             val active = tunnel.activeCount.coerceAtLeast(1)
             val stopTotal = maxOf(active, tunnel.stopCount)
-            val title = if (active > 1) "LAN 跳板活跃 ($active)" else "LAN 跳板活跃"
+            val title = if (active > 1) "跳板隧道活跃 ($active)" else "跳板隧道活跃"
             val actionLabel = if (stopTotal > 1) "全部停止" else "停止"
             val text = "后台保活中 · 解锁应用查看详情或点击「$actionLabel」"
             return TunnelNotificationCopy(title = title, text = text, actionLabel = actionLabel)
