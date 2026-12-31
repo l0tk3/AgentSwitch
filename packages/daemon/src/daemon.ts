@@ -119,7 +119,13 @@ import { PasswordBook } from "./vault/passwords.js";
 import { EdgeEngine } from "./edge/jobs.js";
 import { pcPlatform } from "./edge/pcProvider.js";
 import { EdgeTools } from "./edge/tools.js";
-import { defaultDeviceInfoForPlatform, normalizeMobilePlatform, type EdgeSessionClient, type ProviderPlatform } from "./edge/types.js";
+import {
+  defaultDeviceInfoForPlatform,
+  defaultDeviceInfoForRawMobilePlatform,
+  normalizeMobilePlatform,
+  type EdgeSessionClient,
+  type ProviderPlatform,
+} from "./edge/types.js";
 import { exitLookup } from "./browser/exit.js";
 import { ExitPool } from "./browser/exits.js";
 import { claudeSignedIn, codexSignedIn } from "./terminals/signIn.js";
@@ -573,11 +579,19 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
     });
     if (terminalClients.size > 512 && edgeTerminalsRef) {
       for (const id of terminalClients.keys()) {
-        if (!edgeTerminalsRef.get(id)) terminalClients.delete(id);
+        const info = edgeTerminalsRef.get(id);
+        if (!info || info.status === "exited") terminalClients.delete(id);
       }
     }
   };
   const sessionClientOf = (terminalId: string): EdgeSessionClient | null => {
+    if (edgeTerminalsRef) {
+      const info = edgeTerminalsRef.get(terminalId);
+      if (!info || info.status === "exited") {
+        terminalClients.delete(terminalId);
+        return null;
+      }
+    }
     const rec = terminalClients.get(terminalId);
     if (!rec) return null;
     if (!rec.caller) {
@@ -608,7 +622,9 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
         lastActiveAt: rec.at,
       };
     }
-    const phonePlatform: "ios" | "android" = normalizeMobilePlatform(dev.platform) ?? "ios";
+    if (dev.role !== "phone") return null;
+    const phonePlatform = normalizeMobilePlatform(dev.platform);
+    if (!phonePlatform) return null;
     const liveProvider = edge.registry.get(`device:${dev.id}`);
     const setting = edge.store.getDeviceSetting(dev.id);
     const edgeEnabled = setting ? (setting.edgeEnabled || !setting.explicit) : true;
@@ -617,7 +633,7 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
         ? (setting.deviceInfo.deviceType === "iphone" || setting.deviceInfo.deviceType === "ipad")
         : (setting.deviceInfo.deviceType === "android_phone" || setting.deviceInfo.deviceType === "android_tablet")
     ) ? setting.deviceInfo : null;
-    const deviceInfo = liveProvider?.deviceInfo ?? storedValid ?? defaultDeviceInfoForPlatform(phonePlatform);
+    const deviceInfo = liveProvider?.deviceInfo ?? storedValid ?? defaultDeviceInfoForRawMobilePlatform(dev.platform);
     return {
       providerId: `device:${dev.id}`,
       kind: "mobile",
@@ -777,18 +793,20 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
       floor: (tool, input, cwd) => { const d = decideTool(tool, input, canonical(cwd), new Set(), termProt); return d.kind === "deny" ? d.reason : null; },
       ...(agents ? {
         onExit: (id: string) => {
+          terminalClients.delete(id);
           roomDelivery.clearHandoffs(id);
           agents.end({ kind: "terminal", id });
           for (const key of profileBrowsers?.keys() ?? []) profileBrowsers?.get(key)?.agents.end({ kind: "terminal", id });
         },
         onRemove: (id: string) => {
+          terminalClients.delete(id);
           roomDelivery.clearHandoffs(id);
           agents.end({ kind: "terminal", id }, true);
           for (const key of profileBrowsers?.keys() ?? []) profileBrowsers?.get(key)?.agents.end({ kind: "terminal", id }, true);
         },
       } : {
-        onExit: (id: string) => { roomDelivery.clearHandoffs(id); },
-        onRemove: (id: string) => { roomDelivery.clearHandoffs(id); },
+        onExit: (id: string) => { terminalClients.delete(id); roomDelivery.clearHandoffs(id); },
+        onRemove: (id: string) => { terminalClients.delete(id); roomDelivery.clearHandoffs(id); },
       }),
       // What its program leaves running is ended after a grace (docs/terminal-v0.md §11).
       // Its own folder too (stateFiles.ts): nothing reads it once the program is gone.

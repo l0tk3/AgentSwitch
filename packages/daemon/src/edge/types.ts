@@ -139,6 +139,15 @@ export function normalizeMobilePlatform(raw: string): "ios" | "android" | null {
   return null;
 }
 
+/** Derive non-PII fallback `deviceInfo` from a raw paired phone platform string (preserves iPadOS -> `ipad`; #7647). */
+export function defaultDeviceInfoForRawMobilePlatform(raw: string): EdgeDeviceInfo | null {
+  const p = raw.trim().toLowerCase();
+  if (p === "ipados" || p === "ipad") return { deviceType: "ipad" };
+  if (p === "ios" || p === "iphone") return { deviceType: "iphone" };
+  if (p === "android") return { deviceType: "android_phone" };
+  return null;
+}
+
 export const RISK_RANK: Readonly<Record<RiskLevel, number>> = {
   observe: 0,
   scoped_read: 1,

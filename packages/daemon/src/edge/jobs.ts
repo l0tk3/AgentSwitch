@@ -27,6 +27,7 @@ import {
   DEFAULT_EDGE_WAIT_SEC,
   DEFAULT_RESULT_TTL_MS,
   defaultDeviceInfoForPlatform,
+  defaultDeviceInfoForRawMobilePlatform,
   EDGE_ERROR_CODE_SET,
   EdgeError,
   MAX_EDGE_RESULT_BYTES,
@@ -478,11 +479,12 @@ export class EdgeEngine {
       const setting = this.store.getDeviceSetting(phone.id);
       const edgeEnabled = setting ? (setting.edgeEnabled || !setting.explicit) : true;
       if (!edgeEnabled) continue;
-      const platform: "ios" | "android" = normalizeMobilePlatform(phone.platform) ?? "ios";
+      const platform = normalizeMobilePlatform(phone.platform);
+      if (!platform) continue;
       if (filter?.platform && filter.platform !== platform) continue;
       const storedInfo = setting?.deviceInfo && deviceTypeMatchesPlatform(platform, setting.deviceInfo.deviceType)
         ? setting.deviceInfo
-        : defaultDeviceInfoForPlatform(platform);
+        : defaultDeviceInfoForRawMobilePlatform(phone.platform);
       merged.push({
         providerId,
         kind: "mobile",

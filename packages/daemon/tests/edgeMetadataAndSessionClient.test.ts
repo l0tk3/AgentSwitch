@@ -187,15 +187,23 @@ describe("Edge v1.8.6 Part 2: deviceInfo, offline phones, local node name, accur
     });
     expect(JSON.stringify(engine1.store.getDeviceSetting(iphone.id)?.deviceInfo)).not.toMatch(/\p{Cc}/u);
 
-    // Legacy mixed-case / padded Android platform normalizes cleanly for offline listing & preserves tablet model
+    // Legacy mixed-case / padded Android & iPadOS platforms normalize cleanly for offline listing
     const legacyAndroid = devices.createDevice({ name: "Tab", platform: " ANDROID ", tokenHash: "h-tab", role: "phone" });
+    const legacyIpad = devices.createDevice({ name: "iPad", platform: "ipados", tokenHash: "h-ipad", role: "phone" });
     engine1.setDeviceEnabled(legacyAndroid.id, true);
+    engine1.setDeviceEnabled(legacyIpad.id, true);
     engine1.store.setDeviceInfo(legacyAndroid.id, { deviceType: "android_tablet", model: "Galaxy Tab" });
     expect(engine1.listProviders({ kind: "mobile", platform: "android" })).toMatchObject([
       { providerId: `device:${legacyAndroid.id}`, platform: "android", deviceInfo: { deviceType: "android_tablet", model: "Galaxy Tab" } },
     ]);
-    // Clean up extra enabled tablet before checking single-iPhone restart assertion below
+    expect(engine1.listProviders({ kind: "mobile", platform: "ios" }).find((p) => p.providerId === `device:${legacyIpad.id}`)).toMatchObject({
+      providerId: `device:${legacyIpad.id}`,
+      platform: "ios",
+      deviceInfo: { deviceType: "ipad" },
+    });
+    // Clean up extra enabled devices before checking single-iPhone restart assertion below
     engine1.setDeviceEnabled(legacyAndroid.id, false);
+    engine1.setDeviceEnabled(legacyIpad.id, false);
 
     // Stop engine1 and start fresh engine2 (simulating Daemon restart BEFORE phone reconnects)
     engine1.stop();
