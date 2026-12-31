@@ -219,6 +219,110 @@ export function classifyIp(rawIp: string, localIps: ReadonlySet<string>): IpClas
   return "public";
 }
 
+export type ParsedHostPortTarget = {
+  readonly hostname: string;
+  readonly port: number;
+  readonly canonical: string;
+  readonly isIp: boolean;
+  readonly family: 4 | 6 | null;
+};
+
+const STRICT_PORT_RE = /^[1-9]\d{0,4}$/;
+const DNS_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const NUMERIC_OR_HEX_LABEL_RE = /^(?:\d+|0x[0-9a-f]+)$/i;
+const HOST_PORT_FORBIDDEN_CHARS_RE = /[\s\p{Cc}/?#@\\]/u;
+
+/** Parse and strictly validate a canonical `host:port` or `[ipv6]:port` target for L4 primitives (#7846).
+ *  Rejects schemes, paths, queries, fragments, userinfo, whitespace/control chars, zone IDs,
+ *  ambiguous IPv4 spellings, IPv4-mapped IPv6, and invalid/leading-zero ports. */
+export function parseHostPortTarget(raw: string): ParsedHostPortTarget {
+  if (typeof raw !== "string" || !raw || raw.length > 265) {
+    throw new EdgeError(400, "edge_ssrf_blocked", "invalid host:port target");
+  }
+  if (HOST_PORT_FORBIDDEN_CHARS_RE.test(raw) || raw.includes("://")) {
+    throw new EdgeError(400, "edge_ssrf_blocked", "host:port target must not include scheme, path, userinfo, or whitespace");
+  }
+
+  let hostRaw: string;
+  let portStr: string;
+  let bracketed = false;
+
+  if (raw.startsWith("[")) {
+    bracketed = true;
+    const closeIdx = raw.indexOf("]");
+    if (closeIdx <= 1 || raw[closeIdx + 1] !== ":") {
+      throw new EdgeError(400, "edge_ssrf_blocked", "bracketed IPv6 target must be [ipv6]:port");
+    }
+    hostRaw = raw.slice(1, closeIdx);
+    portStr = raw.slice(closeIdx + 2);
+    if (hostRaw.includes("%") || hostRaw.includes("[") || hostRaw.includes("]")) {
+      throw new EdgeError(400, "edge_ssrf_blocked", "IPv6 zone IDs and nested brackets are forbidden");
+    }
+  } else {
+    const firstColon = raw.indexOf(":");
+    const lastColon = raw.lastIndexOf(":");
+    if (firstColon <= 0 || firstColon !== lastColon) {
+      throw new EdgeError(400, "edge_ssrf_blocked", "target must be host:port (IPv6 literals must be bracketed)");
+    }
+    hostRaw = raw.slice(0, firstColon);
+    portStr = raw.slice(firstColon + 1);
+    if (hostRaw.includes("[") || hostRaw.includes("]") || hostRaw.includes("%")) {
+      throw new EdgeError(400, "edge_ssrf_blocked", "malformed host in host:port target");
+    }
+  }
+
+  if (!STRICT_PORT_RE.test(portStr)) {
+    throw new EdgeError(400, "edge_ssrf_blocked", "invalid port in host:port target");
+  }
+  const port = Number(portStr);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new EdgeError(400, "edge_ssrf_blocked", "port out of range 1..65535");
+  }
+
+  if (bracketed) {
+    if (!net.isIPv6(hostRaw)) {
+      throw new EdgeError(400, "edge_ssrf_blocked", "invalid IPv6 literal in host:port target");
+    }
+    const norm = normalizeIp(hostRaw);
+    if (!norm || norm.family !== 6) {
+      throw new EdgeError(400, "edge_ssrf_blocked", "IPv4-mapped IPv6 literals must use canonical IPv4 host:port");
+    }
+    let parsed: URL;
+    try {
+      parsed = new URL(`http://[${hostRaw}]:${port}`);
+    } catch {
+      throw new EdgeError(400, "edge_ssrf_blocked", "malformed IPv6 host:port target");
+    }
+    const bracketedCanon = parsed.hostname.toLowerCase();
+    const hostname = bracketedCanon.replace(/^\[|\]$/g, "");
+    return { hostname, port, canonical: `${bracketedCanon}:${port}`, isIp: true, family: 6 };
+  }
+
+  if (hasAmbiguousIpSpelling(hostRaw)) {
+    throw new EdgeError(400, "edge_ssrf_blocked", "ambiguous IP spelling is forbidden");
+  }
+
+  if (net.isIPv4(hostRaw)) {
+    return { hostname: hostRaw, port, canonical: `${hostRaw}:${port}`, isIp: true, family: 4 };
+  }
+
+  const lower = hostRaw.toLowerCase();
+  if (lower.length < 1 || lower.length > 253 || lower.startsWith(".") || lower.endsWith(".")) {
+    throw new EdgeError(400, "edge_ssrf_blocked", "invalid hostname in host:port target");
+  }
+  const labels = lower.split(".");
+  for (const label of labels) {
+    if (!DNS_LABEL_RE.test(label)) {
+      throw new EdgeError(400, "edge_ssrf_blocked", "invalid DNS label in host:port target");
+    }
+  }
+  const lastLabel = labels[labels.length - 1]!;
+  if (NUMERIC_OR_HEX_LABEL_RE.test(lastLabel)) {
+    throw new EdgeError(400, "edge_ssrf_blocked", "numeric or malformed IPv4 hostname is forbidden");
+  }
+  return { hostname: lower, port, canonical: `${lower}:${port}`, isIp: false, family: null };
+}
+
 /** Parse and strictly validate structured `origin` + relative `path` (§2.3, A4). */
 export function parseStructuredTarget(origin: string, relativePath = "/", opts: { readonly allowHttp?: boolean } = {}): ParsedTarget {
   const rawOrigin = origin.trim();

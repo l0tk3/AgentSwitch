@@ -26,7 +26,7 @@ export const EDGE_TOOLS: readonly EdgeKitTool[] = [
   {
     name: "edge_list",
     description:
-      "List Edge Capability Providers (this PC, 1-hop enabled peer PCs, and enabled paired mobile devices — including offline paired phones) with deviceInfo (deviceType/model/osVersion), health, available capabilities, and active sessionClient (which device most recently sent input to this session). Capabilities are strictly limited to network diagnostics, scoped HTTP(S) probes, and PC system overview — NOT SIM/eSIM/USB/Bluetooth/hardware inspection.",
+      "List Edge Capability Providers (this PC, 1-hop enabled peer PCs, and enabled paired mobile devices — including offline paired phones) with deviceInfo (deviceType/model/osVersion), health, available capabilities, and active sessionClient (which device most recently sent input to this session). Mobile network primitives (path, tcp_batch, tcp, dns, udp, diag, http) can also be orchestrated from shell/python scripts via `node \"$AGENTSWITCH_EDGE_CLI\"`. Capabilities are strictly limited to network primitives, diagnostics, scoped HTTP(S) probes, and PC system overview — NOT SIM/eSIM/USB/Bluetooth/hardware inspection.",
     inputSchema: {
       type: "object",
       properties: {
@@ -59,7 +59,7 @@ export const EDGE_TOOLS: readonly EdgeKitTool[] = [
       properties: {
         providerId: { type: "string" },
         capabilityId: { type: "string" },
-        target: { type: "string", description: "Structured origin (e.g. https://192.168.1.10:8443) when required by the capability." },
+        target: { type: "string", description: "Structured origin (e.g. https://192.168.1.10:8443) or canonical host:port / [ipv6]:port (e.g. 192.168.1.10:22, [fd00::10]:22) depending on capability targetSpec.kind." },
         params: { type: "object", description: "Capability parameters matching edge_describe paramsSchema." },
         timeoutSec: { type: "number", minimum: 1, maximum: 30 },
         idempotencyKey: { type: "string", minLength: 1, maxLength: 128 },
@@ -137,6 +137,8 @@ export class EdgeTools {
     readonly engine: EdgeEngine;
     readonly scopeOf: (terminalId: string) => TerminalScopeInfo;
     readonly sessionClientOf?: (terminalId: string) => EdgeSessionClient | null;
+    /** Verify caller terminal & session epoch are still active across async waits (#7848). */
+    readonly isAlive?: (terminalId: string, expectedSessionEpoch: string) => boolean;
   }) {}
 
   tools(): readonly EdgeKitTool[] {
@@ -147,12 +149,22 @@ export class EdgeTools {
     return EDGE_TOOLS.some((t) => t.name === name);
   }
 
-  async call(terminal: string, name: string, args: Record<string, unknown>): Promise<EdgeKitAnswer> {
+  async call(
+    terminal: string,
+    name: string,
+    args: Record<string, unknown>,
+    opts?: { readonly signal?: AbortSignal; readonly cancelOnAbort?: boolean },
+  ): Promise<EdgeKitAnswer> {
     if (!this.o.engine.enabled) {
       return { text: JSON.stringify({ error: "edge_disabled" }), isError: true };
     }
     try {
       const termInfo = this.o.scopeOf(terminal);
+      const expectedSessionEpoch = termInfo.sessionEpoch;
+      const assertAlive = this.o.isAlive ? () => this.o.isAlive!(terminal, expectedSessionEpoch) : undefined;
+      if (assertAlive && !assertAlive()) {
+        return { text: JSON.stringify({ error: "edge_forbidden" }), isError: true };
+      }
       const askedRoom = typeof args.room === "string" ? args.room : undefined;
 
       switch (name) {
@@ -166,6 +178,9 @@ export class EdgeTools {
                 ...(namespace ? { namespace } : {}),
               })
             : [];
+          if (assertAlive && !assertAlive()) {
+            return { text: JSON.stringify({ error: "edge_forbidden" }), isError: true };
+          }
           // Read synchronous local/mobile providers and sessionClient in the same turn AFTER awaiting peers (#7654).
           const localProviders = this.o.engine.listProviders({
             ...(kind ? { kind } : {}),
@@ -202,6 +217,9 @@ export class EdgeTools {
           const { provider, capability } = providerId.startsWith("node:")
             ? await this.o.engine.describePeerCapability(providerId, capabilityId)
             : this.o.engine.describeCapability(providerId, capabilityId);
+          if (assertAlive && !assertAlive()) {
+            return { text: JSON.stringify({ error: "edge_forbidden" }), isError: true };
+          }
           return {
             text: JSON.stringify({
               providerId: provider.providerId,
@@ -241,7 +259,13 @@ export class EdgeTools {
               requesterHandle: scoped.handle,
               ...(waitSec !== undefined ? { waitSec } : {}),
               redactionRooms: scoped.redactionRoomIds,
+              ...(opts?.signal ? { signal: opts.signal } : {}),
+              ...(opts?.cancelOnAbort !== undefined ? { cancelOnAbort: opts.cancelOnAbort } : {}),
+              ...(assertAlive ? { assertAlive } : {}),
             });
+            if (assertAlive && !assertAlive()) {
+              return { text: JSON.stringify({ error: "edge_forbidden" }), isError: true };
+            }
             return {
               text: JSON.stringify(peerOut, null, 2),
               ...(peerOut.executionState === "failed" || peerOut.executionState === "denied" ? { isError: true as const } : {}),
@@ -263,7 +287,13 @@ export class EdgeTools {
             ...(timeoutSec !== undefined ? { timeoutSec } : {}),
             idempotencyKey,
             ...(waitSec !== undefined ? { waitSec } : {}),
+            ...(opts?.signal ? { signal: opts.signal } : {}),
+            ...(opts?.cancelOnAbort !== undefined ? { cancelOnAbort: opts.cancelOnAbort } : {}),
+            ...(assertAlive ? { assertAlive } : {}),
           });
+          if (assertAlive && !assertAlive()) {
+            return { text: JSON.stringify({ error: "edge_forbidden" }), isError: true };
+          }
 
           return {
             text: JSON.stringify({
@@ -302,6 +332,9 @@ export class EdgeTools {
               ...(maxBytes !== undefined ? { maxBytes } : {}),
               redactionRooms: scoped.redactionRoomIds,
             });
+            if (assertAlive && !assertAlive()) {
+              return { text: JSON.stringify({ error: "edge_forbidden" }), isError: true };
+            }
             return { text: JSON.stringify(peerRes, null, 2) };
           }
 

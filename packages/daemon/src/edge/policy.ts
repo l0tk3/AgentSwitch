@@ -13,12 +13,16 @@ import {
   RISK_RANK,
   sha256Hex,
   type CapabilityManifest,
+  type CapabilityTargetSpec,
   type EdgeGrantRow,
   type FrozenApprovalSnapshot,
   type RiskLevel,
 } from "./types.js";
 
 const READONLY_HTTP_METHODS = new Set(["GET", "HEAD"]);
+
+/** Raw L4 / DNS composable primitives (v1a #7846): NEVER accept credentials or persistent grants. */
+export const RAW_L4_CAPABILITY_RE = /\.(?:net\.(?:tcp_batch|tcp|udp|dns))$/;
 
 /** Determine effective risk for an invocation (risk only escalates, never drops below `riskFloor`). */
 export function evaluateEffectiveRisk(
@@ -127,7 +131,8 @@ export function grantMatchesSnapshot(grant: EdgeGrantRow, snapshot: FrozenApprov
     return grant.credentialRef === "none";
   }
 
-  if (snapshot.targetOrigin?.startsWith("http://")) return false;
+  if (RAW_L4_CAPABILITY_RE.test(snapshot.capabilityId)) return false;
+  if (snapshot.targetOrigin !== null && !snapshot.targetOrigin.startsWith("https://")) return false;
   if (snapshot.credentialRef !== "none" && !snapshot.targetIdentity) return false;
 
   // Network-target grant reuse REQUIRES a verifiable non-null networkEpoch (disables PC network grant reuse when null; #6635 ②)
@@ -151,16 +156,22 @@ export function grantMatchesSnapshot(grant: EdgeGrantRow, snapshot: FrozenApprov
   return true;
 }
 
-/** Validate grant TTL rules (§2.2): plaintext HTTP cannot persist grants; mutating short window <= 10 min. */
+/** Validate grant TTL rules (§2.2): plaintext HTTP, `host_port`, and raw L4/DNS primitives cannot persist grants;
+ *  mutating short window <= 10 min. */
 export function validateGrantPolicy(input: {
   readonly effectiveRisk: RiskLevel;
   readonly targetOrigin: string | null;
   readonly targetIdentity: string | null;
   readonly credentialRef: string;
   readonly ttlMs: number;
+  readonly capabilityId?: string;
+  readonly targetSpecKind?: CapabilityTargetSpec["kind"];
 }): number {
-  if (input.targetOrigin?.startsWith("http://")) {
-    throw new EdgeError(400, "edge_denied", "plaintext http targets cannot create persistent grants");
+  if (input.targetSpecKind === "host_port" || (input.capabilityId !== undefined && RAW_L4_CAPABILITY_RE.test(input.capabilityId))) {
+    throw new EdgeError(400, "edge_denied", "raw network primitives cannot create persistent grants");
+  }
+  if (input.targetOrigin !== null && !input.targetOrigin.startsWith("https://")) {
+    throw new EdgeError(400, "edge_denied", "non-https targets cannot create persistent grants");
   }
   if (input.credentialRef !== "none" && (!input.targetIdentity || !input.targetIdentity.startsWith("tls_sha256:"))) {
     throw new EdgeError(400, "edge_denied", "credential-bearing grants require tls_sha256 target identity");

@@ -80,6 +80,8 @@ export class LocalAuth {
     if (method === "POST" && path === "/terminals/open") return null;
     // A terminal's Chatroom Kit and its agent's waiting program (docs/chatroom-v0.md §5, §6): its hook token is checked there.
     if (method === "POST" && path === "/terminals/room") return null;
+    // A terminal's local Edge CLI (Edge v1a #7846): its hook token is checked inside the route (only exposes edge_* tools).
+    if (method === "POST" && path === "/terminals/edge") return null;
     // A terminal's agent asking for the key its profile pays by (docs/profiles-v0.md §3.6): its hook token is checked there.
     if (method === "POST" && path === "/terminals/key") return null;
     if (method === "POST" && path === "/local/console-link") {

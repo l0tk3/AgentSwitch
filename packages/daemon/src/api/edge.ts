@@ -11,10 +11,12 @@
  */
 
 import type { Context, Hono } from "hono";
+import { bodyLimit } from "hono/body-limit";
 import { streamSSE } from "hono/streaming";
 import { z } from "zod";
 import { remoteCaller, type RemoteCaller } from "../core/caller.js";
 import type { EdgeEngine } from "../edge/jobs.js";
+import type { EdgeTools } from "../edge/tools.js";
 import {
   ALLOWED_PROGRESS_STEPS,
   EDGE_DEVICE_TYPES,
@@ -44,6 +46,13 @@ export type EdgeApiDeps = {
   readonly devices: EdgeDevicesView;
   readonly nodeBook?: Pick<NodeBook, "byInbound">;
   readonly sseHeartbeatMs?: number;
+  /** Terminal-scoped local Edge CLI endpoint (`POST /terminals/edge`; #7846, #7848).
+   *  `verifyTerminal` returns a non-null live session generation string when the terminal is alive
+   *  and its hook token matches, or `null` when exited/unknown/mismatched. */
+  readonly terminalEdge?: {
+    readonly tools: EdgeTools;
+    readonly verifyTerminal: (id: string, token: string) => string | null;
+  };
 };
 
 const RiskEnum = z.enum(["observe", "scoped_read", "mutating"]);
@@ -60,7 +69,7 @@ const CapabilitySchema = z.object({
   supportsStream: z.boolean(),
   targetSpec: z.object({
     required: z.boolean(),
-    kind: z.enum(["origin", "none"]),
+    kind: z.enum(["origin", "host_port", "none"]),
     schemes: z.array(z.enum(["https", "http"])).optional(),
     identityPinning: z.array(z.literal("tls_sha256")).optional(),
   }),
@@ -141,7 +150,7 @@ const ResultSchema = z.object({
   result: z.record(z.string(), z.unknown()).optional(),
   errorCode: z.enum(EDGE_ERROR_CODES).nullable().optional(),
   targetReachable: z.object({
-    origin: z.string().max(256),
+    origin: z.string().max(300),
     status: z.enum(["reachable", "unreachable"]),
     networkEpoch: z.string().max(128).nullable(),
   }).optional(),
@@ -185,9 +194,17 @@ const RemoteLocalDecisionSchema = z.object({
   }).optional(),
 });
 
+const TerminalEdgeCallSchema = z.object({
+  tool: z.enum(["edge_list", "edge_describe", "edge_invoke", "edge_job"]),
+  args: z.record(z.string(), z.unknown()).default({}),
+  cancelOnAbort: z.boolean().optional(),
+}).strict();
+
+const TERMINAL_EDGE_MAX_BODY_BYTES = 256 * 1024;
+
 const MeshInvokeSchema = z.object({
   capabilityId: z.string().min(1).max(128),
-  target: z.string().max(256).nullable().optional(),
+  target: z.string().max(300).nullable().optional(),
   params: z.record(z.string(), z.unknown()).default({}),
   timeoutSec: z.number().int().min(1).max(30).optional(),
   idempotencyKey: z.string().min(1).max(128),
@@ -375,6 +392,47 @@ export function mountEdge(app: Hono, deps: EdgeApiDeps): void {
       return safeError(c, err, false);
     }
   });
+
+  // =========================================================================
+  // 1b. LOCAL-ONLY TERMINAL-SCOPED EDGE CLI ROUTE (`POST /terminals/edge`)
+  // NEVER on REMOTE_ROUTES; authenticated strictly via terminal hook token;
+  // ONLY exposes the 4 static `edge_*` tools, zero admin/grant/device access (#7846).
+  // =========================================================================
+
+  app.post(
+    "/terminals/edge",
+    bodyLimit({ maxSize: TERMINAL_EDGE_MAX_BODY_BYTES, onError: (c) => c.json({ error: "edge_bad_request" }, 413) }),
+    async (c) => {
+      const blocked = requireLocalOnly(c);
+      if (blocked) return blocked;
+      const te = deps.terminalEdge;
+      if (!te) return c.json({ error: "edge_disabled" }, 503);
+      const id = (c.req.header("x-agentswitch-terminal") ?? "").trim();
+      const token = /^Bearer\s+(\S+)\s*$/.exec(c.req.header("authorization") ?? "")?.[1] ?? "";
+      const genBefore = id && token ? te.verifyTerminal(id, token) : null;
+      if (!genBefore) {
+        return c.json({ error: "edge_forbidden" }, 403);
+      }
+      const raw = await c.req.json().catch(() => null);
+      // Re-verify terminal is still alive with the same session generation after async body read (#7848)
+      if (te.verifyTerminal(id, token) !== genBefore) {
+        return c.json({ error: "edge_forbidden" }, 403);
+      }
+      const parsed = TerminalEdgeCallSchema.safeParse(raw);
+      if (!parsed.success) {
+        return c.json({ error: "edge_bad_request" }, 400);
+      }
+      const answer = await te.tools.call(id, parsed.data.tool, parsed.data.args, {
+        signal: c.req.raw.signal,
+        cancelOnAbort: parsed.data.cancelOnAbort === true,
+      });
+      // Re-verify terminal liveness & session generation AFTER async tool wait so revoked/rotated callers never get stale output (#7848)
+      if (te.verifyTerminal(id, token) !== genBefore) {
+        return c.json({ error: "edge_forbidden" }, 403);
+      }
+      return c.json(answer);
+    },
+  );
 
   // =========================================================================
   // 2. PHONE-ONLY REVERSE-SSE PROVIDER ROUTES (on REMOTE_ROUTES)

@@ -794,6 +794,27 @@ export class EdgeStore {
     return (this.db.prepare(`SELECT * FROM edge_jobs ${where} ORDER BY created_at DESC LIMIT ?`).all(...args, limit) as RawRow[]).map(toJob);
   }
 
+  /** List all non-terminal jobs initiated by a local terminal on this daemon (never matches peer-node jobs; #7846, #7848). */
+  listActiveLocalJobsForTerminal(terminalId: string, opts?: { readonly exceptSessionEpoch?: string }): EdgeJobRow[] {
+    if (opts?.exceptSessionEpoch !== undefined) {
+      return (this.db.prepare(`
+        SELECT * FROM edge_jobs
+        WHERE origin_device_id IS NULL
+          AND requester_terminal_id = ?
+          AND requester_session_epoch != ?
+          AND execution_state NOT IN ('succeeded','failed','denied','canceled','expired','interrupted','unknown')
+        ORDER BY created_at ASC
+      `).all(terminalId, opts.exceptSessionEpoch) as RawRow[]).map(toJob);
+    }
+    return (this.db.prepare(`
+      SELECT * FROM edge_jobs
+      WHERE origin_device_id IS NULL
+        AND requester_terminal_id = ?
+        AND execution_state NOT IN ('succeeded','failed','denied','canceled','expired','interrupted','unknown')
+      ORDER BY created_at ASC
+    `).all(terminalId) as RawRow[]).map(toJob);
+  }
+
   markNoticeAcked(jobId: string, providerId: string, pairingEpoch: string): EdgeJobRow | null {
     return this.tx(() => {
       const now = this.now();

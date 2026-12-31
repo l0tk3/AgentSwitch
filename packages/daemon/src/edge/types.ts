@@ -21,6 +21,9 @@ export const EDGE_ERROR_CODES = [
   "edge_capability_unavailable",
   "edge_stale_epoch",
   "edge_internal_error",
+  "edge_wifi_unavailable",
+  "edge_vpn_lockdown",
+  "edge_permission_denied",
 ] as const;
 
 export type EdgeErrorCode = (typeof EDGE_ERROR_CODES)[number];
@@ -161,7 +164,7 @@ export type CapabilityRuntimeAvailability = {
 
 export type CapabilityTargetSpec = {
   readonly required: boolean;
-  readonly kind: "origin" | "none";
+  readonly kind: "origin" | "host_port" | "none";
   readonly schemes?: readonly ("https" | "http")[];
   readonly identityPinning?: readonly ("tls_sha256")[];
 };

@@ -32,6 +32,8 @@ import type { Holding } from "./held.js";
 const EXT = import.meta.url.endsWith(".ts") ? "ts" : "js";
 /** The Chatroom Kit's tool server (roomKitClient.ts). */
 export const ROOM_KIT_SCRIPT = fileURLToPath(new URL(`./roomKitClient.${EXT}`, import.meta.url));
+/** The local Edge CLI script injected into managed terminals as `AGENTSWITCH_EDGE_CLI` (#7846). */
+export const EDGE_CLI_SCRIPT = fileURLToPath(new URL(`./edgeCli.${EXT}`, import.meta.url));
 /** Its name in each agent's configuration: its tools show as `room_post`, … under it. */
 export const ROOM_SERVER = "chatroom";
 export const HOOK_SCRIPT = fileURLToPath(new URL(`./hookClient.${EXT}`, import.meta.url));
@@ -103,6 +105,8 @@ export type LauncherOptions = {
    *  Codex, Claude Code and OpenCode; absent or null: no browser tool. */
   /** Tests: the Chatroom Kit's tool server (default ROOM_KIT_SCRIPT). */
   readonly roomKitScript?: string;
+  /** The local Edge CLI script exposed via `AGENTSWITCH_EDGE_CLI` (default EDGE_CLI_SCRIPT). */
+  readonly edgeCliScript?: string;
   /** Where the rooms' shared folders are (docs/chatroom-v0.md §9): Claude Code (by a permission rule) and Codex (as
    *  one more writable folder) are let read and write there from the start — a session is seated in a room long after
    *  it started. Absent: not. */
@@ -367,6 +371,7 @@ export function agentLauncher(opts: LauncherOptions): Launcher {
       AGENTSWITCH_TERMINAL_ID: req.id,
       AGENTSWITCH_TERMINAL_URL: opts.hookUrl(),
       AGENTSWITCH_TERMINAL_HOOK_TOKEN: req.hookToken,
+      AGENTSWITCH_EDGE_CLI: opts.edgeCliScript ?? EDGE_CLI_SCRIPT,
     };
     // What another terminal of ours was given for its key or hook runner is not this one's (the service itself started from one).
     delete env[OPENCODE_KEY_VAR];

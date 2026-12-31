@@ -99,7 +99,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { CLAUDE_BG_ID, TerminalHost, type KeptTerminal, type Launcher, type TerminalHarness } from "./terminals/host.js";
 import { AcpAgents } from "./terminals/acp.js";
-import { ACP_DRIVER, agentLauncher, hookCommandOf, HOOK_SCRIPT, PERMISSION_HOOK_TIMEOUT_S, QUICK_HOOK_TIMEOUT_S, restoreCompanion, ROOM_KIT_SCRIPT } from "./terminals/launch.js";
+import { ACP_DRIVER, agentLauncher, EDGE_CLI_SCRIPT, hookCommandOf, HOOK_SCRIPT, PERMISSION_HOOK_TIMEOUT_S, QUICK_HOOK_TIMEOUT_S, restoreCompanion, ROOM_KIT_SCRIPT } from "./terminals/launch.js";
 import { loadTrustList, sharedTrust } from "./terminals/trustedFolders.js";
 import { holding } from "./terminals/held.js";
 import { elsewhereCheck, type ElsewhereCheck } from "./terminals/elsewhere.js";
@@ -645,26 +645,37 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
       lastActiveAt: rec.at,
     };
   };
+  const resolveTerminalSessionEpoch = (terminalId: string): string => {
+    const info = edgeTerminalsRef?.get(terminalId);
+    const curSid = info?.agentSessionId ?? null;
+    let tracked = edgeTerminalEpochs.get(terminalId);
+    if (!tracked) {
+      tracked = { epoch: curSid ?? `term:${terminalId}:${info?.createdAt ?? 0}`, lastAgentSessionId: curSid };
+      edgeTerminalEpochs.set(terminalId, tracked);
+    } else if (curSid !== null) {
+      if (tracked.lastAgentSessionId === null) {
+        // First backfill of agentSessionId on the same live terminal: record without drifting epoch
+        tracked.lastAgentSessionId = curSid;
+      } else if (tracked.lastAgentSessionId !== curSid) {
+        // Genuine session switch / reset: rotate epoch & immediately cancel prior session's active Edge jobs (#7848)
+        tracked = { epoch: curSid, lastAgentSessionId: curSid };
+        edgeTerminalEpochs.set(terminalId, tracked);
+        edge.cancelJobsForTerminal(terminalId, { exceptSessionEpoch: curSid });
+      }
+    }
+    return tracked.epoch;
+  };
   const edgeTools = new EdgeTools({
     engine: edge,
     sessionClientOf,
+    isAlive: (terminalId, expectedSessionEpoch) => {
+      if (!edgeTerminalsRef) return true;
+      const info = edgeTerminalsRef.get(terminalId);
+      if (!info || info.status === "exited") return false;
+      return resolveTerminalSessionEpoch(terminalId) === expectedSessionEpoch;
+    },
     scopeOf: (terminalId) => {
-      const info = edgeTerminalsRef?.get(terminalId);
-      const curSid = info?.agentSessionId ?? null;
-      let tracked = edgeTerminalEpochs.get(terminalId);
-      if (!tracked) {
-        tracked = { epoch: curSid ?? `term:${terminalId}:${info?.createdAt ?? 0}`, lastAgentSessionId: curSid };
-        edgeTerminalEpochs.set(terminalId, tracked);
-      } else if (curSid !== null) {
-        if (tracked.lastAgentSessionId === null) {
-          // First backfill of agentSessionId on the same live terminal: record without drifting epoch
-          tracked.lastAgentSessionId = curSid;
-        } else if (tracked.lastAgentSessionId !== curSid) {
-          // Genuine session switch / reset: rotate epoch to invalidate prior session scope
-          tracked = { epoch: curSid, lastAgentSessionId: curSid };
-          edgeTerminalEpochs.set(terminalId, tracked);
-        }
-      }
+      const sessionEpoch = resolveTerminalSessionEpoch(terminalId);
       const localRooms = rooms.roomsOf(terminalId).map((x) => ({
         host: "local",
         roomId: x.room.id,
@@ -679,7 +690,7 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
         handle: b.handle,
         leaseEpoch: String(b.leaseEpoch),
       }));
-      return { sessionEpoch: tracked.epoch, rooms: [...localRooms, ...remoteRooms] };
+      return { sessionEpoch, rooms: [...localRooms, ...remoteRooms] };
     },
   });
   const roomKit: RoomKit = new RoomKit({ store: rooms, seat: (terminal) => roomSeat(terminal), delivery: roomDelivery, org: () => (roomAsk ? roomOrg(roomAsk, roomPolicy) : null), startLimit: (terminal) => dispatchDesk.limitOf(terminal),
@@ -726,7 +737,7 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
       ...(overrides.terminalLauncher ? {} : { currentProgram: (harness: TerminalHarness) => agentBinaries[harness] }),
       launcher: overrides.terminalLauncher ?? agentLauncher({ binaries: agentBinaries, hookUrl: () => `http://127.0.0.1:${localPort}`, stateDir: join(cfg.home, "terminals"), roomFiles: roomFilesDir, protected: termProt,
         // Through `current` where the runtime has one: a terminal that outlives this runtime runs the next one's hooks.
-        node: stable(process.execPath), hookScript: stable(HOOK_SCRIPT), holding: held,
+        node: stable(process.execPath), hookScript: stable(HOOK_SCRIPT), edgeCliScript: stable(EDGE_CLI_SCRIPT), holding: held,
         acp: (harness) => acpAgents.command(harness), acpDriver: stable(ACP_DRIVER),
         codexHooks: (home) => codexTrust(home)?.trusted ?? false, opencodeServer: true,
         // Folders trusted once in AgentSwitch: read at each start, so a change on the Mac counts from the next one.
@@ -795,19 +806,22 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
       ...(agents ? {
         onExit: (id: string) => {
           terminalClients.delete(id);
+          edge.cancelJobsForTerminal(id);
           roomDelivery.clearHandoffs(id);
           agents.end({ kind: "terminal", id });
           for (const key of profileBrowsers?.keys() ?? []) profileBrowsers?.get(key)?.agents.end({ kind: "terminal", id });
         },
         onRemove: (id: string) => {
           terminalClients.delete(id);
+          edgeTerminalEpochs.delete(id);
+          edge.cancelJobsForTerminal(id);
           roomDelivery.clearHandoffs(id);
           agents.end({ kind: "terminal", id }, true);
           for (const key of profileBrowsers?.keys() ?? []) profileBrowsers?.get(key)?.agents.end({ kind: "terminal", id }, true);
         },
       } : {
-        onExit: (id: string) => { terminalClients.delete(id); roomDelivery.clearHandoffs(id); },
-        onRemove: (id: string) => { terminalClients.delete(id); roomDelivery.clearHandoffs(id); },
+        onExit: (id: string) => { terminalClients.delete(id); edge.cancelJobsForTerminal(id); roomDelivery.clearHandoffs(id); },
+        onRemove: (id: string) => { terminalClients.delete(id); edgeTerminalEpochs.delete(id); edge.cancelJobsForTerminal(id); roomDelivery.clearHandoffs(id); },
       }),
       // What its program leaves running is ended after a grace (docs/terminal-v0.md §11).
       // Its own folder too (stateFiles.ts): nothing reads it once the program is gone.
@@ -1074,7 +1088,7 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
     if (fedPeer.hasActiveBindings() || fedTicks % 6 === 1) void fedPeer.reconcileAllHosts();
   }, 5_000);
   roomFedTick.unref();
-  const apiDeps: ApiDeps = { terminalsTaken, acp: acpAgents, seatRewind, rooms, roomKit, dispatchDesk, roomDelivery, roomPolicy, roomSettings, terminalSettings, roomFederation: { host: fedHost, peer: fedPeer, nodes }, edge: { engine: edge, devices, nodeBook: nodes.book, ...(overrides.sseHeartbeatMs ? { sseHeartbeatMs: overrides.sseHeartbeatMs } : {}) }, onTerminalClientActivity: noteTerminalClientActivity, onTerminalRemoved: (id) => { terminalClients.delete(id); }, roomsChanged: () => { roomDelivery.look(); modelGate?.changed(); }, ...(vault && modelGate ? { redaction: { store: vault, gate: modelGate } } : {}), ...(passwords ? { passwords } : {}), push: { settings: pushSettings, targets: pushTargets, deviceName: (id: string) => { const d = devices.getDevice(id); return d && d.revokedAt === null ? d.name : null; } }, ...(vaultKeys ? { seal: (value: string, use?: string) => sealValue(vaultKeys[0]!, value, use), unseal: (token: string, use: string) => openValue(vaultKeys, token, use) } : {}), callLocal: (method, path, body) => roomAsk ? roomAsk(method, path, body) : Promise.resolve({ status: 503, body: { error: "the service is not ready" } }), ...(cfg.forgetLogins ? { forgetClaudeLogin: (dir: string | null) => forgetClaudeLogin(dir, join(process.env.HOME ?? homedir(), ".claude")) } : {}), addons: new Addons({ binaries: agentBinaries }), profileHealth, sessionFolders, liveElsewhere: () => nodesMade?.lives() ?? [], nodeName: () => nodesMade?.self().name ?? macName(), remoteKeyboard: () => loadMesh(cfg.home).keyboard, fileAccess, exits, profiles, sessionKeys, apiKeys, ...(profileBrowsers ? { profileBrowsers } : {}), clash, ...(browser ? { browser } : {}), ...(engineKit ? { engineKit } : {}), ...(sessions ? { sessions } : {}), ...(terminals ? { terminals } : {}), ...(agentBinaries.codex ? { codexHandoff: (req: { readonly threadId: string; readonly cwd: string; readonly codexHome: string }) => prepareCodexChatGPTHandoff({ binary: agentBinaries.codex!, threadId: req.threadId, cwd: req.cwd, codexHome: req.codexHome || dirname(sessionSources.codexSessions) }) } : {}), targets, cwdRules: defaultCwdRules(process.env, cfg.home), home: cfg.home, ...(cfg.appBundle ? { appBundle: cfg.appBundle } : {}), uploads, version: VERSION, ...(overrides.sseHeartbeatMs ? { sseHeartbeatMs: overrides.sseHeartbeatMs } : {}) };
+  const apiDeps: ApiDeps = { terminalsTaken, acp: acpAgents, seatRewind, rooms, roomKit, dispatchDesk, roomDelivery, roomPolicy, roomSettings, terminalSettings, roomFederation: { host: fedHost, peer: fedPeer, nodes }, edge: { engine: edge, devices, nodeBook: nodes.book, terminalEdge: { tools: edgeTools, verifyTerminal: (id, token) => { if (!terminalHost) return null; try { terminalHost.profileOf(id, token); const info = terminalHost.get(id); if (info === null || info.status === "exited") return null; return `${resolveTerminalSessionEpoch(id)}:${info.createdAt}`; } catch { return null; } } }, ...(overrides.sseHeartbeatMs ? { sseHeartbeatMs: overrides.sseHeartbeatMs } : {}) }, onTerminalClientActivity: noteTerminalClientActivity, onTerminalRemoved: (id) => { terminalClients.delete(id); edgeTerminalEpochs.delete(id); edge.cancelJobsForTerminal(id); }, roomsChanged: () => { roomDelivery.look(); modelGate?.changed(); }, ...(vault && modelGate ? { redaction: { store: vault, gate: modelGate } } : {}), ...(passwords ? { passwords } : {}), push: { settings: pushSettings, targets: pushTargets, deviceName: (id: string) => { const d = devices.getDevice(id); return d && d.revokedAt === null ? d.name : null; } }, ...(vaultKeys ? { seal: (value: string, use?: string) => sealValue(vaultKeys[0]!, value, use), unseal: (token: string, use: string) => openValue(vaultKeys, token, use) } : {}), callLocal: (method, path, body) => roomAsk ? roomAsk(method, path, body) : Promise.resolve({ status: 503, body: { error: "the service is not ready" } }), ...(cfg.forgetLogins ? { forgetClaudeLogin: (dir: string | null) => forgetClaudeLogin(dir, join(process.env.HOME ?? homedir(), ".claude")) } : {}), addons: new Addons({ binaries: agentBinaries }), profileHealth, sessionFolders, liveElsewhere: () => nodesMade?.lives() ?? [], nodeName: () => nodesMade?.self().name ?? macName(), remoteKeyboard: () => loadMesh(cfg.home).keyboard, fileAccess, exits, profiles, sessionKeys, apiKeys, ...(profileBrowsers ? { profileBrowsers } : {}), clash, ...(browser ? { browser } : {}), ...(engineKit ? { engineKit } : {}), ...(sessions ? { sessions } : {}), ...(terminals ? { terminals } : {}), ...(agentBinaries.codex ? { codexHandoff: (req: { readonly threadId: string; readonly cwd: string; readonly codexHome: string }) => prepareCodexChatGPTHandoff({ binary: agentBinaries.codex!, threadId: req.threadId, cwd: req.cwd, codexHome: req.codexHome || dirname(sessionSources.codexSessions) }) } : {}), targets, cwdRules: defaultCwdRules(process.env, cfg.home), home: cfg.home, ...(cfg.appBundle ? { appBundle: cfg.appBundle } : {}), uploads, version: VERSION, ...(overrides.sseHeartbeatMs ? { sseHeartbeatMs: overrides.sseHeartbeatMs } : {}) };
   apiDepsRef = apiDeps;
   const api = createApp(apiDeps);
   // What is pushed: this node's own card and notifications, as a paired phone's GET /live has them.
