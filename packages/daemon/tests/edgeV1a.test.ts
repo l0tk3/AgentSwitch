@@ -1497,4 +1497,81 @@ describe("Edge v1a: host_port primitives, error codes, /terminals/edge boundary,
     expect(exitCode).toBe(130);
     expect(engine.store.getJob(inv.job.id)?.executionState).toBe("pending_approval");
   });
+
+  it("#7870: setEnabled(false) cancels >500 active jobs without row cap and does not duplicate cancel events on already-canceled leases", async () => {
+    const engine = new EdgeEngine({ home: mkHome() });
+    engine.start();
+    cleanups.push(() => engine.stop());
+
+    const reg = engine.registerMobileProvider({
+      deviceId: "ph-bulk",
+      deviceName: "Bulk Phone",
+      platform: "ios",
+      capabilities: [makeRawCapability("mobile.net.tcp_batch")],
+      canAcceptNewJob: true,
+      networkEpoch: "wifi-bulk",
+    });
+
+    // Create 501 pending jobs + 1 leased job
+    const pendingIds: string[] = [];
+    for (let i = 0; i < 501; i++) {
+      const { job } = await engine.invoke({
+        requesterScope: `local:terminal:tb-${i}:s1`,
+        requesterTerminalId: `tb-${i}`,
+        requesterSessionEpoch: "s1",
+        providerId: "device:ph-bulk",
+        capabilityId: "mobile.net.tcp_batch",
+        params: { targets: [{ ip: "192.168.1.1", port: 80 }] },
+        idempotencyKey: `bulk-${i}`,
+        waitSec: 0,
+      });
+      pendingIds.push(job.id);
+    }
+    const leased = await engine.invoke({
+      requesterScope: "local:terminal:tb-leased:s1",
+      requesterTerminalId: "tb-leased",
+      requesterSessionEpoch: "s1",
+      providerId: "device:ph-bulk",
+      capabilityId: "mobile.net.tcp_batch",
+      params: { targets: [{ ip: "192.168.1.2", port: 80 }] },
+      idempotencyKey: "bulk-leased",
+      waitSec: 0,
+    });
+    const leasedMeta = engine.getPendingForDevice("ph-bulk").jobs.find((j) => j.jobId === leased.job.id)! as { paramsDigest: string };
+    engine.mobileApproval("ph-bulk", leased.job.id, {
+      decision: "approve",
+      snapshot: {
+        requesterScope: "local:terminal:tb-leased:s1",
+        pairingEpoch: reg.pairingEpoch,
+        networkEpoch: "wifi-bulk",
+        providerId: "device:ph-bulk",
+        capabilityId: "mobile.net.tcp_batch",
+        manifestHash: reg.manifestHash,
+        paramsDigest: leasedMeta.paramsDigest,
+        credentialRef: "none",
+        credentialVersion: "none",
+      },
+    });
+
+    const cursorBeforeDisable = engine.store.getDeviceSetting("ph-bulk")!.eventSeq;
+    engine.setEnabled(false);
+    const remainingPending = pendingIds.filter((id) => {
+      const j = engine.store.getJob(id);
+      return !j || j.executionState !== "canceled" || j.cancelRequestedAt === null;
+    });
+    expect(remainingPending).toHaveLength(0);
+    expect(engine.store.getJob(leased.job.id)?.cancelRequestedAt).not.toBeNull();
+
+    // Toggling enabled back ON then OFF again MUST NOT emit a duplicate job_cancel_requested for the already-canceled leased job
+    const leasedEventsBefore = engine.store
+      .listEventsAfter("ph-bulk", reg.pairingEpoch, cursorBeforeDisable)
+      .events.filter((e) => e.eventType === "job_cancel_requested" && e.jobId === leased.job.id).length;
+    expect(leasedEventsBefore).toBe(1);
+    engine.setEnabled(true);
+    engine.setEnabled(false);
+    const leasedEventsAfter = engine.store
+      .listEventsAfter("ph-bulk", reg.pairingEpoch, cursorBeforeDisable)
+      .events.filter((e) => e.eventType === "job_cancel_requested" && e.jobId === leased.job.id).length;
+    expect(leasedEventsAfter).toBe(1);
+  }, 15_000);
 });

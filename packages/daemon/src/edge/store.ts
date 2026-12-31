@@ -815,6 +815,21 @@ export class EdgeStore {
     return (this.db.prepare(`SELECT * FROM edge_jobs ${where} ORDER BY created_at DESC LIMIT ?`).all(...args, limit) as RawRow[]).map(toJob);
   }
 
+  /** List ALL non-terminal, not-yet-cancel-requested jobs without arbitrary row cap (for global/device disable; #7870). */
+  listActiveUncanceledJobs(opts: { readonly providerId?: string; readonly states?: readonly EdgeExecutionState[] } = {}): EdgeJobRow[] {
+    const clauses: string[] = [
+      "cancel_requested_at IS NULL",
+      "execution_state NOT IN ('succeeded','failed','denied','canceled','expired','interrupted','unknown')",
+    ];
+    const args: (string | number)[] = [];
+    if (opts.providerId) { clauses.push("provider_id = ?"); args.push(opts.providerId); }
+    if (opts.states?.length) {
+      clauses.push(`execution_state IN (${opts.states.map(() => "?").join(",")})`);
+      args.push(...opts.states);
+    }
+    return (this.db.prepare(`SELECT * FROM edge_jobs WHERE ${clauses.join(" AND ")} ORDER BY created_at ASC`).all(...args) as RawRow[]).map(toJob);
+  }
+
   /** List all non-terminal, not-yet-cancel-requested jobs initiated by a local terminal on this daemon (never matches peer-node jobs; #7846, #7848, #7858). */
   listActiveLocalJobsForTerminal(terminalId: string, opts?: { readonly exceptSessionEpoch?: string }): EdgeJobRow[] {
     if (opts?.exceptSessionEpoch !== undefined) {

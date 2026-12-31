@@ -348,13 +348,9 @@ export class EdgeEngine {
     if (!on && !this.stopped) {
       this.enableEpoch++;
       const now = this.now();
-      const active = this.store.listJobs({
-        states: ["pending_approval", "queued", "accepted", "running", "reconciling"],
-        limit: 500,
-      });
+      const active = this.store.listActiveUncanceledJobs();
       const affectedDevices = new Map<string, { readonly deviceId: string; readonly pairingEpoch: string }>();
       for (const job of active) {
-        if (job.cancelRequestedAt !== null) continue;
         const updated = this.store.requestCancel(job.id, { actor: "local-admin", now });
         this.runningAborts.get(job.id)?.abort();
         const deviceId = deviceIdFromProvider(job.providerId);
@@ -573,8 +569,8 @@ export class EdgeEngine {
     const setting = this.store.setDeviceEnabled(deviceId, enabled);
     if (!enabled) {
       this.deviceDisableEpoch.set(deviceId, (this.deviceDisableEpoch.get(deviceId) ?? 0) + 1);
-      // Cancel any in-flight leased jobs on the disabled mobile provider BEFORE pushing `device_disabled` (#7848)
-      const activeMobile = this.store.listJobs({ providerId: `device:${deviceId}`, states: ["accepted", "running"] });
+      // Cancel any in-flight leased jobs on the disabled mobile provider BEFORE pushing `device_disabled` (#7848, #7870)
+      const activeMobile = this.store.listActiveUncanceledJobs({ providerId: `device:${deviceId}`, states: ["accepted", "running"] });
       for (const mj of activeMobile) {
         this.store.requestCancel(mj.id, { actor: "local-admin", now: this.now() });
       }
