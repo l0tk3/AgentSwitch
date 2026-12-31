@@ -132,6 +132,10 @@ final class EdgeV1aPrimitivesTests: XCTestCase {
             "bad_host:80",
             "-bad.local:80",
             "bad-.local:80",
+            "[::ffff:192.168.1.1]:22",
+            "[::ffff:7f00:1]:22",
+            "192.168.1.999:22",
+            "foo.123:22",
         ]
         for bad in invalidTargets {
             XCTAssertThrowsError(try EdgeSSRF.parseHostPort(bad), "Expected rejection for \(bad)")
@@ -1009,6 +1013,172 @@ final class EdgeV1aPrimitivesTests: XCTestCase {
         }
     }
 
+    // MARK: - 10. Multi-Step TCP After idleMs & PolicyDenied Notification (#7874 I2, I3)
+
+    func testMultiStepTcpAfterIdleMsPreservesStep2ReplyAndPolicyDeniedNotifiesGate() async throws {
+        // 1) Step 1 ends on idleMs (no delimiter); Step 2 sends PING\r\n and MUST receive +PONG\r\n intact (#7874 I2)
+        let server = try LocalBannerThenPingServer()
+        defer { server.stop() }
+
+        let plan = EdgeVerifiedHostPortPlan(
+            target: EdgeParsedHostPort(host: "127.0.0.1", port: server.port, isIpLiteral: true, ipFamily: 4, canonical: "127.0.0.1:\(server.port)"),
+            pinnedIp: "127.0.0.1",
+            family: 4,
+            allResolved: [EdgeResolvedAddress(address: "127.0.0.1", family: 4)]
+        )
+        let out = try await EdgeFieldClient().tcpExchange(
+            plan: plan,
+            useTLS: false,
+            sni: nil,
+            expectedTlsIdentity: nil,
+            connectTimeoutMs: 2000,
+            exchanges: [
+                EdgeTcpExchangeStep(sendData: Data(), readMaxBytes: 1024, readTimeoutMs: 1000, delimiter: nil, idleMs: 60),
+                EdgeTcpExchangeStep(sendData: Data("PING\r\n".utf8), readMaxBytes: 1024, readTimeoutMs: 1000, delimiter: Data("\r\n".utf8), idleMs: 100),
+            ],
+            totalBudgetSec: 5.0
+        )
+        let steps = try XCTUnwrap(out["exchanges"]?.arrayValue)
+        XCTAssertEqual(steps.count, 2)
+        let s1 = Data(base64Encoded: steps[0].objectValue?["receivedBase64"]?.stringValue ?? "") ?? Data()
+        let s2 = Data(base64Encoded: steps[1].objectValue?["receivedBase64"]?.stringValue ?? "") ?? Data()
+        XCTAssertEqual(String(data: s1, encoding: .utf8), "220 READY\r\n")
+        XCTAssertEqual(steps[0].objectValue?["stopReason"], .string("idle"))
+        XCTAssertEqual(String(data: s2, encoding: .utf8), "+PONG\r\n")
+        XCTAssertEqual(steps[1].objectValue?["stopReason"], .string("delimiter"))
+
+        // 2) Structured perm_denied output with localNetworkPolicyDenied == true notifies EdgeRuntime's LocalNetworkGate (#7874 I3)
+        let fp = String(repeating: "e5", count: 32)
+        let canon = "{}"
+        let job = EdgePendingJob(
+            jobId: "perm-notify-tcp",
+            providerId: "device:dev-1",
+            pairingEpoch: "pe-1",
+            dispatchEpoch: 0,
+            execLeaseIssued: false,
+            capabilityId: EdgeMobileCapabilities.tcpId,
+            manifestHash: "mh-1",
+            requesterScope: "local:terminal:t1:s1",
+            targetOrigin: "192.168.31.10:22",
+            executionState: .pendingApproval,
+            deliveryState: .delivered,
+            createdAt: 1_000,
+            deadlineAt: 90_000,
+            effectiveRisk: .scopedRead,
+            method: nil,
+            targetIdentity: nil,
+            canonicalActionPath: "mobile.net.tcp",
+            impactSummary: "TCP probe",
+            credentialRef: "none",
+            credentialVersion: "none",
+            paramsDigest: EdgeCanonical.sha256Hex(canon)
+        )
+        let deniedCalls = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let api = V1aCountingAPI(epoch: "pe-1", pendingJobs: [job], canonicalParams: canon)
+        let rt = EdgeRuntime(
+            nodeFingerprint: fp,
+            deviceId: "dev-1",
+            api: api,
+            store: MemoryEdgePartitionStore(),
+            executor: PolicyDeniedOutputExecutor(),
+            gate: EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true),
+            localNetwork: .granted,
+            networkEpoch: "net-A",
+            autoApproveNoCredential: false,
+            nowMs: { 2_000 },
+            onLocalNetworkPolicyDenied: { deniedCalls.withLock { $0 += 1 } }
+        )
+        _ = try await rt.registerAndReconcile()
+        _ = try await rt.approve(jobId: job.jobId, allowApprovedPrivate: true)
+        await rt.waitForAllRunningJobs()
+        XCTAssertEqual(deniedCalls.withLock { $0 }, 1, "Structured perm_denied must notify LocalNetworkGate")
+    }
+
+    // MARK: - 14. Manual approval rejects stale replies across revocation + restore (#7881)
+
+    func testManualApprovalRejectsStaleReplyAcrossRevocationAndRestore() async throws {
+        let fp = String(repeating: "e5", count: 32)
+        let canon = "{}"
+        let digest = EdgeCanonical.sha256Hex(canon)
+        let modes = ["valid", "deny", "restore", "switch", "back", "lock", "unlock", "bg", "fg"]
+
+        for cap in [EdgeMobileCapabilities.dnsId, EdgeMobileCapabilities.tcpBatchId] {
+            for mode in modes {
+                let job = EdgePendingJob(
+                    jobId: "rev-\(cap)-\(mode)",
+                    providerId: "device:dev-1",
+                    pairingEpoch: "pe-1",
+                    dispatchEpoch: 0,
+                    execLeaseIssued: false,
+                    capabilityId: cap,
+                    manifestHash: "mh-1",
+                    requesterScope: "local:terminal:t1:s1",
+                    targetOrigin: nil,
+                    executionState: .pendingApproval,
+                    deliveryState: .delivered,
+                    createdAt: 1_000,
+                    deadlineAt: 90_000,
+                    effectiveRisk: .scopedRead,
+                    method: nil,
+                    targetIdentity: nil,
+                    canonicalActionPath: cap,
+                    impactSummary: "Revocation guard",
+                    credentialRef: "none",
+                    credentialVersion: "none",
+                    paramsDigest: digest
+                )
+                let api = RevocationHookAPI(epoch: "pe-1", pendingJobs: [job], canonicalParams: canon)
+                let exec = CountingSuccessExecutor()
+                let rt = EdgeRuntime(
+                    nodeFingerprint: fp,
+                    deviceId: "dev-1",
+                    api: api,
+                    store: MemoryEdgePartitionStore(),
+                    executor: exec,
+                    gate: EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true),
+                    localNetwork: .granted,
+                    networkEpoch: "net-A",
+                    autoApproveNoCredential: false,
+                    nowMs: { 2_000 }
+                )
+                _ = try await rt.registerAndReconcile()
+                api.onReply.withLock { cb in
+                    cb = { @Sendable in
+                        switch mode {
+                        case "deny", "restore":
+                            await rt.updateNetwork(localNetwork: .denied, networkEpoch: "net-A")
+                            if mode == "restore" {
+                                await rt.updateNetwork(localNetwork: .granted, networkEpoch: "net-A")
+                            }
+                        case "switch", "back":
+                            await rt.updateNetwork(localNetwork: .granted, networkEpoch: "net-B")
+                            if mode == "back" {
+                                await rt.updateNetwork(localNetwork: .granted, networkEpoch: "net-A")
+                            }
+                        case "lock", "unlock":
+                            await rt.updateGate(EdgeExecutionGate(isForeground: true, isDeviceUnlocked: false, isAppUnlocked: true, edgeEnabled: true))
+                            if mode == "unlock" {
+                                await rt.updateGate(EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true))
+                            }
+                        case "bg", "fg":
+                            await rt.updateGate(EdgeExecutionGate(isForeground: false, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true))
+                            if mode == "fg" {
+                                await rt.updateGate(EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true))
+                            }
+                        default:
+                            break
+                        }
+                    }
+                }
+                _ = try? await rt.approve(jobId: job.jobId, grantTtlSec: nil, allowApprovedPrivate: false)
+                await rt.waitForAllRunningJobs()
+                api.onReply.withLock { $0 = nil }
+                XCTAssertEqual(api.approvalBodies.count, 1, "\(cap)/\(mode)")
+                XCTAssertEqual(exec.calls.withLock { $0 }, mode == "valid" ? 1 : 0, "\(cap)/\(mode) must not execute after revocation")
+            }
+        }
+    }
+
     private static func countOpenFDs() -> Int {
         var count = 0
         for fd in Int32(0)..<Int32(256) {
@@ -1197,80 +1367,127 @@ private final class LocalStubDNSServer: @unchecked Sendable {
     let port: Int
 
     init(answerIPv4: [UInt8], forceUdpTruncated: Bool) throws {
-        let udpParams = NWParameters.udp
-        udpParams.requiredLocalEndpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: .any)
-        let ul = try NWListener(using: udpParams)
-        self.udpListener = ul
-        let sem = DispatchSemaphore(value: 0)
-        let portBox = OSAllocatedUnfairLock<Int>(initialState: 0)
-        ul.stateUpdateHandler = { state in
-            if case .ready = state {
-                portBox.withLock { $0 = Int(ul.port?.rawValue ?? 0) }
-                sem.signal()
-            }
-        }
         let q = self.queue
-        ul.newConnectionHandler = { conn in
-            conn.start(queue: q)
-            conn.receiveMessage { data, _, _, _ in
-                guard let data, data.count >= 12 else { conn.cancel(); return }
-                let txId = (UInt16(data[0]) << 8) | UInt16(data[1])
-                let qname = (try? EdgeDNSCodec.readName([UInt8](data), start: 12).name) ?? "stub.local"
-                let resp = EdgeV1aPrimitivesTests.buildDNSResponse(
-                    txId: txId,
-                    qname: qname,
-                    qtype: .A,
-                    rdata: Data(answerIPv4),
-                    truncated: forceUdpTruncated
-                )
-                conn.send(content: resp, completion: .contentProcessed { _ in
-                    conn.cancel()
-                })
-            }
-        }
-        ul.start(queue: q)
-        _ = sem.wait(timeout: .now() + 5)
-        let boundPort = portBox.withLock { $0 }
-        self.port = boundPort
+        var chosenUdp: NWListener?
+        var chosenTcp: NWListener?
+        var chosenPort: Int = 0
 
-        if forceUdpTruncated, let nwPort = NWEndpoint.Port(rawValue: UInt16(boundPort)) {
-            let tcpParams = NWParameters.tcp
-            tcpParams.requiredLocalEndpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: nwPort)
-            let tl = try NWListener(using: tcpParams)
-            self.tcpListener = tl
-            let tcpSem = DispatchSemaphore(value: 0)
-            tl.stateUpdateHandler = { state in
-                if case .ready = state { tcpSem.signal() }
+        for _ in 0..<10 {
+            let udpParams = NWParameters.udp
+            udpParams.requiredLocalEndpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: .any)
+            let ul = try NWListener(using: udpParams)
+            let sem = DispatchSemaphore(value: 0)
+            let portBox = OSAllocatedUnfairLock<Int>(initialState: 0)
+            let udpFailed = OSAllocatedUnfairLock<Bool>(initialState: false)
+            ul.stateUpdateHandler = { state in
+                switch state {
+                case .ready:
+                    portBox.withLock { $0 = Int(ul.port?.rawValue ?? 0) }
+                    sem.signal()
+                case .failed:
+                    udpFailed.withLock { $0 = true }
+                    sem.signal()
+                default:
+                    break
+                }
             }
-            tl.newConnectionHandler = { conn in
+            ul.newConnectionHandler = { conn in
                 conn.start(queue: q)
-                conn.receive(minimumIncompleteLength: 2, maximumLength: 4096) { data, _, _, _ in
-                    guard let data, data.count >= 14 else { conn.cancel(); return }
-                    let body = data.subdata(in: 2..<data.count)
-                    let txId = (UInt16(body[0]) << 8) | UInt16(body[1])
-                    let qname = (try? EdgeDNSCodec.readName([UInt8](body), start: 12).name) ?? "stub.local"
+                conn.receiveMessage { data, _, _, _ in
+                    guard let data, data.count >= 12 else { conn.cancel(); return }
+                    let txId = (UInt16(data[0]) << 8) | UInt16(data[1])
+                    let qname = (try? EdgeDNSCodec.readName([UInt8](data), start: 12).name) ?? "stub.local"
                     let resp = EdgeV1aPrimitivesTests.buildDNSResponse(
                         txId: txId,
                         qname: qname,
                         qtype: .A,
                         rdata: Data(answerIPv4),
-                        truncated: false
+                        truncated: forceUdpTruncated
                     )
-                    var framed = Data()
-                    let len = UInt16(resp.count)
-                    framed.append(UInt8((len >> 8) & 0xFF))
-                    framed.append(UInt8(len & 0xFF))
-                    framed.append(resp)
-                    conn.send(content: framed, completion: .contentProcessed { _ in
+                    conn.send(content: resp, completion: .contentProcessed { _ in
                         conn.cancel()
                     })
                 }
             }
-            tl.start(queue: q)
-            _ = tcpSem.wait(timeout: .now() + 5)
-        } else {
-            self.tcpListener = nil
+            ul.start(queue: q)
+            _ = sem.wait(timeout: .now() + 5)
+            let boundPort = portBox.withLock { $0 }
+            if udpFailed.withLock({ $0 }) || boundPort <= 0 {
+                ul.cancel()
+                continue
+            }
+
+            if forceUdpTruncated {
+                guard let nwPort = NWEndpoint.Port(rawValue: UInt16(boundPort)) else {
+                    ul.cancel()
+                    continue
+                }
+                let tcpParams = NWParameters.tcp
+                tcpParams.allowLocalEndpointReuse = true
+                tcpParams.requiredLocalEndpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: nwPort)
+                let tl = try NWListener(using: tcpParams)
+                let tcpSem = DispatchSemaphore(value: 0)
+                let tcpReady = OSAllocatedUnfairLock<Bool>(initialState: false)
+                tl.stateUpdateHandler = { state in
+                    switch state {
+                    case .ready:
+                        tcpReady.withLock { $0 = true }
+                        tcpSem.signal()
+                    case .failed:
+                        tcpSem.signal()
+                    default:
+                        break
+                    }
+                }
+                tl.newConnectionHandler = { conn in
+                    conn.start(queue: q)
+                    conn.receive(minimumIncompleteLength: 2, maximumLength: 4096) { data, _, _, _ in
+                        guard let data, data.count >= 14 else { conn.cancel(); return }
+                        let body = data.subdata(in: 2..<data.count)
+                        let txId = (UInt16(body[0]) << 8) | UInt16(body[1])
+                        let qname = (try? EdgeDNSCodec.readName([UInt8](body), start: 12).name) ?? "stub.local"
+                        let resp = EdgeV1aPrimitivesTests.buildDNSResponse(
+                            txId: txId,
+                            qname: qname,
+                            qtype: .A,
+                            rdata: Data(answerIPv4),
+                            truncated: false
+                        )
+                        var framed = Data()
+                        let len = UInt16(resp.count)
+                        framed.append(UInt8((len >> 8) & 0xFF))
+                        framed.append(UInt8(len & 0xFF))
+                        framed.append(resp)
+                        conn.send(content: framed, completion: .contentProcessed { _ in
+                            conn.cancel()
+                        })
+                    }
+                }
+                tl.start(queue: q)
+                _ = tcpSem.wait(timeout: .now() + 5)
+                if !tcpReady.withLock({ $0 }) {
+                    tl.cancel()
+                    ul.cancel()
+                    continue
+                }
+                chosenUdp = ul
+                chosenTcp = tl
+                chosenPort = boundPort
+                break
+            } else {
+                chosenUdp = ul
+                chosenTcp = nil
+                chosenPort = boundPort
+                break
+            }
         }
+
+        guard let chosenUdp, chosenPort > 0 else {
+            throw NSError(domain: "LocalStubDNSServer", code: -1, userInfo: [NSLocalizedDescriptionKey: "Failed to bind paired UDP/TCP loopback port"])
+        }
+        self.udpListener = chosenUdp
+        self.tcpListener = chosenTcp
+        self.port = chosenPort
     }
 
     func stop() {
@@ -1327,6 +1544,57 @@ private final class V1aMockAPI: EdgeBackhaulAPI, @unchecked Sendable {
     func edgeSubmitResult(jobId: String, body: EdgeResultBody) async throws -> EdgeResultReply {
         EdgeResultReply(ok: true, deliveryAcked: true, alreadyTerminal: false, jobId: jobId, executionState: body.state)
     }
+}
+
+private final class PolicyDeniedOutputExecutor: EdgeCapabilityExecuting, @unchecked Sendable {
+    func execute(_ ctx: EdgeExecutionContext, onStep: @escaping @Sendable (EdgeProgressStep) -> Void) async throws -> EdgeExecutionOutput {
+        EdgeExecutionOutput(
+            result: ["connected": .bool(false), "status": .string("perm_denied")],
+            targetReachable: nil,
+            localNetworkPolicyDenied: true
+        )
+    }
+}
+
+private final class LocalBannerThenPingServer: @unchecked Sendable {
+    private let listener: NWListener
+    private let queue = DispatchQueue(label: "test.banner.ping")
+    let port: Int
+
+    init() throws {
+        let params = NWParameters.tcp
+        params.requiredLocalEndpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: .any)
+        let l = try NWListener(using: params)
+        self.listener = l
+        let sem = DispatchSemaphore(value: 0)
+        let portBox = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let q = self.queue
+        l.stateUpdateHandler = { state in
+            if case .ready = state {
+                portBox.withLock { $0 = Int(l.port?.rawValue ?? 0) }
+                sem.signal()
+            }
+        }
+        l.newConnectionHandler = { conn in
+            conn.start(queue: q)
+            conn.send(content: Data("220 READY\r\n".utf8), completion: .contentProcessed { _ in
+                conn.receive(minimumIncompleteLength: 1, maximumLength: 1024) { data, _, _, _ in
+                    if let data, String(data: data, encoding: .utf8)?.contains("PING") == true {
+                        conn.send(content: Data("+PONG\r\n".utf8), completion: .contentProcessed { _ in
+                            conn.cancel()
+                        })
+                    } else {
+                        conn.cancel()
+                    }
+                }
+            })
+        }
+        l.start(queue: q)
+        _ = sem.wait(timeout: .now() + 5)
+        self.port = portBox.withLock { $0 }
+    }
+
+    func stop() { listener.cancel() }
 }
 
 private final class LocalSilentHalfOpenTCPServer: @unchecked Sendable {
@@ -1475,5 +1743,72 @@ private final class V1aCountingAPI: EdgeBackhaulAPI, @unchecked Sendable {
     }
     func edgeSubmitResult(jobId: String, body: EdgeResultBody) async throws -> EdgeResultReply {
         EdgeResultReply(ok: true, deliveryAcked: true, alreadyTerminal: false, jobId: jobId, executionState: body.state)
+    }
+}
+
+private final class RevocationHookAPI: EdgeBackhaulAPI, @unchecked Sendable {
+    let onReply = OSAllocatedUnfairLock<(@Sendable () async -> Void)?>(initialState: nil)
+    private let epoch: String
+    private let pendingJobs: [EdgePendingJob]
+    private let canonicalParams: String
+    private let bodiesBox = OSAllocatedUnfairLock<[EdgeApprovalBody]>(initialState: [])
+
+    var approvalBodies: [EdgeApprovalBody] { bodiesBox.withLock { $0 } }
+
+    init(epoch: String, pendingJobs: [EdgePendingJob], canonicalParams: String) {
+        self.epoch = epoch
+        self.pendingJobs = pendingJobs
+        self.canonicalParams = canonicalParams
+    }
+
+    func edgeRegisterProvider(_ body: EdgeRegisterBody) async throws -> EdgeRegisteredProvider {
+        EdgeRegisteredProvider(providerId: "device:dev-1", pairingEpoch: epoch, manifestHash: "mh-1")
+    }
+    func edgeHeartbeat(_ body: EdgeHeartbeatBody) async throws -> EdgeHeartbeatReply { EdgeHeartbeatReply(ok: true) }
+    func edgePendingJobs() async throws -> EdgePendingResponse {
+        EdgePendingResponse(snapshot: true, cursor: 10, pairingEpoch: epoch, jobs: pendingJobs)
+    }
+    func edgeStream(after cursor: Int) async throws -> (HTTPURLResponse, AsyncThrowingStream<Data, Error>) {
+        throw APIError.http(status: 500, message: "unused")
+    }
+    func edgeNoticeAck(jobId: String) async throws -> EdgeNoticeAckReply {
+        EdgeNoticeAckReply(ok: true, jobId: jobId, deliveryState: .delivered)
+    }
+    func edgeSubmitApproval(jobId: String, body: EdgeApprovalBody) async throws -> EdgeApprovalReply {
+        bodiesBox.withLock { $0.append(body) }
+        let hook = onReply.withLock { $0 }
+        await hook?()
+        return EdgeApprovalReply(
+            ok: true,
+            jobId: jobId,
+            executionState: .accepted,
+            dispatchEpoch: 1,
+            lease: EdgeExecLease(
+                jobId: jobId,
+                approvalDigest: "ad-\(jobId)",
+                pairingEpoch: epoch,
+                networkEpoch: body.snapshot?.networkEpoch,
+                dispatchEpoch: 1,
+                leaseExpiresAt: 90_000,
+                canonicalParamsJson: canonicalParams
+            )
+        )
+    }
+    func edgeClaimJob(jobId: String, dispatchEpoch: Int) async throws -> EdgeClaimReply {
+        throw APIError.http(status: 500, message: "unused")
+    }
+    func edgeReportProgress(jobId: String, dispatchEpoch: Int, step: EdgeProgressStep) async throws -> EdgeProgressReply {
+        EdgeProgressReply(ok: true, jobId: jobId, executionState: .running, lastCompletedStep: step.rawValue)
+    }
+    func edgeSubmitResult(jobId: String, body: EdgeResultBody) async throws -> EdgeResultReply {
+        EdgeResultReply(ok: true, deliveryAcked: true, alreadyTerminal: false, jobId: jobId, executionState: body.state)
+    }
+}
+
+private final class CountingSuccessExecutor: EdgeCapabilityExecuting, @unchecked Sendable {
+    let calls = OSAllocatedUnfairLock(initialState: 0)
+    func execute(_ ctx: EdgeExecutionContext, onStep: @escaping @Sendable (EdgeProgressStep) -> Void) async throws -> EdgeExecutionOutput {
+        calls.withLock { $0 += 1 }
+        return EdgeExecutionOutput(result: ["ok": .bool(true)])
     }
 }

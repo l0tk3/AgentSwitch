@@ -206,7 +206,7 @@ public enum EdgeDNSCodec {
                 }
                 var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
                 if inet_ntop(AF_INET6, &addr6, &buf, socklen_t(INET6_ADDRSTRLEN)) != nil {
-                    formattedValue = String(cString: buf).lowercased()
+                    formattedValue = String(decoding: buf.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self).lowercased()
                 } else {
                     formattedValue = nil
                 }
@@ -395,6 +395,208 @@ public struct EdgeTcpExchangeStepResult: Sendable, Equatable {
             "stopReason": .string(stopReason),
             "durationMs": .int(Int64(durationMs)),
         ])
+    }
+}
+
+/// Single-consumer buffered reader over one `NWConnection` ensuring AT MOST ONE `conn.receive`
+/// is ever queued at a time, so `idleMs` / `readTimeoutMs` expiry on step N NEVER leaves an orphaned
+/// `NWConnection.receive` callback that swallows bytes belonging to step N+1 (#7874 I2).
+internal final class BufferedTCPReader: @unchecked Sendable {
+    private struct State {
+        var buffer = Data()
+        var eof = false
+        var failed = false
+        var cancelled = false
+        var receiveInFlight = false
+        var waiterGen: UInt64 = 0
+        var waiter: CheckedContinuation<Void, Error>?
+    }
+
+    private let conn: NWConnection
+    private let state = LockedBox(State())
+
+    init(conn: NWConnection) {
+        self.conn = conn
+    }
+
+    func cancel() {
+        let waiter: CheckedContinuation<Void, Error>? = state.withLock { s in
+            s.cancelled = true
+            s.waiterGen &+= 1
+            let w = s.waiter
+            s.waiter = nil
+            return w
+        }
+        waiter?.resume(throwing: CancellationError())
+        conn.cancel()
+    }
+
+    func readStep(
+        maxBytes: Int,
+        delimiter: Data?,
+        idleMs: Int,
+        readDeadline: ContinuousClock.Instant,
+        onFirstByte: (() -> Void)? = nil
+    ) async throws -> (data: Data, eof: Bool, stopReason: String) {
+        guard maxBytes > 0 else {
+            return (Data(), state.withLock { $0.eof }, "max_bytes")
+        }
+        var collected = Data()
+        var notifiedFirst = false
+
+        func takeFromBuffer() -> (stop: String?, eof: Bool) {
+            let existing = collected
+            let (chunk, stop, isEOF): (Data, String?, Bool) = state.withLock { s in
+                var taken = Data()
+                if !s.buffer.isEmpty && existing.count < maxBytes {
+                    let need = maxBytes - existing.count
+                    if let delim = delimiter, !delim.isEmpty {
+                        let avail = min(s.buffer.count, need)
+                        let candidate = existing + s.buffer.prefix(avail)
+                        if let range = candidate.range(of: delim) {
+                            let fromBuf = range.upperBound - existing.count
+                            if fromBuf > 0 {
+                                taken = Data(s.buffer.prefix(fromBuf))
+                                s.buffer.removeFirst(fromBuf)
+                            }
+                            return (taken, "delimiter", s.eof && s.buffer.isEmpty)
+                        } else {
+                            taken = Data(s.buffer.prefix(avail))
+                            s.buffer.removeFirst(avail)
+                        }
+                    } else {
+                        let take = min(s.buffer.count, need)
+                        taken = Data(s.buffer.prefix(take))
+                        s.buffer.removeFirst(take)
+                    }
+                }
+                if existing.count + taken.count >= maxBytes {
+                    return (taken, "max_bytes", s.eof && s.buffer.isEmpty)
+                }
+                if (s.eof || s.failed) && s.buffer.isEmpty {
+                    return (taken, "eof", true)
+                }
+                return (taken, nil, false)
+            }
+            if !chunk.isEmpty {
+                collected.append(chunk)
+                if !notifiedFirst { notifiedFirst = true }
+            }
+            return (stop, isEOF)
+        }
+
+        while true {
+            try Task.checkCancellation()
+            let wasNotified = notifiedFirst
+            let (stop, isEOF) = takeFromBuffer()
+            if !wasNotified && notifiedFirst { onFirstByte?() }
+            if let stop { return (collected, isEOF, stop) }
+
+            let activeDeadline: ContinuousClock.Instant = collected.isEmpty
+                ? readDeadline
+                : min(readDeadline, ContinuousClock.now + .milliseconds(idleMs))
+            let rem = EdgeFieldClient.remainingSeconds(until: activeDeadline)
+            guard rem > 0 else {
+                let reason = collected.isEmpty ? "timeout" : (ContinuousClock.now >= readDeadline ? "timeout" : "idle")
+                return (collected, false, reason)
+            }
+
+            let timedOut = try await waitForDataOrTimeout(timeoutSec: rem)
+            if timedOut {
+                let wasNotified2 = notifiedFirst
+                let (stop2, isEOF2) = takeFromBuffer()
+                if !wasNotified2 && notifiedFirst { onFirstByte?() }
+                if let stop2 { return (collected, isEOF2, stop2) }
+                let reason = collected.isEmpty ? "timeout" : (ContinuousClock.now >= readDeadline ? "timeout" : "idle")
+                return (collected, false, reason)
+            }
+        }
+    }
+
+    private func waitForDataOrTimeout(timeoutSec: TimeInterval) async throws -> Bool {
+        let timerFired = LockedBox<Bool>(false)
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                enum Action {
+                    case resumeNow
+                    case failCancel
+                    case wait(gen: UInt64, startReceive: Bool)
+                }
+                let action: Action = state.withLock { s in
+                    if s.cancelled || Task.isCancelled {
+                        return .failCancel
+                    }
+                    if !s.buffer.isEmpty || s.eof || s.failed {
+                        return .resumeNow
+                    }
+                    s.waiterGen &+= 1
+                    let gen = s.waiterGen
+                    s.waiter = cont
+                    let shouldStart = !s.receiveInFlight
+                    if shouldStart { s.receiveInFlight = true }
+                    return .wait(gen: gen, startReceive: shouldStart)
+                }
+
+                switch action {
+                case .resumeNow:
+                    cont.resume()
+                case .failCancel:
+                    cont.resume(throwing: CancellationError())
+                case .wait(let myGen, let startReceive):
+                    if startReceive {
+                        pumpReceive()
+                    }
+                    let q = DispatchQueue(label: "com.agentswitch.edge.tcp.wait")
+                    q.asyncAfter(deadline: .now() + timeoutSec) { [weak self] in
+                        guard let self else { return }
+                        let w: CheckedContinuation<Void, Error>? = self.state.withLock { s in
+                            // Only wake if this exact waiter generation is still waiting; keep single receiveInFlight intact!
+                            guard s.waiterGen == myGen, let cur = s.waiter else { return nil }
+                            s.waiter = nil
+                            timerFired.withLock { $0 = true }
+                            return cur
+                        }
+                        w?.resume()
+                    }
+                }
+            }
+        } onCancel: { [weak self] in
+            self?.cancel()
+        }
+        return timerFired.withLock { $0 }
+    }
+
+    private func pumpReceive() {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { [weak self] data, _, isComplete, err in
+            guard let self else { return }
+            let (waiter, cancelled): (CheckedContinuation<Void, Error>?, Bool) = self.state.withLock { s in
+                s.receiveInFlight = false
+                if let data, !data.isEmpty {
+                    s.buffer.append(data)
+                }
+                if isComplete {
+                    s.eof = true
+                }
+                if let err {
+                    if case .posix(let code) = err, code == .ECANCELED {
+                        s.cancelled = true
+                    } else {
+                        s.failed = true
+                        s.eof = true
+                    }
+                }
+                let w = s.waiter
+                s.waiter = nil
+                return (w, s.cancelled)
+            }
+            if let waiter {
+                if cancelled {
+                    waiter.resume(throwing: CancellationError())
+                } else {
+                    waiter.resume()
+                }
+            }
+        }
     }
 }
 
@@ -635,7 +837,8 @@ extension EdgeFieldClient {
         grabBannerBytes: Int,
         probeTls: Bool,
         totalBudgetSec: TimeInterval,
-        testAllowLoopbackHosts: Set<String> = []
+        testAllowLoopbackHosts: Set<String> = [],
+        onPolicyDenied: (@Sendable () -> Void)? = nil
     ) async throws -> [String: EdgeJSONValue] {
         let start = ContinuousClock.now
         let overallDeadline = start + .milliseconds(max(1, Int((min(totalBudgetSec, 20.0) * 1000).rounded())))
@@ -696,7 +899,8 @@ extension EdgeFieldClient {
                             perTargetTimeoutMs: clampedTimeoutMs,
                             grabBannerBytes: clampedBanner,
                             probeTls: probeTls,
-                            overallDeadline: overallDeadline
+                            overallDeadline: overallDeadline,
+                            onPolicyDenied: onPolicyDenied
                         )
                         return (idx, res)
                     }
@@ -764,7 +968,8 @@ extension EdgeFieldClient {
         perTargetTimeoutMs: Int,
         grabBannerBytes: Int,
         probeTls: Bool,
-        overallDeadline: ContinuousClock.Instant
+        overallDeadline: ContinuousClock.Instant,
+        onPolicyDenied: (@Sendable () -> Void)? = nil
     ) async throws -> EdgeTcpBatchItemResult {
         guard let norm = EdgeSSRF.normalizeIp(target.ip),
               let nwPort = NWEndpoint.Port(rawValue: UInt16(target.port)) else {
@@ -782,7 +987,8 @@ extension EdgeFieldClient {
         let outcome = try await Self.waitForConnectOutcome(conn: conn, queue: queue, deadline: perTargetDeadline)
         let rttMs = Self.elapsedMs(since: dialStart)
         switch outcome {
-        case .failed(let status, _, _):
+        case .failed(let status, let policyDenied, _):
+            if policyDenied { onPolicyDenied?() }
             return EdgeTcpBatchItemResult(ip: norm.ip, port: target.port, status: status, rttMs: rttMs, bannerBase64: nil, tlsIdentity: nil)
         case .ready:
             break
@@ -833,7 +1039,8 @@ extension EdgeFieldClient {
         exchanges: [EdgeTcpExchangeStep],
         totalBudgetSec: TimeInterval,
         preWriteCheck: (@Sendable () async throws -> Void)? = nil,
-        onStep: (@Sendable (EdgeProgressStep) -> Void)? = nil
+        onStep: (@Sendable (EdgeProgressStep) -> Void)? = nil,
+        onPolicyDenied: (@Sendable () -> Void)? = nil
     ) async throws -> [String: EdgeJSONValue] {
         let start = ContinuousClock.now
         let overallDeadline = start + .milliseconds(max(1, Int((min(totalBudgetSec, 15.0) * 1000).rounded())))
@@ -857,10 +1064,13 @@ extension EdgeFieldClient {
         let params: NWParameters
         if useTLS {
             let sniHost = (sni?.isEmpty == false ? sni! : plan.target.host)
+            // On private LAN destinations where caller explicitly pins leaf `tls_sha256:`, trust exact pin match
+            // so self-signed LAN routers/NAS/printers work while public or unpinned targets still require full CA trust (#7874 I3).
+            let allowPinnedLanSelfSigned = testAllowSelfSignedTls || (requireWifi && (normalizedPin?.hasPrefix("tls_sha256:") == true))
             let tlsOptions = Self.makeTLSOptions(
                 sniHost: sniHost,
                 expectedPin: normalizedPin,
-                allowSelfSignedForTests: testAllowSelfSignedTls,
+                allowSelfSignedForTests: allowPinnedLanSelfSigned,
                 observedIdentity: observedIdentity,
                 trustFailure: trustFailure,
                 verifyQueue: queue
@@ -871,7 +1081,8 @@ extension EdgeFieldClient {
         }
 
         let conn = NWConnection(host: NWEndpoint.Host(plan.pinnedIp), port: nwPort, using: params)
-        defer { conn.cancel() }
+        let reader = BufferedTCPReader(conn: conn)
+        defer { reader.cancel() }
 
         let outcome = try await Self.waitForConnectOutcome(
             conn: conn,
@@ -885,7 +1096,7 @@ extension EdgeFieldClient {
         case .failed(let status, let policyDenied, let trustErr):
             if let trustErr { throw trustErr }
             if policyDenied {
-                // Report structured perm_denied AND allow runtime to observe policy denial cleanly
+                onPolicyDenied?()
                 return [
                     "connected": .bool(false),
                     "status": .string("perm_denied"),
@@ -940,52 +1151,14 @@ extension EdgeFieldClient {
             }
 
             let allowedRead = min(step.readMaxBytes, max(0, globalMaxReceive - totalReceivedBytes))
-            var received = Data()
-            var isEOF = false
-            var stopReason = allowedRead == 0 ? "max_bytes" : "timeout"
-
-            if allowedRead > 0 {
-                let readDeadline = min(overallDeadline, ContinuousClock.now + .milliseconds(step.readTimeoutMs))
-                while received.count < allowedRead {
-                    try Task.checkCancellation()
-                    let remainingCap = allowedRead - received.count
-                    let activeDeadline: ContinuousClock.Instant
-                    if !received.isEmpty {
-                        activeDeadline = min(readDeadline, ContinuousClock.now + .milliseconds(step.idleMs))
-                    } else {
-                        activeDeadline = readDeadline
-                    }
-                    if ContinuousClock.now >= activeDeadline {
-                        stopReason = received.isEmpty ? "timeout" : (ContinuousClock.now >= readDeadline ? "timeout" : "idle")
-                        break
-                    }
-                    let (chunk, eof, timedOut) = try await Self.receiveChunk(conn: conn, maxLength: remainingCap, deadline: activeDeadline)
-                    if !chunk.isEmpty {
-                        if received.isEmpty { onStep?(.responseReceived) }
-                        let take = min(chunk.count, remainingCap)
-                        received.append(chunk.prefix(take))
-                        if let delim = step.delimiter, !delim.isEmpty, received.range(of: delim) != nil {
-                            stopReason = "delimiter"
-                            isEOF = eof
-                            break
-                        }
-                        if received.count >= allowedRead {
-                            stopReason = "max_bytes"
-                            isEOF = eof
-                            break
-                        }
-                    }
-                    if eof {
-                        isEOF = true
-                        stopReason = "eof"
-                        break
-                    }
-                    if timedOut {
-                        stopReason = received.isEmpty ? "timeout" : (ContinuousClock.now >= readDeadline ? "timeout" : "idle")
-                        break
-                    }
-                }
-            }
+            let readDeadline = min(overallDeadline, ContinuousClock.now + .milliseconds(step.readTimeoutMs))
+            let (received, isEOF, stopReason) = try await reader.readStep(
+                maxBytes: allowedRead,
+                delimiter: step.delimiter,
+                idleMs: step.idleMs,
+                readDeadline: readDeadline,
+                onFirstByte: { onStep?(.responseReceived) }
+            )
 
             totalReceivedBytes += received.count
             let b64 = Self.redactAndBase64(received, maxBytes: globalMaxReceive)
@@ -1179,7 +1352,8 @@ extension EdgeFieldClient {
         maxResponseBytes: Int,
         totalBudgetSec: TimeInterval,
         preWriteCheck: (@Sendable () async throws -> Void)? = nil,
-        onStep: (@Sendable (EdgeProgressStep) -> Void)? = nil
+        onStep: (@Sendable (EdgeProgressStep) -> Void)? = nil,
+        onPolicyDenied: (@Sendable () -> Void)? = nil
     ) async throws -> [String: EdgeJSONValue] {
         guard payload.count >= 1 && payload.count <= 1400 else {
             throw EdgeFailure(.edgeBadRequest, localDetail: "UDP payload must be 1..1400 bytes")
@@ -1202,6 +1376,7 @@ extension EdgeFieldClient {
         let outcome = try await Self.waitForConnectOutcome(conn: conn, queue: queue, deadline: overallDeadline)
         switch outcome {
         case .failed(let status, let policyDenied, _):
+            if policyDenied { onPolicyDenied?() }
             return [
                 "status": .string(policyDenied ? "perm_denied" : status),
                 "connectedIp": .string(plan.pinnedIp),
@@ -1247,6 +1422,7 @@ extension EdgeFieldClient {
             ]
         }
         if let errStatus {
+            if errStatus == "perm_denied" { onPolicyDenied?() }
             return [
                 "status": .string(errStatus == "perm_denied" ? "perm_denied" : "unreachable"),
                 "connectedIp": .string(verifiedIp),

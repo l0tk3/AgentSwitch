@@ -493,10 +493,16 @@ public struct EdgeExecutionContext: Sendable {
 public struct EdgeExecutionOutput: Sendable, Equatable {
     public let result: [String: EdgeJSONValue]
     public let targetReachable: EdgeTargetReachableReport?
+    public let localNetworkPolicyDenied: Bool
 
-    public init(result: [String: EdgeJSONValue], targetReachable: EdgeTargetReachableReport? = nil) {
+    public init(
+        result: [String: EdgeJSONValue],
+        targetReachable: EdgeTargetReachableReport? = nil,
+        localNetworkPolicyDenied: Bool = false
+    ) {
         self.result = result
         self.targetReachable = targetReachable
+        self.localNetworkPolicyDenied = localNetworkPolicyDenied
     }
 }
 
@@ -637,6 +643,7 @@ public final class DefaultEdgeCapabilityExecutor: EdgeCapabilityExecuting {
         let probeTls = ctx.params["probeTls"]?.boolValue ?? false
 
         onStep(.executing)
+        let policyDeniedBox = LockedBox<Bool>(false)
         let out = try await fieldClient.tcpBatch(
             targets: targets,
             wifi: wifi,
@@ -648,9 +655,10 @@ public final class DefaultEdgeCapabilityExecutor: EdgeCapabilityExecuting {
             grabBannerBytes: grabBannerBytes,
             probeTls: probeTls,
             totalBudgetSec: min(ctx.timeoutSec, 20.0),
-            testAllowLoopbackHosts: testAllowLoopbackHosts
+            testAllowLoopbackHosts: testAllowLoopbackHosts,
+            onPolicyDenied: { policyDeniedBox.withLock { $0 = true } }
         )
-        return EdgeExecutionOutput(result: out, targetReachable: nil)
+        return EdgeExecutionOutput(result: out, targetReachable: nil, localNetworkPolicyDenied: policyDeniedBox.withLock { $0 })
     }
 
     private func executeTcp(
@@ -755,6 +763,7 @@ public final class DefaultEdgeCapabilityExecutor: EdgeCapabilityExecuting {
             }
             try await ctx.preWriteCheck?()
         }
+        let policyDeniedBox = LockedBox<Bool>(false)
         let out = try await fieldClient.tcpExchange(
             plan: plan,
             useTLS: useTLS,
@@ -764,9 +773,10 @@ public final class DefaultEdgeCapabilityExecutor: EdgeCapabilityExecuting {
             exchanges: steps,
             totalBudgetSec: rem,
             preWriteCheck: preWrite,
-            onStep: onStep
+            onStep: onStep,
+            onPolicyDenied: { policyDeniedBox.withLock { $0 = true } }
         )
-        return EdgeExecutionOutput(result: out, targetReachable: nil)
+        return EdgeExecutionOutput(result: out, targetReachable: nil, localNetworkPolicyDenied: policyDeniedBox.withLock { $0 })
     }
 
     private func executeDns(
@@ -933,6 +943,7 @@ public final class DefaultEdgeCapabilityExecutor: EdgeCapabilityExecuting {
             }
             try await ctx.preWriteCheck?()
         }
+        let policyDeniedBox = LockedBox<Bool>(false)
         let out = try await fieldClient.udpExchange(
             plan: plan,
             payload: payload,
@@ -940,9 +951,10 @@ public final class DefaultEdgeCapabilityExecutor: EdgeCapabilityExecuting {
             maxResponseBytes: maxResponseBytes,
             totalBudgetSec: rem,
             preWriteCheck: preWrite,
-            onStep: onStep
+            onStep: onStep,
+            onPolicyDenied: { policyDeniedBox.withLock { $0 = true } }
         )
-        return EdgeExecutionOutput(result: out, targetReachable: nil)
+        return EdgeExecutionOutput(result: out, targetReachable: nil, localNetworkPolicyDenied: policyDeniedBox.withLock { $0 })
     }
 
     private func executeDiag(

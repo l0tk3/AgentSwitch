@@ -904,8 +904,8 @@ public enum EdgeSSRF {
     /// - Hostname: `printer.local:9100` (ASCII DNS 1..253 chars, no scheme/path/query/fragment/userinfo/whitespace/control)
     /// - Port: `1..65535` (no leading `+`, no leading zeroes)
     public static func parseHostPort(_ raw: String) throws -> EdgeParsedHostPort {
-        guard !raw.isEmpty else {
-            throw EdgeFailure(.edgeSSRFBlocked, localDetail: "host_port target is empty")
+        guard !raw.isEmpty, raw.count <= 265 else {
+            throw EdgeFailure(.edgeSSRFBlocked, localDetail: "host_port target is empty or exceeds max length")
         }
         // Reject whitespace, control chars, scheme, path, query, fragment, userinfo, backslash
         for scalar in raw.unicodeScalars {
@@ -945,9 +945,9 @@ public enum EdgeSSRF {
             }
             hostPart = String(raw[..<colonIdx])
             portStr = String(raw[raw.index(after: colonIdx)...])
-            // Unbracketed IPv6 has multiple colons -> strictly rejected (§1.2)
-            guard !hostPart.contains(":") else {
-                throw EdgeFailure(.edgeSSRFBlocked, localDetail: "IPv6 host_port must enclose address in brackets")
+            // Unbracketed IPv6 has multiple colons & '%' zone IDs are strictly forbidden (§1.2)
+            guard !hostPart.contains(":"), !hostPart.contains("%") else {
+                throw EdgeFailure(.edgeSSRFBlocked, localDetail: "IPv6 host_port must enclose address in brackets and omit zone IDs")
             }
             bracketedIPv6 = false
         }
@@ -968,15 +968,15 @@ public enum EdgeSSRF {
             guard inet_pton(AF_INET6, lowerHost, &addr6) == 1, let norm = normalizeIp(lowerHost) else {
                 throw EdgeFailure(.edgeSSRFBlocked, localDetail: "invalid IPv6 literal in host_port")
             }
-            if norm.family == 4 {
-                // Reject IPv4-mapped IPv6 ambiguity in host_port or normalize to canonical IPv6 form
-                return EdgeParsedHostPort(host: norm.ip, port: port, isIpLiteral: true, ipFamily: 4, canonical: "\(norm.ip):\(port)")
+            // Reject IPv4-mapped IPv6 literals (`[::ffff:192.168.1.1]:22`, `[::ffff:7f00:1]:22`) to match Daemon `ssrf.ts:288` (#7874 I3)
+            guard norm.family == 6 else {
+                throw EdgeFailure(.edgeSSRFBlocked, localDetail: "IPv4-mapped IPv6 literals must use canonical IPv4 host:port")
             }
-            // Emit shortest canonical RFC 5952 IPv6 via inet_ntop
+            // Emit shortest canonical RFC 5952 IPv6 via inet_ntop without String(cString:) warning
             var outBuf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
             let canonicalV6: String
             if inet_ntop(AF_INET6, &addr6, &outBuf, socklen_t(INET6_ADDRSTRLEN)) != nil {
-                canonicalV6 = String(cString: outBuf).lowercased()
+                canonicalV6 = String(decoding: outBuf.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self).lowercased()
             } else {
                 canonicalV6 = norm.ip
             }
@@ -994,7 +994,8 @@ public enum EdgeSSRF {
             return EdgeParsedHostPort(host: norm.ip, port: port, isIpLiteral: true, ipFamily: 4, canonical: "\(norm.ip):\(port)")
         }
 
-        // Strict ASCII DNS hostname (1..253 chars, labels 1..63 chars, [a-z0-9-], no leading/trailing '-', no empty labels)
+        // Strict ASCII DNS hostname (1..253 chars, labels 1..63 chars, [a-z0-9-], no leading/trailing '-', no empty labels,
+        // and final label must NOT be all-numeric so `192.168.1.999` / `foo.123` never fall through, matching Daemon `ssrf.ts:320`, #7874 I3)
         guard !lowerHost.isEmpty, lowerHost.count <= 253, !lowerHost.hasPrefix("."), !lowerHost.hasSuffix(".") else {
             throw EdgeFailure(.edgeSSRFBlocked, localDetail: "invalid hostname in host_port")
         }
@@ -1008,6 +1009,9 @@ public enum EdgeSSRF {
             }) else {
                 throw EdgeFailure(.edgeSSRFBlocked, localDetail: "illegal character in host_port hostname")
             }
+        }
+        if let lastLabel = labels.last, lastLabel.allSatisfy({ $0 >= "0" && $0 <= "9" }) {
+            throw EdgeFailure(.edgeSSRFBlocked, localDetail: "hostname final label cannot be all-numeric")
         }
         return EdgeParsedHostPort(host: lowerHost, port: port, isIpLiteral: false, ipFamily: nil, canonical: "\(lowerHost):\(port)")
     }
