@@ -57,6 +57,16 @@ jobs:
             ([$jobs[].name] | sort) == ($required | sort) and all($jobs[]; .conclusion == "success")
           ' jobs.json
           echo "sha=$(jq -r .head_sha run.json)" >> "$GITHUB_OUTPUT"
+          gh api "repos/$GH_REPO/actions/runs/$SOURCE_RUN/artifacts?per_page=100" > artifacts.json
+          if jq -e '[.artifacts[] | select(.name == "AgentSwitch-android.apk" and .expired == true)] | length > 0' artifacts.json > /dev/null; then
+            echo "AgentSwitch-android.apk artifact exists on run $SOURCE_RUN but has expired; refusing to publish without it" >&2
+            exit 1
+          fi
+          if jq -e '[.artifacts[] | select(.name == "AgentSwitch-android.apk" and .expired == false)] | length == 1' artifacts.json > /dev/null; then
+            echo "apk_published=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "apk_published=false" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/checkout@v7
         with:
           ref: ${{ steps.source.outputs.sha }}
@@ -88,6 +98,7 @@ jobs:
           github-token: ${{ github.token }}
           skip-decompress: true
       - uses: actions/download-artifact@v8
+        if: steps.source.outputs.apk_published == 'true'
         with:
           name: AgentSwitch-android.apk
           path: release
@@ -100,6 +111,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ inputs.tag }}
+          APK_PUBLISHED: ${{ steps.source.outputs.apk_published }}
         shell: bash
         run: |
           set -euo pipefail
@@ -109,15 +121,23 @@ jobs:
           fi
           cp ../source/packages/linux/scripts/install.sh agentswitch-install.sh
           bash -n agentswitch-install.sh
-          assets=(AgentSwitch-mac-arm64.zip agentswitch-runtime-linux-x86_64.tar.gz agentswitch-runtime-linux-aarch64.tar.gz agentswitch-install.sh AgentSwitch-android.apk)
+          assets=(AgentSwitch-mac-arm64.zip agentswitch-runtime-linux-x86_64.tar.gz agentswitch-runtime-linux-aarch64.tar.gz agentswitch-install.sh)
+          if [[ "$APK_PUBLISHED" == "true" ]]; then
+            assets+=(AgentSwitch-android.apk)
+          elif [[ -e AgentSwitch-android.apk ]]; then
+            echo "Unexpected AgentSwitch-android.apk present while APK_PUBLISHED=$APK_PUBLISHED" >&2
+            exit 1
+          fi
           for asset in "${assets[@]}"; do test -s "$asset"; done
           unzip -tq AgentSwitch-mac-arm64.zip
           tar -tzf agentswitch-runtime-linux-x86_64.tar.gz > /dev/null
           tar -tzf agentswitch-runtime-linux-aarch64.tar.gz > /dev/null
-          unzip -tq AgentSwitch-android.apk
-          apk_entries=$(unzip -Z1 AgentSwitch-android.apk)
-          grep -qx 'AndroidManifest.xml' <<< "$apk_entries"
-          grep -qx 'classes.dex' <<< "$apk_entries"
+          if [[ "$APK_PUBLISHED" == "true" ]]; then
+            unzip -tq AgentSwitch-android.apk
+            apk_entries=$(unzip -Z1 AgentSwitch-android.apk)
+            grep -qx 'AndroidManifest.xml' <<< "$apk_entries"
+            grep -qx 'classes.dex' <<< "$apk_entries"
+          fi
           sha256sum "${assets[@]}" > SHA256SUMS.txt
           # Use the concise version section from CHANGELOG.md when present (#5920), else fall back to GitHub auto notes.
           rm -f release-notes.md
