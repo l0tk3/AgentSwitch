@@ -114,6 +114,7 @@ class EdgeCoordinator(
         val job: Job,
         val attemptKey: Pair<EdgePartitionKey, String>,
         val attemptToken: Long,
+        val permanentFailureCommitted: java.util.concurrent.atomic.AtomicBoolean = java.util.concurrent.atomic.AtomicBoolean(false),
     )
     // Partition-scoped in-flight auto-approval coroutines (cancelled immediately on lock/disable/cancel/forget/reconcile/net-change; #7393/#7458/#7462).
     private val autoApproveJobs = LinkedHashMap<Pair<EdgePartitionKey, String>, TrackedAutoApprove>()
@@ -229,7 +230,7 @@ class EdgeCoordinator(
             val tracked = entry.value
             cancelled.add(tracked.job)
             iter.remove()
-            if (releaseUncommittedAttempts && entry.key !in inFlightLeaseRequests) {
+            if (releaseUncommittedAttempts && !tracked.permanentFailureCommitted.get() && entry.key !in inFlightLeaseRequests) {
                 releaseOwnedAutoAttemptIfNotSubmitted(
                     key = entry.key.first,
                     jobId = entry.key.second,
@@ -1775,7 +1776,7 @@ class EdgeCoordinator(
                 customTls = customTls,
             )
         }
-        return probed.tlsIdentity
+        return probed.tlsIdentity?.takeIf { it.startsWith("tls_sha256:") }
             ?: throw EdgeException(EdgeErrorCode.EDGE_DENIED, "unable to verify tls_sha256 identity")
     }
 
@@ -1797,6 +1798,8 @@ class EdgeCoordinator(
         expectedGateGen: Long? = null,
         expectedNetworkGen: Long? = null,
         onPreSubmitStoreFailure: (() -> Unit)? = null,
+        onApprovalSubmitStarted: (() -> Unit)? = null,
+        onTlsProbeFailed: (() -> Unit)? = null,
     ): EdgeApprovalReply {
         val (api, key) = requireActiveSession()
         val myPurgeGen = nodePurgeCount(key.nodeFingerprint)
@@ -1873,12 +1876,17 @@ class EdgeCoordinator(
         var targetIdentity = confirmedTargetIdentity?.takeIf { it.isNotBlank() } ?: job.targetIdentity
         if (job.targetOrigin != null && job.targetOrigin.startsWith("https://", ignoreCase = true) && targetIdentity.isNullOrBlank()) {
             val activeBinding = pinnedBinding ?: throw EdgeException(EdgeErrorCode.EDGE_STALE_EPOCH, "no bound network")
-            targetIdentity = probeTargetIdentityOn(
-                binding = activeBinding,
-                targetOrigin = job.targetOrigin,
-                allowApprovedPrivate = allowPrivate,
-                deadlineMs = if (job.deadlineAt > 0L) job.deadlineAt else now + 10_000L,
-            )
+            targetIdentity = try {
+                probeTargetIdentityOn(
+                    binding = activeBinding,
+                    targetOrigin = job.targetOrigin,
+                    allowApprovedPrivate = allowPrivate,
+                    deadlineMs = if (job.deadlineAt > 0L) job.deadlineAt else now + 10_000L,
+                )
+            } catch (e: Throwable) {
+                if (e !is CancellationException) onTlsProbeFailed?.invoke()
+                throw e
+            }
             if (nodePurgeCount(key.nodeFingerprint) != myPurgeGen) {
                 throw EdgeException(EdgeErrorCode.EDGE_STALE_EPOCH, "node forgotten during TLS probe")
             }
@@ -2028,6 +2036,7 @@ class EdgeCoordinator(
                         localGrants = prunedGrants,
                     )
                 }
+                onApprovalSubmitStarted?.invoke()
             } catch (e: Exception) {
                 if (prevScopeSeq == null) latestScopeApprovalSeq.remove(scopeKey) else latestScopeApprovalSeq[scopeKey] = prevScopeSeq
                 if (prevScopePreexisting == null) scopePreexistingPendingIds.remove(scopeKey) else scopePreexistingPendingIds[scopeKey] = prevScopePreexisting
@@ -3364,7 +3373,8 @@ class EdgeCoordinator(
         if (!autoApproveNonCredentialed) return
         if (!gate.canAcceptNewJob || sessionRevoked || !isReconciliationSettled()) return
         val binding = networkProvider()
-        val netAvailable = binding != null && !binding.isLost() && !binding.networkEpoch.isNullOrBlank()
+        val initialNetworkEpoch = binding?.takeIf { !it.isLost() }?.networkEpoch?.takeIf { it.isNotBlank() }
+        val netAvailable = initialNetworkEpoch != null
         val (pathAvail, localAvail) = availabilityProvider()
         val eligible = ArrayList<Triple<EdgePendingJob, Pair<EdgePartitionKey, String>, Long>>()
         val toStart = ArrayList<Job>()
@@ -3448,8 +3458,114 @@ class EdgeCoordinator(
                         }
                     }
                 }
+                val permanentFailureCommitted = java.util.concurrent.atomic.AtomicBoolean(false)
                 val launcher = scope.launch(start = CoroutineStart.LAZY) {
                     val myJob = currentCoroutineContext()[Job]
+                    var preSubmitStoreFailed = false
+                    var approvalSubmitStarted = false
+                    var tlsProbeFailed = false
+                    fun isSupersededOrInactive(): Boolean =
+                        sessionGeneration.get() != mySessionGen ||
+                            syncGeneration.get() != mySyncGen ||
+                            reconcileGeneration.get() != myReconcileGen ||
+                            !isReconciliationSettled() ||
+                            gateGeneration.get() != myGateGen ||
+                            networkGeneration.get() != myNetworkGen ||
+                            nodePurgeCount(key.nodeFingerprint) != myPurgeGen ||
+                            !gate.canAcceptNewJob ||
+                            sessionRevoked ||
+                            activeApi !== api ||
+                            activePartition != key
+                    fun networkStillPinned(): Boolean {
+                        if (job.targetOrigin == null) return true
+                        val cur = networkProvider()
+                        return cur != null &&
+                            !cur.isLost() &&
+                            !cur.networkEpoch.isNullOrBlank() &&
+                            cur.networkEpoch == initialNetworkEpoch
+                    }
+                    suspend fun reportPermanentPreProbeFailure(wireCode: String) {
+                        if (approvalSubmitStarted || preSubmitStoreFailed) return
+                        if (isSupersededOrInactive() || !networkStillPinned()) return
+                        val canSend = mutex.withLock {
+                            if (isSupersededOrInactive() || !networkStillPinned()) return@withLock false
+                            val latest = store.load(key)
+                            if (latest.corrupted) return@withLock false
+                            val persistedGapMin = latest.pendingGapMinCursor
+                            if (persistedGapMin != null && latest.cursor < persistedGapMin) return@withLock false
+                            val curJob = latest.pendingJobs[job.jobId] ?: return@withLock false
+                            if (curJob.state != EdgeExecutionState.PENDING_APPROVAL ||
+                                curJob.dispatchEpoch != job.dispatchEpoch ||
+                                curJob.cancelRequestedAt != null ||
+                                !isAutoApproveEligibleCredential(curJob) ||
+                                job.jobId in latest.canceledJobIds ||
+                                job.jobId in latest.completedJobIds ||
+                                job.jobId in latest.activeLeases ||
+                                job.jobId in latest.pendingLeaseRequests ||
+                                job.jobId in latest.pendingResults ||
+                                (key to job.jobId) in inFlightLeaseRequests
+                            ) {
+                                return@withLock false
+                            }
+                            permanentFailureCommitted.set(true)
+                            true
+                        }
+                        if (!canSend) return
+                        val outcome = try {
+                            callEdgeControl(
+                                api = api,
+                                key = key,
+                                expectedSessionGen = mySessionGen,
+                                onlyIfSyncGen = mySyncGen,
+                            ) {
+                                api.edgeSubmitApproval(
+                                    job.jobId,
+                                    EdgeApprovalRequest(
+                                        decision = "deny",
+                                        errorCode = wireCode,
+                                    ),
+                                )
+                            }
+                            200
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (http: APIError.Http) {
+                            http.status
+                        } catch (_: Exception) {
+                            0
+                        }
+                        if (outcome == 200 || outcome == 409 || outcome == 404) {
+                            val cleaned = withContext(NonCancellable) {
+                                mutex.withLock {
+                                    if (nodePurgeCount(key.nodeFingerprint) != myPurgeGen) return@withLock false
+                                    val latest = store.load(key)
+                                    if (latest.corrupted) return@withLock false
+                                    store.update(key) { prev ->
+                                        val curJob = prev.pendingJobs[job.jobId]
+                                        val samePending = curJob != null &&
+                                            curJob.state == EdgeExecutionState.PENDING_APPROVAL &&
+                                            curJob.dispatchEpoch == job.dispatchEpoch &&
+                                            (curJob.pairingEpoch.isBlank() || curJob.pairingEpoch == key.pairingEpoch) &&
+                                            job.jobId !in prev.activeLeases &&
+                                            job.jobId !in prev.pendingLeaseRequests
+                                        if (!samePending) {
+                                            prev
+                                        } else if (outcome == 200) {
+                                            prev.copy(
+                                                pendingJobs = prev.pendingJobs - job.jobId,
+                                                canceledJobIds = prev.canceledJobIds + job.jobId,
+                                                completedJobIds = prev.completedJobIds + job.jobId,
+                                            )
+                                        } else {
+                                            prev.copy(pendingJobs = prev.pendingJobs - job.jobId)
+                                        }
+                                    }
+                                    true
+                                }
+                            }
+                            if (cleaned) publish()
+                        }
+                    }
                     try {
                         val superseded =
                             sessionGeneration.get() != mySessionGen ||
@@ -3483,33 +3599,68 @@ class EdgeCoordinator(
                             expectedNetworkGen = myNetworkGen,
                             onPreSubmitStoreFailure = {
                                 // Only reclaim this unsubmitted auto-approval slot when persisting `pendingLeaseRequests`
-                                // fails BEFORE `/approval` is sent; do NOT spin-retry immediately — wait for next healthy trigger (#7481).
+                                // fails BEFORE `/approval` is sent; do NOT spin-retry immediately or auto-deny (#7481/#7589).
+                                preSubmitStoreFailed = true
                                 releaseOwnedAutoAttemptIfNotSubmitted(key, job.jobId, attemptKey, attemptToken)
+                            },
+                            onApprovalSubmitStarted = {
+                                approvalSubmitStarted = true
+                            },
+                            onTlsProbeFailed = {
+                                tlsProbeFailed = true
                             },
                         )
                     } catch (e: CancellationException) {
-                        // If cancelled BEFORE posting `/approval` (e.g. lock/reconcile/network switch), release owned token and rescan when ready (#7393/#7435/#7458/#7462).
-                        releaseAndMaybeRescan(allowRescan = true)
+                        // If cancelled BEFORE permanent failure commitment or posting `/approval`, release owned token and rescan when ready (#7393/#7435/#7458/#7462).
+                        if (!permanentFailureCommitted.get()) {
+                            releaseAndMaybeRescan(allowRescan = true)
+                        }
                         throw e
                     } catch (e: EdgeException) {
                         // Recoverable pre-/approval transitions must not orphan hidden jobs (#7435/#7458/#7462);
-                        // same-epoch SSRF blocks, unreachable probes, expiry, and HTTP 4xx keep `attemptKey` to prevent retry storms.
+                        // permanent non-preempted pre-probe failures fast-fail via `/approval` `decision="deny"` + `errorCode` (#7589).
                         val superseded =
                             sessionGeneration.get() != mySessionGen ||
                                 syncGeneration.get() != mySyncGen ||
                                 reconcileGeneration.get() != myReconcileGen ||
                                 gateGeneration.get() != myGateGen ||
                                 networkGeneration.get() != myNetworkGen
-                        if (superseded ||
-                            (!e.targetUnreachable &&
+                        if (preSubmitStoreFailed) {
+                            // Already reclaimed slot in `onPreSubmitStoreFailure`; never auto-deny on disk error (#7481/#7589).
+                        } else if (superseded) {
+                            releaseAndMaybeRescan(allowRescan = true)
+                        } else if (approvalSubmitStarted) {
+                            // `/approval` already attempted; keep `attemptKey` committed and never send follow-up deny.
+                        } else if (tlsProbeFailed) {
+                            val transientNetworkOrGate =
+                                !networkStillPinned() ||
+                                    !gate.canAcceptNewJob ||
+                                    sessionRevoked ||
+                                    e.code == EdgeErrorCode.EDGE_STALE_EPOCH ||
+                                    e.code == EdgeErrorCode.EDGE_CAPABILITY_UNAVAILABLE ||
+                                    e.code == EdgeErrorCode.EDGE_DISABLED ||
+                                    (e.code == EdgeErrorCode.EDGE_INTERNAL_ERROR && !e.targetUnreachable)
+                            if (transientNetworkOrGate) {
+                                releaseAndMaybeRescan(allowRescan = false)
+                            } else {
+                                reportPermanentPreProbeFailure(e.code.wire)
+                            }
+                        } else {
+                            // Non-probe pre-approval error: NEVER auto-deny outside the TLS pre-probe failure branch (#7594).
+                            val recoverable = !e.targetUnreachable &&
                                 (e.code == EdgeErrorCode.EDGE_DENIED ||
                                     e.code == EdgeErrorCode.EDGE_CAPABILITY_UNAVAILABLE ||
-                                    e.code == EdgeErrorCode.EDGE_STALE_EPOCH))
-                        ) {
-                            releaseAndMaybeRescan(allowRescan = superseded)
+                                    e.code == EdgeErrorCode.EDGE_STALE_EPOCH)
+                            if (recoverable) {
+                                releaseAndMaybeRescan(allowRescan = false)
+                            }
                         }
                     } catch (_: Exception) {
                         // Keep `attemptKey` in `autoApprovalAttempted` so 400/403/409/probe/SSRF failures never storm.
+                        // Fast-fail unexpected non-EdgeException during unpreempted TLS pre-probe with `"edge_denied"` (#7589).
+                        if (tlsProbeFailed && !preSubmitStoreFailed && !approvalSubmitStarted && !isSupersededOrInactive() && networkStillPinned()) {
+                            reportPermanentPreProbeFailure(EdgeErrorCode.EDGE_DENIED.wire)
+                        }
                     } finally {
                         withContext(NonCancellable) {
                             mutex.withLock {
@@ -3520,13 +3671,14 @@ class EdgeCoordinator(
                         }
                     }
                 }
+                val tracked = TrackedAutoApprove(launcher, attemptKey, attemptToken, permanentFailureCommitted)
                 // Also fires when cancelled BEFORE the coroutine body starts executing (#7435/#7458).
                 launcher.invokeOnCompletion { cause ->
-                    if (cause is CancellationException) {
+                    if (cause is CancellationException && !permanentFailureCommitted.get()) {
                         releaseAndMaybeRescan(allowRescan = true)
                     }
                 }
-                autoApproveJobs[key to job.jobId] = TrackedAutoApprove(launcher, attemptKey, attemptToken)
+                autoApproveJobs[key to job.jobId] = tracked
                 toStart.add(launcher)
             }
         }

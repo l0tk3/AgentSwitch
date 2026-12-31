@@ -16,6 +16,9 @@ import com.agentswitch.kit.edge.EdgeRuntimeAvailability
 import com.agentswitch.kit.edge.EdgeRuntimeStatus
 import com.agentswitch.kit.edge.EdgeSsrfGuard
 import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Proxy
+import java.net.Socket
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.SocketFactory
 import kotlinx.serialization.json.JsonArray
@@ -302,8 +305,54 @@ class AndroidEdgeNetwork(
             return out
         }
 
-        override val socketFactory: SocketFactory
-            get() = network.socketFactory
+        /**
+         * Network-pinned `SocketFactory` that ALWAYS constructs `Socket(Proxy.NO_PROXY)` before calling
+         * `network.bindSocket(socket)`, guaranteeing both HTTP and raw TCP/TLS diag probes bypass system HTTP/SOCKS
+         * proxies while remaining strictly bound to this `android.net.Network` (#7589).
+         */
+        override val socketFactory: SocketFactory = object : SocketFactory() {
+            override fun createSocket(): Socket {
+                val sock = Socket(Proxy.NO_PROXY)
+                try {
+                    network.bindSocket(sock)
+                    return sock
+                } catch (e: Throwable) {
+                    runCatching { sock.close() }
+                    throw e
+                }
+            }
+
+            override fun createSocket(host: String?, port: Int): Socket =
+                createConnected(network.getByName(host), port)
+
+            override fun createSocket(host: String?, port: Int, localHost: InetAddress?, localPort: Int): Socket =
+                createConnected(network.getByName(host), port, localHost, localPort)
+
+            override fun createSocket(host: InetAddress?, port: Int): Socket =
+                createConnected(host, port)
+
+            override fun createSocket(address: InetAddress?, port: Int, localAddress: InetAddress?, localPort: Int): Socket =
+                createConnected(address, port, localAddress, localPort)
+
+            private fun createConnected(
+                address: InetAddress?,
+                port: Int,
+                localAddress: InetAddress? = null,
+                localPort: Int = 0,
+            ): Socket {
+                val sock = createSocket()
+                try {
+                    if (localAddress != null) {
+                        sock.bind(InetSocketAddress(localAddress, localPort))
+                    }
+                    sock.connect(InetSocketAddress(address, port))
+                    return sock
+                } catch (e: Throwable) {
+                    runCatching { sock.close() }
+                    throw e
+                }
+            }
+        }
 
         override fun resolveAll(hostname: String): List<InetAddress> {
             if (isLost()) return emptyList()

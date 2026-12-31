@@ -240,6 +240,7 @@ data class EdgeApprovalRequest(
     val decision: String,
     val grantTtlSec: Int? = null,
     val snapshot: EdgeApprovalSnapshot? = null,
+    val errorCode: String? = null,
 )
 
 /**

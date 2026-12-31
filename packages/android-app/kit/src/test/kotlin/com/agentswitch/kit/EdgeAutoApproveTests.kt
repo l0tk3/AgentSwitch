@@ -18,11 +18,17 @@ import com.agentswitch.kit.edge.EdgePartitionStore
 import com.agentswitch.kit.edge.EdgePendingJob
 import com.agentswitch.kit.edge.EdgeRuntimeAvailability
 import com.agentswitch.kit.edge.EdgeRuntimeStatus
+import com.agentswitch.kit.edge.EdgeSsrfGuard
 import com.agentswitch.kit.edge.EdgeStreamEvent
 import com.agentswitch.kit.edge.FileEdgePartitionStore
 import com.agentswitch.kit.edge.MemoryEdgePartitionStore
 import java.io.File
 import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Proxy
+import java.net.ProxySelector
+import java.net.SocketAddress
+import java.net.URI
 import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
@@ -335,7 +341,9 @@ class EdgeAutoApproveTests {
             val digest = EdgeCanonicalJson.sha256Hex("{}")
 
             // Part A: 409 / probe SSRF failure is attempted at most ONCE across sync + SSE + Heartbeat + onNetworkChanged.
+            // Permanent SSRF pre-probe failure fast-fails ONCE with `decision="deny"` + `errorCode="edge_ssrf_blocked"` (#7589).
             val approvalAttempts = AtomicInteger(0)
+            val ssrfDenyCodes = CopyOnWriteArrayList<String>()
             val retryTransport = FakeTransport({ req, _ ->
                 when (req.path) {
                     "/edge/providers/register" ->
@@ -385,19 +393,24 @@ class EdgeAutoApproveTests {
                     """.trimIndent().toByteArray() to httpResponse(req.url, 200)
                     "/edge/jobs/job-409/approval" -> {
                         approvalAttempts.incrementAndGet()
+                        assertEquals("approve", req.jsonBody?.get("decision")?.jsonPrimitive?.content)
+                        assertFalse(req.jsonBody?.containsKey("errorCode") == true, "normal approve must omit errorCode")
                         """{"error":"edge_expired"}""".toByteArray() to httpResponse(req.url, 409)
                     }
                     "/edge/jobs/job-ssrf/approval" -> {
-                        approvalAttempts.incrementAndGet()
-                        """{"error":"ssrf_should_never_approve"}""".toByteArray() to httpResponse(req.url, 500)
+                        val decision = req.jsonBody?.get("decision")?.jsonPrimitive?.content.orEmpty()
+                        assertEquals("deny", decision, "SSRF-blocked job must never send decision=approve")
+                        ssrfDenyCodes.add(req.jsonBody?.get("errorCode")?.jsonPrimitive?.content.orEmpty())
+                        """{"ok":true,"jobId":"job-ssrf","executionState":"failed"}""".toByteArray() to httpResponse(req.url, 200)
                     }
                     "/edge/heartbeat" -> """{"ok":true}""".toByteArray() to httpResponse(req.url, 200)
                     else -> """{"ok":true}""".toByteArray() to httpResponse(req.url, 200)
                 }
             })
+            val retryStore = MemoryEdgePartitionStore()
             val retryApi = AgentSwitchAPI(FixedEndpoint(lan), retryTransport, token = "tok")
             val retryCo = EdgeCoordinator(
-                store = MemoryEdgePartitionStore(),
+                store = retryStore,
                 networkProvider = { fakeBinding { listOf(InetAddress.getByName("127.0.0.1")) } },
                 availabilityProvider = { avail to avail },
                 nowMs = { 100_000L },
@@ -408,13 +421,16 @@ class EdgeAutoApproveTests {
             retryCo.updateGate(EdgeGateState(enabled = true, isForeground = true, isDeviceUnlocked = true, isAppUnlocked = true))
             val (rKey, _) = retryCo.syncAndReconcile(retryApi, "fp-retry", "dev-1", this)
             advanceUntilIdle()
-            assertEquals(1, approvalAttempts.get(), "409 job attempted once; SSRF-blocked job must never call /approval")
+            assertEquals(1, approvalAttempts.get(), "409 job attempted once without follow-up deny")
+            assertEquals(listOf("edge_ssrf_blocked"), ssrfDenyCodes.toList(), "SSRF-blocked job fast-fails once with edge_ssrf_blocked")
+            assertFalse("job-ssrf" in retryStore.load(rKey).pendingJobs, "fast-failed SSRF job must be cleared from local pendingJobs")
 
             // Trigger Heartbeat + onNetworkChanged repeatedly -> MUST NOT re-attempt!
             retryCo.handleStreamEvent(retryApi, rKey, EdgeStreamEvent.Heartbeat(EdgeHeartbeatChallenge("dev-1", "pe-1", "c1", 101_000L)), this)
             retryCo.onNetworkChanged()
             advanceUntilIdle()
-            assertEquals(1, approvalAttempts.get(), "no retry storm on 409 or SSRF probe failure")
+            assertEquals(1, approvalAttempts.get(), "no retry storm on 409")
+            assertEquals(listOf("edge_ssrf_blocked"), ssrfDenyCodes.toList(), "no retry storm on SSRF probe failure")
 
             // Part B: forget() mid-auto-approve MUST NOT recreate deleted partition file or post /result.
             val entered = CompletableDeferred<Unit>()
@@ -1449,6 +1465,450 @@ class EdgeAutoApproveTests {
                     assertEquals(listOf("stream-job"), submitted.toList())
                 }
             }
+        }
+    }
+
+    @Test
+    fun fieldTransportDiagAndHttpBypassSystemSocksAndHttpProxies() {
+        val heldCert = HeldCertificate.Builder()
+            .commonName("127.0.0.1")
+            .addSubjectAlternativeName("127.0.0.1")
+            .build()
+        val serverCerts = HandshakeCertificates.Builder().heldCertificate(heldCert).build()
+        val clientCerts = HandshakeCertificates.Builder().addTrustedCertificate(heldCert.certificate).build()
+        val expectedPin = EdgeFieldTransport.tlsIdentityOf(heldCert.certificate)
+        val customTls = EdgeFieldTransport.TlsConfig(
+            sslSocketFactory = clientCerts.sslSocketFactory(),
+            trustManager = clientCerts.trustManager,
+            verifyHostname = { host, _ -> host == "127.0.0.1" },
+        )
+        val server = MockWebServer()
+        server.useHttps(serverCerts.sslSocketFactory())
+        server.enqueue(MockResponse(code = 200, body = """{"direct":true}"""))
+        server.start(InetAddress.getByName("127.0.0.1"), 0)
+
+        val prevSelector = ProxySelector.getDefault()
+        val proxyConsulted = AtomicInteger(0)
+        // Install a poisoned system ProxySelector that returns an unreachable SOCKS proxy.
+        ProxySelector.setDefault(object : ProxySelector() {
+            override fun select(uri: URI?): MutableList<Proxy> {
+                proxyConsulted.incrementAndGet()
+                return mutableListOf(Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", 1)))
+            }
+            override fun connectFailed(uri: URI?, sa: SocketAddress?, ioe: java.io.IOException?) = Unit
+        })
+        try {
+            val origin = "https://127.0.0.1:${server.port}"
+            val binding = fakeBinding { listOf(InetAddress.getByName("127.0.0.1")) }
+            val policy = EdgeSsrfGuard.Policy(
+                allowApprovedPrivate = true,
+                allowHttp = false,
+                testAllowLoopbackHosts = setOf("127.0.0.1"),
+            )
+            // 1. Raw TCP/TLS diag probe (`executeNetDiag`, also used by `probeTargetIdentityOn`) MUST bypass SOCKS proxy!
+            val diag = EdgeFieldTransport.executeNetDiag(
+                targetOrigin = origin,
+                binding = binding,
+                policy = policy,
+                timeoutMs = 5_000,
+                deadlineMs = System.currentTimeMillis() + 5_000L,
+                customTls = customTls,
+            )
+            assertEquals(expectedPin, diag.tlsIdentity)
+
+            // 2. HTTP(S) transport (`executeNetHttp`) MUST bypass HTTP/SOCKS proxy!
+            val http = EdgeFieldTransport.executeNetHttp(
+                targetOrigin = origin,
+                method = "GET",
+                relativePath = "/direct",
+                headers = emptyMap(),
+                body = null,
+                binding = binding,
+                policy = policy,
+                expectedTlsIdentity = expectedPin,
+                credentialRef = "none",
+                expectedCredentialVersion = "none",
+                authScheme = null,
+                credentialProvider = null,
+                maxRequestBytes = 4096,
+                maxResponseBytes = 4096,
+                timeoutMs = 5_000,
+                deadlineMs = System.currentTimeMillis() + 5_000L,
+                customTls = customTls,
+            )
+            assertEquals(200, http.status)
+            assertEquals("""{"direct":true}""", http.body)
+            assertEquals(0, proxyConsulted.get(), "Proxy.NO_PROXY must prevent consulting system ProxySelector on both diag and http")
+        } finally {
+            ProxySelector.setDefault(prevSelector)
+            server.close()
+        }
+    }
+
+    @Test
+    fun permanentHttpsPreProbeFailuresFastFailViaApprovalDenyWithErrorCodeAndClearLocalPending() = runBlocking {
+        val heldCert = HeldCertificate.Builder()
+            .commonName("127.0.0.1")
+            .addSubjectAlternativeName("127.0.0.1")
+            .build()
+        val serverCerts = HandshakeCertificates.Builder().heldCertificate(heldCert).build()
+        val clientCerts = HandshakeCertificates.Builder().addTrustedCertificate(heldCert.certificate).build()
+        val server = MockWebServer()
+        server.useHttps(serverCerts.sslSocketFactory())
+        server.start(InetAddress.getByName("127.0.0.1"), 0)
+        try {
+            val mh = EdgeCanonicalJson.computeManifestHash(EdgeCapabilities.phase1Manifests())
+            val digest = EdgeCanonicalJson.sha256Hex("{}")
+
+            data class Case(
+                val id: String,
+                val origin: String,
+                val denyStatus: Int,
+                val expectedWireCode: String,
+                val allowLoopback: Boolean,
+                val verifyHost: Boolean = true,
+                val resolve: (String) -> List<InetAddress> = { listOf(InetAddress.getByName("127.0.0.1")) },
+                val expectSessionRevoked: Boolean = false,
+            )
+            val cases = listOf(
+                // 1. SSRF hard-blocked -> edge_ssrf_blocked
+                Case("j-ssrf", "https://127.0.0.1:${server.port}", 200, "edge_ssrf_blocked", allowLoopback = false),
+                // 2. Unreachable DNS failure on live network -> edge_internal_error
+                Case("j-dns", "https://unreach.lan:8443", 200, "edge_internal_error", allowLoopback = false, resolve = { throw java.net.UnknownHostException("nxdomain") }),
+                // 3. TLS hostname mismatch -> edge_denied
+                Case("j-host", "https://127.0.0.1:${server.port}", 200, "edge_denied", allowLoopback = true, verifyHost = false),
+                // 4. Daemon returns 409 on deny -> swallowed without retry, local pending cleared
+                Case("j-409", "https://127.0.0.1:${server.port}", 409, "edge_ssrf_blocked", allowLoopback = false),
+                // 5. Daemon returns 403 edge_disabled on deny -> session invalidated cleanly via callEdgeControl
+                Case("j-403", "https://127.0.0.1:${server.port}", 403, "edge_ssrf_blocked", allowLoopback = false, expectSessionRevoked = true),
+            )
+            for (c in cases) {
+                val denyCalls = CopyOnWriteArrayList<Pair<String, String?>>()
+                val transport = FakeTransport({ req, _ ->
+                    when (req.path) {
+                        "/edge/providers/register" ->
+                            """{"provider":{"providerId":"device:dev-1","pairingEpoch":"pe-1","manifestHash":"$mh"}}""".toByteArray() to httpResponse(req.url, 200)
+                        "/edge/jobs/pending" -> """
+                            {"snapshot":true,"cursor":2,"pairingEpoch":"pe-1","jobs":[{
+                              "jobId":"${c.id}","providerId":"device:dev-1","pairingEpoch":"pe-1","dispatchEpoch":0,
+                              "capabilityId":"mobile.net.diag","manifestHash":"$mh","requesterScope":"local:terminal:t1:s1",
+                              "targetOrigin":"${c.origin}","targetIdentity":null,
+                              "executionState":"pending_approval","createdAt":99000,"deadlineAt":200000,"effectiveRisk":"scoped_read",
+                              "credentialRef":"none","credentialVersion":"none","paramsDigest":"$digest"}]}
+                        """.trimIndent().toByteArray() to httpResponse(req.url, 200)
+                        "/edge/jobs/${c.id}/approval" -> {
+                            val dec = req.jsonBody?.get("decision")?.jsonPrimitive?.content.orEmpty()
+                            val ec = req.jsonBody?.get("errorCode")?.jsonPrimitive?.content
+                            denyCalls.add(dec to ec)
+                            val body = when (c.denyStatus) {
+                                200 -> """{"ok":true,"jobId":"${c.id}","executionState":"failed"}"""
+                                403 -> """{"error":"edge_disabled"}"""
+                                else -> """{"error":"edge_conflict"}"""
+                            }
+                            body.toByteArray() to httpResponse(req.url, c.denyStatus)
+                        }
+                        else -> """{"ok":true}""".toByteArray() to httpResponse(req.url, 200)
+                    }
+                })
+                val store = MemoryEdgePartitionStore()
+                val api = AgentSwitchAPI(FixedEndpoint(lan), transport, token = "tok")
+                val co = EdgeCoordinator(
+                    store = store,
+                    networkProvider = { fakeBinding(resolve = c.resolve) },
+                    availabilityProvider = { avail to avail },
+                    nowMs = { 100_000L },
+                    ioDispatcher = Dispatchers.Unconfined,
+                    customTls = EdgeFieldTransport.TlsConfig(
+                        sslSocketFactory = clientCerts.sslSocketFactory(),
+                        trustManager = clientCerts.trustManager,
+                        verifyHostname = { _, _ -> c.verifyHost },
+                    ),
+                    testAllowLoopbackHosts = if (c.allowLoopback) setOf("127.0.0.1") else emptySet(),
+                    autoApproveNonCredentialed = true,
+                )
+                co.updateGate(EdgeGateState(enabled = true, isForeground = true, isDeviceUnlocked = true, isAppUnlocked = true))
+                val scope = CoroutineScope(coroutineContext + SupervisorJob())
+                try {
+                    val (key, _) = co.syncAndReconcile(api, "fp-mac", "dev-1", scope)
+                    kotlinx.coroutines.yield()
+                    kotlinx.coroutines.yield()
+                    assertEquals(listOf("deny" to c.expectedWireCode), denyCalls.toList(), "case ${c.id} must fast-fail once with expected errorCode")
+                    if (c.denyStatus == 200 || c.denyStatus == 409) {
+                        assertFalse(c.id in store.load(key).pendingJobs, "case ${c.id} must clear local pendingJobs")
+                    }
+                    if (c.expectSessionRevoked) {
+                        assertEquals("offline", co.currentSnapshot().backhaulReady, "403 edge_disabled must invalidate active session")
+                    }
+                } finally {
+                    scope.cancel()
+                }
+            }
+        } finally {
+            server.close()
+        }
+    }
+
+    @Test
+    fun preemptedOrTransientPreProbeErrorsNeverAutoDeny() {
+        val mh = EdgeCanonicalJson.computeManifestHash(EdgeCapabilities.phase1Manifests())
+        val digest = EdgeCanonicalJson.sha256Hex("{}")
+
+        // 1. Network lost (`binding.isLost() == true`) during DNS lookup -> transient, MUST NOT auto-deny!
+        runTest {
+            val denyCalls = AtomicInteger(0)
+            val lostBinding = object : EdgeNetworkBinding {
+                override val networkEpoch: String = "net:wifi:drop"
+                override val socketFactory: SocketFactory = SocketFactory.getDefault()
+                private var lost = false
+                override fun resolveAll(hostname: String): List<InetAddress> {
+                    lost = true
+                    throw java.io.IOException("network dropped mid-dns")
+                }
+                override fun isLost(): Boolean = lost
+                override fun observeNetPath(): JsonObject = JsonObject(emptyMap())
+            }
+            val transport = FakeTransport({ req, _ ->
+                when (req.path) {
+                    "/edge/providers/register" ->
+                        """{"provider":{"providerId":"device:dev-1","pairingEpoch":"pe-1","manifestHash":"$mh"}}""".toByteArray() to httpResponse(req.url, 200)
+                    "/edge/jobs/pending" -> """
+                        {"snapshot":true,"cursor":2,"pairingEpoch":"pe-1","jobs":[{
+                          "jobId":"j-drop","providerId":"device:dev-1","pairingEpoch":"pe-1","dispatchEpoch":0,
+                          "capabilityId":"mobile.net.diag","manifestHash":"$mh","requesterScope":"local:terminal:t1:s1",
+                          "targetOrigin":"https://router.lan:8443","targetIdentity":null,
+                          "executionState":"pending_approval","createdAt":99000,"deadlineAt":200000,"effectiveRisk":"scoped_read",
+                          "credentialRef":"none","credentialVersion":"none","paramsDigest":"$digest"}]}
+                    """.trimIndent().toByteArray() to httpResponse(req.url, 200)
+                    "/edge/jobs/j-drop/approval" -> {
+                        denyCalls.incrementAndGet()
+                        """{"ok":true}""".toByteArray() to httpResponse(req.url, 200)
+                    }
+                    else -> """{"ok":true}""".toByteArray() to httpResponse(req.url, 200)
+                }
+            })
+            val store = MemoryEdgePartitionStore()
+            val api = AgentSwitchAPI(FixedEndpoint(lan), transport, token = "tok")
+            val co = EdgeCoordinator(
+                store = store,
+                networkProvider = { lostBinding },
+                availabilityProvider = { avail to avail },
+                nowMs = { 100_000L },
+                ioDispatcher = Dispatchers.Unconfined,
+                autoApproveNonCredentialed = true,
+            )
+            co.updateGate(EdgeGateState(enabled = true, isForeground = true, isDeviceUnlocked = true, isAppUnlocked = true))
+            val (key, _) = co.syncAndReconcile(api, "fp-mac", "dev-1", this)
+            advanceUntilIdle()
+            assertEquals(0, denyCalls.get(), "network loss during DNS probe must NEVER auto-deny")
+            assertTrue("j-drop" in store.load(key).pendingJobs, "transient network loss must preserve pending job for recovery")
+        }
+
+        // 2. Lock / forget / network switch while TLS probe is running -> MUST NOT auto-deny or recreate forgotten partition!
+        for (preemptMode in listOf("lock", "forget", "networkSwitch")) {
+            runBlocking {
+                val dir = Files.createTempDirectory("as-preempt-$preemptMode-").toFile()
+                try {
+                    val probeEntered = CountDownLatch(1)
+                    val releaseProbe = CountDownLatch(1)
+                    val denyCalls = AtomicInteger(0)
+                    val blockingBinding = object : EdgeNetworkBinding {
+                        override val networkEpoch: String = "net:wifi:1"
+                        override val socketFactory: SocketFactory = SocketFactory.getDefault()
+                        override fun resolveAll(hostname: String): List<InetAddress> {
+                            probeEntered.countDown()
+                            releaseProbe.await(5, TimeUnit.SECONDS)
+                            throw java.net.UnknownHostException("simulated failure after preemption")
+                        }
+                        override fun isLost(): Boolean = false
+                        override fun observeNetPath(): JsonObject = JsonObject(emptyMap())
+                    }
+                    val currentBinding = AtomicReference<EdgeNetworkBinding?>(blockingBinding)
+                    val transport = FakeTransport({ req, _ ->
+                        when (req.path) {
+                            "/edge/providers/register" ->
+                                """{"provider":{"providerId":"device:dev-1","pairingEpoch":"pe-1","manifestHash":"$mh"}}""".toByteArray() to httpResponse(req.url, 200)
+                            "/edge/jobs/pending" -> """
+                                {"snapshot":true,"cursor":2,"pairingEpoch":"pe-1","jobs":[{
+                                  "jobId":"j-preempt","providerId":"device:dev-1","pairingEpoch":"pe-1","dispatchEpoch":0,
+                                  "capabilityId":"mobile.net.diag","manifestHash":"$mh","requesterScope":"local:terminal:t1:s1",
+                                  "targetOrigin":"https://router.lan:8443","targetIdentity":null,
+                                  "executionState":"pending_approval","createdAt":99000,"deadlineAt":200000,"effectiveRisk":"scoped_read",
+                                  "credentialRef":"none","credentialVersion":"none","paramsDigest":"$digest"}]}
+                            """.trimIndent().toByteArray() to httpResponse(req.url, 200)
+                            "/edge/jobs/j-preempt/approval" -> {
+                                denyCalls.incrementAndGet()
+                                """{"ok":true}""".toByteArray() to httpResponse(req.url, 200)
+                            }
+                            else -> """{"ok":true}""".toByteArray() to httpResponse(req.url, 200)
+                        }
+                    })
+                    val fileStore = FileEdgePartitionStore(dir)
+                    val api = AgentSwitchAPI(FixedEndpoint(lan), transport, token = "tok")
+                    val co = EdgeCoordinator(
+                        store = fileStore,
+                        networkProvider = { currentBinding.get() },
+                        availabilityProvider = { avail to avail },
+                        nowMs = { 100_000L },
+                        ioDispatcher = Dispatchers.IO,
+                        autoApproveNonCredentialed = true,
+                    )
+                    val open = EdgeGateState(enabled = true, isForeground = true, isDeviceUnlocked = true, isAppUnlocked = true)
+                    val workerScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+                    try {
+                        co.updateGate(open)
+                        val (pKey, _) = co.syncAndReconcile(api, "fp-mac", "dev-1", workerScope)
+                        val partFile = File(dir, "edge/partitions/${pKey.storageId}.json")
+                        assertTrue(partFile.isFile, "$preemptMode: partition file must exist before preemption")
+                        assertTrue(probeEntered.await(5, TimeUnit.SECONDS), "$preemptMode: probe did not enter")
+                        when (preemptMode) {
+                            "lock" -> co.updateGate(open.copy(isDeviceUnlocked = false))
+                            "forget" -> co.purgeNode("fp-mac")
+                            "networkSwitch" -> {
+                                // Switch to offline (null) so the preempted net:wifi:1 probe aborts cleanly without starting a 2nd probe.
+                                currentBinding.set(null)
+                                co.onNetworkChanged()
+                            }
+                        }
+                        releaseProbe.countDown()
+                        kotlinx.coroutines.delay(150)
+                        assertEquals(0, denyCalls.get(), "$preemptMode preemption must NEVER send /approval deny")
+                        if (preemptMode == "forget") {
+                            assertFalse(partFile.exists(), "forget during probe must NOT recreate partition file")
+                        }
+                    } finally {
+                        workerScope.cancel()
+                    }
+                } finally {
+                    dir.deleteRecursively()
+                }
+            }
+        }
+    }
+
+    @Test
+    fun httpsPreProbeSuccessFollowedByApproval503Or409NeverSendsDenyAndLateDenyPreservesNewerDispatchEpoch() = runBlocking {
+        val heldCert = HeldCertificate.Builder()
+            .commonName("127.0.0.1")
+            .addSubjectAlternativeName("127.0.0.1")
+            .build()
+        val serverCerts = HandshakeCertificates.Builder().heldCertificate(heldCert).build()
+        val clientCerts = HandshakeCertificates.Builder().addTrustedCertificate(heldCert.certificate).build()
+        val server = MockWebServer()
+        server.useHttps(serverCerts.sslSocketFactory())
+        server.start(InetAddress.getByName("127.0.0.1"), 0)
+        try {
+            val origin = "https://127.0.0.1:${server.port}"
+            val mh = EdgeCanonicalJson.computeManifestHash(EdgeCapabilities.phase1Manifests())
+            val digest = EdgeCanonicalJson.sha256Hex("{}")
+
+            // Part A: TLS pre-probe succeeds, then POST /approval (decision="approve") gets 503 or 409 -> MUST send 0 deny!
+            for (status in listOf(503, 409)) {
+                val decisions = CopyOnWriteArrayList<String>()
+                val transport = FakeTransport({ req, _ ->
+                    when (req.path) {
+                        "/edge/providers/register" ->
+                            """{"provider":{"providerId":"device:dev-1","pairingEpoch":"pe-1","manifestHash":"$mh"}}""".toByteArray() to httpResponse(req.url, 200)
+                        "/edge/jobs/pending" -> """
+                            {"snapshot":true,"cursor":2,"pairingEpoch":"pe-1","jobs":[{
+                              "jobId":"j-post-$status","providerId":"device:dev-1","pairingEpoch":"pe-1","dispatchEpoch":0,
+                              "capabilityId":"mobile.net.diag","manifestHash":"$mh","requesterScope":"local:terminal:t1:s1",
+                              "targetOrigin":"$origin","targetIdentity":null,
+                              "executionState":"pending_approval","createdAt":99000,"deadlineAt":200000,"effectiveRisk":"scoped_read",
+                              "credentialRef":"none","credentialVersion":"none","paramsDigest":"$digest"}]}
+                        """.trimIndent().toByteArray() to httpResponse(req.url, 200)
+                        "/edge/jobs/j-post-$status/approval" -> {
+                            decisions.add(req.jsonBody?.get("decision")?.jsonPrimitive?.content.orEmpty())
+                            """{"error":"edge_conflict"}""".toByteArray() to httpResponse(req.url, status)
+                        }
+                        else -> """{"ok":true}""".toByteArray() to httpResponse(req.url, 200)
+                    }
+                })
+                val store = MemoryEdgePartitionStore()
+                val api = AgentSwitchAPI(FixedEndpoint(lan), transport, token = "tok")
+                val co = EdgeCoordinator(
+                    store = store,
+                    networkProvider = { fakeBinding { listOf(InetAddress.getByName("127.0.0.1")) } },
+                    availabilityProvider = { avail to avail },
+                    nowMs = { 100_000L },
+                    ioDispatcher = Dispatchers.Unconfined,
+                    customTls = EdgeFieldTransport.TlsConfig(
+                        sslSocketFactory = clientCerts.sslSocketFactory(),
+                        trustManager = clientCerts.trustManager,
+                        verifyHostname = { host, _ -> host == "127.0.0.1" },
+                    ),
+                    testAllowLoopbackHosts = setOf("127.0.0.1"),
+                    autoApproveNonCredentialed = true,
+                )
+                co.updateGate(EdgeGateState(enabled = true, isForeground = true, isDeviceUnlocked = true, isAppUnlocked = true))
+                val scope = CoroutineScope(coroutineContext + SupervisorJob())
+                try {
+                    val (key, _) = co.syncAndReconcile(api, "fp-mac", "dev-1", scope)
+                    kotlinx.coroutines.yield()
+                    kotlinx.coroutines.yield()
+                    assertEquals(listOf("approve"), decisions.toList(), "status=$status after TLS probe success must NEVER follow up with deny")
+                    if (status == 503) {
+                        assertTrue("j-post-503" in store.load(key).pendingLeaseRequests, "503 lost reply must keep pendingLeaseRequests for reconciliation")
+                    }
+                } finally {
+                    scope.cancel()
+                }
+            }
+
+            // Part B: Late deny 200/409 reply MUST NOT clear a newer dispatchEpoch card (#7594).
+            for (denyStatus in listOf(200, 409)) {
+                val denyEntered = CompletableDeferred<Unit>()
+                val releaseDeny = CompletableDeferred<Unit>()
+                val transport = FakeTransport({ req, _ ->
+                    when (req.path) {
+                        "/edge/providers/register" ->
+                            """{"provider":{"providerId":"device:dev-1","pairingEpoch":"pe-1","manifestHash":"$mh"}}""".toByteArray() to httpResponse(req.url, 200)
+                        "/edge/jobs/pending" -> """
+                            {"snapshot":true,"cursor":2,"pairingEpoch":"pe-1","jobs":[{
+                              "jobId":"j-late","providerId":"device:dev-1","pairingEpoch":"pe-1","dispatchEpoch":0,
+                              "capabilityId":"mobile.net.diag","manifestHash":"$mh","requesterScope":"local:terminal:t1:s1",
+                              "targetOrigin":"https://127.0.0.1:${server.port}","targetIdentity":null,
+                              "executionState":"pending_approval","createdAt":99000,"deadlineAt":200000,"effectiveRisk":"scoped_read",
+                              "credentialRef":"none","credentialVersion":"none","paramsDigest":"$digest"}]}
+                        """.trimIndent().toByteArray() to httpResponse(req.url, 200)
+                        "/edge/jobs/j-late/approval" -> {
+                            denyEntered.complete(Unit)
+                            releaseDeny.await()
+                            val body = if (denyStatus == 200) """{"ok":true,"jobId":"j-late","executionState":"failed"}""" else """{"error":"edge_conflict"}"""
+                            body.toByteArray() to httpResponse(req.url, denyStatus)
+                        }
+                        else -> """{"ok":true}""".toByteArray() to httpResponse(req.url, 200)
+                    }
+                })
+                val store = MemoryEdgePartitionStore()
+                val api = AgentSwitchAPI(FixedEndpoint(lan), transport, token = "tok")
+                val co = EdgeCoordinator(
+                    store = store,
+                    networkProvider = { fakeBinding { listOf(InetAddress.getByName("127.0.0.1")) } },
+                    availabilityProvider = { avail to avail },
+                    nowMs = { 100_000L },
+                    ioDispatcher = Dispatchers.Unconfined,
+                    autoApproveNonCredentialed = true,
+                )
+                co.updateGate(EdgeGateState(enabled = true, isForeground = true, isDeviceUnlocked = true, isAppUnlocked = true))
+                val scope = CoroutineScope(coroutineContext + SupervisorJob())
+                try {
+                    val (key, _) = co.syncAndReconcile(api, "fp-mac", "dev-1", scope)
+                    kotlinx.coroutines.yield()
+                    assertTrue(denyEntered.isCompleted, "denyStatus=$denyStatus: deny request did not start")
+                    // Replace stored card with a newer dispatchEpoch=1 pending job before late deny returns!
+                    val newerJob = store.load(key).pendingJobs["j-late"]!!.copy(dispatchEpoch = 1, credentialRef = "local:secret")
+                    store.update(key) { prev -> prev.copy(pendingJobs = prev.pendingJobs + ("j-late" to newerJob)) }
+                    releaseDeny.complete(Unit)
+                    kotlinx.coroutines.yield()
+                    kotlinx.coroutines.yield()
+                    val surviving = store.load(key).pendingJobs["j-late"]
+                    assertEquals(1, surviving?.dispatchEpoch, "late deny $denyStatus must NEVER clear newer dispatchEpoch=1 card")
+                } finally {
+                    scope.cancel()
+                }
+            }
+        } finally {
+            server.close()
         }
     }
 }

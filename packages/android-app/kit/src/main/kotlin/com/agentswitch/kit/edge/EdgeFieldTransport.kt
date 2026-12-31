@@ -141,6 +141,41 @@ object EdgeFieldTransport {
         "tls_sha256:${EdgeCanonicalJson.sha256Hex(cert.encoded)}"
 
     /**
+     * Create an unconnected socket that strictly bypasses JVM/system HTTP & SOCKS proxies (`Proxy.NO_PROXY`, #7589).
+     * When [factory] is a custom/network-bound factory (e.g. `AndroidEdgeNetwork`'s `BoundAndroidNetwork`, which
+     * constructs `Socket(Proxy.NO_PROXY)` + `network.bindSocket(it)`), delegates directly so network pinning is kept.
+     */
+    internal fun createDirectSocket(factory: SocketFactory): Socket =
+        if (factory === SocketFactory.getDefault()) Socket(Proxy.NO_PROXY) else factory.createSocket()
+
+    private fun createDirectConnectedSocket(
+        factory: SocketFactory,
+        address: InetAddress,
+        port: Int,
+        localAddress: InetAddress? = null,
+        localPort: Int = 0,
+    ): Socket {
+        if (factory !== SocketFactory.getDefault()) {
+            return if (localAddress != null) {
+                factory.createSocket(address, port, localAddress, localPort)
+            } else {
+                factory.createSocket(address, port)
+            }
+        }
+        val sock = Socket(Proxy.NO_PROXY)
+        try {
+            if (localAddress != null) {
+                sock.bind(InetSocketAddress(localAddress, localPort))
+            }
+            sock.connect(InetSocketAddress(address, port))
+            return sock
+        } catch (e: Throwable) {
+            runCatching { sock.close() }
+            throw e
+        }
+    }
+
+    /**
      * Perform SSRF-guarded DNS, TCP, and TLS diagnostic (`mobile.net.diag`) strictly bound to [binding].
      * No connection reuse; missing TLS handshake on `http://` reports `tlsMs = null`, `tlsIdentity = null`.
      */
@@ -182,7 +217,7 @@ object EdgeFieldTransport {
         val remainingTcp = remainingTimeoutMs(timeoutMs, deadlineMs, nowMs)
 
         val tcpStart = System.nanoTime()
-        val rawSocket = binding.socketFactory.createSocket()
+        val rawSocket = createDirectSocket(binding.socketFactory)
         var sslSocket: SSLSocket? = null
         val unregisterSocket = binding.registerCancelable {
             runCatching { sslSocket?.close() }
@@ -349,23 +384,23 @@ object EdgeFieldTransport {
             }
             override fun createSocket(): Socket {
                 checkAlive()
-                return binding.socketFactory.createSocket()
+                return createDirectSocket(binding.socketFactory)
             }
             override fun createSocket(host: String?, port: Int): Socket {
                 checkAlive()
-                return binding.socketFactory.createSocket(pinnedAddr, port)
+                return createDirectConnectedSocket(binding.socketFactory, pinnedAddr, port)
             }
             override fun createSocket(host: String?, port: Int, localHost: InetAddress?, localPort: Int): Socket {
                 checkAlive()
-                return binding.socketFactory.createSocket(pinnedAddr, port, localHost, localPort)
+                return createDirectConnectedSocket(binding.socketFactory, pinnedAddr, port, localHost, localPort)
             }
             override fun createSocket(host: InetAddress?, port: Int): Socket {
                 checkAlive()
-                return binding.socketFactory.createSocket(pinnedAddr, port)
+                return createDirectConnectedSocket(binding.socketFactory, pinnedAddr, port)
             }
             override fun createSocket(address: InetAddress?, port: Int, localAddress: InetAddress?, localPort: Int): Socket {
                 checkAlive()
-                return binding.socketFactory.createSocket(pinnedAddr, port, localAddress, localPort)
+                return createDirectConnectedSocket(binding.socketFactory, pinnedAddr, port, localAddress, localPort)
             }
         }
 
