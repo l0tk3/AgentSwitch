@@ -21,16 +21,17 @@ struct IslandAvatar: View {
     var body: some View {
         Group {
             if face != nil || avatar != nil || agent == nil {
+                // `RoomFaceView` clips its own avatar circle internally so holiday starlight/hat overlays stay unclipped.
                 RoomFaceView(seat: RoomSeat(handle: handle.isEmpty ? "?" : handle, face: face, avatar: avatar), side: side, cell: max(2, (side - 6) / 5))
                     .environment(\.interfaceLook, .classic)
             } else if let agent {
                 AgentLogo(harness: agent, size: side * 0.62, bare: true)
                     .frame(width: side, height: side)
                     .background(Circle().fill(Color.white.opacity(0.1)))
+                    .clipShape(Circle())
             }
         }
         .frame(width: side, height: side)
-        .clipShape(Circle())
     }
 }
 
@@ -58,7 +59,7 @@ struct IslandRoomPicture: View {
 
     @ViewBuilder private func tile(_ faces: [LiveSnapshot.RoomLine.Member], _ i: Int, _ cell: CGFloat) -> some View {
         if i < faces.count {
-            RoomFaceView(seat: RoomSeat(handle: faces[i].handle, face: faces[i].face, avatar: faces[i].avatar), side: cell, cell: max(1.5, (cell - 4) / 5))
+            RoomFaceView(seat: RoomSeat(handle: faces[i].handle, face: faces[i].face, avatar: faces[i].avatar), side: cell, cell: max(1.5, (cell - 4) / 5), showHolidayHat: false)
                 .environment(\.interfaceLook, .classic)
                 .clipShape(RoundedRectangle(cornerRadius: Look.controlRadius / 2, style: .continuous))
         } else {
@@ -131,7 +132,7 @@ struct IslandContent: View {
                 list
             }
         }
-        .padding(EdgeInsets(top: 14, leading: 16, bottom: 16, trailing: 16))
+        .padding(EdgeInsets(top: 16, leading: 16, bottom: 16, trailing: 16))
         .frame(width: Self.width, alignment: .leading)
         .background { RoundedRectangle(cornerRadius: 22, style: .continuous).fill(LiveLook.card) }
         .overlay { RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(Color.white.opacity(0.16), lineWidth: 0.5) }

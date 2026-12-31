@@ -23,6 +23,8 @@ struct RoomFaceView: View {
     /// The box's side; the cell is a fifth of what is left inside it.
     var side: CGFloat = 26
     var cell: CGFloat = 4
+    /// Holiday ornament perched outside the avatar circle (disable for clipped 2×2 group grid tiles).
+    var showHolidayHat: Bool = true
     @Environment(\.interfaceLook) private var look
     @Environment(\.holidayTheme) private var holidayTheme
 
@@ -54,7 +56,7 @@ struct RoomFaceView: View {
         .clipShape(RoundedRectangle(cornerRadius: classic ? side / 2 : 0, style: .continuous))
         // Holiday avatar hat perched on every member avatar (hidden below 18pt, clear of top-right `↺`).
         .overlay(alignment: .top) {
-            if holidayTheme.decorationsActive, side >= 18 {
+            if showHolidayHat, holidayTheme.decorationsActive, side >= 18 {
                 ChristmasSantaHat(side: side, classic: classic)
             }
         }

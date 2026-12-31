@@ -941,6 +941,32 @@ private struct NewYearFireworksRepresentable: NSViewRepresentable {
     }
 }
 
+/// Process-wide continuous phase & rolling seed generator for newly created or rebuilt `CAEmitterLayer`s.
+/// Keeps initial prewarm strictly bounded in `[minPrewarm, minPrewarm + phaseSpan)` so switching tabs or
+/// opening a new window picks up smoothly mid-show without fast-forwarding unbounded elapsed time on frame 1.
+@MainActor
+enum NewYearFireworksClock {
+    static let processStart: CFTimeInterval = CACurrentMediaTime()
+    static let phaseSpan: CFTimeInterval = 6.0
+
+    static func initialPhase(
+        now: CFTimeInterval = CACurrentMediaTime(),
+        referenceStart: CFTimeInterval? = nil,
+        minPrewarm: CFTimeInterval,
+        channelOffset: CFTimeInterval,
+        baseSeed: UInt32
+    ) -> (beginTime: CFTimeInterval, seed: UInt32) {
+        let elapsed = max(0.0, now - (referenceStart ?? processStart))
+        let total = elapsed + channelOffset
+        let cycle = UInt64(floor(total / phaseSpan))
+        let offsetInCycle = total.truncatingRemainder(dividingBy: phaseSpan)
+        let prewarm = minPrewarm + offsetInCycle
+        let mixed = UInt32(truncatingIfNeeded: UInt64(baseSeed) &+ cycle &* 0x9E37_79B9)
+        let seed = mixed == 0 ? (baseSeed | 1) : mixed
+        return (beginTime: now - prewarm, seed: seed)
+    }
+}
+
 @MainActor
 final class NewYearFireworksNSView: NSView {
     private struct Config: Equatable {
@@ -954,6 +980,18 @@ final class NewYearFireworksNSView: NSView {
         let heightPx: Int
         let scaleHalf: Int
         let config: Config
+    }
+
+    private struct EmitterCellsKey: Equatable {
+        let heightPx: Int
+        let scaleHalf: Int
+        let config: Config
+    }
+
+    private enum PlaybackState: Equatable {
+        case uninitialized
+        case running
+        case paused
     }
 
     private struct PaletteSpec {
@@ -1017,10 +1055,12 @@ final class NewYearFireworksNSView: NSView {
 
     private var config = Config(classic: true, dark: true, backdropSoft: false)
     private var animating = false
+    private var playbackState: PlaybackState = .uninitialized
     private var lastBoundsSize: CGSize = .zero
     private var lastScaleHalf: Int = 0
     private var staticKey: StaticKey?
-    private var emitterKey: StaticKey?
+    private var emitterCellsKey: EmitterCellsKey?
+    var nowProvider: () -> CFTimeInterval = { CACurrentMediaTime() }
 
     private static func activeStaticSpecs(for height: CGFloat, width: CGFloat) -> [StaticBurstSpec] {
         if height < 64 {
@@ -1091,11 +1131,11 @@ final class NewYearFireworksNSView: NSView {
         config = next
         if changed {
             staticKey = nil
-            emitterKey = nil
+            emitterCellsKey = nil
         }
         monitor.update(onScreen: onScreen, reduceMotion: reduceMotion)
         if changed {
-            syncPresentation(prewarmIfStarting: false)
+            syncPresentation()
         }
     }
 
@@ -1103,7 +1143,10 @@ final class NewYearFireworksNSView: NSView {
         super.viewWillMove(toWindow: newWindow)
         monitor.detachWindow(resetState: newWindow == nil)
         if newWindow == nil {
-            stopEmitters()
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            pauseEmitters(at: nowProvider())
+            CATransaction.commit()
             animating = false
         }
     }
@@ -1115,9 +1158,9 @@ final class NewYearFireworksNSView: NSView {
         if scaleHalf != lastScaleHalf {
             lastScaleHalf = scaleHalf
             staticKey = nil
-            emitterKey = nil
+            emitterCellsKey = nil
         }
-        syncPresentation(prewarmIfStarting: false)
+        syncPresentation()
     }
 
     override func viewDidChangeBackingProperties() {
@@ -1126,8 +1169,8 @@ final class NewYearFireworksNSView: NSView {
         guard scaleHalf != lastScaleHalf else { return }
         lastScaleHalf = scaleHalf
         staticKey = nil
-        emitterKey = nil
-        syncPresentation(prewarmIfStarting: false)
+        emitterCellsKey = nil
+        syncPresentation()
     }
 
     override func viewDidHide() { super.viewDidHide(); monitor.refresh() }
@@ -1140,20 +1183,20 @@ final class NewYearFireworksNSView: NSView {
         guard size != lastBoundsSize || scaleHalf != lastScaleHalf else { return }
         lastBoundsSize = size
         lastScaleHalf = scaleHalf
-        syncPresentation(prewarmIfStarting: false)
+        syncPresentation()
     }
 
     func applyMotionState(_ shouldAnimate: Bool) {
-        let wasAnimating = animating
         animating = shouldAnimate
-        syncPresentation(prewarmIfStarting: shouldAnimate && !wasAnimating)
+        syncPresentation()
     }
 
-    private func syncPresentation(prewarmIfStarting: Bool) {
+    private func syncPresentation() {
         let size = bounds.size
         let scale = currentScale
         let scaleHalf = quantizedScaleHalf(scale)
         lastScaleHalf = scaleHalf
+        let now = nowProvider()
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -1168,38 +1211,102 @@ final class NewYearFireworksNSView: NSView {
             staticLayer.contents = nil
             staticKey = nil
             animContainer.isHidden = true
-            stopEmitters()
+            pauseEmitters(at: now)
             return
         }
 
         if animating {
-            let wasHidden = animContainer.isHidden
             staticLayer.isHidden = true
             animContainer.isHidden = false
-            let rebuilt = rebuildEmittersIfNeeded(size: size, scale: scale, scaleHalf: scaleHalf)
-            let now = CACurrentMediaTime()
-            let palettes = config.dark ? Self.darkPalettes : Self.lightPalettes
-            for (idx, em) in emitterLayers.enumerated() {
-                if prewarmIfStarting || wasHidden || rebuilt || em.isHidden {
-                    em.beginTime = now - (2.2 + palettes[idx % palettes.count].phaseOffset)
-                }
-                em.speed = 1.0
-                em.birthRate = 1.0
-                em.isHidden = false
-            }
+            updateEmitterGeometry(size: size)
+            let rebuilt = rebuildEmittersIfNeeded(size: size, scale: scale, scaleHalf: scaleHalf, now: now)
+            startOrResumeEmitters(rebuilt: rebuilt, now: now)
         } else {
-            stopEmitters()
+            pauseEmitters(at: now)
             animContainer.isHidden = true
             renderStaticFallbackIfNeeded(size: size, scale: scale, scaleHalf: scaleHalf)
             staticLayer.isHidden = false
         }
     }
 
-    private func stopEmitters() {
-        for em in emitterLayers {
-            em.birthRate = 0.0
-            em.speed = 0.0
-            em.isHidden = true
+    /// QA1673 pause: freezes each emitter's local clock via `speed = 0` + `timeOffset` and hides the layer
+    /// so switching windows stops all GPU work while preserving exact mid-air particle positions for resume.
+    private func pauseEmitters(at now: CFTimeInterval) {
+        switch playbackState {
+        case .running:
+            for em in emitterLayers {
+                if em.speed != 0.0 {
+                    let pausedTime = em.convertTime(now, from: nil)
+                    em.speed = 0.0
+                    em.timeOffset = pausedTime
+                }
+                em.birthRate = 0.0
+                em.isHidden = true
+            }
+            playbackState = .paused
+        case .paused, .uninitialized:
+            for em in emitterLayers {
+                em.birthRate = 0.0
+                em.speed = 0.0
+                em.isHidden = true
+            }
+        }
+    }
+
+    private func startOrResumeEmitters(rebuilt: Bool, now: CFTimeInterval) {
+        if rebuilt || playbackState == .uninitialized {
+            let palettes = config.dark ? Self.darkPalettes : Self.lightPalettes
+            for (idx, em) in emitterLayers.enumerated() {
+                let pal = palettes[idx % palettes.count]
+                let phase = NewYearFireworksClock.initialPhase(
+                    now: now,
+                    minPrewarm: 2.0,
+                    channelOffset: pal.phaseOffset,
+                    baseSeed: pal.seed
+                )
+                if !rebuilt {
+                    em.seed = phase.seed
+                }
+                em.speed = 1.0
+                em.timeOffset = 0.0
+                em.beginTime = phase.beginTime
+                em.birthRate = 1.0
+                em.isHidden = false
+            }
+            playbackState = .running
+        } else if playbackState == .paused {
+            // QA1673 resume: advance `beginTime` by pause duration (`convertTime - pausedTime`) so particles continue seamlessly.
+            for em in emitterLayers {
+                let pausedTime = em.timeOffset
+                em.speed = 1.0
+                em.timeOffset = 0.0
+                em.beginTime = 0.0
+                let timeSincePause = em.convertTime(now, from: nil) - pausedTime
+                em.beginTime = timeSincePause
+                em.birthRate = 1.0
+                em.isHidden = false
+            }
+            playbackState = .running
+        } else {
+            for em in emitterLayers {
+                em.isHidden = false
+            }
+        }
+    }
+
+    private func updateEmitterGeometry(size: CGSize) {
+        let h = size.height
+        let isSlim = h < 64
+        let isMedium = h >= 64 && h < 120
+        let launchY: CGFloat = isSlim ? 2.0 : (isMedium ? 6.0 : 10.0)
+        for (idx, em) in emitterLayers.enumerated() {
+            let range = launchRange(for: idx, height: h, width: size.width)
+            let xMin = size.width * range.lowerBound
+            let xMax = size.width * range.upperBound
+            em.frame = bounds
+            em.emitterShape = .rectangle
+            em.emitterPosition = CGPoint(x: (xMin + xMax) * 0.5, y: launchY)
+            em.emitterSize = CGSize(width: max(12.0, xMax - xMin), height: 2.0)
         }
     }
 
@@ -1220,12 +1327,11 @@ final class NewYearFireworksNSView: NSView {
     }
 
     @discardableResult
-    private func rebuildEmittersIfNeeded(size: CGSize, scale: CGFloat, scaleHalf: Int) -> Bool {
-        let pxW = Int((size.width * scale).rounded(.up))
+    private func rebuildEmittersIfNeeded(size: CGSize, scale: CGFloat, scaleHalf: Int, now: CFTimeInterval) -> Bool {
         let pxH = Int((size.height * scale).rounded(.up))
-        let key = StaticKey(widthPx: pxW, heightPx: pxH, scaleHalf: scaleHalf, config: config)
-        guard key != emitterKey || emitterLayers.first?.emitterCells == nil else { return false }
-        emitterKey = key
+        let key = EmitterCellsKey(heightPx: pxH, scaleHalf: scaleHalf, config: config)
+        guard key != emitterCellsKey || emitterLayers.first?.emitterCells == nil else { return false }
+        emitterCellsKey = key
 
         let spriteScale = CGFloat(scaleHalf) / 2.0
         guard let sprite = NewYearFireworkSpriteCache.shared.sparkSprite(classic: config.classic, dark: config.dark, scale: spriteScale) else {
@@ -1242,7 +1348,6 @@ final class NewYearFireworksNSView: NSView {
 
         // Height-calibrated physics so rockets rise smoothly into the upper third and droop cleanly inside the band.
         let flyLife: Float = isSlim ? 0.34 : (isMedium ? 0.52 : 0.68)
-        let launchY: CGFloat = isSlim ? 2.0 : (isMedium ? 6.0 : 10.0)
         let rocketVel: CGFloat = isSlim ? max(60.0, h * 1.45) : (isMedium ? h * 1.10 : h * 0.96)
         let rocketVelRange: CGFloat = h * (isSlim ? 0.18 : 0.22)
         let rocketGravity: CGFloat = -(isSlim ? h * 1.35 : (isMedium ? h * 0.62 : h * 0.46))
@@ -1263,16 +1368,15 @@ final class NewYearFireworksNSView: NSView {
 
         for (idx, em) in emitterLayers.enumerated() {
             let pal = palettes[idx % palettes.count]
-            let range = launchRange(for: idx, height: h, width: size.width)
-            let xMin = size.width * range.lowerBound
-            let xMax = size.width * range.upperBound
+            let phase = NewYearFireworksClock.initialPhase(
+                now: now,
+                minPrewarm: 2.0,
+                channelOffset: pal.phaseOffset,
+                baseSeed: pal.seed
+            )
 
-            em.frame = bounds
-            em.emitterShape = .rectangle
-            em.emitterPosition = CGPoint(x: (xMin + xMax) * 0.5, y: launchY)
-            em.emitterSize = CGSize(width: max(12.0, xMax - xMin), height: 2.0)
             em.renderMode = (dark && classic) ? .additive : .unordered
-            em.seed = pal.seed
+            em.seed = phase.seed
 
             // Level 1: Ascending rocket (fixed `lifetime` so 100% detonate reliably at apex; height varies via `velocityRange`).
             let rocket = CAEmitterCell()
