@@ -2498,6 +2498,39 @@ final class EdgeV1bTunnelTests: XCTestCase {
                 XCTAssertEqual(cross.tunnelNotice, "跳板隧道未获授权：synthetic B")
                 XCTAssertEqual(cross.tunnelNoticeTunnelId, "B")
             }
+
+            // 6c) Reverse order (#8116/#8120): A's fallback notice appears FIRST -> user taps "知道了" -> A's first close
+            //     snapshot arrives later -> MUST NOT resurface A's notice! Controls: unacknowledged A still updates,
+            //     retrying A (`willApprove("A")`) allows new notice, and distinct B with same reason still displays!
+            var rev = EdgeTunnelNoticeTracker()
+            rev.willApprove(tunnelId: "A")
+            rev.recordApproveFailureFallback(tunnelId: "A", snapshot: EdgeTunnelSnapshot(), errorMessage: "late fallback A")
+            XCTAssertNotNil(rev.tunnelNotice)
+            rev.dismiss()
+            XCTAssertNil(rev.tunnelNotice)
+            rev.applySnapshot(snapA)
+            XCTAssertNil(rev.tunnelNotice, "Late close snapshot for already-dismissed A MUST NOT resurface notice (\(reason))")
+
+            // Control: another tunnel B with the same reason still displays cleanly
+            let snapB = EdgeTunnelSnapshot(lastCloseReason: reason, lastClosedTunnelId: "B", closeEventSeq: 2)
+            rev.applySnapshot(snapB)
+            XCTAssertEqual(rev.tunnelNotice, expectedA)
+            XCTAssertEqual(rev.tunnelNoticeTunnelId, "B")
+
+            // Control: unacknowledged A fallback still updates on arriving close snapshot
+            var unack = EdgeTunnelNoticeTracker()
+            unack.willApprove(tunnelId: "A")
+            unack.recordApproveFailureFallback(tunnelId: "A", snapshot: EdgeTunnelSnapshot(), errorMessage: "fallback A")
+            unack.applySnapshot(snapA)
+            XCTAssertEqual(unack.tunnelNotice, expectedA)
+            XCTAssertEqual(unack.tunnelNoticeTunnelId, "A")
+
+            // Control: explicit new approval attempt for A clears dismissed state so a new failure displays
+            unack.dismiss()
+            XCTAssertNil(unack.tunnelNotice)
+            unack.willApprove(tunnelId: "A")
+            unack.applySnapshot(EdgeTunnelSnapshot(lastCloseReason: reason, lastClosedTunnelId: "A", closeEventSeq: 2))
+            XCTAssertEqual(unack.tunnelNotice, expectedA)
         }
     }
 

@@ -335,25 +335,29 @@ public struct EdgeTunnelNoticeTracker: Sendable, Equatable {
     public private(set) var tunnelNoticeTunnelId: String?
     public private(set) var lastCloseEventSeq: Int = 0
     private var dismissedTunnelIds: Set<String> = []
+    private var dismissedTunnelOrder: [String] = []
 
     public init() {}
 
     public mutating func applySnapshot(_ snapshot: EdgeTunnelSnapshot) {
         guard snapshot.closeEventSeq != lastCloseEventSeq else { return }
         lastCloseEventSeq = snapshot.closeEventSeq
+        // Do not resurface a notice the user already dismissed for this same tunnelId (reverse order: fallback -> dismiss -> late close snapshot, #8116/#8120)
+        if let tid = snapshot.lastClosedTunnelId, dismissedTunnelIds.contains(tid) {
+            return
+        }
         if let msg = EdgeTunnelCloseNotice.message(forCloseReason: snapshot.lastCloseReason) {
             tunnelNotice = msg
             tunnelNoticeTunnelId = snapshot.lastClosedTunnelId
-            if let tid = snapshot.lastClosedTunnelId {
-                dismissedTunnelIds.remove(tid)
-            }
         }
     }
 
     /// Clears an existing notice ONLY if it belonged to the SAME `tunnelId` being retried;
     /// approving an unrelated tunnel B NEVER wipes A's unacknowledged notice (`#8110`).
     public mutating func willApprove(tunnelId: String) {
-        dismissedTunnelIds.remove(tunnelId)
+        if dismissedTunnelIds.remove(tunnelId) != nil {
+            dismissedTunnelOrder.removeAll { $0 == tunnelId }
+        }
         if let existingId = tunnelNoticeTunnelId, existingId == tunnelId {
             tunnelNotice = nil
             tunnelNoticeTunnelId = nil
@@ -384,10 +388,13 @@ public struct EdgeTunnelNoticeTracker: Sendable, Equatable {
 
     public mutating func dismiss() {
         if let tid = tunnelNoticeTunnelId {
-            if dismissedTunnelIds.count >= 64 {
-                dismissedTunnelIds.removeAll(keepingCapacity: true)
+            if dismissedTunnelIds.insert(tid).inserted {
+                dismissedTunnelOrder.append(tid)
+                while dismissedTunnelOrder.count > 64 {
+                    let oldest = dismissedTunnelOrder.removeFirst()
+                    dismissedTunnelIds.remove(oldest)
+                }
             }
-            dismissedTunnelIds.insert(tid)
         }
         tunnelNotice = nil
         tunnelNoticeTunnelId = nil
@@ -398,6 +405,7 @@ public struct EdgeTunnelNoticeTracker: Sendable, Equatable {
         tunnelNoticeTunnelId = nil
         lastCloseEventSeq = 0
         dismissedTunnelIds.removeAll()
+        dismissedTunnelOrder.removeAll()
     }
 }
 
