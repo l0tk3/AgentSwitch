@@ -870,223 +870,110 @@ struct ChristmasFairyLightsStrip: View {
     }
 }
 
-// MARK: - New Year Aerial Fireworks (Pure GPU Core Animation rising comets + multi-ring blooms + sRGB Sprite Cache)
+// MARK: - New Year Aerial Fireworks (Pure GPU 3-level CAEmitterLayer physics particles + sRGB Sprite Cache)
 
 @MainActor
 private enum NewYearFireworkSpriteCache {
-    private static var burstImages: [String: CGImage] = [:]
-    private static var rocketImages: [String: CGImage] = [:]
+    private static var sparkImages: [String: CGImage] = [:]
 
-    static func palette(index: Int, dark: Bool) -> (core: UInt32, ray: UInt32, inner: UInt32, tip: UInt32) {
+    static func palette(index: Int, dark: Bool) -> (core: UInt32, main: UInt32, trail: UInt32) {
         let core = dark ? NewYearPalette.fireworkCoreDarkRGB : NewYearPalette.fireworkCoreLightRGB
         let gold = dark ? NewYearPalette.fireworkGoldDarkRGB : NewYearPalette.fireworkGoldLightRGB
         let red = dark ? NewYearPalette.fireworkCrimsonDarkRGB : NewYearPalette.fireworkCrimsonLightRGB
         let cyan = dark ? NewYearPalette.fireworkCyanDarkRGB : NewYearPalette.fireworkCyanLightRGB
         let rose = dark ? NewYearPalette.fireworkRoseDarkRGB : NewYearPalette.fireworkRoseLightRGB
         switch index % 4 {
-        case 0: return (core, gold, rose, gold)
-        case 1: return (core, red, gold, gold)
-        case 2: return (core, cyan, core, gold)
-        default: return (core, rose, gold, red)
+        case 0: return (core, gold, dark ? 0xFFAA52 : 0xD8961E)
+        case 1: return (core, red, dark ? 0xFFD068 : 0xD8761A)
+        case 2: return (core, cyan, dark ? 0xC8F0FF : 0x4A7ED4)
+        default: return (core, rose, dark ? 0xFF8AA8 : 0xCC7622)
         }
     }
 
-    static func rocketSprite(classic: Bool, dark: Bool, paletteIndex: Int, scale: CGFloat) -> CGImage? {
+    static func sparkSprite(classic: Bool, dark: Bool, scale: CGFloat) -> CGImage? {
         let s = max(1, Int(scale.rounded()))
-        let key = "\(classic)|\(dark)|\(paletteIndex % 4)|\(s)"
-        if let hit = rocketImages[key] { return hit }
+        let key = "\(classic)|\(dark)|\(s)"
+        if let hit = sparkImages[key] { return hit }
         let format = UIGraphicsImageRendererFormat()
         format.scale = CGFloat(s)
         format.opaque = false
-        format.preferredRange = .standard
-        let pal = palette(index: paletteIndex, dark: dark)
-        let img = UIGraphicsImageRenderer(size: CGSize(width: 6, height: 22), format: format).image { ctx in
-            let cg = ctx.cgContext
-            if classic {
-                let colors = [
-                    UIColor(rgb: pal.core).withAlphaComponent(0.96).cgColor,
-                    UIColor(rgb: pal.ray).withAlphaComponent(0.65).cgColor,
-                    UIColor(rgb: pal.ray).withAlphaComponent(0.0).cgColor,
-                ] as CFArray
-                if let grad = CGGradient(colorsSpace: CGColorSpace(name: CGColorSpace.sRGB)!, colors: colors, locations: [0.0, 0.35, 1.0]) {
-                    cg.saveGState()
-                    cg.addRect(CGRect(x: 2.1, y: 2.0, width: 1.8, height: 20.0))
-                    cg.clip()
-                    cg.drawLinearGradient(grad, start: CGPoint(x: 3.0, y: 2.0), end: CGPoint(x: 3.0, y: 22.0), options: [])
-                    cg.restoreGState()
+        format.preferredRange = .standard // explicit sRGB
+        let img: CGImage?
+        if classic {
+            let side: CGFloat = 32.0
+            img = UIGraphicsImageRenderer(size: CGSize(width: side, height: side), format: format).image { ctx in
+                let cg = ctx.cgContext
+                let center = CGPoint(x: side * 0.5, y: side * 0.5)
+                let radius = side * 0.44 // 12.5% transparent outer margin prevents CA edge clamping
+                let colors: CFArray = dark
+                    ? [
+                        UIColor.white.withAlphaComponent(1.0).cgColor,
+                        UIColor.white.withAlphaComponent(0.92).cgColor,
+                        UIColor.white.withAlphaComponent(0.44).cgColor,
+                        UIColor.white.withAlphaComponent(0.09).cgColor,
+                        UIColor.white.withAlphaComponent(0.0).cgColor,
+                      ] as CFArray
+                    : [
+                        UIColor.white.withAlphaComponent(1.0).cgColor,
+                        UIColor.white.withAlphaComponent(0.96).cgColor,
+                        UIColor.white.withAlphaComponent(0.62).cgColor,
+                        UIColor.white.withAlphaComponent(0.14).cgColor,
+                        UIColor.white.withAlphaComponent(0.0).cgColor,
+                      ] as CFArray
+                if let grad = CGGradient(colorsSpace: CGColorSpace(name: CGColorSpace.sRGB)!, colors: colors, locations: [0.0, 0.24, 0.50, 0.80, 1.0]) {
+                    cg.drawRadialGradient(grad, startCenter: center, startRadius: 0, endCenter: center, endRadius: radius, options: [])
                 }
-                cg.setFillColor(UIColor(rgb: pal.core).cgColor)
-                cg.fillEllipse(in: CGRect(x: 1.4, y: 0.8, width: 3.2, height: 3.2))
-            } else {
+            }.cgImage
+        } else {
+            let side: CGFloat = 12.0
+            img = UIGraphicsImageRenderer(size: CGSize(width: side, height: side), format: format).image { ctx in
+                let cg = ctx.cgContext
                 cg.setShouldAntialias(false)
-                let steps: [(CGFloat, UInt32, CGFloat)] = [
-                    (0, pal.core, 0.98), (2, pal.ray, 0.82), (4, pal.ray, 0.56), (6, pal.tip, 0.30), (8, pal.tip, 0.14),
-                ]
-                for (y, rgb, a) in steps {
-                    cg.setFillColor(UIColor(rgb: rgb).withAlphaComponent(dark ? a : a * 0.90).cgColor)
-                    cg.fill(CGRect(x: 2.0, y: y * 1.1, width: 2.0, height: 2.0))
-                }
-            }
-        }.cgImage
+                cg.setFillColor(UIColor.white.cgColor)
+                cg.fill(CGRect(x: 3.0, y: 3.0, width: 6.0, height: 6.0))
+            }.cgImage
+        }
         if let img {
-            if rocketImages.count >= 32 { rocketImages.removeAll(keepingCapacity: true) }
-            rocketImages[key] = img
+            if sparkImages.count >= 16 { sparkImages.removeAll(keepingCapacity: true) }
+            sparkImages[key] = img
         }
         return img
-    }
-
-    static func sprite(classic: Bool, dark: Bool, paletteIndex: Int, radius: CGFloat, scale: CGFloat) -> CGImage? {
-        let s = max(1, Int(scale.rounded()))
-        let rBucket = max(10, Int((radius * 2).rounded()))
-        let key = "\(classic)|\(dark)|\(paletteIndex % 4)|\(rBucket)|\(s)"
-        if let hit = burstImages[key] { return hit }
-        let r = CGFloat(rBucket) / 2.0
-        let side = ceil((r + 8.0) * 2.0)
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = CGFloat(s)
-        format.opaque = false
-        format.preferredRange = .standard // sRGB
-        let pal = palette(index: paletteIndex, dark: dark)
-        let img = UIGraphicsImageRenderer(size: CGSize(width: side, height: side), format: format).image { ctx in
-            let cg = ctx.cgContext
-            let center = CGPoint(x: side * 0.5, y: side * 0.5)
-            if classic {
-                drawClassicBurst(cg, center: center, radius: r, dark: dark, palette: pal, alpha: 1.0)
-            } else {
-                cg.setShouldAntialias(false)
-                let px: CGFloat = r >= 16 ? 2.0 : 1.5
-                drawPixelBurst(cg, center: center, px: px, dark: dark, palette: pal, alpha: 1.0)
-            }
-        }.cgImage
-        if let img {
-            if burstImages.count >= 48 { burstImages.removeAll(keepingCapacity: true) }
-            burstImages[key] = img
-        }
-        return img
-    }
-
-    static func drawClassicBurst(
-        _ cg: CGContext,
-        center: CGPoint,
-        radius r: CGFloat,
-        dark: Bool,
-        palette: (core: UInt32, ray: UInt32, inner: UInt32, tip: UInt32),
-        alpha: CGFloat
-    ) {
-        let haloR = r * 0.58
-        let haloColors = [
-            UIColor(rgb: palette.core).withAlphaComponent((dark ? 0.30 : 0.16) * alpha).cgColor,
-            UIColor(rgb: palette.ray).withAlphaComponent((dark ? 0.14 : 0.08) * alpha).cgColor,
-            UIColor(rgb: palette.ray).withAlphaComponent(0.0).cgColor,
-        ] as CFArray
-        if let grad = CGGradient(colorsSpace: CGColorSpace(name: CGColorSpace.sRGB)!, colors: haloColors, locations: [0.0, 0.48, 1.0]) {
-            cg.drawRadialGradient(grad, startCenter: center, startRadius: 0, endCenter: center, endRadius: haloR, options: [])
-        }
-
-        let rays = r >= 18 ? 14 : 12
-        cg.setLineCap(.round)
-        for i in 0..<rays {
-            let ang = (Double(i) / Double(rays)) * Double.pi * 2.0 - Double.pi / 2.0
-            let dx = CGFloat(cos(ang)), dy = CGFloat(sin(ang))
-            let p1 = CGPoint(x: center.x + dx * r * 0.18, y: center.y + dy * r * 0.18)
-            let ctrl = CGPoint(x: center.x + dx * r * 0.66, y: center.y + dy * r * 0.66 + r * 0.03)
-            let p3 = CGPoint(x: center.x + dx * r, y: center.y + dy * r + r * 0.22)
-
-            cg.setStrokeColor(UIColor(rgb: palette.ray).withAlphaComponent((dark ? 0.88 : 0.82) * alpha).cgColor)
-            cg.setLineWidth(max(1.15, r * 0.072))
-            cg.move(to: p1)
-            cg.addQuadCurve(to: p3, control: ctrl)
-            cg.strokePath()
-
-            let tr = max(1.25, r * 0.088)
-            cg.setFillColor(UIColor(rgb: palette.tip).withAlphaComponent(0.96 * alpha).cgColor)
-            cg.fillEllipse(in: CGRect(x: p3.x - tr, y: p3.y - tr, width: tr * 2, height: tr * 2))
-            let pr = tr * 0.48
-            cg.setFillColor(UIColor(rgb: palette.core).withAlphaComponent(0.92 * alpha).cgColor)
-            cg.fillEllipse(in: CGRect(x: p3.x - pr, y: p3.y - pr, width: pr * 2, height: pr * 2))
-
-            let innerAng = ang + Double.pi / Double(rays)
-            let idx = CGFloat(cos(innerAng)), idy = CGFloat(sin(innerAng))
-            let ip1 = CGPoint(x: center.x + idx * r * 0.20, y: center.y + idy * r * 0.20)
-            let ip2 = CGPoint(x: center.x + idx * r * 0.56, y: center.y + idy * r * 0.56 + r * 0.05)
-            cg.setStrokeColor(UIColor(rgb: palette.inner).withAlphaComponent((dark ? 0.72 : 0.66) * alpha).cgColor)
-            cg.setLineWidth(max(0.85, r * 0.052))
-            cg.move(to: ip1)
-            cg.addLine(to: ip2)
-            cg.strokePath()
-
-            let ir = max(0.95, r * 0.062)
-            cg.setFillColor(UIColor(rgb: palette.core).withAlphaComponent(0.88 * alpha).cgColor)
-            cg.fillEllipse(in: CGRect(x: ip2.x - ir, y: ip2.y - ir, width: ir * 2, height: ir * 2))
-        }
-        let cr = max(1.8, r * 0.14)
-        cg.setFillColor(UIColor(rgb: palette.core).withAlphaComponent(0.96 * alpha).cgColor)
-        cg.fillEllipse(in: CGRect(x: center.x - cr, y: center.y - cr, width: cr * 2, height: cr * 2))
-    }
-
-    static func drawPixelBurst(
-        _ cg: CGContext,
-        center: CGPoint,
-        px: CGFloat,
-        dark: Bool,
-        palette: (core: UInt32, ray: UInt32, inner: UInt32, tip: UInt32),
-        alpha: CGFloat
-    ) {
-        let ox = center.x.rounded()
-        let oy = center.y.rounded()
-        func put(_ dx: Int, _ dy: Int, _ rgb: UInt32, _ a: CGFloat) {
-            cg.setFillColor(UIColor(rgb: rgb).withAlphaComponent(a * alpha).cgColor)
-            cg.fill(CGRect(x: ox + CGFloat(dx) * px, y: oy + CGFloat(dy) * px, width: px, height: px))
-        }
-        put(0, 0, palette.core, 0.98)
-        for (dx, dy) in [(0, -1), (0, 1), (-1, 0), (1, 0)] {
-            put(dx, dy, palette.core, 0.72)
-        }
-        for (dx, dy) in [(0, -2), (0, 2), (-2, 0), (2, 0), (-2, -2), (2, -2), (-2, 2), (2, 2)] {
-            put(dx, dy, palette.inner, dark ? 0.92 : 0.86)
-        }
-        for (dx, dy) in [(0, -4), (0, 4), (-4, 0), (4, 0), (-3, -3), (3, -3), (-3, 3), (3, 3)] {
-            put(dx, dy, palette.ray, dark ? 0.88 : 0.82)
-        }
-        for (dx, dy) in [(0, -6), (-6, 1), (6, 1), (-5, -4), (5, -4), (-5, 5), (5, 5), (0, 6)] {
-            put(dx, dy, palette.tip, dark ? 0.86 : 0.78)
-        }
-        for (dx, dy) in [(-2, -5), (2, -5), (-6, -1), (6, -1), (-3, 6), (3, 6)] {
-            put(dx, dy, palette.core, dark ? 0.65 : 0.58)
-        }
     }
 }
 
 private final class NewYearFireworksUIView: UIView {
-    struct BurstSpec {
+    struct CorridorSpec {
         let xFraction: CGFloat
         let yFraction: CGFloat
-        let scale: CGFloat
         let paletteIndex: Int
-        let timeOffset: CFTimeInterval
+        let phaseOffset: CFTimeInterval
+        let seed: UInt32
     }
 
-    // Two flanking bursts tucked strictly into the open corridors between leading pill/back button,
-    // centered nav title, and trailing action button (shared with `staticCanvas` so live & static match).
-    static let specs: [BurstSpec] = [
-        BurstSpec(xFraction: 0.265, yFraction: 0.43, scale: 0.94, paletteIndex: 0, timeOffset: 0.0),
-        BurstSpec(xFraction: 0.755, yFraction: 0.43, scale: 0.90, paletteIndex: 1, timeOffset: 2.2),
+    // Two flanking corridors tucked strictly between leading pill/back button, centered nav title, and trailing action button.
+    // Four lightweight CAEmitterLayers (2 alternating palettes per corridor) share one sRGB sprite with zero CPU per frame.
+    static let corridors: [CorridorSpec] = [
+        CorridorSpec(xFraction: 0.265, yFraction: 0.41, paletteIndex: 0, phaseOffset: 0.00, seed: 202721),
+        CorridorSpec(xFraction: 0.755, yFraction: 0.41, paletteIndex: 1, phaseOffset: 0.90, seed: 202722),
+        CorridorSpec(xFraction: 0.265, yFraction: 0.41, paletteIndex: 2, phaseOffset: 1.80, seed: 202723),
+        CorridorSpec(xFraction: 0.755, yFraction: 0.41, paletteIndex: 3, phaseOffset: 2.70, seed: 202724),
+    ]
+
+    static let staticBursts: [(xFraction: CGFloat, yFraction: CGFloat, scale: CGFloat, paletteIndex: Int, seed: UInt64)] = [
+        (0.265, 0.42, 0.96, 0, 0x2027_1001),
+        (0.755, 0.42, 0.92, 1, 0x2027_1002),
     ]
 
     static func baseRadius(for height: CGFloat) -> CGFloat {
-        min(18.0, max(14.0, height * 0.17))
+        min(20.0, max(15.0, height * 0.19))
     }
 
     private let fadeMask = CAGradientLayer()
-    private var rocketLayers: [CALayer] = []
-    private var burstLayers: [CALayer] = []
+    private var emitterLayers: [CAEmitterLayer] = []
     private var classic = true
     private var dark = true
     private var externallyPaused = false
     private var lastSignature = ""
-
-    private static let bloomKey = "newyear.firework.bloom"
-    private static let rocketKey = "newyear.firework.rocket"
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -1099,25 +986,20 @@ private final class NewYearFireworksUIView: UIView {
         fadeMask.colors = [
             UIColor.white.withAlphaComponent(0.94).cgColor,
             UIColor.white.cgColor,
-            UIColor.white.withAlphaComponent(0.94).cgColor,
+            UIColor.white.withAlphaComponent(0.92).cgColor,
             UIColor.white.withAlphaComponent(0.0).cgColor,
         ]
-        fadeMask.locations = [0.0, 0.08, 0.78, 1.0]
+        fadeMask.locations = [0.0, 0.08, 0.70, 0.94]
         layer.mask = fadeMask
 
-        for _ in Self.specs {
-            let rocket = CALayer()
-            rocket.contentsGravity = .resizeAspect
-            rocket.anchorPoint = CGPoint(x: 0.5, y: 0.0)
-            rocket.opacity = 0
-            layer.addSublayer(rocket)
-            rocketLayers.append(rocket)
-
-            let sub = CALayer()
-            sub.contentsGravity = .resizeAspect
-            sub.opacity = 0
-            layer.addSublayer(sub)
-            burstLayers.append(sub)
+        for _ in Self.corridors {
+            let em = CAEmitterLayer()
+            em.emitterShape = .rectangle
+            em.birthRate = 0
+            em.speed = 0
+            em.isHidden = true
+            layer.addSublayer(em)
+            emitterLayers.append(em)
         }
     }
 
@@ -1129,14 +1011,14 @@ private final class NewYearFireworksUIView: UIView {
         self.dark = dark
         self.externallyPaused = paused
         if changed { lastSignature = "" }
-        rebuildIfNeeded()
-        syncPlayback()
+        let rebuilt = rebuildIfNeeded()
+        syncPlayback(prewarm: rebuilt)
     }
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
-        rebuildIfNeeded()
-        syncPlayback()
+        let rebuilt = rebuildIfNeeded()
+        syncPlayback(prewarm: rebuilt)
     }
 
     override func layoutSubviews() {
@@ -1145,121 +1027,168 @@ private final class NewYearFireworksUIView: UIView {
         CATransaction.setDisableActions(true)
         fadeMask.frame = bounds
         CATransaction.commit()
-        rebuildIfNeeded()
-        syncPlayback()
+        let rebuilt = rebuildIfNeeded()
+        syncPlayback(prewarm: rebuilt)
     }
 
-    private func rebuildIfNeeded() {
-        guard bounds.width > 24, bounds.height > 12 else { return }
+    @discardableResult
+    private func rebuildIfNeeded() -> Bool {
+        guard bounds.width > 24, bounds.height > 12 else { return false }
         let scale = window?.screen.scale ?? traitCollection.displayScale
-        let effectiveScale = scale > 0 ? scale : 2.0
-        let sig = "\(classic)|\(dark)|\(Int(bounds.width.rounded()))|\(Int(bounds.height.rounded()))|\(Int(effectiveScale.rounded()))"
-        guard sig != lastSignature else { return }
+        let effectiveScale = CGFloat(max(1, Int((scale > 0 ? scale : 2.0).rounded())))
+        let sig = "\(classic)|\(dark)|\(Int(bounds.width.rounded()))|\(Int(bounds.height.rounded()))|\(Int(effectiveScale))"
+        guard sig != lastSignature else { return false }
         lastSignature = sig
 
-        let baseRadius = Self.baseRadius(for: bounds.height)
+        guard let sprite = NewYearFireworkSpriteCache.sparkSprite(classic: classic, dark: dark, scale: effectiveScale) else {
+            return false
+        }
+
+        let h = bounds.height
+        let flyLife: Float = 0.40
+        let launchY = h * 0.78
+        let rocketVel = h * 1.22
+        let rocketVelRange = h * 0.14
+        // UIKit Y-down coordinates: UP is `-.pi / 2`, gravity (downward) is POSITIVE!
+        let rocketGravity = h * 0.92
+        let burstVel = min(46.0, max(34.0, h * 0.41))
+        let burstGravity: CGFloat = 34.0
+        let burstLife: Float = 1.15
+        let rocketScale: CGFloat = classic ? 0.15 : 0.34
+        let alphaFactor: CGFloat = dark ? 0.94 : 0.84
+
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        for (idx, spec) in Self.specs.enumerated() {
-            let rocket = rocketLayers[idx]
-            rocket.contents = NewYearFireworkSpriteCache.rocketSprite(
-                classic: classic,
-                dark: dark,
-                paletteIndex: spec.paletteIndex,
-                scale: effectiveScale
-            )
-            rocket.contentsScale = effectiveScale
-            rocket.bounds = CGRect(x: 0, y: 0, width: 6, height: 22)
-            rocket.position = CGPoint(x: bounds.width * spec.xFraction, y: bounds.height * spec.yFraction)
-            rocket.removeAnimation(forKey: Self.rocketKey)
+        for (idx, spec) in Self.corridors.enumerated() {
+            let em = emitterLayers[idx]
+            let pal = NewYearFireworkSpriteCache.palette(index: spec.paletteIndex, dark: dark)
+            let corridorX = bounds.width * spec.xFraction
 
-            let sub = burstLayers[idx]
-            let r = baseRadius * spec.scale
-            let side = ceil((r + 8.0) * 2.0)
-            sub.contents = NewYearFireworkSpriteCache.sprite(
-                classic: classic,
-                dark: dark,
-                paletteIndex: spec.paletteIndex,
-                radius: r,
-                scale: effectiveScale
-            )
-            sub.contentsScale = effectiveScale
-            sub.bounds = CGRect(x: 0, y: 0, width: side, height: side)
-            sub.position = CGPoint(x: bounds.width * spec.xFraction, y: bounds.height * spec.yFraction)
-            sub.removeAnimation(forKey: Self.bloomKey)
+            em.frame = bounds
+            em.emitterShape = .rectangle
+            em.emitterPosition = CGPoint(x: corridorX, y: launchY)
+            em.emitterSize = CGSize(width: min(14.0, bounds.width * 0.036), height: 2.0)
+            em.renderMode = (dark && classic) ? .additive : .unordered
+            em.seed = spec.seed
+
+            // Level 1: Ascending rocket strictly within the corridor (fixed lifetime -> 100% apex detonation).
+            let rocket = CAEmitterCell()
+            rocket.name = "rocket"
+            rocket.contents = sprite
+            rocket.contentsScale = effectiveScale
+            rocket.color = UIColor(rgb: dark ? 0xFFFFFF : pal.main).withAlphaComponent(alphaFactor).cgColor
+            rocket.birthRate = 0.28
+            rocket.lifetime = flyLife
+            rocket.lifetimeRange = 0.0
+            rocket.emissionLongitude = -.pi / 2.0
+            rocket.emissionRange = 0.08
+            rocket.velocity = rocketVel
+            rocket.velocityRange = rocketVelRange
+            rocket.yAcceleration = rocketGravity
+            rocket.scale = rocketScale
+
+            // Level 2a: Delicate downward-trailing comet tail behind rising rocket.
+            let rocketTrail = CAEmitterCell()
+            rocketTrail.name = "rocketTrail"
+            rocketTrail.contents = sprite
+            rocketTrail.contentsScale = effectiveScale
+            rocketTrail.color = UIColor(rgb: pal.main).withAlphaComponent((dark ? 0.72 : 0.62) * alphaFactor).cgColor
+            rocketTrail.birthRate = classic ? 92.0 : 48.0
+            rocketTrail.lifetime = 0.22
+            rocketTrail.lifetimeRange = 0.05
+            rocketTrail.velocity = 6.0
+            rocketTrail.emissionLongitude = .pi / 2.0
+            rocketTrail.emissionRange = 0.20
+            rocketTrail.yAcceleration = 14.0
+            rocketTrail.scale = classic ? 0.85 : 0.72
+            rocketTrail.scaleSpeed = classic ? -2.4 : -1.8
+            rocketTrail.alphaSpeed = -3.1
+
+            // Level 2b: Corridor-bounded 3D spherical burst (graceful ~26pt bloom -> zero overlap with title/buttons).
+            let burst = CAEmitterCell()
+            burst.name = "burst"
+            burst.contents = sprite
+            burst.contentsScale = effectiveScale
+            burst.color = UIColor(rgb: pal.main).withAlphaComponent(alphaFactor).cgColor
+            burst.redRange = 0.10
+            burst.greenRange = 0.10
+            burst.blueRange = 0.08
+            burst.birthRate = classic ? 920.0 : 620.0
+            burst.beginTime = Double(flyLife) - 0.04
+            burst.duration = 0.04
+            burst.lifetime = burstLife
+            burst.lifetimeRange = 0.26
+            burst.emissionRange = .pi * 2.0
+            burst.velocity = burstVel
+            burst.velocityRange = burstVel * 0.56
+            burst.yAcceleration = burstGravity
+            burst.scale = classic ? 1.00 : 0.78
+            burst.scaleRange = classic ? 0.24 : 0.18
+            burst.scaleSpeed = classic ? -0.44 : -0.28
+            burst.alphaRange = 0.14
+            burst.alphaSpeed = -(0.90 / burstLife)
+
+            // Level 3: Silky curved luminous wake behind every flying spark.
+            let sparkTrail = CAEmitterCell()
+            sparkTrail.name = "sparkTrail"
+            sparkTrail.contents = sprite
+            sparkTrail.contentsScale = effectiveScale
+            sparkTrail.color = UIColor(rgb: pal.trail).withAlphaComponent((dark ? 0.74 : 0.56) * alphaFactor).cgColor
+            sparkTrail.birthRate = classic ? 95.0 : 42.0
+            sparkTrail.lifetime = 0.28
+            sparkTrail.lifetimeRange = 0.06
+            sparkTrail.velocity = 2.0
+            sparkTrail.yAcceleration = 8.0
+            sparkTrail.scale = classic ? 0.64 : 0.66
+            sparkTrail.scaleSpeed = classic ? -1.65 : -1.45
+            sparkTrail.alphaSpeed = -2.75
+            burst.emitterCells = [sparkTrail]
+
+            if classic {
+                let flash = CAEmitterCell()
+                flash.name = "flash"
+                flash.contents = sprite
+                flash.contentsScale = effectiveScale
+                flash.color = UIColor(rgb: dark ? 0xFFF5D8 : pal.main).withAlphaComponent((dark ? 0.20 : 0.08) * alphaFactor).cgColor
+                flash.birthRate = 25.0
+                flash.beginTime = Double(flyLife) - 0.04
+                flash.duration = 0.04
+                flash.lifetime = 0.26
+                flash.velocity = 0.0
+                flash.scale = 5.2
+                flash.scaleSpeed = 3.0
+                flash.alphaSpeed = -1.0
+                rocket.emitterCells = [rocketTrail, flash, burst]
+            } else {
+                rocket.emitterCells = [rocketTrail, burst]
+            }
+
+            em.emitterCells = [rocket]
         }
         CATransaction.commit()
+        return true
     }
 
-    private func syncPlayback() {
+    private func syncPlayback(prewarm: Bool = false) {
         let shouldRun = window != nil && !externallyPaused && bounds.width > 24 && bounds.height > 12
-        let dur: CFTimeInterval = 4.8
-        let peak: Float = dark ? 0.92 : 0.82
-        let droop: CGFloat = 6.0
-        let rise: CGFloat = 24.0
-        for (idx, spec) in Self.specs.enumerated() {
-            let rocket = rocketLayers[idx]
-            let sub = burstLayers[idx]
+        let now = CACurrentMediaTime()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for (idx, em) in emitterLayers.enumerated() {
             if shouldRun {
-                let cy = bounds.height * spec.yFraction
-                if rocket.animation(forKey: Self.rocketKey) == nil {
-                    let rocketY = CAKeyframeAnimation(keyPath: "position.y")
-                    rocketY.values = [cy + rise, cy + rise * 0.25, cy, cy]
-                    rocketY.keyTimes = [0.0, 0.11, 0.18, 1.0]
-                    rocketY.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                    rocketY.duration = dur
-
-                    let rocketOpacity = CAKeyframeAnimation(keyPath: "opacity")
-                    let rPeak = peak * 0.88
-                    rocketOpacity.values = [0.0, rPeak, rPeak * 0.85, 0.0, 0.0]
-                    rocketOpacity.keyTimes = [0.0, 0.04, 0.15, 0.20, 1.0]
-                    rocketOpacity.duration = dur
-
-                    let rocketScale = CAKeyframeAnimation(keyPath: "transform.scale.y")
-                    rocketScale.values = [0.45, 1.05, 0.30, 0.30]
-                    rocketScale.keyTimes = [0.0, 0.10, 0.20, 1.0]
-                    rocketScale.duration = dur
-
-                    let rGroup = CAAnimationGroup()
-                    rGroup.animations = [rocketY, rocketOpacity, rocketScale]
-                    rGroup.duration = dur
-                    rGroup.repeatCount = .infinity
-                    rGroup.timeOffset = spec.timeOffset
-                    rGroup.isRemovedOnCompletion = false
-                    rocket.add(rGroup, forKey: Self.rocketKey)
+                if prewarm || em.isHidden || em.birthRate == 0 {
+                    em.beginTime = now - (1.9 + Self.corridors[idx].phaseOffset)
                 }
-                if sub.animation(forKey: Self.bloomKey) == nil {
-                    let scaleAnim = CAKeyframeAnimation(keyPath: "transform.scale")
-                    scaleAnim.values = [0.12, 0.12, 0.82, 1.04, 1.14, 1.16]
-                    scaleAnim.keyTimes = [0.0, 0.16, 0.28, 0.56, 0.84, 1.0]
-                    scaleAnim.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                    scaleAnim.duration = dur
-
-                    let droopAnim = CAKeyframeAnimation(keyPath: "position.y")
-                    droopAnim.values = [cy, cy, cy, cy + droop * 0.45, cy + droop, cy + droop]
-                    droopAnim.keyTimes = [0.0, 0.16, 0.28, 0.56, 0.84, 1.0]
-                    droopAnim.duration = dur
-
-                    let opacityAnim = CAKeyframeAnimation(keyPath: "opacity")
-                    opacityAnim.values = [0.0, 0.0, peak, peak * 0.90, 0.0, 0.0]
-                    opacityAnim.keyTimes = [0.0, 0.16, 0.23, 0.54, 0.84, 1.0]
-                    opacityAnim.duration = dur
-
-                    let group = CAAnimationGroup()
-                    group.animations = [scaleAnim, droopAnim, opacityAnim]
-                    group.duration = dur
-                    group.repeatCount = .infinity
-                    group.timeOffset = spec.timeOffset
-                    group.isRemovedOnCompletion = false
-                    sub.add(group, forKey: Self.bloomKey)
-                }
+                em.speed = 1.0
+                em.birthRate = 1.0
+                em.isHidden = false
             } else {
-                rocket.removeAnimation(forKey: Self.rocketKey)
-                rocket.opacity = 0
-                sub.removeAnimation(forKey: Self.bloomKey)
-                sub.opacity = 0
+                em.birthRate = 0.0
+                em.speed = 0.0
+                em.isHidden = true
             }
         }
+        CATransaction.commit()
     }
 }
 
@@ -1279,8 +1208,8 @@ private struct NewYearFireworksRepresentable: UIViewRepresentable {
     }
 }
 
-/// Aerial New Year fireworks band (pure GPU `CALayer` rising comets + double-ring blooms when active; crisp static
-/// constellation under Reduce Motion, Low Power Mode, background, or `-uiDemo YES` snapshots).
+/// Aerial New Year fireworks band (pure GPU 3-level `CAEmitterLayer` physics particles when active; organic static
+/// spark constellation under Reduce Motion, Low Power Mode, background, or `-uiDemo YES` snapshots).
 struct NewYearFireworksLayer: View {
     var height: CGFloat = 108
     @Environment(\.interfaceLook) private var look
@@ -1320,22 +1249,22 @@ struct NewYearFireworksLayer: View {
     private var staticCanvas: some View {
         let dark = scheme == .dark
         let classic = look.isClassic
-        let specs = NewYearFireworksUIView.specs
+        let bursts = NewYearFireworksUIView.staticBursts
         return Canvas { context, size in
             guard size.width > 24, size.height > 12 else { return }
             let baseRadius = NewYearFireworksUIView.baseRadius(for: size.height)
-            let alpha: CGFloat = dark ? 0.80 : 0.72
-            for spec in specs {
+            let alpha: CGFloat = dark ? 0.84 : 0.76
+            for spec in bursts {
                 let c = CGPoint(x: size.width * spec.xFraction, y: size.height * spec.yFraction)
                 let pal = NewYearFireworkSpriteCache.palette(index: spec.paletteIndex, dark: dark)
                 if classic {
-                    drawStaticClassicBurst(&context, center: c, radius: baseRadius * spec.scale, dark: dark, palette: pal, alpha: alpha)
+                    drawStaticOrganicClassicBurst(&context, center: c, radius: baseRadius * spec.scale, dark: dark, palette: pal, alpha: alpha, seed: spec.seed)
                 } else {
-                    drawStaticPixelBurst(&context, center: c, px: 2.0, dark: dark, palette: pal, alpha: alpha)
+                    drawStaticOrganicPixelBurst(&context, center: c, radius: baseRadius * spec.scale, px: 2.0, palette: pal, alpha: alpha, seed: spec.seed)
                 }
             }
             let gold = Color(uiColor: UIColor(rgb: dark ? NewYearPalette.fireworkGoldDarkRGB : NewYearPalette.fireworkGoldLightRGB))
-            let stars: [(CGFloat, CGFloat, CGFloat)] = [(0.205, 0.24, 2.8), (0.325, 0.25, 2.6), (0.695, 0.25, 2.6), (0.825, 0.24, 2.8)]
+            let stars: [(CGFloat, CGFloat, CGFloat)] = [(0.205, 0.24, 2.6), (0.325, 0.25, 2.4), (0.695, 0.25, 2.4), (0.825, 0.24, 2.6)]
             for (xf, yf, sr) in stars {
                 let sx = size.width * xf, sy = size.height * yf
                 if classic {
@@ -1349,105 +1278,112 @@ struct NewYearFireworksLayer: View {
                     p.addLine(to: CGPoint(x: sx - sr, y: sy))
                     p.addLine(to: CGPoint(x: sx - sr * 0.28, y: sy - sr * 0.28))
                     p.closeSubpath()
-                    context.fill(p, with: .color(gold.opacity(0.50)))
+                    context.fill(p, with: .color(gold.opacity(0.46)))
                 } else {
                     let px: CGFloat = 1.5
                     let ox = sx.rounded(), oy = sy.rounded()
                     for (dx, dy) in [(0, -1), (-1, 0), (0, 0), (1, 0), (0, 1)] {
                         context.fill(Path(CGRect(x: ox + CGFloat(dx) * px, y: oy + CGFloat(dy) * px, width: px, height: px)),
-                                     with: .color(gold.opacity(0.52)))
+                                     with: .color(gold.opacity(0.48)))
                     }
                 }
             }
         }
     }
 
-    private func drawStaticClassicBurst(
+    private func drawStaticOrganicClassicBurst(
         _ context: inout GraphicsContext,
         center: CGPoint,
         radius r: CGFloat,
         dark: Bool,
-        palette: (core: UInt32, ray: UInt32, inner: UInt32, tip: UInt32),
-        alpha: CGFloat
+        palette: (core: UInt32, main: UInt32, trail: UInt32),
+        alpha: CGFloat,
+        seed: UInt64
     ) {
-        let rays = r >= 18 ? 14 : 12
-        let rayColor = Color(uiColor: UIColor(rgb: palette.ray))
-        let innerColor = Color(uiColor: UIColor(rgb: palette.inner))
-        let tipColor = Color(uiColor: UIColor(rgb: palette.tip))
         let coreColor = Color(uiColor: UIColor(rgb: palette.core))
+        let mainColor = Color(uiColor: UIColor(rgb: palette.main))
+        let trailColor = Color(uiColor: UIColor(rgb: palette.trail))
 
-        let haloR = r * 0.56
+        let haloR = r * 0.72
         context.fill(
             Path(ellipseIn: CGRect(x: center.x - haloR, y: center.y - haloR, width: haloR * 2, height: haloR * 2)),
             with: .radialGradient(
-                Gradient(colors: [coreColor.opacity((dark ? 0.28 : 0.14) * alpha), rayColor.opacity(0)]),
+                Gradient(colors: [coreColor.opacity((dark ? 0.28 : 0.14) * alpha), mainColor.opacity((dark ? 0.10 : 0.05) * alpha), mainColor.opacity(0)]),
                 center: center,
                 startRadius: 0,
                 endRadius: haloR
             )
         )
 
-        for i in 0..<rays {
-            let ang = (Double(i) / Double(rays)) * Double.pi * 2.0 - Double.pi / 2.0
-            let dx = CGFloat(cos(ang)), dy = CGFloat(sin(ang))
-            let p1 = CGPoint(x: center.x + dx * r * 0.18, y: center.y + dy * r * 0.18)
-            let ctrl = CGPoint(x: center.x + dx * r * 0.66, y: center.y + dy * r * 0.66 + r * 0.03)
-            let p3 = CGPoint(x: center.x + dx * r, y: center.y + dy * r + r * 0.22)
-
-            var arc = Path()
-            arc.move(to: p1); arc.addQuadCurve(to: p3, control: ctrl)
-            context.stroke(arc, with: .color(rayColor.opacity((dark ? 0.88 : 0.82) * alpha)),
-                           style: StrokeStyle(lineWidth: max(1.15, r * 0.072), lineCap: .round))
-
-            let tr = max(1.25, r * 0.088)
-            context.fill(Path(ellipseIn: CGRect(x: p3.x - tr, y: p3.y - tr, width: tr * 2, height: tr * 2)),
-                         with: .color(tipColor.opacity(0.96 * alpha)))
-
-            let innerAng = ang + Double.pi / Double(rays)
-            let idx = CGFloat(cos(innerAng)), idy = CGFloat(sin(innerAng))
-            var inner = Path()
-            inner.move(to: CGPoint(x: center.x + idx * r * 0.20, y: center.y + idy * r * 0.20))
-            let ip2 = CGPoint(x: center.x + idx * r * 0.56, y: center.y + idy * r * 0.56 + r * 0.05)
-            inner.addLine(to: ip2)
-            context.stroke(inner, with: .color(innerColor.opacity((dark ? 0.72 : 0.66) * alpha)),
-                           style: StrokeStyle(lineWidth: max(0.85, r * 0.052), lineCap: .round))
-            let ir = max(0.95, r * 0.062)
-            context.fill(Path(ellipseIn: CGRect(x: ip2.x - ir, y: ip2.y - ir, width: ir * 2, height: ir * 2)),
-                         with: .color(coreColor.opacity(0.88 * alpha)))
+        var state = seed ^ 0x9E37_79B9_7F4A_7C15
+        func nextUnit() -> CGFloat {
+            state = state &* 6364136223846793005 &+ 1442695040888963407
+            return CGFloat((state >> 33) & 0x7FFF_FFFF) / CGFloat(0x7FFF_FFFF)
         }
-        let cr = max(1.8, r * 0.14)
-        context.fill(Path(ellipseIn: CGRect(x: center.x - cr, y: center.y - cr, width: cr * 2, height: cr * 2)),
-                     with: .color(coreColor.opacity(0.96 * alpha)))
+
+        let count = 28
+        for i in 0..<count {
+            let ang = (Double(i) / Double(count)) * Double.pi * 2.0 + Double(nextUnit() - 0.5) * 0.36
+            let z = nextUnit() * 2.0 - 1.0
+            let sphereR = sqrt(max(0.0, 1.0 - z * z))
+            let dist = r * (0.28 + 0.74 * sphereR * (0.82 + nextUnit() * 0.24))
+            let dx = CGFloat(cos(ang)), dy = CGFloat(sin(ang))
+            let droop = (dist / max(1, r)) * r * 0.20 * (0.75 + nextUnit() * 0.5)
+
+            let head = CGPoint(x: center.x + dx * dist, y: center.y + dy * dist + droop)
+            let tailFactor: CGFloat = 0.58 + nextUnit() * 0.16
+            let tail = CGPoint(x: center.x + dx * dist * tailFactor, y: center.y + dy * dist * tailFactor + droop * 0.45)
+
+            let sparkAlpha = alpha * (0.48 + 0.52 * sphereR)
+            var seg = Path()
+            seg.move(to: tail)
+            seg.addLine(to: head)
+            context.stroke(seg, with: .color(trailColor.opacity(sparkAlpha * (dark ? 0.54 : 0.46))),
+                           style: StrokeStyle(lineWidth: max(0.8, r * 0.045), lineCap: .round))
+
+            let dotR = max(0.9, r * (0.045 + 0.035 * nextUnit()))
+            let dotCol = nextUnit() < 0.28 ? coreColor : mainColor
+            context.fill(Path(ellipseIn: CGRect(x: head.x - dotR, y: head.y - dotR, width: dotR * 2, height: dotR * 2)),
+                         with: .color(dotCol.opacity(sparkAlpha)))
+        }
     }
 
-    private func drawStaticPixelBurst(
+    private func drawStaticOrganicPixelBurst(
         _ context: inout GraphicsContext,
         center: CGPoint,
+        radius r: CGFloat,
         px: CGFloat,
-        dark: Bool,
-        palette: (core: UInt32, ray: UInt32, inner: UInt32, tip: UInt32),
-        alpha: CGFloat
+        palette: (core: UInt32, main: UInt32, trail: UInt32),
+        alpha: CGFloat,
+        seed: UInt64
     ) {
-        let ox = center.x.rounded(), oy = center.y.rounded()
-        func put(_ dx: Int, _ dy: Int, _ rgb: UInt32, _ a: CGFloat) {
-            let col = Color(uiColor: UIColor(rgb: rgb)).opacity(a * alpha)
-            context.fill(Path(CGRect(x: ox + CGFloat(dx) * px, y: oy + CGFloat(dy) * px, width: px, height: px)), with: .color(col))
+        let coreColor = Color(uiColor: UIColor(rgb: palette.core))
+        let mainColor = Color(uiColor: UIColor(rgb: palette.main))
+        let trailColor = Color(uiColor: UIColor(rgb: palette.trail))
+        var state = seed ^ 0xA24B_AED4_963E_E407
+        func nextUnit() -> CGFloat {
+            state = state &* 6364136223846793005 &+ 1442695040888963407
+            return CGFloat((state >> 33) & 0x7FFF_FFFF) / CGFloat(0x7FFF_FFFF)
         }
-        put(0, 0, palette.core, 0.98)
-        for (dx, dy) in [(0, -1), (0, 1), (-1, 0), (1, 0)] {
-            put(dx, dy, palette.core, 0.72)
+        func put(_ pt: CGPoint, _ col: Color, _ a: CGFloat) {
+            let sx = (pt.x / px).rounded() * px
+            let sy = (pt.y / px).rounded() * px
+            context.fill(Path(CGRect(x: sx, y: sy, width: px, height: px)), with: .color(col.opacity(a)))
         }
-        for (dx, dy) in [(0, -2), (0, 2), (-2, 0), (2, 0), (-2, -2), (2, -2), (-2, 2), (2, 2)] {
-            put(dx, dy, palette.inner, dark ? 0.92 : 0.86)
-        }
-        for (dx, dy) in [(0, -4), (0, 4), (-4, 0), (4, 0), (-3, -3), (3, -3), (-3, 3), (3, 3)] {
-            put(dx, dy, palette.ray, dark ? 0.88 : 0.82)
-        }
-        for (dx, dy) in [(0, -6), (-6, 1), (6, 1), (-5, -4), (5, -4), (-5, 5), (5, 5), (0, 6)] {
-            put(dx, dy, palette.tip, dark ? 0.86 : 0.78)
-        }
-        for (dx, dy) in [(-2, -5), (2, -5), (-6, -1), (6, -1), (-3, 6), (3, 6)] {
-            put(dx, dy, palette.core, dark ? 0.65 : 0.58)
+        put(center, coreColor, alpha * 0.92)
+        let count = 20
+        for i in 0..<count {
+            let ang = (Double(i) / Double(count)) * Double.pi * 2.0 + Double(nextUnit() - 0.5) * 0.35
+            let z = nextUnit() * 2.0 - 1.0
+            let sphereR = sqrt(max(0.0, 1.0 - z * z))
+            let dist = r * (0.28 + 0.72 * sphereR)
+            let dx = CGFloat(cos(ang)), dy = CGFloat(sin(ang))
+            let droop = (dist / max(1, r)) * r * 0.16
+            let head = CGPoint(x: center.x + dx * dist, y: center.y + dy * dist + droop)
+            let mid = CGPoint(x: center.x + dx * dist * 0.72, y: center.y + dy * dist * 0.72 + droop * 0.55)
+            let sa = alpha * (0.50 + 0.48 * sphereR)
+            put(mid, trailColor, sa * 0.52)
+            put(head, nextUnit() < 0.25 ? coreColor : mainColor, sa)
         }
     }
 }
