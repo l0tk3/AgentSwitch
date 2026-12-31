@@ -379,7 +379,7 @@ export class EdgeEngine {
     return delivered;
   }
 
-  /** Resolve live mobile provider authorization snapshot for Edge v1b tunnels. */
+  /** Resolve live mobile provider authorization snapshot for Edge v1b tunnels (phones only; never peer nodes; #7946 D4). */
   getMobileProviderForTunnel(deviceId: string): {
     readonly providerId: string;
     readonly pairingEpoch: string;
@@ -390,20 +390,34 @@ export class EdgeEngine {
   } | null {
     const providerId = `device:${deviceId}`;
     const phones = this.deps.pairedPhones?.();
-    const paired = phones?.find((p) => p.id === deviceId && p.role === "phone");
-    const revoked = paired ? paired.revokedAt !== null : false;
-    const setting = this.store.getDeviceSetting(deviceId);
+    if (phones) {
+      const paired = phones.find((p) => p.id === deviceId && p.role === "phone");
+      if (!paired) return null;
+      const setting = this.store.getDeviceSetting(deviceId);
+      const ensured = setting ?? this.store.ensureDeviceSetting(deviceId, { role: "phone" });
+      const live = this.registry.get(providerId);
+      const hasStream = [...this.streams].some((s) => s.deviceId === deviceId && s.pairingEpoch === ensured.pairingEpoch);
+      return {
+        providerId,
+        pairingEpoch: ensured.pairingEpoch,
+        networkEpoch: live?.availability.networkEpoch ?? null,
+        online: Boolean((live && live.availability.backhaulReady === "ready") || hasStream),
+        edgeEnabled: ensured.edgeEnabled,
+        revoked: paired.revokedAt !== null,
+      };
+    }
     const live = this.registry.get(providerId);
-    if (!paired && !live && !setting) return null;
+    if (!live || live.kind !== "mobile") return null;
+    const setting = this.store.getDeviceSetting(deviceId);
     const ensured = setting ?? this.store.ensureDeviceSetting(deviceId, { role: "phone" });
     const hasStream = [...this.streams].some((s) => s.deviceId === deviceId && s.pairingEpoch === ensured.pairingEpoch);
     return {
       providerId,
       pairingEpoch: ensured.pairingEpoch,
-      networkEpoch: live?.availability.networkEpoch ?? null,
-      online: Boolean((live && live.availability.backhaulReady === "ready") || hasStream),
+      networkEpoch: live.availability.networkEpoch ?? null,
+      online: Boolean(live.availability.backhaulReady === "ready" || hasStream),
       edgeEnabled: ensured.edgeEnabled,
-      revoked,
+      revoked: false,
     };
   }
 

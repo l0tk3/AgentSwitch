@@ -403,10 +403,13 @@ function validateAllowedSubnet(raw: unknown): string | null {
   const [ipPart, prefixStr] = s.split("/");
   const prefix = Number(prefixStr);
   if (!ipPart || !Number.isInteger(prefix)) return null;
+  if (IPV4_MAPPED_V6_RE.test(ipPart) || hasAmbiguousIpSpelling(ipPart)) return null;
   const ver = net.isIP(ipPart);
   if (ver === 4 && (prefix < 8 || prefix > 32)) return null;
   if (ver === 6 && (prefix < 8 || prefix > 128)) return null;
   if (ver === 0) return null;
+  // Require private LAN CIDR only (blocks loopback, metadata, Fake-IP, multicast, public CIDRs; #7946 D3)
+  if (classifyIp(ipPart, new Set()) !== "private_lan") return null;
   return `${ipPart.toLowerCase()}/${prefix}`;
 }
 
@@ -952,7 +955,7 @@ export class EdgeTunnelManager {
       readonly decision: "approve" | "deny";
       readonly errorCode?: EdgeErrorCode;
       readonly pairingEpoch: string;
-      readonly networkEpoch: string;
+      readonly networkEpoch?: string | null;
       readonly allowedSubnet?: string | null;
     },
   ): {
@@ -980,23 +983,26 @@ export class EdgeTunnelManager {
     if (input.pairingEpoch !== t.devicePairingEpoch) {
       throw new EdgeError(409, "edge_stale_epoch");
     }
-    if (!input.networkEpoch || input.networkEpoch.trim().length === 0) {
-      throw new EdgeError(400, "edge_bad_request");
-    }
-    if (t.networkEpoch !== null && input.networkEpoch !== t.networkEpoch) {
-      this.closeTunnelInternal(t, "network_changed", { notifyPhone: false, errorCode: "edge_stale_epoch" });
-      throw new EdgeError(409, "edge_stale_epoch");
-    }
 
+    // Allow phone deny even when Wi-Fi/networkEpoch is null/unavailable (#7946 D1)
     if (input.decision === "deny") {
       const code: EdgeErrorCode = input.errorCode ?? "edge_denied";
       this.closeTunnelInternal(t, `phone_${code}`, { notifyPhone: false, errorCode: code });
       return { ok: true, tunnelId: t.id, state: "closed" };
     }
 
+    const netEpoch = typeof input.networkEpoch === "string" ? input.networkEpoch.trim() : "";
+    if (netEpoch.length === 0) {
+      throw new EdgeError(400, "edge_bad_request");
+    }
+    if (t.networkEpoch !== null && netEpoch !== t.networkEpoch) {
+      this.closeTunnelInternal(t, "network_changed", { notifyPhone: false, errorCode: "edge_stale_epoch" });
+      throw new EdgeError(409, "edge_stale_epoch");
+    }
+
     const subnet = validateAllowedSubnet(input.allowedSubnet);
     if (!subnet) {
-      throw new EdgeError(400, "edge_bad_request", "valid allowedSubnet CIDR is required on approve");
+      throw new EdgeError(400, "edge_bad_request", "valid private LAN allowedSubnet CIDR is required on approve");
     }
 
     const nowBoot = this.readBootMonoSafe();
@@ -1010,7 +1016,7 @@ export class EdgeTunnelManager {
     t.state = "accepted";
     t.stateChangedBootMs = nowBoot;
     t.lastBootObservedMs = nowBoot;
-    t.networkEpoch = input.networkEpoch;
+    t.networkEpoch = netEpoch;
     t.allowedSubnet = subnet;
     t.attachToken = attachToken;
     t.expiresAtWall = nowWall + t.ttlMs;
@@ -1660,6 +1666,8 @@ export class EdgeTunnelManager {
                 stream.drainListenerAttached = false;
                 const drained = stream.pendingDrainBytes;
                 stream.pendingDrainBytes = 0;
+                // Inline freshness check BEFORE sending WINDOW credit on wake/drain (#7946 D2)
+                if (!this.assertFresh(t)) return;
                 if (drained > 0) flushRecvCredit(drained);
               });
             }
@@ -1755,11 +1763,14 @@ export class EdgeTunnelManager {
       this.closeTunnelInternal(t, reason, { notifyPhone: true, errorCode: "edge_forbidden" });
       closed++;
     }
-    // Also clear closed summaries for rotated/exited terminal so stale callers get 403/404 rather than stale status
-    for (const [id, sum] of [...this.closedSummaries.entries()]) {
-      if (sum.ownerTerminalId !== terminalId) continue;
-      if (opts?.exceptSessionEpoch !== undefined && sum.ownerSessionEpoch === opts.exceptSessionEpoch) continue;
-      this.closedSummaries.delete(id);
+    // Keep closedSummaries on session-switch so a surviving caller holding the old tunnelId under the new sessionEpoch
+    // receives deterministic `403 edge_forbidden` (distinguishing auth-epoch rejection from `404`; #7941 ②).
+    // Clear closedSummaries only when the terminal itself has exited/been removed.
+    if (opts?.exceptSessionEpoch === undefined) {
+      for (const [id, sum] of [...this.closedSummaries.entries()]) {
+        if (sum.ownerTerminalId !== terminalId) continue;
+        this.closedSummaries.delete(id);
+      }
     }
     return closed;
   }

@@ -121,7 +121,7 @@ import { PasswordBook } from "./vault/passwords.js";
 import { EdgeEngine } from "./edge/jobs.js";
 import { pcPlatform } from "./edge/pcProvider.js";
 import { EdgeTools } from "./edge/tools.js";
-import { EdgeTunnelManager, type EdgeTunnelManagerDeps, type TunnelBootClock } from "./edge/tunnels.js";
+import { DEFAULT_LOCAL_HANDSHAKE_TIMEOUT_MS, EdgeTunnelManager, type EdgeTunnelManagerDeps, type TunnelBootClock } from "./edge/tunnels.js";
 import {
   defaultDeviceInfoForPlatform,
   defaultDeviceInfoForRawMobilePlatform,
@@ -1328,6 +1328,10 @@ export async function serve(cfg: DaemonConfig): Promise<{ daemon: Daemon; close:
  *  `daemon.api` in process and never passes either. */
 export function listenLocal(daemon: Pick<Daemon, "app"> & Partial<Pick<Daemon, "edgeTunnels">>, port: number, onListening?: (info: AddressInfo) => void, auth?: LocalAuth): ServerType {
   const server = listen({ fetch: guardLocal((request, env) => auth?.check(request) ?? daemon.app.fetch(request, env)), hostname: "127.0.0.1", port }, onListening);
+  // Enforce 5s HTTP request-header guard on loopback listener (Edge v1b §1.4 #6, #7946 D3)
+  if ("headersTimeout" in server) {
+    (server as { headersTimeout: number }).headersTimeout = DEFAULT_LOCAL_HANDSHAKE_TIMEOUT_MS;
+  }
   // Zero-port Edge v1b local stream upgrade (`/terminals/edge/tunnel-stream`): runs on the existing 127.0.0.1 server
   // with explicit loopback, Origin rejection, and live terminal hook-token ownership verification.
   server.on("upgrade", (req, socket, head) => {

@@ -206,7 +206,7 @@ const TunnelAcceptSchema = z.object({
   decision: z.enum(["approve", "deny"]),
   errorCode: z.enum(EDGE_ERROR_CODES).optional(),
   pairingEpoch: z.string().min(1).max(128),
-  networkEpoch: z.string().min(1).max(128),
+  networkEpoch: z.string().max(128).nullable().optional(),
   allowedSubnet: z.string().min(3).max(64).nullable().optional(),
 });
 
@@ -751,7 +751,7 @@ export function mountEdge(app: Hono, deps: EdgeApiDeps): void {
         decision: parsed.data.decision,
         ...(parsed.data.errorCode !== undefined ? { errorCode: parsed.data.errorCode } : {}),
         pairingEpoch: parsed.data.pairingEpoch,
-        networkEpoch: parsed.data.networkEpoch,
+        networkEpoch: parsed.data.networkEpoch ?? null,
         ...(parsed.data.allowedSubnet !== undefined ? { allowedSubnet: parsed.data.allowedSubnet } : {}),
       });
       return c.json(out);

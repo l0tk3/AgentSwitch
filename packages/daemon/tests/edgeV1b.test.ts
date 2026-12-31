@@ -3,7 +3,7 @@
 
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import http from "node:http";
 import https from "node:https";
 import type { AddressInfo } from "node:net";
@@ -16,6 +16,7 @@ import { ensureLocalToken, LocalAuth } from "../src/api/localAuth.js";
 import { buildDaemon, defaultConfig, listenLocal, startRemote, type Daemon } from "../src/daemon.js";
 import {
   createDefaultTunnelBootClock,
+  DEFAULT_LOCAL_HANDSHAKE_TIMEOUT_MS,
   EdgeTunnelManager,
   parseLibuvVersion,
   validatePrivateDnsServer,
@@ -34,6 +35,20 @@ import { registerDevice } from "../src/remote/devices.js";
 import { remoteRuntime } from "../src/remote/runtime.js";
 import type { RemoteListener } from "../src/remote/server.js";
 import type { Launcher } from "../src/terminals/host.js";
+import { agentLauncher, EDGE_CLI_SCRIPT } from "../src/terminals/launch.js";
+
+function collectAllFiles(dir: string): string[] {
+  const out: string[] = [];
+  for (const entry of readdirSync(dir)) {
+    const full = join(dir, entry);
+    try {
+      const st = statSync(full);
+      if (st.isDirectory()) out.push(...collectAllFiles(full));
+      else if (st.isFile()) out.push(full);
+    } catch { /* ignore transient files */ }
+  }
+  return out;
+}
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const TARGETS = resolve(HERE, "..", "config", "targets.yaml");
@@ -500,16 +515,38 @@ describe("Edge v1b reverse jump-host tunnel audit suite (Rev 5 §4.4)", () => {
     expect(info.state).toBe("pending_approval");
     const tunnelId = info.tunnelId as string;
 
-    // Phone denies -> closed, no attachToken, never activates
+    // Phone denies with networkEpoch: null (Wi-Fi lost/unavailable; #7946 D1) -> 200 closed, no attachToken, never activates
     const deny = await remotePost(h.remotePort, `/edge/tunnels/${tunnelId}/accept`, h.phoneToken, {
       decision: "deny",
+      errorCode: "edge_wifi_unavailable",
       pairingEpoch: h.pairingEpoch,
-      networkEpoch: "net-epoch-1",
+      networkEpoch: null,
+      allowedSubnet: null,
     });
     expect(deny.status).toBe(200);
     expect(deny.body.state).toBe("closed");
     expect(deny.body.attachToken).toBeUndefined();
     expect(h.daemon.edgeTunnels.activeTunnelCount()).toBe(0);
+
+    // Non-private allowedSubnet on approve (e.g. 8.8.8.0/24 or 127.0.0.0/8) MUST be rejected with 400 (#7946 D3)
+    const openBadSub = await localReq(h.localPort, "POST", "/terminals/edge", {
+      authorization: `Bearer ${h.termA.token}`,
+      "x-agentswitch-terminal": h.termA.id,
+    }, { tool: "edge_tunnel", args: { action: "open", providerId: `device:${h.phoneId}`, waitSec: 0 } });
+    const badSubId = (JSON.parse(openBadSub.body.text as string) as { tunnelId: string }).tunnelId;
+    for (const badCidr of ["8.8.8.0/24", "127.0.0.0/8", "169.254.0.0/16", "198.18.0.0/15"]) {
+      const badAcc = await remotePost(h.remotePort, `/edge/tunnels/${badSubId}/accept`, h.phoneToken, {
+        decision: "approve",
+        pairingEpoch: h.pairingEpoch,
+        networkEpoch: "net-epoch-1",
+        allowedSubnet: badCidr,
+      });
+      expect(badAcc.status).toBe(400);
+    }
+    await remotePost(h.remotePort, `/edge/tunnels/${badSubId}/close`, h.phoneToken, { reason: "cleanup" });
+
+    // Local server enforces 5s request-header handshake guard (#7946 D3)
+    expect((h.localServer as unknown as { headersTimeout?: number }).headersTimeout).toBe(DEFAULT_LOCAL_HANDSHAKE_TIMEOUT_MS);
 
     // 2. Active tunnel -> Phone Stop closes immediately and NEVER auto-reopens
     const { tunnelId: t2, ws } = await openAndActivateTunnel(h, h.termA);
@@ -559,32 +596,45 @@ describe("Edge v1b reverse jump-host tunnel audit suite (Rev 5 §4.4)", () => {
     }, { tunnelId });
     expect([401, 404]).toContain(envRoute.status);
 
-    // Check status output, admin list output, SSE events, edge_audit rows, and raw SQLite bytes on disk
+    // Check product-controlled outputs (status, admin tunnels, providers, grants, pending, SSE, audit) & ALL files under home (incl. WAL/SHM)
     const statusRes = await localReq(h.localPort, "POST", "/terminals/edge", {
       authorization: `Bearer ${h.termA.token}`,
       "x-agentswitch-terminal": h.termA.id,
     }, { tool: "edge_tunnel", args: { action: "status", tunnelId } });
     expect(statusRes.status).toBe(200);
 
-    const adminList = await localReq(h.localPort, "GET", "/edge/tunnels", {
-      authorization: `Bearer ${h.localToken}`,
-    });
+    const adminList = await localReq(h.localPort, "GET", "/edge/tunnels", { authorization: `Bearer ${h.localToken}` });
+    const providersList = await localReq(h.localPort, "GET", "/edge/providers", { authorization: `Bearer ${h.localToken}` });
+    const grantsList = await localReq(h.localPort, "GET", "/edge/grants", { authorization: `Bearer ${h.localToken}` });
+    const pendingList = await localReq(h.localPort, "GET", "/edge/admin/pending", { authorization: `Bearer ${h.localToken}` });
     expect(adminList.status).toBe(200);
+    expect(providersList.status).toBe(200);
 
     const auditRows = h.daemon.edge.store.listAudit(100);
     const allProductOutputs = JSON.stringify({
       status: statusRes.body,
       adminList: adminList.body,
+      providersList: providersList.body,
+      grantsList: grantsList.body,
+      pendingList: pendingList.body,
       sseEvents: h.sseEvents,
       auditRows,
     });
-    const dbBytes = readFileSync(join(h.home, "agentswitch.db")).toString("latin1");
 
-    // ALL 4 canary secrets MUST NOT appear in product-controlled outputs or SQLite disk storage
+    // ALL 4 canary secrets MUST NOT appear in product-controlled outputs or SQLite/WAL/log storage (excludes `local-token` file itself)
+    const checkAllDiskFiles = () => {
+      for (const filePath of collectAllFiles(h.home)) {
+        if (filePath.endsWith("/local-token")) continue;
+        const content = readFileSync(filePath).toString("latin1");
+        for (const secret of [attachToken, h.phoneToken, h.localToken, h.termA.token]) {
+          expect(content, `secret leaked into ${filePath}`).not.toContain(secret);
+        }
+      }
+    };
     for (const secret of [attachToken, h.phoneToken, h.localToken, h.termA.token]) {
       expect(allProductOutputs).not.toContain(secret);
-      expect(dbBytes).not.toContain(secret);
     }
+    checkAllDiskFiles();
     // No tunnel_open_requested persisted to edge_events table
     const persistedEvents = h.daemon.edge.store.listEventsAfter(h.phoneId, h.pairingEpoch, 0).events;
     expect(persistedEvents.some((e) => e.eventType.startsWith("tunnel_"))).toBe(false);
@@ -599,35 +649,64 @@ describe("Edge v1b reverse jump-host tunnel audit suite (Rev 5 §4.4)", () => {
     });
     expect(replay.status).toBe(409);
 
-    // Verify high-privilege secrets (attachToken, phoneToken, localToken) NEVER enter Terminal A child/grandchild env or argv
-    const probeChild = await new Promise<{ stdout: string; stderr: string; code: number | null }>((resolve) => {
+    // Verify ACTUAL `agentLauncher` product launch env (isolated synthetic env; NO host process.env dump; boolean assertions only; #7941 ①)
+    const prodLauncher = agentLauncher({
+      binaries: { "claude-code": process.execPath },
+      hookUrl: () => `http://127.0.0.1:${h.localPort}`,
+      stateDir: join(h.home, "terminals"),
+      roomFiles: join(h.home, "room-files"),
+      edgeCliScript: EDGE_CLI_SCRIPT,
+    });
+    const plan = prodLauncher({
+      id: h.termA.id,
+      harness: "claude-code",
+      cwd: h.home,
+      mode: "manual",
+      hookToken: h.termA.token,
+    });
+    expect(plan.env.AGENTSWITCH_EDGE_CLI).toBe(EDGE_CLI_SCRIPT);
+    const probeChild = await new Promise<{ stdout: string; stderr: string; code: number | null }>((resolveRes) => {
       const child = spawn(process.execPath, [
         "-e",
         `const { execFileSync } = require("node:child_process");
-         const grand = execFileSync(process.execPath, ["-e", "console.log(JSON.stringify({env:process.env,argv:process.argv}))"], { encoding: "utf8" });
-         console.log(JSON.stringify({ env: process.env, argv: process.argv, grand }));`,
+         const secrets = JSON.parse(process.argv[1]);
+         const hasAny = (obj) => { const s = JSON.stringify(obj); return secrets.some((k) => s.includes(k)); };
+         const childLeaked = hasAny(process.env);
+         const grandOut = execFileSync(process.execPath, ["-e", "const s = JSON.stringify(process.env); console.log(JSON.stringify({ grandLeaked: JSON.parse(process.argv[1]).some((k) => s.includes(k)) }));", process.argv[1]], { encoding: "utf8" });
+         console.log(JSON.stringify({ childLeaked, ...JSON.parse(grandOut.trim()) }));`,
+        JSON.stringify([attachToken, h.phoneToken, h.localToken]),
       ], {
-        env: {
-          ...process.env,
-          AGENTSWITCH_TERMINAL_URL: `http://127.0.0.1:${h.localPort}`,
-          AGENTSWITCH_TERMINAL_ID: h.termA.id,
-          AGENTSWITCH_TERMINAL_HOOK_TOKEN: h.termA.token,
-        },
+        // Strictly isolated synthetic env from real agentLauncher (ZERO host process.env passthrough)
+        env: { PATH: process.env.PATH ?? "", ...plan.env },
       });
       let out = "";
       let err = "";
       child.stdout.on("data", (d: Buffer) => { out += d.toString("utf8"); });
       child.stderr.on("data", (d: Buffer) => { err += d.toString("utf8"); });
-      child.on("close", (code) => resolve({ stdout: out, stderr: err, code }));
+      child.on("close", (code) => resolveRes({ stdout: out, stderr: err, code }));
     });
     expect(probeChild.code).toBe(0);
-    for (const highPriv of [attachToken, h.phoneToken, h.localToken]) {
-      expect(probeChild.stdout).not.toContain(highPriv);
-      expect(probeChild.stderr).not.toContain(highPriv);
-    }
+    expect(JSON.parse(probeChild.stdout.trim())).toEqual({ childLeaked: false, grandLeaked: false });
+    expect(probeChild.stderr).toBe("");
 
     ws.destroy();
     await ws.waitForClose();
+
+    // Close daemon and re-scan ALL persisted files after SQLite checkpoint/close + cold-start zero restored tunnels (#7941 ①)
+    await new Promise<void>((r) => h.localServer.close(() => r()));
+    await h.remoteListener.close();
+    h.daemon.close();
+    checkAllDiskFiles();
+    const coldDaemon = buildDaemon(
+      { ...defaultConfig({ AGENTSWITCH_HOME: h.home, AGENTSWITCH_TARGETS: TARGETS, AGENTSWITCH_SESSIONS: "0", AGENTSWITCH_BROWSER_HOST: "0", AGENTSWITCH_LEFTOVERS: "0" }), port: 0, terminals: false, watchSessions: false, browserHost: false, taskFolders: false, leftovers: false, forgetLogins: false, modelOffers: false },
+      { remote: null },
+    );
+    expect(coldDaemon.edgeTunnels.activeTunnelCount()).toBe(0);
+    coldDaemon.close();
+    // Remove harness from afterEach cleanup since we already closed its servers/daemon cleanly
+    const idx = activeHarnesses.indexOf(h);
+    if (idx >= 0) activeHarnesses.splice(idx, 1);
+    rmSync(h.home, { recursive: true, force: true });
   });
 
   it("#2b & #3 ownership, cross-terminal isolation, live-terminal session-switch & disable->reenable rejection, exited-terminal full-token invalidation, sibling unaffected", async () => {
@@ -673,14 +752,33 @@ describe("Edge v1b reverse jump-host tunnel audit suite (Rev 5 §4.4)", () => {
     });
     expect(browserAttempt.status).toBe(403);
 
-    // Live Terminal A switches session A -> B -> A while staying alive:
-    // Old tunnel tA torn down immediately; surviving caller with hookTokenA + tA gets 403/404; sibling tB stays active!
+    // Live Terminal A switches session A -> B -> A while an in-flight stream OPEN is pending AND staying alive (#7941 ②):
+    // Old tunnel tA & pending stream torn down immediately; surviving caller with hookTokenA + tA gets deterministic 403 (NOT 404); sibling tB stays active!
+    const inFlightStream = connectLocalStream(h.localPort, {
+      "x-agentswitch-terminal-id": h.termA.id,
+      "x-agentswitch-hook-token": h.termA.token,
+      "x-edge-tunnel-id": tA,
+      "x-edge-target-host": "192.168.31.10",
+      "x-edge-target-port": "22",
+      "x-edge-target-host-type": "ipv4",
+    }).catch(() => ({ status: 0 }));
+    await wsA.waitForFrame((f) => f.type === MUX_TYPE.OPEN);
+
     await h.daemon.terminals!.hook(h.termA.id, h.termA.token, { event: "SessionStart", payload: { session_id: "sess-1" } });
     await h.daemon.terminals!.hook(h.termA.id, h.termA.token, { event: "SessionStart", payload: { session_id: "sess-2" } });
     await h.daemon.terminals!.hook(h.termA.id, h.termA.token, { event: "SessionStart", payload: { session_id: "sess-1" } });
     await wsA.waitForClose();
+    const inFlightRes = await inFlightStream;
+    expect(inFlightRes.status).not.toBe(101);
     expect(wsB.closed).toBe(false);
 
+    // Explicitly asserts deterministic 403 edge_forbidden (proving session-epoch rejection, distinct from 404 not-found; #7941 ②)
+    const staleStatusA = await localReq(h.localPort, "POST", "/terminals/edge", {
+      authorization: `Bearer ${h.termA.token}`,
+      "x-agentswitch-terminal": h.termA.id,
+    }, { tool: "edge_tunnel", args: { action: "status", tunnelId: tA } });
+    expect(staleStatusA.body.isError).toBe(true);
+    expect(staleStatusA.body.text).toContain("edge_forbidden");
     const staleStreamA = await connectLocalStream(h.localPort, {
       "x-agentswitch-terminal-id": h.termA.id,
       "x-agentswitch-hook-token": h.termA.token,
@@ -689,22 +787,19 @@ describe("Edge v1b reverse jump-host tunnel audit suite (Rev 5 §4.4)", () => {
       "x-edge-target-port": "22",
       "x-edge-target-host-type": "ipv4",
     });
-    expect([403, 404]).toContain(staleStreamA.status);
+    expect(staleStreamA.status).toBe(403);
 
-    // Edge disable -> re-enable while Terminal B stays alive:
-    // Old tunnel tB torn down; surviving caller with hookTokenB + tB gets 403 edge_forbidden even after re-enable!
-    h.daemon.edge.setEnabled(false);
+    // Independent single-device disable -> re-enable control (`setDeviceEnabled(phone, false -> true)`; #7941 ②):
+    h.daemon.edge.setDeviceEnabled(h.phoneId, false);
     await wsB.waitForClose();
-    h.daemon.edge.setEnabled(true);
-
-    const postReenableStatus = await localReq(h.localPort, "POST", "/terminals/edge", {
+    h.daemon.edge.setDeviceEnabled(h.phoneId, true);
+    const postDevReenableStatus = await localReq(h.localPort, "POST", "/terminals/edge", {
       authorization: `Bearer ${h.termB.token}`,
       "x-agentswitch-terminal": h.termB.id,
     }, { tool: "edge_tunnel", args: { action: "status", tunnelId: tB } });
-    expect(postReenableStatus.body.isError).toBe(true);
-    expect(postReenableStatus.body.text).toContain("edge_forbidden");
-
-    const postReenableStream = await connectLocalStream(h.localPort, {
+    expect(postDevReenableStatus.body.isError).toBe(true);
+    expect(postDevReenableStatus.body.text).toContain("edge_forbidden");
+    const postDevReenableStream = await connectLocalStream(h.localPort, {
       "x-agentswitch-terminal-id": h.termB.id,
       "x-agentswitch-hook-token": h.termB.token,
       "x-edge-tunnel-id": tB,
@@ -712,9 +807,47 @@ describe("Edge v1b reverse jump-host tunnel audit suite (Rev 5 §4.4)", () => {
       "x-edge-target-port": "22",
       "x-edge-target-host-type": "ipv4",
     });
+    expect(postDevReenableStream.status).toBe(403);
+
+    // Re-attach phone SSE after device re-enable, open fresh tunnel tB2, then verify global Edge disable -> re-enable control:
+    h.daemon.edge.registerMobileProvider({
+      deviceId: h.phoneId,
+      deviceName: "TestPhone",
+      platform: "ios",
+      capabilities: [],
+      canAcceptNewJob: true,
+      networkEpoch: "net-epoch-1",
+    });
+    const reattached = h.daemon.edge.attachDeviceStream({
+      deviceId: h.phoneId,
+      afterSeq: 0,
+      send: () => {},
+      close: () => {},
+    });
+    const { tunnelId: tB2, ws: wsB2 } = await openAndActivateTunnel(h, h.termB);
+    h.daemon.edge.setEnabled(false);
+    await wsB2.waitForClose();
+    h.daemon.edge.setEnabled(true);
+    reattached.detach();
+
+    const postReenableStatus = await localReq(h.localPort, "POST", "/terminals/edge", {
+      authorization: `Bearer ${h.termB.token}`,
+      "x-agentswitch-terminal": h.termB.id,
+    }, { tool: "edge_tunnel", args: { action: "status", tunnelId: tB2 } });
+    expect(postReenableStatus.body.isError).toBe(true);
+    expect(postReenableStatus.body.text).toContain("edge_forbidden");
+
+    const postReenableStream = await connectLocalStream(h.localPort, {
+      "x-agentswitch-terminal-id": h.termB.id,
+      "x-agentswitch-hook-token": h.termB.token,
+      "x-edge-tunnel-id": tB2,
+      "x-edge-target-host": "192.168.31.10",
+      "x-edge-target-port": "22",
+      "x-edge-target-host-type": "ipv4",
+    });
     expect(postReenableStream.status).toBe(403);
 
-    // Exited Terminal A: surviving orphan holding hookTokenA gets full rejection on ALL routes
+    // Exited Terminal A: surviving orphan holding hookTokenA gets full rejection on ALL routes (403 on /terminals/edge per v1a, 401 on /terminals/edge/tunnel-stream)
     const killRes = await localReq(h.localPort, "POST", `/terminals/${h.termA.id}/kill`, {
       authorization: `Bearer ${h.localToken}`,
     });
@@ -1177,8 +1310,10 @@ describe("Edge v1b reverse jump-host tunnel audit suite (Rev 5 §4.4)", () => {
     expect(lateWs.status).toBe(409);
     expect(h.daemon.edgeTunnels.activeTunnelCount()).toBe(0);
 
-    // 5c. Non-phone device (`role: "node"`) and cross-phone device rejected on `/accept`, `/close`, `/edge/tunnel/ws`
-    const { token: nodeToken } = registerDevice(h.daemon.devices, { name: "PeerMac", platform: "macos", role: "node" });
+    // 5c. Non-phone device (`role: "node"`) and cross-phone device rejected on `/accept`, `/close`, `/edge/tunnel/ws` & `getMobileProviderForTunnel` (#7946 D4)
+    const { device: nodeDev, token: nodeToken } = registerDevice(h.daemon.devices, { name: "PeerMac", platform: "macos", role: "node" });
+    h.daemon.edge.store.ensureDeviceSetting(nodeDev.id, { role: "node" });
+    expect(h.daemon.edge.getMobileProviderForTunnel(nodeDev.id)).toBeNull();
     const { token: phone2Token } = registerDevice(h.daemon.devices, { name: "OtherPhone", platform: "android", role: "phone" });
     const openOther = await localReq(h.localPort, "POST", "/terminals/edge", {
       authorization: `Bearer ${h.termA.token}`,
