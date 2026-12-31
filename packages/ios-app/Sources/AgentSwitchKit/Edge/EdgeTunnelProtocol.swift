@@ -278,6 +278,7 @@ public struct EdgeTunnelSnapshot: Sendable, Equatable {
     public let pendingModes: [String: EdgeTunnelEgressMode]
     public let activeTunnels: [EdgeTunnelSummary]
     public let lastCloseReason: String?
+    public let closeEventSeq: Int
     public let inBackgroundGrace: Bool
     public let graceEndsAtWallMs: Int64?
     public let allowPublicEgress: Bool
@@ -288,6 +289,7 @@ public struct EdgeTunnelSnapshot: Sendable, Equatable {
         pendingModes: [String: EdgeTunnelEgressMode] = [:],
         activeTunnels: [EdgeTunnelSummary] = [],
         lastCloseReason: String? = nil,
+        closeEventSeq: Int = 0,
         inBackgroundGrace: Bool = false,
         graceEndsAtWallMs: Int64? = nil,
         allowPublicEgress: Bool = false,
@@ -297,10 +299,28 @@ public struct EdgeTunnelSnapshot: Sendable, Equatable {
         self.pendingModes = pendingModes
         self.activeTunnels = activeTunnels
         self.lastCloseReason = lastCloseReason
+        self.closeEventSeq = closeEventSeq
         self.inBackgroundGrace = inBackgroundGrace
         self.graceEndsAtWallMs = graceEndsAtWallMs
         self.allowPublicEgress = allowPublicEgress
         self.publicEgressEpoch = publicEgressEpoch
+    }
+}
+
+/// Maps non-silent tunnel rejection reasons to clear user-facing notices surfaced outside the approval sheet
+/// (`RootView` + `EdgeSettingsView`) so rejections after `.accepted` dismiss are never swallowed (`#8084`, `#8093`, `#8104`).
+public enum EdgeTunnelCloseNotice {
+    public static func message(forCloseReason reason: String?) -> String? {
+        switch reason {
+        case "public_egress_rejected":
+            return "公网/蜂窝跳板出口未获授权：Mac 端拒绝了本次请求，可能是 Mac 端版本较旧尚未支持公网出口，或请求参数未通过校验。"
+        case "egress_unsupported":
+            return "公网/蜂窝跳板出口未获授权：Mac 端未确认公网出口能力（可能版本较旧），已安全终止。"
+        case "egress_mode_mismatch", "invalid_egress_mode":
+            return "公网/蜂窝跳板出口未获授权：Mac 端返回的出口范围与本次确认不一致，已安全终止。"
+        default:
+            return nil
+        }
     }
 }
 

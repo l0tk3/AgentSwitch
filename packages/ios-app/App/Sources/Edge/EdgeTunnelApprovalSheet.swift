@@ -73,7 +73,7 @@ struct EdgeTunnelApprovalSheet: View {
                 if hasGuardNotice {
                     guardsSection
                 }
-                if let err = edge.tunnelError {
+                if let err = edge.tunnelError(for: request.tunnelId) {
                     Section {
                         Text(err)
                             .font(.footnote)

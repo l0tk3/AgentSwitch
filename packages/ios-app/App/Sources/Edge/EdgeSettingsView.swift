@@ -61,6 +61,23 @@ struct EdgeSettingsView: View {
                 EdgePublicEgressToggleRow(isEnabled: edge.allowPublicTunnelEgress) { next in
                     edge.setAllowPublicTunnelEgress(next)
                 }
+                if let notice = edge.tunnelNotice {
+                    HStack(alignment: .top, spacing: 8) {
+                        Text(notice)
+                            .font(.footnote)
+                            .foregroundStyle(Theme.failed)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 8)
+                        Button {
+                            edge.dismissTunnelNotice()
+                        } label: {
+                            Text("知道了")
+                                .mono(12, weight: .semibold)
+                                .foregroundStyle(look.isClassic ? Theme.signal : Theme.ink)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
             } header: {
                 SectionLabel("Jump Tunnel Egress")
             } footer: {

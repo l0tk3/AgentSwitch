@@ -44,9 +44,22 @@ final class EdgeCoordinator {
     private(set) var tunnelSnapshot = EdgeTunnelSnapshot()
     private(set) var busyTunnelId: String?
     private(set) var tunnelError: String?
+    /// Scopes `tunnelError` strictly to the originating `tunnelId` so A's late failure never bleeds onto B's sheet (#8105).
+    private(set) var tunnelErrorTunnelId: String?
+    /// Persistent out-of-sheet user notice for tunnel authorization rejections (e.g. `public_only` HTTP 400 or
+    /// older Daemon missing `egressMode`) that outlives approval-sheet dismissal (`#8084`, `#8093`, `#8104`, `#8105`).
+    private(set) var tunnelNotice: String?
     /// Layer-1 phone Settings master switch for opt-in cellular / public jump tunnel egress (persisted, default `false`, `#8076`).
     private(set) var allowPublicTunnelEgress: Bool = false
     var presentedTunnelApproval: EdgeTunnelOpenRequest?
+
+    func tunnelError(for tunnelId: String) -> String? {
+        tunnelErrorTunnelId == tunnelId ? tunnelError : nil
+    }
+
+    func dismissTunnelNotice() {
+        tunnelNotice = nil
+    }
 
     var currentAllowedTunnelSubnet: String? {
         EdgeTunnelACL.computeAllowedSubnet(wifi: pathSnapshot.wifi)
@@ -84,8 +97,21 @@ final class EdgeCoordinator {
            pendingTunnelEgressMode(for: shown.tunnelId) != .lanOnly {
             presentedTunnelApproval = nil
         }
-        if let mgr = tunnelManager {
-            Task { await mgr.updateAllowPublicEgress(enabled) }
+        // Serialize switch updates in strict FIFO order so rapid toggles cannot race on the actor (#8104)
+        pendingPublicEgressUpdates.append(enabled)
+        drainPublicEgressUpdatesIfNeeded()
+    }
+
+    private func drainPublicEgressUpdatesIfNeeded() {
+        guard publicEgressSyncTask == nil else { return }
+        publicEgressSyncTask = Task { @MainActor [weak self] in
+            while let self, !self.pendingPublicEgressUpdates.isEmpty {
+                let next = self.pendingPublicEgressUpdates.removeFirst()
+                if let mgr = self.tunnelManager {
+                    await mgr.updateAllowPublicEgress(next)
+                }
+            }
+            self?.publicEgressSyncTask = nil
         }
     }
 
@@ -110,6 +136,9 @@ final class EdgeCoordinator {
     @ObservationIgnored private var keepAwakeTunnelIds: Set<String> = []
     @ObservationIgnored private var backgroundTaskReleaser: EdgeTunnelOneShotRelease<UIBackgroundTaskIdentifier>?
     @ObservationIgnored private var fullTeardownInFlightCount: Int = 0
+    @ObservationIgnored private var lastTunnelCloseEventSeq: Int = 0
+    @ObservationIgnored private var pendingPublicEgressUpdates: [Bool] = []
+    @ObservationIgnored private var publicEgressSyncTask: Task<Void, Never>?
     @ObservationIgnored private var backgroundGraceActiveDeadlineMonoMs: Int64?
     @ObservationIgnored private var backgroundGraceTimerTask: Task<Void, Never>?
     @ObservationIgnored private var streamTask: Task<Void, Never>?
@@ -1189,10 +1218,16 @@ final class EdgeCoordinator {
         #endif
         guard let mgr = tunnelManager else {
             tunnelError = "当前未连接到 Mac"
+            tunnelErrorTunnelId = req.tunnelId
             return
         }
+        let capturedGen = bindingGen
         busyTunnelId = req.tunnelId
-        tunnelError = nil
+        if tunnelErrorTunnelId == req.tunnelId {
+            tunnelError = nil
+            tunnelErrorTunnelId = nil
+        }
+        tunnelNotice = nil
         if keepScreenAwake {
             keepAwakeTunnelIds.insert(req.tunnelId)
         } else {
@@ -1215,7 +1250,24 @@ final class EdgeCoordinator {
         } catch {
             keepAwakeTunnelIds.remove(req.tunnelId)
             reconcileIdleTimer()
-            tunnelError = error.localizedDescription
+            // Drop late errors after Mac switch / teardown / local revocation so no stale notice fires (#8105)
+            guard bindingGen == capturedGen, tunnelManager === mgr else { return }
+            if error is CancellationError { return }
+            if let edgeErr = error as? EdgeFailure,
+               edgeErr.code == .edgeStaleEpoch || edgeErr.code == .edgeDenied {
+                if presentedTunnelApproval?.tunnelId == req.tunnelId {
+                    tunnelError = edgeErr.localizedDescription
+                    tunnelErrorTunnelId = req.tunnelId
+                }
+                return
+            }
+            if presentedTunnelApproval?.tunnelId == req.tunnelId {
+                tunnelError = error.localizedDescription
+                tunnelErrorTunnelId = req.tunnelId
+            } else if tunnelNotice == nil {
+                tunnelNotice = EdgeTunnelCloseNotice.message(forCloseReason: tunnelSnapshot.lastCloseReason)
+                    ?? "跳板隧道未获授权：\(error.localizedDescription)"
+            }
         }
     }
 
@@ -1235,7 +1287,10 @@ final class EdgeCoordinator {
             return
         }
         busyTunnelId = req.tunnelId
-        tunnelError = nil
+        if tunnelErrorTunnelId == req.tunnelId {
+            tunnelError = nil
+            tunnelErrorTunnelId = nil
+        }
         defer { if busyTunnelId == req.tunnelId { busyTunnelId = nil } }
         await mgr.deny(tunnelId: req.tunnelId)
         if presentedTunnelApproval?.tunnelId == req.tunnelId {
@@ -1359,6 +1414,12 @@ final class EdgeCoordinator {
             return
         }
         tunnelSnapshot = next
+        if next.closeEventSeq != lastTunnelCloseEventSeq {
+            lastTunnelCloseEventSeq = next.closeEventSeq
+            if let notice = EdgeTunnelCloseNotice.message(forCloseReason: next.lastCloseReason) {
+                tunnelNotice = notice
+            }
+        }
         var retainedIds = Set(liveActive.map(\.tunnelId))
         if let inFlight = busyTunnelId {
             retainedIds.insert(inFlight)
@@ -1434,10 +1495,16 @@ final class EdgeCoordinator {
         }
         let oldTunnel = tunnelManager
         tunnelManager = nil
+        publicEgressSyncTask?.cancel()
+        publicEgressSyncTask = nil
+        pendingPublicEgressUpdates.removeAll()
+        lastTunnelCloseEventSeq = 0
         tunnelSnapshot = EdgeTunnelSnapshot()
         presentedTunnelApproval = nil
         busyTunnelId = nil
         tunnelError = nil
+        tunnelErrorTunnelId = nil
+        tunnelNotice = nil
         keepAwakeTunnelIds.removeAll()
         idleTimerController.release()
         // Ordered teardown: invalidate tunnel -> short-timeout end Live Activity -> release bgTask (#8030 J1/J2)

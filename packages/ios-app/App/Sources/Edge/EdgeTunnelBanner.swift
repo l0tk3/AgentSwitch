@@ -50,3 +50,41 @@ struct EdgeTunnelBanner: View {
         }
     }
 }
+
+/// Out-of-sheet dismissible notice banner for tunnel authorization rejections (e.g. `public_only` HTTP 400 or
+/// older Mac Daemon missing `egressMode`) that outlives approval-sheet dismissal (`#8084`, `#8093`, `#8104`).
+struct EdgeTunnelNoticeBanner: View {
+    let message: String
+    let onDismiss: () -> Void
+    @Environment(\.interfaceLook) private var look
+    @Environment(\.paletteSignature) private var paletteSignature
+
+    var body: some View {
+        let _ = paletteSignature
+        HStack(alignment: .top, spacing: 10) {
+            Circle()
+                .fill(Theme.failed)
+                .frame(width: 8, height: 8)
+                .padding(.top, 4)
+            Text(message)
+                .font(look.isClassic ? .caption : .system(size: 12, design: .monospaced))
+                .foregroundStyle(Theme.ink)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 8)
+            Button {
+                onDismiss()
+            } label: {
+                Text("知道了")
+                    .font(look.isClassic ? .caption.weight(.semibold) : .system(size: 12, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(look.isClassic ? Theme.signal : Theme.ink)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .background(.bar)
+        .overlay(alignment: .bottom) {
+            Divider()
+        }
+    }
+}

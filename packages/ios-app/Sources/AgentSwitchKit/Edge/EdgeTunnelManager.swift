@@ -178,6 +178,7 @@ public actor EdgeTunnelManager {
     private var tunnels: [String: TunnelRecord] = [:]
     private var stoppedTunnelIds: Set<String> = []
     private var lastCloseReason: String?
+    private var closeEventSeq: Int = 0
     private var sweepTask: Task<Void, Never>?
 
     public init(
@@ -335,6 +336,7 @@ public actor EdgeTunnelManager {
             pendingModes: pendingModes,
             activeTunnels: active,
             lastCloseReason: lastCloseReason,
+            closeEventSeq: closeEventSeq,
             inBackgroundGrace: !gate.isForeground && backgroundGraceDeadlineMonoMs != nil && !active.isEmpty,
             graceEndsAtWallMs: (!gate.isForeground && !active.isEmpty) ? backgroundGraceEndsAtWallMs : nil,
             allowPublicEgress: allowPublicEgress,
@@ -854,10 +856,36 @@ public actor EdgeTunnelManager {
         do {
             reply = try await api.edgeTunnelAccept(tunnelId: tunnelId, body: acceptBody)
         } catch {
-            // Re-run inline freshness & verify this record is still the live one
+            // Re-run inline freshness & verify this record is still the live one (never emit late notice after revocation, #8105)
             _ = assertFresh()
-            if tunnels[tunnelId] === rec {
-                closeTunnelInternal(tunnelId: tunnelId, reason: "accept_failed", notifyRemote: false)
+            let publicStillValidOnErr = !targetMode.allowsPublic || (allowPublicEgress && publicEgressEpoch == egressEpochAtApprove)
+            guard tunnels[tunnelId] === rec,
+                  !invalidated, !disabledByMac, !isVpnLockdown,
+                  publicStillValidOnErr,
+                  rec.approvalGateEpochAtCreate == approvalGateEpoch,
+                  rec.gateEpochAtCreate == gateEpoch,
+                  rec.netRevEpochAtCreate == networkRevocationEpoch,
+                  rec.pairRevEpochAtCreate == pairingRevocationEpoch else {
+                if tunnels[tunnelId] === rec {
+                    closeTunnelInternal(tunnelId: tunnelId, reason: "revoked_during_accept", notifyRemote: false)
+                }
+                throw EdgeFailure(.edgeStaleEpoch, localDetail: "tunnel revoked while accept was in flight")
+            }
+            let isHttp400: Bool
+            if case APIError.http(let status, _) = error {
+                isHttp400 = (status == 400)
+            } else {
+                isHttp400 = false
+            }
+            // Distinguish `public_only` HTTP 400 (e.g. older v1.8.8 Daemon rejecting null `allowedSubnet` or invalid params)
+            // from regular LAN/5xx failures without asserting every 400 is an old version (#8084, #8093, #8104).
+            let closeReason = (targetMode == .publicOnly && isHttp400) ? "public_egress_rejected" : "accept_failed"
+            closeTunnelInternal(tunnelId: tunnelId, reason: closeReason, notifyRemote: false)
+            if closeReason == "public_egress_rejected" {
+                throw EdgeFailure(
+                    .edgeBadRequest,
+                    localDetail: EdgeTunnelCloseNotice.message(forCloseReason: closeReason) ?? error.localizedDescription
+                )
             }
             throw error
         }
@@ -1751,6 +1779,7 @@ public actor EdgeTunnelManager {
         let wasActiveOrOpening = (rec.state == .accepted || rec.state == .opening || rec.state == .active)
         rec.state = .closing
         lastCloseReason = reason
+        closeEventSeq += 1
 
         // Cancel all opening dials synchronously
         for task in rec.openingStreams.values {

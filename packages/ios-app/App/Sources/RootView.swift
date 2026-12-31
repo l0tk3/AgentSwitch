@@ -86,9 +86,16 @@ struct RootView: View {
                 ).followsLook()
             }
             .safeAreaInset(edge: .top, spacing: 0) {
-                if !edge.tunnelSnapshot.activeTunnels.isEmpty {
-                    EdgeTunnelBanner(tunnels: edge.tunnelSnapshot.activeTunnels) {
-                        Task { await edge.stopAllTunnels() }
+                VStack(spacing: 0) {
+                    if !edge.tunnelSnapshot.activeTunnels.isEmpty {
+                        EdgeTunnelBanner(tunnels: edge.tunnelSnapshot.activeTunnels) {
+                            Task { await edge.stopAllTunnels() }
+                        }
+                    }
+                    if let notice = edge.tunnelNotice {
+                        EdgeTunnelNoticeBanner(message: notice) {
+                            edge.dismissTunnelNotice()
+                        }
                     }
                 }
             }

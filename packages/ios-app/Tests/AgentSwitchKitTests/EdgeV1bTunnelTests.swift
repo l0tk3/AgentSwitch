@@ -2291,7 +2291,137 @@ final class EdgeV1bTunnelTests: XCTestCase {
         }
         let rogueSnap = await rogueMgr.currentSnapshot
         XCTAssertTrue(rogueSnap.activeTunnels.isEmpty)
+        XCTAssertEqual(rogueSnap.lastCloseReason, "egress_mode_mismatch")
+        XCTAssertNotNil(EdgeTunnelCloseNotice.message(forCloseReason: rogueSnap.lastCloseReason))
         await rogueMgr.invalidate()
+
+        // 4) Real v1.8.8 Daemon HTTP 400 on `public_only` (allowedSubnet: null) vs LAN HTTP 400 vs 500 vs revoked-during-accept (#8084, #8093, #8104, #8105)
+        let http400CellApi = MockTunnelAPI()
+        http400CellApi.overrideAcceptError.withLock { $0 = APIError.http(status: 400, message: "allowedSubnet required") }
+        let http400CellMgr = EdgeTunnelManager(
+            deviceId: "dev-1",
+            api: http400CellApi,
+            gate: openGate(),
+            localNetwork: .denied,
+            networkEpoch: "net-A",
+            wifiInfo: nil,
+            pairingEpoch: "pe-1",
+            allowPublicEgress: true,
+            dialer: FakeTunnelDialer(),
+            bootMonoMs: { try clock.now() },
+            wallNowMs: { 50_000 },
+            sweepIntervalNs: 60_000_000_000
+        )
+        let seqBefore400 = await http400CellMgr.currentSnapshot.closeEventSeq
+        await http400CellMgr.handleOpenRequested(makeOpenRequest(id: "tun-pub-400"))
+        do {
+            try await http400CellMgr.approve(tunnelId: "tun-pub-400")
+            XCTFail("public_only HTTP 400 MUST fail closed")
+        } catch let err as EdgeFailure {
+            XCTAssertEqual(err.code, .edgeBadRequest)
+        }
+        let snapAfter400 = await http400CellMgr.currentSnapshot
+        XCTAssertTrue(snapAfter400.activeTunnels.isEmpty)
+        XCTAssertEqual(snapAfter400.lastCloseReason, "public_egress_rejected")
+        XCTAssertGreaterThan(snapAfter400.closeEventSeq, seqBefore400)
+        let msg400 = EdgeTunnelCloseNotice.message(forCloseReason: snapAfter400.lastCloseReason)
+        XCTAssertNotNil(msg400)
+        XCTAssertTrue(msg400?.contains("未获授权") == true)
+        XCTAssertTrue(msg400?.contains("参数") == true, "Must not assert every HTTP 400 is solely an older Daemon version (#8093/#8104)")
+        await http400CellMgr.invalidate()
+
+        // Control: LAN_ONLY HTTP 400 MUST record `accept_failed` (NOT `public_egress_rejected`)
+        let http400LanApi = MockTunnelAPI()
+        http400LanApi.overrideAcceptError.withLock { $0 = APIError.http(status: 400, message: "bad request") }
+        let http400LanMgr = EdgeTunnelManager(
+            deviceId: "dev-1",
+            api: http400LanApi,
+            gate: openGate(),
+            localNetwork: .granted,
+            networkEpoch: "net-A",
+            wifiInfo: sampleWifi,
+            pairingEpoch: "pe-1",
+            allowPublicEgress: true,
+            dialer: FakeTunnelDialer(),
+            localInterfaceIps: { ["192.168.31.42"] },
+            bootMonoMs: { try clock.now() },
+            wallNowMs: { 50_000 },
+            sweepIntervalNs: 60_000_000_000
+        )
+        await http400LanMgr.handleOpenRequested(makeOpenRequest(id: "tun-lan-400"))
+        do {
+            try await http400LanMgr.approve(tunnelId: "tun-lan-400", allowPublicEgress: false)
+            XCTFail("LAN HTTP 400 must fail")
+        } catch {
+            // expected
+        }
+        let lan400Snap = await http400LanMgr.currentSnapshot
+        XCTAssertEqual(lan400Snap.lastCloseReason, "accept_failed")
+        XCTAssertNil(EdgeTunnelCloseNotice.message(forCloseReason: lan400Snap.lastCloseReason))
+        await http400LanMgr.invalidate()
+
+        // Control: public_only HTTP 500 MUST record `accept_failed` (NOT `public_egress_rejected`)
+        let http500CellApi = MockTunnelAPI()
+        http500CellApi.overrideAcceptError.withLock { $0 = APIError.http(status: 500, message: "internal") }
+        let http500CellMgr = EdgeTunnelManager(
+            deviceId: "dev-1",
+            api: http500CellApi,
+            gate: openGate(),
+            localNetwork: .denied,
+            networkEpoch: "net-A",
+            wifiInfo: nil,
+            pairingEpoch: "pe-1",
+            allowPublicEgress: true,
+            dialer: FakeTunnelDialer(),
+            bootMonoMs: { try clock.now() },
+            wallNowMs: { 50_000 },
+            sweepIntervalNs: 60_000_000_000
+        )
+        await http500CellMgr.handleOpenRequested(makeOpenRequest(id: "tun-pub-500"))
+        do {
+            try await http500CellMgr.approve(tunnelId: "tun-pub-500")
+            XCTFail("public_only HTTP 500 must fail")
+        } catch {
+            // expected
+        }
+        let cell500Snap = await http500CellMgr.currentSnapshot
+        XCTAssertEqual(cell500Snap.lastCloseReason, "accept_failed")
+        await http500CellMgr.invalidate()
+
+        // Control (#8105): Late HTTP 400 arriving AFTER local revocation (master switch OFF mid-accept) MUST NOT
+        // emit a false-positive `public_egress_rejected` notice!
+        let revoked400Api = MockTunnelAPI()
+        revoked400Api.overrideAcceptError.withLock { $0 = APIError.http(status: 400, message: "allowedSubnet required") }
+        let revoked400Mgr = EdgeTunnelManager(
+            deviceId: "dev-1",
+            api: revoked400Api,
+            gate: openGate(),
+            localNetwork: .denied,
+            networkEpoch: "net-A",
+            wifiInfo: nil,
+            pairingEpoch: "pe-1",
+            allowPublicEgress: true,
+            dialer: FakeTunnelDialer(),
+            bootMonoMs: { try clock.now() },
+            wallNowMs: { 50_000 },
+            sweepIntervalNs: 60_000_000_000
+        )
+        revoked400Api.onAcceptHook.withLock {
+            $0 = {
+                await revoked400Mgr.updateAllowPublicEgress(false)
+            }
+        }
+        await revoked400Mgr.handleOpenRequested(makeOpenRequest(id: "tun-revoked-400"))
+        do {
+            try await revoked400Mgr.approve(tunnelId: "tun-revoked-400")
+            XCTFail("Revoked-during-accept must fail closed")
+        } catch let err as EdgeFailure {
+            XCTAssertEqual(err.code, .edgeStaleEpoch, "Late 400 after revocation must throw edgeStaleEpoch, not false-positive 400")
+        }
+        let revoked400Snap = await revoked400Mgr.currentSnapshot
+        XCTAssertEqual(revoked400Snap.lastCloseReason, "egress_disabled", "Late 400 after revocation must NOT overwrite closeReason with public_egress_rejected")
+        XCTAssertNil(EdgeTunnelCloseNotice.message(forCloseReason: revoked400Snap.lastCloseReason))
+        await revoked400Mgr.invalidate()
     }
 
     // MARK: - Helpers
@@ -2408,6 +2538,7 @@ private final class MockTunnelAPI: EdgeTunnelAPI, @unchecked Sendable {
     let overrideWsPath = OSAllocatedUnfairLock<String?>(initialState: nil)
     /// `nil` = echo `body.egressMode`; `.some(nil)` = simulate old v1.8.8 Daemon omitting `egressMode`; `.some(mode)` = force mode.
     let overrideReplyEgressMode = OSAllocatedUnfairLock<String??>(initialState: nil)
+    let overrideAcceptError = OSAllocatedUnfairLock<Error?>(initialState: nil)
 
     private let state = OSAllocatedUnfairLock<(accepts: [AcceptCall], closes: [String], wsOpens: [WsOpenCall], lastWs: FakeWebSocket?, seq: Int)>(
         initialState: ([], [], [], nil, 0)
@@ -2425,6 +2556,9 @@ private final class MockTunnelAPI: EdgeTunnelAPI, @unchecked Sendable {
         }
         let hook = onAcceptHook.withLock { $0 }
         await hook?()
+        if let err = overrideAcceptError.withLock({ $0 }) {
+            throw err
+        }
         let path = overrideWsPath.withLock { $0 } ?? "/edge/tunnel/ws"
         let replyMode: String?
         if let override = overrideReplyEgressMode.withLock({ $0 }) {
