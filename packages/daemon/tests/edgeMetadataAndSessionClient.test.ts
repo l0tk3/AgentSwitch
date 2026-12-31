@@ -158,11 +158,23 @@ describe("Edge v1.8.6 Part 2: deviceInfo, offline phones, local node name, accur
     expect(spoofed.status).toBe(400);
     expect(spoofed.body.error).toBe("edge_bad_request");
 
-    // Valid deviceInfo registers cleanly, sanitizes control chars, and does NOT alter manifestHash
+    // Cross-platform spoofing (paired iOS claiming android + android_phone) is rejected 400 with zero DB/registry write
+    const crossPlatformSpoof = await phonePost("/edge/providers/register", {
+      platform: "android",
+      deviceInfo: { deviceType: "android_phone", model: "Pixel 9" },
+      capabilities: [MOBILE_PATH_CAP],
+      canAcceptNewJob: true,
+    });
+    expect(crossPlatformSpoof.status).toBe(400);
+    expect(crossPlatformSpoof.body.error).toBe("edge_bad_request");
+    expect(engine1.store.getDeviceSetting(iphone.id)?.deviceInfo).toBeNull();
+    expect(engine1.registry.get(`device:${iphone.id}`)).toBeNull();
+
+    // Valid deviceInfo registers cleanly, strips C0 & C1 control chars (\u0085/\u009b), and does NOT alter manifestHash
     const expectedHash = computeManifestHash([MOBILE_PATH_CAP]);
     const reg = await phonePost("/edge/providers/register", {
       platform: "ios",
-      deviceInfo: { deviceType: "iphone", model: "iPhone17,1\n\t", osVersion: "iOS 18.4" },
+      deviceInfo: { deviceType: "iphone", model: "iPhone17,1\n\u0085\t", osVersion: "iOS\u009b18.4" },
       capabilities: [MOBILE_PATH_CAP],
       canAcceptNewJob: true,
       networkEpoch: "net-1",
@@ -173,6 +185,17 @@ describe("Edge v1.8.6 Part 2: deviceInfo, offline phones, local node name, accur
       manifestHash: expectedHash,
       deviceInfo: { deviceType: "iphone", model: "iPhone17,1", osVersion: "iOS 18.4" },
     });
+    expect(JSON.stringify(engine1.store.getDeviceSetting(iphone.id)?.deviceInfo)).not.toMatch(/\p{Cc}/u);
+
+    // Legacy mixed-case / padded Android platform normalizes cleanly for offline listing & preserves tablet model
+    const legacyAndroid = devices.createDevice({ name: "Tab", platform: " ANDROID ", tokenHash: "h-tab", role: "phone" });
+    engine1.setDeviceEnabled(legacyAndroid.id, true);
+    engine1.store.setDeviceInfo(legacyAndroid.id, { deviceType: "android_tablet", model: "Galaxy Tab" });
+    expect(engine1.listProviders({ kind: "mobile", platform: "android" })).toMatchObject([
+      { providerId: `device:${legacyAndroid.id}`, platform: "android", deviceInfo: { deviceType: "android_tablet", model: "Galaxy Tab" } },
+    ]);
+    // Clean up extra enabled tablet before checking single-iPhone restart assertion below
+    engine1.setDeviceEnabled(legacyAndroid.id, false);
 
     // Stop engine1 and start fresh engine2 (simulating Daemon restart BEFORE phone reconnects)
     engine1.stop();

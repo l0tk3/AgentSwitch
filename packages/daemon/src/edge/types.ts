@@ -96,7 +96,7 @@ export type EdgeSessionClient = {
   readonly lastActiveAt: number;
 };
 
-const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]+/g;
+const CONTROL_CHARS_RE = /\p{Cc}+/gu;
 
 function cleanMetaString(raw: unknown, maxLen: number): string | null | undefined {
   if (raw === undefined) return undefined;
@@ -129,6 +129,14 @@ export function defaultDeviceInfoForPlatform(platform: ProviderPlatform): EdgeDe
     case "android": return { deviceType: "android_phone" };
     default: return null;
   }
+}
+
+/** Normalize paired phone platform strings (trim/lowercase; maps iPadOS/iPhone/iPad -> "ios", Android -> "android"; #7644). */
+export function normalizeMobilePlatform(raw: string): "ios" | "android" | null {
+  const p = raw.trim().toLowerCase();
+  if (p === "ios" || p === "ipados" || p === "iphone" || p === "ipad") return "ios";
+  if (p === "android") return "android";
+  return null;
 }
 
 export const RISK_RANK: Readonly<Record<RiskLevel, number>> = {

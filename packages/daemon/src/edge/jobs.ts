@@ -31,6 +31,7 @@ import {
   EdgeError,
   MAX_EDGE_RESULT_BYTES,
   MAX_EDGE_WAIT_SEC,
+  normalizeMobilePlatform,
   sanitizeEdgeDeviceInfo,
   sha256Hex,
   TERMINAL_STATES,
@@ -477,7 +478,7 @@ export class EdgeEngine {
       const setting = this.store.getDeviceSetting(phone.id);
       const edgeEnabled = setting ? (setting.edgeEnabled || !setting.explicit) : true;
       if (!edgeEnabled) continue;
-      const platform: "ios" | "android" = phone.platform === "android" ? "android" : "ios";
+      const platform: "ios" | "android" = normalizeMobilePlatform(phone.platform) ?? "ios";
       if (filter?.platform && filter.platform !== platform) continue;
       const storedInfo = setting?.deviceInfo && deviceTypeMatchesPlatform(platform, setting.deviceInfo.deviceType)
         ? setting.deviceInfo
@@ -1153,6 +1154,7 @@ export class EdgeEngine {
     readonly deviceId: string;
     readonly deviceName: string;
     readonly platform: "ios" | "android";
+    readonly pairedPlatform?: string;
     readonly deviceInfo?: EdgeDeviceInfo | null;
     readonly capabilities: readonly CapabilityManifest[];
     readonly canAcceptNewJob: boolean;
@@ -1160,6 +1162,12 @@ export class EdgeEngine {
     readonly networkEpoch?: string | null;
   }): EdgeProvider {
     const setting = this.requireEnabledDevice(input.deviceId);
+    if (input.pairedPlatform !== undefined) {
+      const expectedPlatform = normalizeMobilePlatform(input.pairedPlatform);
+      if (expectedPlatform && expectedPlatform !== input.platform) {
+        throw new EdgeError(400, "edge_bad_request", "platform does not match paired device");
+      }
+    }
     for (const c of input.capabilities) {
       if (!c.id.startsWith("mobile.")) {
         throw new EdgeError(400, "edge_bad_request", `mobile provider may only declare mobile.* capabilities (got ${c.id})`);

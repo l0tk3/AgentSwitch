@@ -20,6 +20,7 @@ import {
   EDGE_DEVICE_TYPES,
   EDGE_ERROR_CODES,
   EdgeError,
+  normalizeMobilePlatform,
   type CapabilityManifest,
   type EdgeErrorCode,
 } from "../edge/types.js";
@@ -388,6 +389,10 @@ export function mountEdge(app: Hono, deps: EdgeApiDeps): void {
     const parsed = RegisterSchema.safeParse(raw);
     if (!parsed.success) return c.json({ error: "edge_bad_request" }, 400);
     const dev = deps.devices.getDevice(callerAfter.deviceId)!;
+    const expectedPlatform = normalizeMobilePlatform(dev.platform);
+    if (expectedPlatform && expectedPlatform !== parsed.data.platform) {
+      return c.json({ error: "edge_bad_request" }, 400);
+    }
     try {
       const normalizedDeviceInfo = parsed.data.deviceInfo === undefined
         ? undefined
@@ -402,6 +407,7 @@ export function mountEdge(app: Hono, deps: EdgeApiDeps): void {
         deviceId: callerAfter.deviceId,
         deviceName: dev.name,
         platform: parsed.data.platform,
+        pairedPlatform: dev.platform,
         ...(normalizedDeviceInfo !== undefined ? { deviceInfo: normalizedDeviceInfo } : {}),
         capabilities: parsed.data.capabilities as CapabilityManifest[],
         canAcceptNewJob: parsed.data.canAcceptNewJob,

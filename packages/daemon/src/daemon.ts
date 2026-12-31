@@ -119,7 +119,7 @@ import { PasswordBook } from "./vault/passwords.js";
 import { EdgeEngine } from "./edge/jobs.js";
 import { pcPlatform } from "./edge/pcProvider.js";
 import { EdgeTools } from "./edge/tools.js";
-import { defaultDeviceInfoForPlatform, type EdgeSessionClient, type ProviderPlatform } from "./edge/types.js";
+import { defaultDeviceInfoForPlatform, normalizeMobilePlatform, type EdgeSessionClient, type ProviderPlatform } from "./edge/types.js";
 import { exitLookup } from "./browser/exit.js";
 import { ExitPool } from "./browser/exits.js";
 import { claudeSignedIn, codexSignedIn } from "./terminals/signIn.js";
@@ -597,7 +597,7 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
       const peer = edgeNodesRef?.book.byInbound(dev.id);
       if (!peer) return null;
       const setting = edge.store.getDeviceSetting(dev.id);
-      const peerPlatform: ProviderPlatform = dev.platform === "linux" ? "linux" : "macos";
+      const peerPlatform: ProviderPlatform = dev.platform.trim().toLowerCase() === "linux" ? "linux" : "macos";
       return {
         providerId: `node:${peer.id}`,
         kind: "node",
@@ -608,7 +608,7 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
         lastActiveAt: rec.at,
       };
     }
-    const phonePlatform: "ios" | "android" = dev.platform === "android" ? "android" : "ios";
+    const phonePlatform: "ios" | "android" = normalizeMobilePlatform(dev.platform) ?? "ios";
     const liveProvider = edge.registry.get(`device:${dev.id}`);
     const setting = edge.store.getDeviceSetting(dev.id);
     const edgeEnabled = setting ? (setting.edgeEnabled || !setting.explicit) : true;
