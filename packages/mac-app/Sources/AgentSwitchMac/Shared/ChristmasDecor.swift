@@ -829,65 +829,70 @@ struct ChristmasSnowfallBand: View {
     }
 }
 
-// MARK: - New Year Aerial Fireworks (Core Animation GPU rising comets + multi-ring blooms + sRGB sprite cache)
+// MARK: - New Year Aerial Fireworks (Pure GPU 3-level CAEmitterLayer physics particles + sRGB sprite cache)
 
-/// Pre-rendered sRGB firework burst & rising comet sprite cache shared across all `NewYearFireworksNSView` bands.
+/// Pre-rendered padded sRGB spark sprite cache shared across all `NewYearFireworksNSView` emitters.
+/// Uses a single soft radial glow (Classic) or crisp pixel square (Pixel) per `(classic, dark, scale)` so
+/// Core Animation never drops texture slots across nested sub-emitters and never hits HDR ColorSync lookups.
 @MainActor
 private final class NewYearFireworkSpriteCache {
-    struct BurstKey: Hashable {
+    struct Key: Hashable {
         let classic: Bool
         let dark: Bool
-        let paletteIndex: Int
-        let radiusBucket: Int
-        let scaleHalf: Int
-    }
-
-    struct RocketKey: Hashable {
-        let classic: Bool
-        let dark: Bool
-        let paletteIndex: Int
         let scaleHalf: Int
     }
 
     static let shared = NewYearFireworkSpriteCache()
-    private var burstCache: [BurstKey: CGImage] = [:]
-    private var rocketCache: [RocketKey: CGImage] = [:]
+    private var cache: [Key: CGImage] = [:]
 
-    func burstSprite(
-        classic: Bool,
-        dark: Bool,
-        paletteIndex: Int,
-        radius: CGFloat,
-        scale: CGFloat,
-        render: (CGFloat, CGFloat) -> CGImage?
-    ) -> CGImage? {
-        let bucket = max(10, Int((radius * 2).rounded()))
+    func sparkSprite(classic: Bool, dark: Bool, scale: CGFloat) -> CGImage? {
         let scaleHalf = quantizedScaleHalf(scale)
-        let key = BurstKey(classic: classic, dark: dark, paletteIndex: paletteIndex % 4, radiusBucket: bucket, scaleHalf: scaleHalf)
-        if let hit = burstCache[key] { return hit }
-        let r = CGFloat(bucket) / 2.0
+        let key = Key(classic: classic, dark: dark, scaleHalf: scaleHalf)
+        if let hit = cache[key] { return hit }
         let renderScale = CGFloat(scaleHalf) / 2.0
-        guard let built = render(r, renderScale) else { return nil }
-        if burstCache.count >= 48 { burstCache.removeAll(keepingCapacity: true) }
-        burstCache[key] = built
+        guard let built = renderSprite(classic: classic, dark: dark, scale: renderScale) else { return nil }
+        if cache.count >= 16 { cache.removeAll(keepingCapacity: true) }
+        cache[key] = built
         return built
     }
 
-    func rocketSprite(
-        classic: Bool,
-        dark: Bool,
-        paletteIndex: Int,
-        scale: CGFloat,
-        render: (CGFloat) -> CGImage?
-    ) -> CGImage? {
-        let scaleHalf = quantizedScaleHalf(scale)
-        let key = RocketKey(classic: classic, dark: dark, paletteIndex: paletteIndex % 4, scaleHalf: scaleHalf)
-        if let hit = rocketCache[key] { return hit }
-        let renderScale = CGFloat(scaleHalf) / 2.0
-        guard let built = render(renderScale) else { return nil }
-        if rocketCache.count >= 32 { rocketCache.removeAll(keepingCapacity: true) }
-        rocketCache[key] = built
-        return built
+    private func renderSprite(classic: Bool, dark: Bool, scale: CGFloat) -> CGImage? {
+        if classic {
+            let side: CGFloat = 32.0
+            guard let ctx = makeSRGBContext(logicalSize: CGSize(width: side, height: side), scale: scale, antialias: true) else {
+                return nil
+            }
+            let center = CGPoint(x: side * 0.5, y: side * 0.5)
+            // 12.5% transparent outer margin prevents Core Animation edge-clamping into visible squares.
+            let radius = side * 0.44
+            let colors: CFArray = dark
+                ? [
+                    NewYearPalette.cg(0xFFFFFF, alpha: 1.0),
+                    NewYearPalette.cg(0xFFFFFF, alpha: 0.92),
+                    NewYearPalette.cg(0xFFFFFF, alpha: 0.44),
+                    NewYearPalette.cg(0xFFFFFF, alpha: 0.09),
+                    NewYearPalette.cg(0xFFFFFF, alpha: 0.0),
+                  ] as CFArray
+                : [
+                    NewYearPalette.cg(0xFFFFFF, alpha: 1.0),
+                    NewYearPalette.cg(0xFFFFFF, alpha: 0.96),
+                    NewYearPalette.cg(0xFFFFFF, alpha: 0.62),
+                    NewYearPalette.cg(0xFFFFFF, alpha: 0.14),
+                    NewYearPalette.cg(0xFFFFFF, alpha: 0.0),
+                  ] as CFArray
+            if let grad = CGGradient(colorsSpace: ChristmasPalette.sRGB, colors: colors, locations: [0.0, 0.24, 0.50, 0.80, 1.0]) {
+                ctx.drawRadialGradient(grad, startCenter: center, startRadius: 0, endCenter: center, endRadius: radius, options: [])
+            }
+            return ctx.makeImage()
+        } else {
+            let side: CGFloat = 12.0
+            guard let ctx = makeSRGBContext(logicalSize: CGSize(width: side, height: side), scale: scale, antialias: false) else {
+                return nil
+            }
+            ctx.setFillColor(NewYearPalette.cg(0xFFFFFF, alpha: 1.0))
+            ctx.fill(CGRect(x: 3.0, y: 3.0, width: 6.0, height: 6.0))
+            return ctx.makeImage()
+        }
     }
 }
 
@@ -937,7 +942,7 @@ private struct NewYearFireworksRepresentable: NSViewRepresentable {
 }
 
 @MainActor
-private final class NewYearFireworksNSView: NSView {
+final class NewYearFireworksNSView: NSView {
     private struct Config: Equatable {
         let classic: Bool
         let dark: Bool
@@ -951,46 +956,63 @@ private final class NewYearFireworksNSView: NSView {
         let config: Config
     }
 
-    private struct BurstSpec {
+    private struct PaletteSpec {
+        let main: UInt32
+        let trail: UInt32
+        let rateWeight: Float
+        let phaseOffset: CFTimeInterval
+        let seed: UInt32
+    }
+
+    private struct StaticBurstSpec {
         let xFraction: CGFloat
         let yFraction: CGFloat
         let scale: CGFloat
         let paletteIndex: Int
-        let timeOffset: CFTimeInterval
+        let seed: UInt64
     }
 
-    private static let bloomAnimKey = "newyear.firework.bloom"
-    private static let rocketAnimKey = "newyear.firework.rocket"
-    private static let maxSlots = 5
-
-    // Tall page-sky bands (Rooms / Record / Pixel Settings): weighted toward open right/upper sky so chat timestamps stay crisp.
-    private static let tallSpecs: [BurstSpec] = [
-        BurstSpec(xFraction: 0.44, yFraction: 0.24, scale: 0.76, paletteIndex: 2, timeOffset: 0.95),
-        BurstSpec(xFraction: 0.60, yFraction: 0.42, scale: 1.02, paletteIndex: 1, timeOffset: 1.95),
-        BurstSpec(xFraction: 0.78, yFraction: 0.28, scale: 0.98, paletteIndex: 3, timeOffset: 2.95),
-        BurstSpec(xFraction: 0.90, yFraction: 0.46, scale: 0.86, paletteIndex: 0, timeOffset: 0.0),
+    private static let darkPalettes: [PaletteSpec] = [
+        PaletteSpec(main: NewYearPalette.fireworkGoldDarkHex, trail: 0xFFAA52, rateWeight: 1.00, phaseOffset: 0.00, seed: 202701),
+        PaletteSpec(main: NewYearPalette.fireworkCrimsonDarkHex, trail: 0xFFD068, rateWeight: 0.85, phaseOffset: 0.55, seed: 202702),
+        PaletteSpec(main: NewYearPalette.fireworkCyanDarkHex, trail: 0xC8F0FF, rateWeight: 0.76, phaseOffset: 1.15, seed: 202703),
+        PaletteSpec(main: NewYearPalette.fireworkRoseDarkHex, trail: 0xFF8AA8, rateWeight: 0.70, phaseOffset: 1.75, seed: 202704),
     ]
 
-    // Medium bands (64..119pt, e.g. Pixel Settings): 3 balanced bursts.
-    private static let mediumSpecs: [BurstSpec] = [
-        BurstSpec(xFraction: 0.18, yFraction: 0.38, scale: 0.96, paletteIndex: 0, timeOffset: 0.0),
-        BurstSpec(xFraction: 0.52, yFraction: 0.30, scale: 0.82, paletteIndex: 2, timeOffset: 1.6),
-        BurstSpec(xFraction: 0.83, yFraction: 0.40, scale: 0.92, paletteIndex: 1, timeOffset: 3.2),
+    private static let lightPalettes: [PaletteSpec] = [
+        PaletteSpec(main: NewYearPalette.fireworkGoldLightHex, trail: 0xD8961E, rateWeight: 1.00, phaseOffset: 0.00, seed: 202711),
+        PaletteSpec(main: NewYearPalette.fireworkCrimsonLightHex, trail: 0xD8761A, rateWeight: 0.85, phaseOffset: 0.55, seed: 202712),
+        PaletteSpec(main: NewYearPalette.fireworkCyanLightHex, trail: 0x4A7ED4, rateWeight: 0.76, phaseOffset: 1.15, seed: 202713),
+        PaletteSpec(main: NewYearPalette.fireworkRoseLightHex, trail: 0xCC7622, rateWeight: 0.70, phaseOffset: 1.75, seed: 202714),
     ]
 
-    // Slim MainBar strips (< 64pt): 4 bursts cleanly flanking center title, clear of `2027` pill and right toolbar icons.
-    private static let slimSpecs: [BurstSpec] = [
-        BurstSpec(xFraction: 0.18, yFraction: 0.46, scale: 0.94, paletteIndex: 0, timeOffset: 0.0),
-        BurstSpec(xFraction: 0.32, yFraction: 0.44, scale: 0.84, paletteIndex: 2, timeOffset: 2.4),
-        BurstSpec(xFraction: 0.67, yFraction: 0.44, scale: 0.84, paletteIndex: 3, timeOffset: 1.2),
-        BurstSpec(xFraction: 0.79, yFraction: 0.46, scale: 0.92, paletteIndex: 1, timeOffset: 3.6),
+    // Static fallback specs (Reduce Motion / Low Power / preview-only): weighted to the same open corridors as live emitters.
+    private static let tallStaticSpecs: [StaticBurstSpec] = [
+        StaticBurstSpec(xFraction: 0.56, yFraction: 0.30, scale: 0.78, paletteIndex: 2, seed: 0x2027_0001),
+        StaticBurstSpec(xFraction: 0.69, yFraction: 0.44, scale: 1.00, paletteIndex: 1, seed: 0x2027_0002),
+        StaticBurstSpec(xFraction: 0.81, yFraction: 0.28, scale: 0.94, paletteIndex: 3, seed: 0x2027_0003),
+        StaticBurstSpec(xFraction: 0.91, yFraction: 0.46, scale: 0.84, paletteIndex: 0, seed: 0x2027_0004),
     ]
 
-    private let staticLayer = CALayer()
+    private static let mediumStaticSpecs: [StaticBurstSpec] = [
+        StaticBurstSpec(xFraction: 0.18, yFraction: 0.38, scale: 0.96, paletteIndex: 0, seed: 0x2027_0011),
+        StaticBurstSpec(xFraction: 0.52, yFraction: 0.30, scale: 0.82, paletteIndex: 2, seed: 0x2027_0012),
+        StaticBurstSpec(xFraction: 0.83, yFraction: 0.40, scale: 0.92, paletteIndex: 1, seed: 0x2027_0013),
+    ]
+
+    private static let slimStaticSpecs: [StaticBurstSpec] = [
+        StaticBurstSpec(xFraction: 0.19, yFraction: 0.46, scale: 0.94, paletteIndex: 0, seed: 0x2027_0021),
+        StaticBurstSpec(xFraction: 0.31, yFraction: 0.44, scale: 0.84, paletteIndex: 2, seed: 0x2027_0022),
+        StaticBurstSpec(xFraction: 0.68, yFraction: 0.44, scale: 0.84, paletteIndex: 3, seed: 0x2027_0023),
+        StaticBurstSpec(xFraction: 0.79, yFraction: 0.46, scale: 0.92, paletteIndex: 1, seed: 0x2027_0024),
+    ]
+
+    private static let emitterCount = 4
+
+    let staticLayer = CALayer()
     private let animContainer = CALayer()
     private let fadeMask = CAGradientLayer()
-    private var rocketLayers: [CALayer] = []
-    private var burstLayers: [CALayer] = []
+    var emitterLayers: [CAEmitterLayer] = []
     private var monitor: ChristmasMotionMonitor!
 
     private var config = Config(classic: true, dark: true, backdropSoft: false)
@@ -998,23 +1020,22 @@ private final class NewYearFireworksNSView: NSView {
     private var lastBoundsSize: CGSize = .zero
     private var lastScaleHalf: Int = 0
     private var staticKey: StaticKey?
-    private var animKey: StaticKey?
+    private var emitterKey: StaticKey?
 
-    private static func activeSpecs(for height: CGFloat, width: CGFloat) -> [BurstSpec] {
+    private static func activeStaticSpecs(for height: CGFloat, width: CGFloat) -> [StaticBurstSpec] {
         if height < 64 {
-            // Narrow strips (< 760pt, e.g. Settings Classic detail) show 2 cleanly spaced flanking bursts.
             if width < 760 {
                 return [
-                    BurstSpec(xFraction: 0.24, yFraction: 0.42, scale: 0.90, paletteIndex: 0, timeOffset: 0.0),
-                    BurstSpec(xFraction: 0.76, yFraction: 0.42, scale: 0.88, paletteIndex: 1, timeOffset: 2.4),
+                    StaticBurstSpec(xFraction: 0.24, yFraction: 0.42, scale: 0.90, paletteIndex: 0, seed: 0x2027_0031),
+                    StaticBurstSpec(xFraction: 0.76, yFraction: 0.42, scale: 0.88, paletteIndex: 1, seed: 0x2027_0032),
                 ]
             }
-            return slimSpecs
+            return slimStaticSpecs
         }
         if height < 120 {
-            return mediumSpecs
+            return mediumStaticSpecs
         }
-        return tallSpecs
+        return tallStaticSpecs
     }
 
     override init(frame: NSRect) {
@@ -1026,29 +1047,26 @@ private final class NewYearFireworksNSView: NSView {
         fadeMask.startPoint = CGPoint(x: 0.5, y: 1.0)
         fadeMask.endPoint = CGPoint(x: 0.5, y: 0.0)
         fadeMask.colors = [
-            NewYearPalette.cg(0xFFFFFF, alpha: 0.94),
+            NewYearPalette.cg(0xFFFFFF, alpha: 0.96),
             NewYearPalette.cg(0xFFFFFF, alpha: 1.0),
-            NewYearPalette.cg(0xFFFFFF, alpha: 0.95),
+            NewYearPalette.cg(0xFFFFFF, alpha: 0.94),
             NewYearPalette.cg(0xFFFFFF, alpha: 0.0),
         ]
-        fadeMask.locations = [0.0, 0.06, 0.84, 1.0]
+        fadeMask.locations = [0.0, 0.06, 0.78, 1.0]
 
         staticLayer.contentsGravity = .resize
         animContainer.mask = fadeMask
         animContainer.isHidden = true
 
-        for _ in 0..<Self.maxSlots {
-            let rocket = CALayer()
-            rocket.contentsGravity = .resizeAspect
-            rocket.opacity = 0
-            animContainer.addSublayer(rocket)
-            rocketLayers.append(rocket)
-
-            let sub = CALayer()
-            sub.contentsGravity = .resizeAspect
-            sub.opacity = 0
-            animContainer.addSublayer(sub)
-            burstLayers.append(sub)
+        for _ in 0..<Self.emitterCount {
+            let em = CAEmitterLayer()
+            // `.rectangle` (thin horizontal strip) preserves standard `emissionLongitude = +.pi/2` straight UP on macOS.
+            em.emitterShape = .rectangle
+            em.birthRate = 0
+            em.speed = 0
+            em.isHidden = true
+            animContainer.addSublayer(em)
+            emitterLayers.append(em)
         }
 
         layer?.addSublayer(staticLayer)
@@ -1073,11 +1091,11 @@ private final class NewYearFireworksNSView: NSView {
         config = next
         if changed {
             staticKey = nil
-            animKey = nil
+            emitterKey = nil
         }
         monitor.update(onScreen: onScreen, reduceMotion: reduceMotion)
         if changed {
-            syncPresentation()
+            syncPresentation(prewarmIfStarting: false)
         }
     }
 
@@ -1085,7 +1103,7 @@ private final class NewYearFireworksNSView: NSView {
         super.viewWillMove(toWindow: newWindow)
         monitor.detachWindow(resetState: newWindow == nil)
         if newWindow == nil {
-            stopAnimations()
+            stopEmitters()
             animating = false
         }
     }
@@ -1097,9 +1115,9 @@ private final class NewYearFireworksNSView: NSView {
         if scaleHalf != lastScaleHalf {
             lastScaleHalf = scaleHalf
             staticKey = nil
-            animKey = nil
+            emitterKey = nil
         }
-        syncPresentation()
+        syncPresentation(prewarmIfStarting: false)
     }
 
     override func viewDidChangeBackingProperties() {
@@ -1108,8 +1126,8 @@ private final class NewYearFireworksNSView: NSView {
         guard scaleHalf != lastScaleHalf else { return }
         lastScaleHalf = scaleHalf
         staticKey = nil
-        animKey = nil
-        syncPresentation()
+        emitterKey = nil
+        syncPresentation(prewarmIfStarting: false)
     }
 
     override func viewDidHide() { super.viewDidHide(); monitor.refresh() }
@@ -1122,15 +1140,16 @@ private final class NewYearFireworksNSView: NSView {
         guard size != lastBoundsSize || scaleHalf != lastScaleHalf else { return }
         lastBoundsSize = size
         lastScaleHalf = scaleHalf
-        syncPresentation()
+        syncPresentation(prewarmIfStarting: false)
     }
 
-    private func applyMotionState(_ shouldAnimate: Bool) {
+    func applyMotionState(_ shouldAnimate: Bool) {
+        let wasAnimating = animating
         animating = shouldAnimate
-        syncPresentation()
+        syncPresentation(prewarmIfStarting: shouldAnimate && !wasAnimating)
     }
 
-    private func syncPresentation() {
+    private func syncPresentation(prewarmIfStarting: Bool) {
         let size = bounds.size
         let scale = currentScale
         let scaleHalf = quantizedScaleHalf(scale)
@@ -1147,246 +1166,219 @@ private final class NewYearFireworksNSView: NSView {
 
         guard size.width > 24, size.height > 12 else {
             staticLayer.contents = nil
+            staticKey = nil
             animContainer.isHidden = true
-            stopAnimations()
+            stopEmitters()
             return
         }
 
         if animating {
+            let wasHidden = animContainer.isHidden
             staticLayer.isHidden = true
             animContainer.isHidden = false
-            rebuildAnimatedBurstsIfNeeded(size: size, scale: scale, scaleHalf: scaleHalf)
+            let rebuilt = rebuildEmittersIfNeeded(size: size, scale: scale, scaleHalf: scaleHalf)
+            let now = CACurrentMediaTime()
+            let palettes = config.dark ? Self.darkPalettes : Self.lightPalettes
+            for (idx, em) in emitterLayers.enumerated() {
+                if prewarmIfStarting || wasHidden || rebuilt || em.isHidden {
+                    em.beginTime = now - (2.2 + palettes[idx % palettes.count].phaseOffset)
+                }
+                em.speed = 1.0
+                em.birthRate = 1.0
+                em.isHidden = false
+            }
         } else {
-            stopAnimations()
+            stopEmitters()
             animContainer.isHidden = true
             renderStaticFallbackIfNeeded(size: size, scale: scale, scaleHalf: scaleHalf)
             staticLayer.isHidden = false
         }
     }
 
-    private func stopAnimations() {
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        for rocket in rocketLayers {
-            rocket.removeAllAnimations()
-            rocket.opacity = 0
-        }
-        for sub in burstLayers {
-            sub.removeAllAnimations()
-            sub.opacity = 0
-        }
-        CATransaction.commit()
-    }
-
-    private func burstPalette(index: Int, dark: Bool) -> (core: UInt32, ray: UInt32, inner: UInt32, tip: UInt32) {
-        let core = dark ? NewYearPalette.fireworkCoreDarkHex : NewYearPalette.fireworkCoreLightHex
-        let gold = dark ? NewYearPalette.fireworkGoldDarkHex : NewYearPalette.fireworkGoldLightHex
-        let red = dark ? NewYearPalette.fireworkCrimsonDarkHex : NewYearPalette.fireworkCrimsonLightHex
-        let cyan = dark ? NewYearPalette.fireworkCyanDarkHex : NewYearPalette.fireworkCyanLightHex
-        let rose = dark ? NewYearPalette.fireworkRoseDarkHex : NewYearPalette.fireworkRoseLightHex
-        switch index % 4 {
-        case 0:
-            return (core, gold, rose, gold)
-        case 1:
-            return (core, red, gold, gold)
-        case 2:
-            return (core, cyan, core, gold)
-        default:
-            return (core, rose, gold, red)
+    private func stopEmitters() {
+        for em in emitterLayers {
+            em.birthRate = 0.0
+            em.speed = 0.0
+            em.isHidden = true
         }
     }
 
-    private func baseRadius(for height: CGFloat) -> CGFloat {
+    private func launchRange(for emitterIndex: Int, height: CGFloat, width: CGFloat) -> ClosedRange<CGFloat> {
+        if height < 64 {
+            // Slim bars: strictly flank center title (`0.35..0.65`), `2027` pill (`<0.15`), and right tools (`>0.83`).
+            let leftSide = emitterIndex % 2 == 0
+            if width < 760 {
+                return leftSide ? 0.20...0.30 : 0.70...0.80
+            }
+            return leftSide ? 0.18...0.33 : 0.67...0.80
+        }
+        if height < 120 {
+            return 0.14...0.88
+        }
+        // Tall chat/record skies: launch across open right/upper sky so left chat timestamps, trust banner & read count stay clear.
+        return 0.50...0.91
+    }
+
+    @discardableResult
+    private func rebuildEmittersIfNeeded(size: CGSize, scale: CGFloat, scaleHalf: Int) -> Bool {
+        let pxW = Int((size.width * scale).rounded(.up))
+        let pxH = Int((size.height * scale).rounded(.up))
+        let key = StaticKey(widthPx: pxW, heightPx: pxH, scaleHalf: scaleHalf, config: config)
+        guard key != emitterKey || emitterLayers.first?.emitterCells == nil else { return false }
+        emitterKey = key
+
+        let spriteScale = CGFloat(scaleHalf) / 2.0
+        guard let sprite = NewYearFireworkSpriteCache.shared.sparkSprite(classic: config.classic, dark: config.dark, scale: spriteScale) else {
+            return false
+        }
+
+        let dark = config.dark
+        let classic = config.classic
+        let h = size.height
+        let isSlim = h < 64
+        let isMedium = h >= 64 && h < 120
+        let palettes = dark ? Self.darkPalettes : Self.lightPalettes
+        let alphaFactor: CGFloat = config.backdropSoft ? (dark ? 0.80 : 0.72) : (dark ? 0.96 : 0.88)
+
+        // Height-calibrated physics so rockets rise smoothly into the upper third and droop cleanly inside the band.
+        let flyLife: Float = isSlim ? 0.34 : (isMedium ? 0.52 : 0.68)
+        let launchY: CGFloat = isSlim ? 2.0 : (isMedium ? 6.0 : 10.0)
+        let rocketVel: CGFloat = isSlim ? max(60.0, h * 1.45) : (isMedium ? h * 1.10 : h * 0.96)
+        let rocketVelRange: CGFloat = h * (isSlim ? 0.18 : 0.22)
+        let rocketGravity: CGFloat = -(isSlim ? h * 1.35 : (isMedium ? h * 0.62 : h * 0.46))
+        let baseRate: Float = isSlim ? 0.17 : (isMedium ? 0.22 : 0.26)
+        let burstVel: CGFloat = isSlim
+            ? min(38.0, max(24.0, h * 0.72))
+            : (isMedium ? min(70.0, max(44.0, h * 0.56)) : min(105.0, max(66.0, h * 0.54)))
+        let burstGravity: CGFloat = isSlim ? -26.0 : (isMedium ? -38.0 : -50.0)
+        let burstLife: Float = isSlim ? 0.92 : (isMedium ? 1.22 : 1.50)
+        let burstBirthRate: Float = classic
+            ? (isSlim ? 980.0 : (isMedium ? 1180.0 : 1380.0))
+            : (isSlim ? 680.0 : (isMedium ? 840.0 : 960.0))
+
+        // Scale values calibrated to sprite logical size (32pt Classic glow vs 12pt Pixel square, with `contentsScale = scale`).
+        let rocketScale: CGFloat = classic
+            ? (isSlim ? 0.15 : (isMedium ? 0.20 : 0.24))
+            : (isSlim ? 0.36 : (isMedium ? 0.46 : 0.54))
+
+        for (idx, em) in emitterLayers.enumerated() {
+            let pal = palettes[idx % palettes.count]
+            let range = launchRange(for: idx, height: h, width: size.width)
+            let xMin = size.width * range.lowerBound
+            let xMax = size.width * range.upperBound
+
+            em.frame = bounds
+            em.emitterShape = .rectangle
+            em.emitterPosition = CGPoint(x: (xMin + xMax) * 0.5, y: launchY)
+            em.emitterSize = CGSize(width: max(12.0, xMax - xMin), height: 2.0)
+            em.renderMode = (dark && classic) ? .additive : .unordered
+            em.seed = pal.seed
+
+            // Level 1: Ascending rocket (fixed `lifetime` so 100% detonate reliably at apex; height varies via `velocityRange`).
+            let rocket = CAEmitterCell()
+            rocket.name = "rocket"
+            rocket.contents = sprite
+            rocket.contentsScale = spriteScale
+            rocket.color = NewYearPalette.cg(dark ? 0xFFFFFF : pal.main, alpha: alphaFactor)
+            rocket.birthRate = baseRate * pal.rateWeight
+            rocket.lifetime = flyLife
+            rocket.lifetimeRange = 0.0
+            rocket.emissionLongitude = .pi / 2.0
+            rocket.emissionRange = isSlim ? 0.10 : 0.14
+            rocket.velocity = rocketVel
+            rocket.velocityRange = rocketVelRange
+            rocket.yAcceleration = rocketGravity
+            rocket.scale = rocketScale
+
+            // Level 2a: Silky rising golden ember tail behind the ascending rocket.
+            let rocketTrail = CAEmitterCell()
+            rocketTrail.name = "rocketTrail"
+            rocketTrail.contents = sprite
+            rocketTrail.contentsScale = spriteScale
+            rocketTrail.color = NewYearPalette.cg(pal.main, alpha: (dark ? 0.72 : 0.64) * alphaFactor)
+            rocketTrail.birthRate = classic ? 105.0 : 58.0
+            rocketTrail.lifetime = isSlim ? 0.22 : 0.34
+            rocketTrail.lifetimeRange = 0.06
+            rocketTrail.velocity = isSlim ? 4.0 : 8.0
+            rocketTrail.emissionLongitude = -.pi / 2.0
+            rocketTrail.emissionRange = 0.24
+            rocketTrail.scale = classic ? 0.90 : 0.78
+            rocketTrail.scaleSpeed = classic ? -2.3 : -1.8
+            rocketTrail.alphaSpeed = -2.6
+
+            // Level 2b: 3D spherical burst sparks (wide `velocityRange` gives authentic 3D sphere depth + gravity droop).
+            let burst = CAEmitterCell()
+            burst.name = "burst"
+            burst.contents = sprite
+            burst.contentsScale = spriteScale
+            burst.color = NewYearPalette.cg(pal.main, alpha: alphaFactor)
+            burst.redRange = 0.10
+            burst.greenRange = 0.10
+            burst.blueRange = 0.08
+            burst.birthRate = burstBirthRate
+            burst.beginTime = Double(flyLife) - 0.042
+            burst.duration = 0.04
+            burst.lifetime = burstLife
+            burst.lifetimeRange = burstLife * 0.24
+            burst.emissionRange = .pi * 2.0
+            burst.velocity = burstVel
+            burst.velocityRange = burstVel * 0.56
+            burst.yAcceleration = burstGravity
+            burst.scale = classic ? 1.18 : 0.92
+            burst.scaleRange = classic ? 0.32 : 0.22
+            burst.scaleSpeed = classic ? -0.45 : -0.28
+            burst.alphaRange = 0.14
+            burst.alphaSpeed = -(0.88 / burstLife)
+
+            // Level 3: Curved luminous wake left behind every flying spark (100% native Metal GPU).
+            let sparkTrail = CAEmitterCell()
+            sparkTrail.name = "sparkTrail"
+            sparkTrail.contents = sprite
+            sparkTrail.contentsScale = spriteScale
+            sparkTrail.color = NewYearPalette.cg(pal.trail, alpha: (dark ? 0.76 : 0.60) * alphaFactor)
+            sparkTrail.birthRate = classic ? (isSlim ? 92.0 : 115.0) : (isSlim ? 40.0 : 54.0)
+            sparkTrail.lifetime = isSlim ? 0.26 : 0.38
+            sparkTrail.lifetimeRange = 0.08
+            sparkTrail.velocity = 2.0
+            sparkTrail.yAcceleration = isSlim ? -6.0 : -12.0
+            sparkTrail.scale = classic ? 0.68 : 0.70
+            sparkTrail.scaleSpeed = classic ? -1.55 : -1.40
+            sparkTrail.alphaSpeed = isSlim ? -2.9 : -2.25
+            burst.emitterCells = [sparkTrail]
+
+            if classic {
+                // Level 2c: Brief soft atmospheric glow halo right at burst apex (Classic only).
+                let flash = CAEmitterCell()
+                flash.name = "flash"
+                flash.contents = sprite
+                flash.contentsScale = spriteScale
+                flash.color = NewYearPalette.cg(dark ? 0xFFF5D8 : pal.main, alpha: (dark ? 0.22 : 0.10) * alphaFactor)
+                flash.birthRate = 25.0
+                flash.beginTime = Double(flyLife) - 0.042
+                flash.duration = 0.04
+                flash.lifetime = 0.32
+                flash.velocity = 0.0
+                flash.scale = isSlim ? 5.6 : 7.8
+                flash.scaleSpeed = isSlim ? 3.2 : 4.8
+                flash.alphaSpeed = -0.92
+                rocket.emitterCells = [rocketTrail, flash, burst]
+            } else {
+                rocket.emitterCells = [rocketTrail, burst]
+            }
+
+            em.emitterCells = [rocket]
+        }
+        return true
+    }
+
+    private func staticBaseRadius(for height: CGFloat) -> CGFloat {
         if height < 64 {
             return min(18.0, max(13.5, height * 0.36))
         }
         if height < 120 {
-            return min(24.0, max(16.0, height * 0.28))
+            return min(26.0, max(17.0, height * 0.29))
         }
-        return min(34.0, max(22.0, height * 0.19))
-    }
-
-    private func rebuildAnimatedBurstsIfNeeded(size: CGSize, scale: CGFloat, scaleHalf: Int) {
-        let pxW = Int((size.width * scale).rounded(.up))
-        let pxH = Int((size.height * scale).rounded(.up))
-        let key = StaticKey(widthPx: pxW, heightPx: pxH, scaleHalf: scaleHalf, config: config)
-        guard key != animKey || burstLayers.first?.animation(forKey: Self.bloomAnimKey) == nil else { return }
-        animKey = key
-
-        let baseR = baseRadius(for: size.height)
-        let specs = Self.activeSpecs(for: size.height, width: size.width)
-        let dur: CFTimeInterval = 4.8
-        let peak: Float = config.backdropSoft
-            ? (config.dark ? 0.76 : 0.66)
-            : (config.dark ? 0.94 : 0.86)
-        let droop: CGFloat = size.height < 64 ? 4.5 : (size.height < 120 ? 8.0 : 13.0)
-        let rise: CGFloat = size.height < 64 ? 14.0 : (size.height < 120 ? 32.0 : 58.0)
-
-        for idx in 0..<Self.maxSlots {
-            let rocket = rocketLayers[idx]
-            let sub = burstLayers[idx]
-            guard idx < specs.count else {
-                rocket.removeAllAnimations()
-                rocket.opacity = 0
-                rocket.isHidden = true
-                sub.removeAllAnimations()
-                sub.opacity = 0
-                sub.isHidden = true
-                continue
-            }
-
-            let spec = specs[idx]
-            let r = baseR * spec.scale
-            let side = ceil((r + 8.0) * 2.0)
-            let pal = burstPalette(index: spec.paletteIndex, dark: config.dark)
-            let cx = size.width * spec.xFraction
-            // Non-flipped macOS CALayer: y = height is top, y = 0 is bottom.
-            let cy = size.height * (1.0 - spec.yFraction)
-
-            // 1. Rising golden comet trail shooting smoothly up to the burst apex.
-            rocket.isHidden = false
-            rocket.contents = NewYearFireworkSpriteCache.shared.rocketSprite(
-                classic: config.classic,
-                dark: config.dark,
-                paletteIndex: spec.paletteIndex,
-                scale: scale
-            ) { cachedScale in
-                self.renderRocketSprite(classic: self.config.classic, dark: self.config.dark, palette: pal, scale: cachedScale)
-            }
-            rocket.contentsScale = scale
-            let rocketH: CGFloat = size.height < 64 ? 14.0 : 24.0
-            rocket.bounds = CGRect(x: 0, y: 0, width: 6.0, height: rocketH)
-            rocket.position = CGPoint(x: cx, y: cy)
-            rocket.removeAllAnimations()
-
-            let rocketY = CAKeyframeAnimation(keyPath: "position.y")
-            rocketY.values = [cy - rise, cy - rise * 0.25, cy, cy]
-            rocketY.keyTimes = [0.0, 0.11, 0.18, 1.0]
-            rocketY.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            rocketY.duration = dur
-
-            let rocketOpacity = CAKeyframeAnimation(keyPath: "opacity")
-            let rPeak: Float = peak * 0.88
-            rocketOpacity.values = [0.0, rPeak, rPeak * 0.85, 0.0, 0.0]
-            rocketOpacity.keyTimes = [0.0, 0.04, 0.15, 0.20, 1.0]
-            rocketOpacity.duration = dur
-
-            let rocketScale = CAKeyframeAnimation(keyPath: "transform.scale.y")
-            rocketScale.values = [0.45, 1.10, 0.30, 0.30]
-            rocketScale.keyTimes = [0.0, 0.10, 0.20, 1.0]
-            rocketScale.duration = dur
-
-            let rocketGroup = CAAnimationGroup()
-            rocketGroup.animations = [rocketY, rocketOpacity, rocketScale]
-            rocketGroup.duration = dur
-            rocketGroup.repeatCount = .infinity
-            rocketGroup.timeOffset = spec.timeOffset
-            rocketGroup.isRemovedOnCompletion = false
-            rocket.add(rocketGroup, forKey: Self.rocketAnimKey)
-
-            // 2. Lush double-ring aerial firework burst blooming from the apex and gently drooping.
-            sub.isHidden = false
-            sub.contents = NewYearFireworkSpriteCache.shared.burstSprite(
-                classic: config.classic,
-                dark: config.dark,
-                paletteIndex: spec.paletteIndex,
-                radius: r,
-                scale: scale
-            ) { cachedR, cachedScale in
-                let cachedSide = ceil((cachedR + 8.0) * 2.0)
-                return self.renderBurstSprite(
-                    side: cachedSide,
-                    radius: cachedR,
-                    classic: self.config.classic,
-                    dark: self.config.dark,
-                    palette: pal,
-                    scale: cachedScale
-                )
-            }
-            sub.contentsScale = scale
-            sub.bounds = CGRect(x: 0, y: 0, width: side, height: side)
-            sub.position = CGPoint(x: cx, y: cy)
-            sub.removeAllAnimations()
-
-            let scaleAnim = CAKeyframeAnimation(keyPath: "transform.scale")
-            scaleAnim.values = [0.12, 0.12, 0.82, 1.06, 1.16, 1.18]
-            scaleAnim.keyTimes = [0.0, 0.16, 0.28, 0.56, 0.84, 1.0]
-            scaleAnim.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            scaleAnim.duration = dur
-
-            let droopAnim = CAKeyframeAnimation(keyPath: "position.y")
-            droopAnim.values = [cy, cy, cy, cy - droop * 0.45, cy - droop, cy - droop]
-            droopAnim.keyTimes = [0.0, 0.16, 0.28, 0.56, 0.84, 1.0]
-            droopAnim.duration = dur
-
-            let opacityAnim = CAKeyframeAnimation(keyPath: "opacity")
-            opacityAnim.values = [0.0, 0.0, peak, peak * 0.90, 0.0, 0.0]
-            opacityAnim.keyTimes = [0.0, 0.16, 0.23, 0.54, 0.84, 1.0]
-            opacityAnim.duration = dur
-
-            let group = CAAnimationGroup()
-            group.animations = [scaleAnim, droopAnim, opacityAnim]
-            group.duration = dur
-            group.repeatCount = .infinity
-            group.timeOffset = spec.timeOffset
-            group.isRemovedOnCompletion = false
-            sub.add(group, forKey: Self.bloomAnimKey)
-        }
-    }
-
-    private func renderRocketSprite(
-        classic: Bool,
-        dark: Bool,
-        palette: (core: UInt32, ray: UInt32, inner: UInt32, tip: UInt32),
-        scale: CGFloat
-    ) -> CGImage? {
-        let size = CGSize(width: 6.0, height: 24.0)
-        guard let ctx = makeSRGBContext(logicalSize: size, scale: scale, antialias: classic) else { return nil }
-        if classic {
-            let colors = [
-                NewYearPalette.cg(palette.core, alpha: 0.96),
-                NewYearPalette.cg(palette.ray, alpha: 0.65),
-                NewYearPalette.cg(palette.ray, alpha: 0.0),
-            ] as CFArray
-            if let grad = CGGradient(colorsSpace: ChristmasPalette.sRGB, colors: colors, locations: [0.0, 0.35, 1.0]) {
-                ctx.saveGState()
-                ctx.addRect(CGRect(x: 2.1, y: 2.0, width: 1.8, height: 22.0))
-                ctx.clip()
-                ctx.drawLinearGradient(grad, start: CGPoint(x: 3.0, y: 2.0), end: CGPoint(x: 3.0, y: 24.0), options: [])
-                ctx.restoreGState()
-            }
-            ctx.setFillColor(NewYearPalette.cg(palette.core, alpha: 1.0))
-            ctx.fillEllipse(in: CGRect(x: 1.4, y: 0.8, width: 3.2, height: 3.2))
-        } else {
-            let px: CGFloat = 2.0
-            let steps: [(CGFloat, UInt32, CGFloat)] = [
-                (0, palette.core, 0.98), (2, palette.ray, 0.82), (4, palette.ray, 0.56), (6, palette.tip, 0.30), (8, palette.tip, 0.14),
-            ]
-            for (y, hex, a) in steps {
-                ctx.setFillColor(NewYearPalette.cg(hex, alpha: dark ? a : a * 0.90))
-                ctx.fill(CGRect(x: 2.0, y: y * 1.1, width: px, height: px))
-            }
-        }
-        return ctx.makeImage()
-    }
-
-    private func renderBurstSprite(
-        side: CGFloat,
-        radius r: CGFloat,
-        classic: Bool,
-        dark: Bool,
-        palette: (core: UInt32, ray: UInt32, inner: UInt32, tip: UInt32),
-        scale: CGFloat
-    ) -> CGImage? {
-        guard let ctx = makeSRGBContext(logicalSize: CGSize(width: side, height: side), scale: scale, antialias: classic) else { return nil }
-        let center = CGPoint(x: side * 0.5, y: side * 0.5)
-        if classic {
-            drawClassicBurst(ctx, center: center, radius: r, dark: dark, palette: palette, alpha: 1.0)
-        } else {
-            let px: CGFloat = r >= 22 ? 2.5 : (r >= 16 ? 2.0 : 1.5)
-            drawPixelBurst(ctx, center: center, px: px, dark: dark, palette: palette, alpha: 1.0)
-        }
-        return ctx.makeImage()
+        return min(38.0, max(24.0, height * 0.21))
     }
 
     private func renderStaticFallbackIfNeeded(size: CGSize, scale: CGFloat, scaleHalf: Int) {
@@ -1402,44 +1394,65 @@ private final class NewYearFireworksNSView: NSView {
         }
 
         let dark = config.dark
-        let baseR = baseRadius(for: size.height)
+        let palettes = dark ? Self.darkPalettes : Self.lightPalettes
+        let baseR = staticBaseRadius(for: size.height)
         let alphaBoost: CGFloat = config.backdropSoft
-            ? (dark ? 0.64 : 0.56)
-            : (dark ? 0.84 : 0.76)
+            ? (dark ? 0.58 : 0.52)
+            : (dark ? 0.86 : 0.78)
 
-        for spec in Self.activeSpecs(for: size.height, width: size.width) {
+        for spec in Self.activeStaticSpecs(for: size.height, width: size.width) {
             let cx = size.width * spec.xFraction
             let cy = size.height * spec.yFraction
             let r = baseR * spec.scale
-            let pal = burstPalette(index: spec.paletteIndex, dark: dark)
-            // Subtle dotted rising comet trail under taller sky bursts so static snapshots also read unmistakably as fireworks.
+            let pal = palettes[spec.paletteIndex % palettes.count]
+
             if size.height >= 90 {
-                let trailSteps = 4
-                for step in 1...trailSteps {
-                    let ty = cy + r * 0.65 + CGFloat(step) * 7.0
-                    let ta = alphaBoost * (0.48 - CGFloat(step) * 0.10)
+                // Soft rising comet dots below taller bursts.
+                for step in 1...4 {
+                    let ty = cy + r * 0.72 + CGFloat(step) * 7.5
+                    let ta = alphaBoost * (0.42 - CGFloat(step) * 0.085)
                     guard ty < size.height - 4, ta > 0.04 else { break }
-                    let dotR: CGFloat = config.classic ? max(0.8, 1.5 - CGFloat(step) * 0.2) : 1.0
-                    ctx.setFillColor(NewYearPalette.cg(pal.ray, alpha: ta))
+                    let dr: CGFloat = config.classic ? max(0.8, 1.5 - CGFloat(step) * 0.22) : 1.0
+                    ctx.setFillColor(NewYearPalette.cg(pal.main, alpha: ta))
                     if config.classic {
-                        ctx.fillEllipse(in: CGRect(x: cx - dotR, y: ty - dotR, width: dotR * 2, height: dotR * 2))
+                        ctx.fillEllipse(in: CGRect(x: cx - dr, y: ty - dr, width: dr * 2, height: dr * 2))
                     } else {
                         ctx.fill(CGRect(x: cx.rounded(), y: ty.rounded(), width: 2.0, height: 2.0))
                     }
                 }
             }
+
             if config.classic {
-                drawClassicBurst(ctx, center: CGPoint(x: cx, y: cy), radius: r, dark: dark, palette: pal, alpha: alphaBoost)
+                drawStaticOrganicClassicBurst(
+                    ctx,
+                    center: CGPoint(x: cx, y: cy),
+                    radius: r,
+                    dark: dark,
+                    mainHex: pal.main,
+                    trailHex: pal.trail,
+                    alpha: alphaBoost,
+                    seed: spec.seed
+                )
             } else {
                 let px: CGFloat = r >= 22 ? 2.5 : (r >= 16 ? 2.0 : 1.5)
-                drawPixelBurst(ctx, center: CGPoint(x: cx, y: cy), px: px, dark: dark, palette: pal, alpha: alphaBoost)
+                drawStaticOrganicPixelBurst(
+                    ctx,
+                    center: CGPoint(x: cx, y: cy),
+                    radius: r,
+                    px: px,
+                    dark: dark,
+                    mainHex: pal.main,
+                    trailHex: pal.trail,
+                    alpha: alphaBoost,
+                    seed: spec.seed
+                )
             }
         }
 
-        // Sparse calm 4-point starlight glints between bursts.
+        // Sparse delicate 4-point starlight glints between bursts.
         let starFracs: [(CGFloat, CGFloat, CGFloat)] = [
-            (0.06, 0.28, 3.2), (0.24, 0.22, 3.6), (0.44, 0.26, 3.0),
-            (0.66, 0.24, 3.6), (0.86, 0.22, 3.0), (0.94, 0.34, 3.2),
+            (0.06, 0.28, 3.0), (0.24, 0.22, 3.4), (0.44, 0.26, 2.8),
+            (0.66, 0.24, 3.4), (0.86, 0.22, 2.8), (0.94, 0.34, 3.0),
         ]
         let goldHex = dark ? NewYearPalette.fireworkGoldDarkHex : NewYearPalette.fireworkGoldLightHex
         for (xf, yf, sr) in starFracs {
@@ -1447,12 +1460,12 @@ private final class NewYearFireworksNSView: NSView {
             let sy = size.height * yf
             let edgeFade = max(0.0, min(1.0, (1.0 - yf) / 0.30))
             if config.classic {
-                drawClassic4PtStar(ctx, center: CGPoint(x: sx, y: sy), radius: sr, color: NewYearPalette.cg(goldHex, alpha: 0.46 * edgeFade))
+                drawClassic4PtStar(ctx, center: CGPoint(x: sx, y: sy), radius: sr, color: NewYearPalette.cg(goldHex, alpha: 0.44 * edgeFade))
             } else {
                 let px: CGFloat = 1.5
                 let ox = sx.rounded()
                 let oy = sy.rounded()
-                ctx.setFillColor(NewYearPalette.cg(goldHex, alpha: 0.50 * edgeFade))
+                ctx.setFillColor(NewYearPalette.cg(goldHex, alpha: 0.48 * edgeFade))
                 for (dx, dy) in [(0, -1), (-1, 0), (0, 0), (1, 0), (0, 1)] {
                     ctx.fill(CGRect(x: ox + CGFloat(dx) * px, y: oy + CGFloat(dy) * px, width: px, height: px))
                 }
@@ -1462,110 +1475,102 @@ private final class NewYearFireworksNSView: NSView {
         staticLayer.contents = ctx.makeImage()
     }
 
-    private func drawClassicBurst(
+    /// Organic 3D scattered luminous spark cluster for Reduce Motion / Low Power / preview-only static mode
+    /// (matches the soft particle aesthetic of the live `CAEmitterLayer` without stiff symmetrical spokes).
+    private func drawStaticOrganicClassicBurst(
         _ ctx: CGContext,
         center: CGPoint,
         radius r: CGFloat,
         dark: Bool,
-        palette: (core: UInt32, ray: UInt32, inner: UInt32, tip: UInt32),
-        alpha: CGFloat
+        mainHex: UInt32,
+        trailHex: UInt32,
+        alpha: CGFloat,
+        seed: UInt64
     ) {
-        // Soft incandescent radial halo behind the burst core for genuine celebratory depth.
-        let haloR = r * 0.58
+        let coreHex = dark ? NewYearPalette.fireworkCoreDarkHex : NewYearPalette.fireworkCoreLightHex
+        let haloR = r * 0.72
         let haloColors = [
-            NewYearPalette.cg(palette.core, alpha: (dark ? 0.30 : 0.16) * alpha),
-            NewYearPalette.cg(palette.ray, alpha: (dark ? 0.14 : 0.08) * alpha),
-            NewYearPalette.cg(palette.ray, alpha: 0.0),
+            NewYearPalette.cg(coreHex, alpha: (dark ? 0.28 : 0.14) * alpha),
+            NewYearPalette.cg(mainHex, alpha: (dark ? 0.12 : 0.06) * alpha),
+            NewYearPalette.cg(mainHex, alpha: 0.0),
         ] as CFArray
-        if let grad = CGGradient(colorsSpace: ChristmasPalette.sRGB, colors: haloColors, locations: [0.0, 0.48, 1.0]) {
-            ctx.drawRadialGradient(
-                grad,
-                startCenter: center,
-                startRadius: 0,
-                endCenter: center,
-                endRadius: haloR,
-                options: []
-            )
+        if let grad = CGGradient(colorsSpace: ChristmasPalette.sRGB, colors: haloColors, locations: [0.0, 0.46, 1.0]) {
+            ctx.drawRadialGradient(grad, startCenter: center, startRadius: 0, endCenter: center, endRadius: haloR, options: [])
         }
 
-        let rays = r >= 22 ? 16 : (r >= 15 ? 14 : 12)
+        var state = seed ^ 0x9E37_79B9_7F4A_7C15
+        func nextUnit() -> CGFloat {
+            state = state &* 6364136223846793005 &+ 1442695040888963407
+            return CGFloat((state >> 33) & 0x7FFF_FFFF) / CGFloat(0x7FFF_FFFF)
+        }
+
+        let count = r >= 24 ? 36 : 26
         ctx.setLineCap(.round)
-        for i in 0..<rays {
-            let ang = (Double(i) / Double(rays)) * Double.pi * 2.0 - Double.pi / 2.0
+        for i in 0..<count {
+            let baseAngle = (Double(i) / Double(count)) * Double.pi * 2.0
+            let ang = baseAngle + Double(nextUnit() - 0.5) * 0.36
+            // 3D spherical projection gives natural near/far depth instead of a flat circular ring.
+            let z = nextUnit() * 2.0 - 1.0
+            let sphereR = sqrt(max(0.0, 1.0 - z * z))
+            let dist = r * (0.28 + 0.76 * sphereR * (0.82 + nextUnit() * 0.26))
             let dx = CGFloat(cos(ang)), dy = CGFloat(sin(ang))
-            let p1 = CGPoint(x: center.x + dx * r * 0.18, y: center.y + dy * r * 0.18)
-            let ctrl = CGPoint(x: center.x + dx * r * 0.66, y: center.y + dy * r * 0.66 + r * 0.03)
-            let p3 = CGPoint(x: center.x + dx * r, y: center.y + dy * r + r * 0.22)
+            let droop = (dist / max(1, r)) * r * 0.22 * (0.75 + nextUnit() * 0.5)
 
-            // Outer weeping-willow curved trail.
-            ctx.setStrokeColor(NewYearPalette.cg(palette.ray, alpha: (dark ? 0.88 : 0.82) * alpha))
-            ctx.setLineWidth(max(1.15, r * 0.072))
-            ctx.move(to: p1)
-            ctx.addQuadCurve(to: p3, control: ctrl)
+            let head = CGPoint(x: center.x + dx * dist, y: center.y + dy * dist + droop)
+            let tailFactor: CGFloat = 0.58 + nextUnit() * 0.16
+            let tail = CGPoint(x: center.x + dx * dist * tailFactor, y: center.y + dy * dist * tailFactor + droop * 0.45)
+
+            let sparkAlpha = alpha * (0.48 + 0.52 * sphereR)
+            ctx.setStrokeColor(NewYearPalette.cg(trailHex, alpha: sparkAlpha * (dark ? 0.54 : 0.46)))
+            ctx.setLineWidth(max(0.8, r * 0.045))
+            ctx.move(to: tail)
+            ctx.addLine(to: head)
             ctx.strokePath()
 
-            // Glowing tip bead + crisp incandescent pinpoint.
-            let tr = max(1.25, r * 0.088)
-            ctx.setFillColor(NewYearPalette.cg(palette.tip, alpha: 0.96 * alpha))
-            ctx.fillEllipse(in: CGRect(x: p3.x - tr, y: p3.y - tr, width: tr * 2, height: tr * 2))
-            let pr = tr * 0.48
-            ctx.setFillColor(NewYearPalette.cg(palette.core, alpha: 0.92 * alpha))
-            ctx.fillEllipse(in: CGRect(x: p3.x - pr, y: p3.y - pr, width: pr * 2, height: pr * 2))
-
-            // Inner chrysanthemum sparkle ring (offset halfway between outer willow rays).
-            let innerAng = ang + Double.pi / Double(rays)
-            let idx = CGFloat(cos(innerAng)), idy = CGFloat(sin(innerAng))
-            let ip1 = CGPoint(x: center.x + idx * r * 0.20, y: center.y + idy * r * 0.20)
-            let ip2 = CGPoint(x: center.x + idx * r * 0.56, y: center.y + idy * r * 0.56 + r * 0.05)
-            ctx.setStrokeColor(NewYearPalette.cg(palette.inner, alpha: (dark ? 0.72 : 0.66) * alpha))
-            ctx.setLineWidth(max(0.85, r * 0.052))
-            ctx.move(to: ip1)
-            ctx.addLine(to: ip2)
-            ctx.strokePath()
-
-            let ir = max(0.95, r * 0.062)
-            ctx.setFillColor(NewYearPalette.cg(palette.core, alpha: 0.88 * alpha))
-            ctx.fillEllipse(in: CGRect(x: ip2.x - ir, y: ip2.y - ir, width: ir * 2, height: ir * 2))
+            let dotR = max(0.95, r * (0.042 + 0.036 * nextUnit()))
+            let dotHex = nextUnit() < 0.28 ? coreHex : mainHex
+            ctx.setFillColor(NewYearPalette.cg(dotHex, alpha: sparkAlpha))
+            ctx.fillEllipse(in: CGRect(x: head.x - dotR, y: head.y - dotR, width: dotR * 2, height: dotR * 2))
         }
-        let cr = max(1.8, r * 0.14)
-        ctx.setFillColor(NewYearPalette.cg(palette.core, alpha: 0.96 * alpha))
-        ctx.fillEllipse(in: CGRect(x: center.x - cr, y: center.y - cr, width: cr * 2, height: cr * 2))
     }
 
-    private func drawPixelBurst(
+    private func drawStaticOrganicPixelBurst(
         _ ctx: CGContext,
         center: CGPoint,
+        radius r: CGFloat,
         px: CGFloat,
         dark: Bool,
-        palette: (core: UInt32, ray: UInt32, inner: UInt32, tip: UInt32),
-        alpha: CGFloat
+        mainHex: UInt32,
+        trailHex: UInt32,
+        alpha: CGFloat,
+        seed: UInt64
     ) {
-        let ox = center.x.rounded()
-        let oy = center.y.rounded()
-        func put(_ dx: Int, _ dy: Int, _ hex: UInt32, _ a: CGFloat) {
-            ctx.setFillColor(NewYearPalette.cg(hex, alpha: a * alpha))
-            ctx.fill(CGRect(x: ox + CGFloat(dx) * px, y: oy + CGFloat(dy) * px, width: px, height: px))
+        let coreHex = dark ? NewYearPalette.fireworkCoreDarkHex : NewYearPalette.fireworkCoreLightHex
+        var state = seed ^ 0xA24B_AED4_963E_E407
+        func nextUnit() -> CGFloat {
+            state = state &* 6364136223846793005 &+ 1442695040888963407
+            return CGFloat((state >> 33) & 0x7FFF_FFFF) / CGFloat(0x7FFF_FFFF)
         }
-        // Luminous center cross
-        put(0, 0, palette.core, 0.98)
-        for (dx, dy) in [(0, -1), (0, 1), (-1, 0), (1, 0)] {
-            put(dx, dy, palette.core, 0.72)
+        func put(_ pt: CGPoint, _ hex: UInt32, _ a: CGFloat) {
+            let sx = (pt.x / px).rounded() * px
+            let sy = (pt.y / px).rounded() * px
+            ctx.setFillColor(NewYearPalette.cg(hex, alpha: a))
+            ctx.fill(CGRect(x: sx, y: sy, width: px, height: px))
         }
-        // Inner 8-way chrysanthemum ring
-        for (dx, dy) in [(0, -2), (0, 2), (-2, 0), (2, 0), (-2, -2), (2, -2), (-2, 2), (2, 2)] {
-            put(dx, dy, palette.inner, dark ? 0.92 : 0.86)
-        }
-        // Mid 8-way rays
-        for (dx, dy) in [(0, -4), (0, 4), (-4, 0), (4, 0), (-3, -3), (3, -3), (-3, 3), (3, 3)] {
-            put(dx, dy, palette.ray, dark ? 0.88 : 0.82)
-        }
-        // Outer drooping willow ember tips
-        for (dx, dy) in [(0, -6), (-6, 1), (6, 1), (-5, -4), (5, -4), (-5, 5), (5, 5), (0, 6)] {
-            put(dx, dy, palette.tip, dark ? 0.86 : 0.78)
-        }
-        // Detached outer micro-sparks
-        for (dx, dy) in [(-2, -5), (2, -5), (-6, -1), (6, -1), (-3, 6), (3, 6)] {
-            put(dx, dy, palette.core, dark ? 0.65 : 0.58)
+        put(center, coreHex, alpha * 0.92)
+        let count = r >= 22 ? 26 : 18
+        for i in 0..<count {
+            let ang = (Double(i) / Double(count)) * Double.pi * 2.0 + Double(nextUnit() - 0.5) * 0.35
+            let z = nextUnit() * 2.0 - 1.0
+            let sphereR = sqrt(max(0.0, 1.0 - z * z))
+            let dist = r * (0.28 + 0.72 * sphereR)
+            let dx = CGFloat(cos(ang)), dy = CGFloat(sin(ang))
+            let droop = (dist / max(1, r)) * r * 0.18
+            let head = CGPoint(x: center.x + dx * dist, y: center.y + dy * dist + droop)
+            let mid = CGPoint(x: center.x + dx * dist * 0.72, y: center.y + dy * dist * 0.72 + droop * 0.55)
+            let sa = alpha * (0.50 + 0.48 * sphereR)
+            put(mid, trailHex, sa * 0.52)
+            put(head, nextUnit() < 0.25 ? coreHex : mainHex, sa)
         }
     }
 
