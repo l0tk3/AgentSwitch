@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.8.6
+
+- **Edge Tools Mobile Auto-Approve Reliability & Fast-Fail (Daemon, iOS & Android)**:
+  - **iOS (`EdgeSSRF.swift`, `EdgeRuntime.swift`) & Android (`EdgeFieldTransport.kt`, `EdgeCoordinator.kt`)**: Enforces proxy bypass (`preferNoProxies = true` across all `NWParameters` on iOS; `Proxy.NO_PROXY` across all sockets/transports on Android) so public targets on VPN/proxy mobile networks no longer trip `verifyConnectedPeer` (`edge_ssrf_blocked`); immediately reports permanent non-preempted `https://` pre-probe failures to Daemon via `/approval` with structured `errorCode` instead of silently hanging in `pending_approval` until timeout.
+  - **Daemon (`edge/jobs.ts`, `edge/store.ts`, `api/edge.ts`)**: `edge_invoke` now waits up to `waitSec` through `pending_approval` → `accepted` → terminal for ready no-credential mobile providers (returning the result in one call without an extra `edge_job` poll), and supports structured `errorCode` fast-fail transitions via `EdgeStore.failPending` with strict `EDGE_ERROR_CODE_SET` validation.
+- **Edge Device Metadata, Offline Paired Phone Visibility, Accurate Tool Copy & Session Client Awareness (Daemon, iOS & Android)**:
+  - Fixes `local` PC provider name initialization so Mac displays its true `ComputerName` (`nodes.self().name` / `macName()`) instead of DHCP-polluted `os.hostname()`.
+  - Adds non-PII `deviceInfo` (`deviceType`, `model`, `osVersion`, excluded from `manifestHash`) across Mac/Linux, iOS (`iphone`/`ipad` + `uname().machine`), Android (`android_phone`/`android_tablet` + deduped manufacturer/model), and 1-hop paired peers, persisted safely in SQLite with additive migration.
+  - Surfaces enabled paired offline phones in `edge_list` even after Daemon restart, clarifies exact Edge Tools capability scope (removing nonexistent plugins and explicitly excluding SIM/eSIM/USB/Bluetooth hardware reads), and exposes active `sessionClient` in `edge_list` so standalone sessions know which device the user is currently chatting from.
+
 ## v1.8.5
 
 - **New Year's Day Holiday Theme (`S1` Starlight + `L1` Morning Frost across Mac, iOS & Android)**:
