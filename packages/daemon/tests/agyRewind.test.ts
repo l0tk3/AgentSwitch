@@ -1112,6 +1112,25 @@ rl.on("line", (line) => {
     const { rmSync } = await import("node:fs");
     rmSync(badChunk, { recursive: true, force: true });
 
+    // 2) Non-numeric `.jsonl` file inside chunks dir must be preserved untouched (never read or deleted), AND an
+    // inconsistent/empty top-level transcript alongside populated chunks must abort preflight before spawning agy (#7741).
+    const extraBackup = join(logDir, "chunks", "transcript_full", "backup.jsonl");
+    writeFileSync(extraBackup, "keep me\n");
+    writeFileSync(full, "");
+    await expect(revertAgySession({
+      agyBinary: "/fake/agy",
+      geminiDir,
+      sessionId: OLD_ID,
+      cwd: dir,
+      beforeStepIndex: 2,
+      expectedPromptText: "second turn",
+      spawnPty: (...args) => { spawned = true; return makeFakeRevertPty({ dbPath, items: ["a", "b", "c"], userStepByItem: [0, 2, 4] })(...args); },
+    })).rejects.toThrow(/保留内容不一致/);
+    expect(spawned).toBe(false);
+    expect(readFileSync(extraBackup, "utf8")).toBe("keep me\n");
+    // Restore consistent full transcript and run real revert.
+    writeFileSync(full, fullBytes);
+
     await revertAgySession({
       agyBinary: "/fake/agy",
       geminiDir,
@@ -1128,10 +1147,11 @@ rl.on("line", (line) => {
       }),
     });
 
+    expect(readFileSync(extraBackup, "utf8")).toBe("keep me\n");
     for (const [kind, p] of [["transcript", compact], ["transcript_full", full]] as const) {
       expect(readFileSync(p)).toEqual(expectedBytes);
       const cdir = join(logDir, "chunks", kind);
-      const files = readdirSync(cdir).sort();
+      const files = readdirSync(cdir).filter((f) => /^\d+\.jsonl$/.test(f)).sort();
       // 3 initial 102,400-byte shards shrink to 2 shards (preserving UTF-8 JSON line straddling byte 102,400) and shard 00000002 is deleted.
       expect(files).toEqual(["00000000.jsonl", "00000001.jsonl"]);
       expect(readFileSync(join(cdir, "00000000.jsonl")).length).toBe(chunkSize);
