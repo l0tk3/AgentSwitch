@@ -15,7 +15,7 @@
 import headless from "@xterm/headless";
 import * as pty from "node-pty";
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, realpathSync, renameSync, rmSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { agyFullTranscript, agyGeminiDir, agyTranscript } from "../sessions/agy.js";
@@ -29,6 +29,7 @@ const DEFAULT_TIMEOUT_MS = 45_000;
 const TERM_COLS = 160;
 const TERM_ROWS = 45;
 const READY_MARKER = "__AS_REWIND_READY__";
+const AGY_CHUNK_BYTES = 102_400;
 
 const HEADER_RE = /^\s*Rewind Conversation \(chat only\)\s*$/;
 const UNTOUCHED_RE = /^\s*Workspace and artifact files are left untouched\.\s*$/;
@@ -331,8 +332,9 @@ export async function revertAgySession(opts: AgyRevertOptions): Promise<AgyRever
   const expectedTotalItems = dbUserSteps.length + 1; // all USER_INPUT turns + `(current)`
   const wantIndex = targetTurnIdx + 1; // 1-based item index in the picker
 
-  // Pre-verify and stage every existing transcript file BEFORE spawning `agy` or confirming rewind, so an unreadable
-  // or non-regular path (e.g. a directory at `transcript_full.jsonl`) aborts cleanly with zero DB mutation.
+  // Pre-verify and stage every existing transcript file AND its `chunks/{transcript,transcript_full}/` byte-slice
+  // shards BEFORE spawning `agy` or confirming rewind, so an unreadable/non-regular path aborts cleanly with zero DB
+  // mutation and subsequent `agy` turns on the same session ID never resurrect rewound turns from stale chunks (#7727).
   const compactPath = agyTranscript(home, opts.sessionId);
   const fullPath = agyFullTranscript(home, opts.sessionId);
   const srcLogDir = opts.sourceTranscriptPath ? dirname(opts.sourceTranscriptPath) : null;
@@ -342,20 +344,92 @@ export async function revertAgySession(opts: AgyRevertOptions): Promise<AgyRever
     targetPaths.add(join(srcLogDir, "transcript_full.jsonl"));
   }
   const stagedTranscripts: { readonly path: string; readonly tmp: string; committed: boolean }[] = [];
+  const staleChunkPaths: string[] = [];
+  const seenChunkDirs = new Set<string>();
   const cleanupStaged = () => {
     for (const s of stagedTranscripts) {
       if (s.committed) continue;
       try { rmSync(s.tmp, { force: true }); } catch { /* best effort */ }
     }
   };
+  const stageChunksFor = (chunksDir: string, data: Buffer) => {
+    const chunksRoot = dirname(chunksDir);
+    const rootStat = lstatSync(chunksRoot, { throwIfNoEntry: false });
+    if (!rootStat) return;
+    if (!rootStat.isDirectory()) {
+      throw new Error(`会话分片目录不可读写（${basename(chunksRoot)}），已取消退回`);
+    }
+    const dirStat = lstatSync(chunksDir, { throwIfNoEntry: false });
+    if (!dirStat) return;
+    if (!dirStat.isDirectory()) {
+      throw new Error(`会话分片目录不可读写（${basename(chunksDir)}），已取消退回`);
+    }
+    const realDir = (() => { try { return realpathSync(chunksDir); } catch { return resolve(chunksDir); } })();
+    if (seenChunkDirs.has(realDir)) return;
+    seenChunkDirs.add(realDir);
+    const entries = readdirSync(chunksDir).filter((name) => name.endsWith(".jsonl")).sort();
+    for (const name of entries) {
+      if (!lstatSync(join(chunksDir, name)).isFile()) {
+        throw new Error(`会话分片文件不可读写（${name}），已取消退回`);
+      }
+    }
+    const newNames = new Set<string>();
+    for (let off = 0, idx = 0; off < data.length; off += AGY_CHUNK_BYTES, idx++) {
+      const name = `${String(idx).padStart(8, "0")}.jsonl`;
+      newNames.add(name);
+      const chunkPath = join(chunksDir, name);
+      const chunkTmp = `${chunkPath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      writeFileSync(chunkTmp, data.subarray(off, Math.min(off + AGY_CHUNK_BYTES, data.length)), { mode: 0o600 });
+      stagedTranscripts.push({ path: chunkPath, tmp: chunkTmp, committed: false });
+    }
+    for (const name of entries) {
+      if (!newNames.has(name)) staleChunkPaths.push(join(chunksDir, name));
+    }
+  };
   try {
     for (const p of targetPaths) {
-      if (!existsSync(p)) continue;
-      if (!lstatSync(p).isFile()) {
-        throw new Error(`会话记录文件不可读写（${basename(p)}），已取消退回`);
+      const kind = basename(p, ".jsonl");
+      const chunksRoot = join(dirname(p), "chunks");
+      const chunksDir = join(chunksRoot, kind);
+      const topStat = lstatSync(p, { throwIfNoEntry: false });
+      if (topStat) {
+        if (!topStat.isFile()) {
+          throw new Error(`会话记录文件不可读写（${basename(p)}），已取消退回`);
+        }
+        const tmp = stageTruncatedAgyTranscript(p, p, opts.beforeStepIndex);
+        if (tmp) {
+          stagedTranscripts.push({ path: p, tmp, committed: false });
+          stageChunksFor(chunksDir, readFileSync(tmp));
+        }
+      } else {
+        const rootStat = lstatSync(chunksRoot, { throwIfNoEntry: false });
+        if (rootStat && !rootStat.isDirectory()) {
+          throw new Error(`会话分片目录不可读写（${basename(chunksRoot)}），已取消退回`);
+        }
+        const dirStat = rootStat ? lstatSync(chunksDir, { throwIfNoEntry: false }) : undefined;
+        if (!dirStat) continue;
+        if (!dirStat.isDirectory()) {
+          throw new Error(`会话分片目录不可读写（${basename(chunksDir)}），已取消退回`);
+        }
+        const entries = readdirSync(chunksDir).filter((name) => name.endsWith(".jsonl")).sort();
+        const parts: Buffer[] = [];
+        for (const name of entries) {
+          const fp = join(chunksDir, name);
+          if (!lstatSync(fp).isFile()) throw new Error(`会话分片文件不可读写（${name}），已取消退回`);
+          parts.push(readFileSync(fp));
+        }
+        const rawLines = Buffer.concat(parts).toString("utf8").split(/\r?\n/).filter(Boolean);
+        const kept: string[] = [];
+        for (const line of rawLines) {
+          try {
+            const parsed = JSON.parse(line) as unknown;
+            if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+            const step = (parsed as Record<string, unknown>).step_index;
+            if (typeof step === "number" && Number.isInteger(step) && step < opts.beforeStepIndex) kept.push(line);
+          } catch { /* skip malformed line */ }
+        }
+        stageChunksFor(chunksDir, Buffer.from(kept.length ? `${kept.join("\n")}\n` : "", "utf8"));
       }
-      const tmp = stageTruncatedAgyTranscript(p, p, opts.beforeStepIndex);
-      if (tmp) stagedTranscripts.push({ path: p, tmp, committed: false });
     }
   } catch (err) {
     cleanupStaged();
@@ -639,6 +713,9 @@ export async function revertAgySession(opts: AgyRevertOptions): Promise<AgyRever
       for (const s of stagedTranscripts) {
         renameSync(s.tmp, s.path);
         s.committed = true;
+      }
+      for (const stale of staleChunkPaths) {
+        unlinkSync(stale);
       }
     } catch (err) {
       cleanupStaged();

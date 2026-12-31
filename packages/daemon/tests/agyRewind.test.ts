@@ -1,7 +1,7 @@
 /** Antigravity (`agy`) Rewind tests: transcript turn-boundary cutting, ACP `session/fork` helper (with fail-closed
  *  truncation verification & transcript prefix seeding), and `SeatRewind` end-to-end terminal rewind & room recall. */
 
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -1056,6 +1056,86 @@ rl.on("line", (line) => {
       }).catch((e: Error) => e);
       expect(err, scenario).toBeInstanceOf(AgyRevertPostCommitError);
       for (const p of [compact, full]) expect(readFileSync(p, "utf8"), scenario).toBe(original);
+    }
+  });
+
+  it("revertAgySession atomically truncates >100KiB multi-shard chunks/{transcript,transcript_full} across UTF-8 JSON boundaries, deletes excess tail shards, and fails closed on non-file chunk entries (#7727, #7732, #7733)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "as-agy-rev-chunks-"));
+    const geminiDir = join(dir, "gemini");
+    const home = join(geminiDir, "antigravity-cli");
+    const dbPath = join(home, "conversations", `${OLD_ID}.db`);
+    const steps = [
+      { idx: 0, stepType: 14 }, { idx: 1, stepType: 1 },
+      { idx: 2, stepType: 14 }, { idx: 3, stepType: 1 },
+      { idx: 4, stepType: 14 }, { idx: 5, stepType: 1 },
+    ];
+    createTypedStepsDb(dbPath, steps);
+    const compact = agyTranscript(home, OLD_ID);
+    const full = agyFullTranscript(home, OLD_ID);
+    const logDir = dirname(compact);
+    // Construct a >220 KiB transcript whose kept prefix (~120 KiB) crosses the 102,400-byte shard boundary right
+    // inside a multi-byte UTF-8 Chinese JSON string, while the full transcript spans 3 shards (00000000..00000002).
+    const chunkSize = 102_400;
+    const bigChinese = "中文分片边界校验测试数据".repeat(3_600); // ~129.6 KiB UTF-8
+    const trLines = steps.map((s) => JSON.stringify({
+      step_index: s.idx,
+      type: s.stepType === 14 ? "USER_INPUT" : "PLANNER_RESPONSE",
+      content: s.idx === 1 ? bigChinese : s.idx === 3 ? bigChinese : s.idx === 2 ? "second turn" : `step ${s.idx}`,
+    }));
+    const fullBytes = Buffer.from(`${trLines.join("\n")}\n`, "utf8");
+    const expectedBytes = Buffer.from(`${trLines.slice(0, 2).join("\n")}\n`, "utf8");
+    expect(fullBytes.length).toBeGreaterThan(chunkSize * 2);
+    expect(expectedBytes.length).toBeGreaterThan(chunkSize);
+    expect(expectedBytes.length).toBeLessThan(chunkSize * 2);
+    for (const [kind, p] of [["transcript", compact], ["transcript_full", full]] as const) {
+      mkdirSync(join(logDir, "chunks", kind), { recursive: true });
+      writeFileSync(p, fullBytes);
+      for (let off = 0, idx = 0; off < fullBytes.length; off += chunkSize, idx++) {
+        writeFileSync(join(logDir, "chunks", kind, `${String(idx).padStart(8, "0")}.jsonl`), fullBytes.subarray(off, Math.min(off + chunkSize, fullBytes.length)));
+      }
+    }
+
+    // 1) Non-file chunk entry (directory at chunk path) must abort BEFORE spawning agy (0 DB mutation).
+    const badChunk = join(logDir, "chunks", "transcript_full", "00000099.jsonl");
+    mkdirSync(badChunk);
+    let spawned = false;
+    await expect(revertAgySession({
+      agyBinary: "/fake/agy",
+      geminiDir,
+      sessionId: OLD_ID,
+      cwd: dir,
+      beforeStepIndex: 2,
+      expectedPromptText: "second turn",
+      spawnPty: (...args) => { spawned = true; return makeFakeRevertPty({ dbPath, items: ["a", "b", "c"], userStepByItem: [0, 2, 4] })(...args); },
+    })).rejects.toThrow(/分片文件不可读写/);
+    expect(spawned).toBe(false);
+    const { rmSync } = await import("node:fs");
+    rmSync(badChunk, { recursive: true, force: true });
+
+    await revertAgySession({
+      agyBinary: "/fake/agy",
+      geminiDir,
+      sessionId: OLD_ID,
+      cwd: dir,
+      beforeStepIndex: 2,
+      expectedPromptText: "second turn",
+      timeoutMs: 4_000,
+      spawnPty: makeFakeRevertPty({
+        dbPath,
+        items: ["step 0", "second turn", "step 4"],
+        mode: "ok",
+        userStepByItem: [0, 2, 4],
+      }),
+    });
+
+    for (const [kind, p] of [["transcript", compact], ["transcript_full", full]] as const) {
+      expect(readFileSync(p)).toEqual(expectedBytes);
+      const cdir = join(logDir, "chunks", kind);
+      const files = readdirSync(cdir).sort();
+      // 3 initial 102,400-byte shards shrink to 2 shards (preserving UTF-8 JSON line straddling byte 102,400) and shard 00000002 is deleted.
+      expect(files).toEqual(["00000000.jsonl", "00000001.jsonl"]);
+      expect(readFileSync(join(cdir, "00000000.jsonl")).length).toBe(chunkSize);
+      expect(Buffer.concat(files.map((f) => readFileSync(join(cdir, f))))).toEqual(expectedBytes);
     }
   });
 });
