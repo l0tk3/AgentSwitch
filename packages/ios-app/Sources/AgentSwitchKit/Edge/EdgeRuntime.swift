@@ -493,14 +493,18 @@ public actor EdgeRuntime {
             }
             var nextState = state
             var mutated = false
-            for (jobId, saved) in nextState.approvedSnapshots where saved.snapshot.targetOrigin != nil {
+            for (jobId, saved) in nextState.approvedSnapshots
+            where EdgeMobileCapabilities.requiresNetworkBinding(capabilityId: saved.snapshot.capabilityId, targetOrigin: saved.snapshot.targetOrigin) {
                 if saved.snapshot.networkEpoch != networkEpoch {
                     nextState.approvedSnapshots.removeValue(forKey: jobId)
                     mutated = true
                 }
             }
             let beforeGrants = nextState.savedGrants.count
-            nextState.savedGrants.removeAll { $0.targetOrigin != nil && $0.networkEpoch != networkEpoch }
+            nextState.savedGrants.removeAll {
+                EdgeMobileCapabilities.requiresNetworkBinding(capabilityId: $0.capabilityId, targetOrigin: $0.targetOrigin)
+                    && $0.networkEpoch != networkEpoch
+            }
             if nextState.savedGrants.count != beforeGrants { mutated = true }
             if mutated { _ = try? commit(nextState) }
 
@@ -912,7 +916,7 @@ public actor EdgeRuntime {
               job.resolvedCredentialVersion != "pending_device" else {
             return false
         }
-        if job.targetOrigin != nil || EdgeMobileCapabilities.isNetworkProbeCapability(job.capabilityId) {
+        if EdgeMobileCapabilities.requiresNetworkBinding(capabilityId: job.capabilityId, targetOrigin: job.targetOrigin) {
             guard localNetwork != .denied,
                   let net = networkEpoch,
                   !net.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -941,7 +945,7 @@ public actor EdgeRuntime {
             autoApprovingJobIds.insert(job.jobId)
             autoApproveTokens[job.jobId] = token
             autoApproveAttemptKeysByJob[job.jobId] = attemptKey
-            if job.targetOrigin != nil || EdgeMobileCapabilities.isNetworkProbeCapability(job.capabilityId) {
+            if EdgeMobileCapabilities.requiresNetworkBinding(capabilityId: job.capabilityId, targetOrigin: job.targetOrigin) {
                 autoApproveNetworkJobIds.insert(job.jobId)
             }
             let jobId = job.jobId
@@ -1010,8 +1014,10 @@ public actor EdgeRuntime {
             }
         }
 
+        let needsNetwork = EdgeMobileCapabilities.requiresNetworkBinding(capabilityId: job.capabilityId, targetOrigin: job.targetOrigin)
+
         // Pre-probe entry guard: if preempted before starting (lock/background/network switch/reconcile/cancel),
-        // release owned reservation so unlocking/reconnecting does not orphan the job (#7435, #7436, #7504 ①).
+        // release owned reservation so unlocking/reconnecting does not orphan the job (#7435, #7436, #7504 ①, #7864).
         guard !Task.isCancelled,
               canAcceptNow,
               isReconcileSynced,
@@ -1020,13 +1026,13 @@ public actor EdgeRuntime {
               autoApproveTokens[job.jobId] == token,
               partitionKey == expectedKey,
               !isCanceled(job.jobId),
-              (job.targetOrigin == nil || networkEpoch == expectedNetworkEpoch) else {
+              (!needsNetwork || networkEpoch == expectedNetworkEpoch) else {
             let needsResweep = !Task.isCancelled && canAcceptNow && isReconcileSynced
                 && reconcileGen != expectedReconcileGen
                 && gateEpoch == expectedGateEpoch
                 && autoApproveTokens[job.jobId] == token
                 && partitionKey == expectedKey
-                && (job.targetOrigin == nil || networkEpoch == expectedNetworkEpoch)
+                && (!needsNetwork || networkEpoch == expectedNetworkEpoch)
                 && !isCanceled(job.jobId)
             recycleOwnedPreemption()
             return needsResweep
@@ -1193,13 +1199,13 @@ public actor EdgeRuntime {
 
         if Task.isCancelled || !canAcceptNow || !isReconcileSynced || reconcileGen != expectedReconcileGen
             || gateEpoch != expectedGateEpoch || autoApproveTokens[job.jobId] != token
-            || (job.targetOrigin != nil && networkEpoch != expectedNetworkEpoch) {
+            || (needsNetwork && networkEpoch != expectedNetworkEpoch) {
             let needsResweep = !Task.isCancelled && canAcceptNow && isReconcileSynced
                 && reconcileGen != expectedReconcileGen
                 && gateEpoch == expectedGateEpoch
                 && autoApproveTokens[job.jobId] == token
                 && partitionKey == expectedKey
-                && (job.targetOrigin == nil || networkEpoch == expectedNetworkEpoch)
+                && (!needsNetwork || networkEpoch == expectedNetworkEpoch)
                 && !isCanceled(job.jobId)
             recycleOwnedPreemption()
             return needsResweep
@@ -1207,7 +1213,7 @@ public actor EdgeRuntime {
 
         guard partitionKey == expectedKey,
               !isCanceled(job.jobId),
-              (job.targetOrigin == nil || localNetwork != .denied),
+              (!needsNetwork || (localNetwork != .denied && !(networkEpoch?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true))),
               let liveJob = state.pendingJobs[job.jobId],
               liveJob.executionState == .pendingApproval,
               liveJob.pairingEpoch == expectedKey.pairingEpoch,
@@ -1621,17 +1627,18 @@ public actor EdgeRuntime {
         }
 
         let resolvedTargetIdentity = targetIdentity ?? job.targetIdentity
-        if let origin = job.targetOrigin {
+        let needsNetwork = EdgeMobileCapabilities.requiresNetworkBinding(capabilityId: job.capabilityId, targetOrigin: job.targetOrigin)
+        if needsNetwork {
             guard localNetwork != .denied else {
                 throw EdgeFailure(.edgeCapabilityUnavailable, localDetail: "local network permission denied")
             }
             guard let net = networkEpoch, !net.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 throw EdgeFailure(.edgeStaleEpoch, localDetail: "networkEpoch required for network capability approval")
             }
-            if origin.lowercased().hasPrefix("https://") {
-                guard let id = resolvedTargetIdentity, id.lowercased().hasPrefix("tls_sha256:") else {
-                    throw EdgeFailure(.edgeBadRequest, localDetail: "tls_sha256 targetIdentity is required before approving https targets")
-                }
+        }
+        if let origin = job.targetOrigin, origin.lowercased().hasPrefix("https://") {
+            guard let id = resolvedTargetIdentity, id.lowercased().hasPrefix("tls_sha256:") else {
+                throw EdgeFailure(.edgeBadRequest, localDetail: "tls_sha256 targetIdentity is required before approving https targets")
             }
         }
         let resolvedCredVersion = credentialVersion ?? job.resolvedCredentialVersion
@@ -1653,7 +1660,7 @@ public actor EdgeRuntime {
         let snapshot = EdgeApprovalSnapshot(
             requesterScope: job.requesterScope,
             pairingEpoch: job.pairingEpoch,
-            networkEpoch: job.targetOrigin != nil ? networkEpoch : nil,
+            networkEpoch: needsNetwork ? networkEpoch : nil,
             providerId: job.providerId,
             capabilityId: job.capabilityId,
             manifestHash: job.manifestHash,
@@ -1804,7 +1811,8 @@ public actor EdgeRuntime {
         // Persist local TTL grant ONLY AFTER valid approval reply, verified lease, execution actually started,
         // AND no newer approval or new `pending_approval` superseded this scope while `/approval` was in flight (#6773 ②, #6789 P0-3, #6791 ②, #6912 ②)
         let now = nowMs()
-        let allowsPersistentGrant = snapshot.targetOrigin == nil || snapshot.targetOrigin?.lowercased().hasPrefix("https://") == true
+        let allowsPersistentGrant = !EdgeMobileCapabilities.isRawL4NoCredentialOnly(job.capabilityId)
+            && (snapshot.targetOrigin == nil || snapshot.targetOrigin?.lowercased().hasPrefix("https://") == true)
         if started,
            allowsPersistentGrant,
            let mySeq = approvalScopeSeq,
@@ -1909,7 +1917,7 @@ public actor EdgeRuntime {
             throw EdgeFailure(.edgeExpired, localDetail: "saved approval or local grant expired before claim")
         }
         let claimNetworkEpoch: String?
-        if let origin = saved.snapshot.targetOrigin, !origin.isEmpty {
+        if EdgeMobileCapabilities.requiresNetworkBinding(capabilityId: job.capabilityId, targetOrigin: saved.snapshot.targetOrigin) {
             guard localNetwork != .denied else {
                 throw EdgeFailure(.edgeCapabilityUnavailable, localDetail: "local network permission denied before claim")
             }
@@ -2074,12 +2082,14 @@ public actor EdgeRuntime {
               saved.snapshot.paramsDigest == digest else {
             return false
         }
-        if let origin = saved.snapshot.targetOrigin, !origin.isEmpty {
+        if EdgeMobileCapabilities.requiresNetworkBinding(capabilityId: saved.snapshot.capabilityId, targetOrigin: saved.snapshot.targetOrigin) {
             guard let expectedNet = saved.snapshot.networkEpoch,
                   !expectedNet.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                   expectedNet == networkEpoch else {
                 return false
             }
+        }
+        if let origin = saved.snapshot.targetOrigin, !origin.isEmpty {
             if origin.lowercased().hasPrefix("https://") {
                 guard let pin = saved.snapshot.targetIdentity, pin.lowercased().hasPrefix("tls_sha256:") else {
                     return false
@@ -2149,9 +2159,9 @@ public actor EdgeRuntime {
         if job.cancelRequestedAt != nil || isCanceled(job.jobId) {
             throw EdgeFailure(.edgeExpired, localDetail: "job canceled before execution")
         }
-        if let expectedOrigin = saved.snapshot.targetOrigin, !expectedOrigin.isEmpty {
-            // Network capabilities require non-denied local network, unchanged exact networkEpoch,
-            // AND matching server-echoed `lease.networkEpoch` (#6727 ①, #6732 ③, #6737, #6744)
+        if EdgeMobileCapabilities.requiresNetworkBinding(capabilityId: saved.snapshot.capabilityId, targetOrigin: saved.snapshot.targetOrigin) {
+            // Network capabilities (including originless dns / tcp_batch) require non-denied local network,
+            // unchanged exact networkEpoch, AND matching server-echoed `lease.networkEpoch` (#6727 ①, #6732 ③, #6737, #6744, #7864)
             guard localNetwork != .denied else {
                 throw EdgeFailure(.edgeCapabilityUnavailable, localDetail: "local network permission denied before execution")
             }
@@ -2222,10 +2232,11 @@ public actor EdgeRuntime {
             throw err
         }
 
-        // Verify lease & parse ONLY `canonicalParamsJson` BEFORE starting execution (#6641/#6649/#6661/#6737)
+        // Verify lease & parse ONLY `canonicalParamsJson` BEFORE starting execution (#6641/#6649/#6661/#6737/#7864)
         let verifiedParams: [String: EdgeJSONValue]
         do {
-            let expectedLeaseNet = (saved.snapshot.targetOrigin?.isEmpty == false) ? saved.snapshot.networkEpoch : nil
+            let needsNet = EdgeMobileCapabilities.requiresNetworkBinding(capabilityId: saved.snapshot.capabilityId, targetOrigin: saved.snapshot.targetOrigin)
+            let expectedLeaseNet = needsNet ? saved.snapshot.networkEpoch : nil
             verifiedParams = try lease.verifyAndParseParams(
                 expectedJobId: job.jobId,
                 expectedPairingEpoch: key.pairingEpoch,
@@ -2270,7 +2281,7 @@ public actor EdgeRuntime {
             throw EdgeFailure(.edgeDenied, localDetail: "credentials are forbidden for \(job.capabilityId)")
         }
 
-        if saved.snapshot.targetOrigin != nil || EdgeMobileCapabilities.isNetworkProbeCapability(job.capabilityId) {
+        if EdgeMobileCapabilities.requiresNetworkBinding(capabilityId: job.capabilityId, targetOrigin: saved.snapshot.targetOrigin) {
             runningNetworkJobIds.insert(job.jobId)
         }
         if EdgeMobileCapabilities.isRawL4NoCredentialOnly(job.capabilityId) {

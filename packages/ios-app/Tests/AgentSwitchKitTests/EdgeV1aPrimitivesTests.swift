@@ -902,6 +902,113 @@ final class EdgeV1aPrimitivesTests: XCTestCase {
         XCTAssertLessThanOrEqual(afterFDs, baselineFDs + 2, "Open FDs grew unexpectedly (baseline=\(baselineFDs), after=\(afterFDs))")
     }
 
+    // MARK: - 9. Originless Network Capabilities (`dns`, `tcp_batch`) Permission & NetworkEpoch Binding (#7864)
+
+    func testOriginlessNetworkCapabilitiesRequirePermissionAndNetworkEpochAcrossLifecycle() async throws {
+        let fp = String(repeating: "d4", count: 32)
+        let canon = "{}"
+        let digest = EdgeCanonical.sha256Hex(canon)
+        let openGate = EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true)
+
+        for capId in [EdgeMobileCapabilities.dnsId, EdgeMobileCapabilities.tcpBatchId] {
+            let job = EdgePendingJob(
+                jobId: "perm-\(capId)",
+                providerId: "device:dev-1",
+                pairingEpoch: "pe-1",
+                dispatchEpoch: 0,
+                execLeaseIssued: false,
+                capabilityId: capId,
+                manifestHash: "mh-1",
+                requesterScope: "local:terminal:t1:s1",
+                targetOrigin: nil,
+                executionState: .pendingApproval,
+                deliveryState: .delivered,
+                createdAt: 1_000,
+                deadlineAt: 90_000,
+                effectiveRisk: .scopedRead,
+                method: nil,
+                targetIdentity: nil,
+                canonicalActionPath: capId,
+                impactSummary: "Originless network probe",
+                credentialRef: "none",
+                credentialVersion: "none",
+                paramsDigest: digest
+            )
+
+            // 1) Denied Local Network -> manual approve fails BEFORE submission (0 API calls)
+            let apiDenied = V1aCountingAPI(epoch: "pe-1", pendingJobs: [job], canonicalParams: canon)
+            let rtDenied = EdgeRuntime(
+                nodeFingerprint: fp,
+                deviceId: "dev-1",
+                api: apiDenied,
+                store: MemoryEdgePartitionStore(),
+                executor: V1aNoopExecutor(),
+                gate: openGate,
+                localNetwork: .denied,
+                networkEpoch: "net-A",
+                autoApproveNoCredential: false,
+                nowMs: { 2_000 }
+            )
+            _ = try await rtDenied.registerAndReconcile()
+            do {
+                _ = try await rtDenied.approve(jobId: job.jobId, allowApprovedPrivate: true)
+                XCTFail("\(capId) must reject approve when localNetwork == .denied")
+            } catch let err as EdgeFailure {
+                XCTAssertEqual(err.code, .edgeCapabilityUnavailable)
+            }
+            XCTAssertEqual(apiDenied.approvalBodies.count, 0)
+
+            // 2) Missing networkEpoch -> manual approve fails BEFORE submission (0 API calls)
+            let apiNoNet = V1aCountingAPI(epoch: "pe-1", pendingJobs: [job], canonicalParams: canon)
+            let rtNoNet = EdgeRuntime(
+                nodeFingerprint: fp,
+                deviceId: "dev-1",
+                api: apiNoNet,
+                store: MemoryEdgePartitionStore(),
+                executor: V1aNoopExecutor(),
+                gate: openGate,
+                localNetwork: .granted,
+                networkEpoch: nil,
+                autoApproveNoCredential: false,
+                nowMs: { 2_000 }
+            )
+            _ = try await rtNoNet.registerAndReconcile()
+            do {
+                _ = try await rtNoNet.approve(jobId: job.jobId, allowApprovedPrivate: true)
+                XCTFail("\(capId) must reject approve when networkEpoch == nil")
+            } catch let err as EdgeFailure {
+                XCTAssertEqual(err.code, .edgeStaleEpoch)
+            }
+            XCTAssertEqual(apiNoNet.approvalBodies.count, 0)
+
+            // 3) Valid approval freezes snapshot.networkEpoch == "net-A" AND network switch invalidates saved snapshot
+            let storeValid = MemoryEdgePartitionStore()
+            let apiValid = V1aCountingAPI(epoch: "pe-1", pendingJobs: [job], canonicalParams: canon)
+            let rtValid = EdgeRuntime(
+                nodeFingerprint: fp,
+                deviceId: "dev-1",
+                api: apiValid,
+                store: storeValid,
+                executor: V1aNoopExecutor(),
+                gate: openGate,
+                localNetwork: .granted,
+                networkEpoch: "net-A",
+                autoApproveNoCredential: false,
+                nowMs: { 2_000 }
+            )
+            _ = try await rtValid.registerAndReconcile()
+            _ = try await rtValid.approve(jobId: job.jobId, allowApprovedPrivate: true)
+            await rtValid.waitForAllRunningJobs()
+            XCTAssertEqual(apiValid.approvalBodies.count, 1)
+            XCTAssertEqual(apiValid.approvalBodies.first?.snapshot?.networkEpoch, "net-A", "\(capId) approval snapshot must bind networkEpoch")
+
+            // Switching to net-B clears any saved snapshot bound to net-A for this originless capability
+            await rtValid.updateNetwork(localNetwork: .granted, networkEpoch: "net-B")
+            let persistedAfterSwitch = try storeValid.load(for: EdgePartitionKey(nodeFingerprint: fp, deviceId: "dev-1", pairingEpoch: "pe-1"))
+            XCTAssertNil(persistedAfterSwitch.approvedSnapshots[job.jobId], "\(capId) saved snapshot must be invalidated on network switch")
+        }
+    }
+
     private static func countOpenFDs() -> Int {
         var count = 0
         for fd in Int32(0)..<Int32(256) {
@@ -1312,5 +1419,61 @@ private final class V1aMultiJobAPI: EdgeBackhaulAPI, @unchecked Sendable {
     func edgeSubmitResult(jobId: String, body: EdgeResultBody) async throws -> EdgeResultReply {
         resultsBox.withLock { $0.append((jobId: jobId, body: body)) }
         return EdgeResultReply(ok: true, deliveryAcked: true, alreadyTerminal: false, jobId: jobId, executionState: body.state)
+    }
+}
+
+private final class V1aCountingAPI: EdgeBackhaulAPI, @unchecked Sendable {
+    private let epoch: String
+    private let pendingJobs: [EdgePendingJob]
+    private let canonicalParams: String
+    private let bodiesBox = OSAllocatedUnfairLock<[EdgeApprovalBody]>(initialState: [])
+
+    var approvalBodies: [EdgeApprovalBody] { bodiesBox.withLock { $0 } }
+
+    init(epoch: String, pendingJobs: [EdgePendingJob], canonicalParams: String) {
+        self.epoch = epoch
+        self.pendingJobs = pendingJobs
+        self.canonicalParams = canonicalParams
+    }
+
+    func edgeRegisterProvider(_ body: EdgeRegisterBody) async throws -> EdgeRegisteredProvider {
+        EdgeRegisteredProvider(providerId: "device:dev-1", pairingEpoch: epoch, manifestHash: "mh-1")
+    }
+    func edgeHeartbeat(_ body: EdgeHeartbeatBody) async throws -> EdgeHeartbeatReply { EdgeHeartbeatReply(ok: true) }
+    func edgePendingJobs() async throws -> EdgePendingResponse {
+        EdgePendingResponse(snapshot: true, cursor: 10, pairingEpoch: epoch, jobs: pendingJobs)
+    }
+    func edgeStream(after cursor: Int) async throws -> (HTTPURLResponse, AsyncThrowingStream<Data, Error>) {
+        throw APIError.http(status: 500, message: "unused")
+    }
+    func edgeNoticeAck(jobId: String) async throws -> EdgeNoticeAckReply {
+        EdgeNoticeAckReply(ok: true, jobId: jobId, deliveryState: .delivered)
+    }
+    func edgeSubmitApproval(jobId: String, body: EdgeApprovalBody) async throws -> EdgeApprovalReply {
+        bodiesBox.withLock { $0.append(body) }
+        return EdgeApprovalReply(
+            ok: true,
+            jobId: jobId,
+            executionState: .accepted,
+            dispatchEpoch: 1,
+            lease: EdgeExecLease(
+                jobId: jobId,
+                approvalDigest: "ad-\(jobId)",
+                pairingEpoch: epoch,
+                networkEpoch: body.snapshot?.networkEpoch,
+                dispatchEpoch: 1,
+                leaseExpiresAt: 90_000,
+                canonicalParamsJson: canonicalParams
+            )
+        )
+    }
+    func edgeClaimJob(jobId: String, dispatchEpoch: Int) async throws -> EdgeClaimReply {
+        throw APIError.http(status: 500, message: "unused")
+    }
+    func edgeReportProgress(jobId: String, dispatchEpoch: Int, step: EdgeProgressStep) async throws -> EdgeProgressReply {
+        EdgeProgressReply(ok: true, jobId: jobId, executionState: .running, lastCompletedStep: step.rawValue)
+    }
+    func edgeSubmitResult(jobId: String, body: EdgeResultBody) async throws -> EdgeResultReply {
+        EdgeResultReply(ok: true, deliveryAcked: true, alreadyTerminal: false, jobId: jobId, executionState: body.state)
     }
 }

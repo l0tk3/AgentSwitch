@@ -154,7 +154,8 @@ public struct EdgeSavedGrant: Codable, Sendable, Equatable {
         paramsScopeDigest: String,
         credentialRef: String
     ) -> String {
-        let netPart = (targetOrigin?.isEmpty == false) ? (networkEpoch ?? "") : ""
+        let needsNet = EdgeMobileCapabilities.requiresNetworkBinding(capabilityId: capabilityId, targetOrigin: targetOrigin)
+        let netPart = needsNet ? (networkEpoch ?? "") : ""
         return [
             requesterScope,
             providerId,
@@ -204,6 +205,7 @@ public struct EdgeSavedGrant: Codable, Sendable, Equatable {
 
     /// Strict scope match for a server-issued `queued` job with a new `jobId` (#6773 ①).
     public func matches(_ job: EdgePendingJob, currentNetworkEpoch: String?, nowMs: Int64) -> Bool {
+        guard !EdgeMobileCapabilities.isRawL4NoCredentialOnly(capabilityId) else { return false }
         guard nowMs < expiresAtMs else { return false }
         guard !paramsScopeDigest.isEmpty,
               !actionPathScope.isEmpty,

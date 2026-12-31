@@ -94,6 +94,12 @@ public enum EdgeMobileCapabilities {
         }
     }
 
+    /// True whenever a capability requires Local Network permission check + non-empty `networkEpoch` binding
+    /// across approval submission, saved snapshot, network-switch invalidation, claim, and pre-exec verification (#7864).
+    public static func requiresNetworkBinding(capabilityId: String, targetOrigin: String?) -> Bool {
+        (targetOrigin?.isEmpty == false) || isNetworkProbeCapability(capabilityId)
+    }
+
     public static func manifests(localNetwork: EdgeLocalNetworkAvailability) -> [EdgeCapabilityManifest] {
         let netAvailability = localNetwork.runtimeAvailability
         return [
