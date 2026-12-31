@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -625,14 +625,15 @@ describe("Edge v1a: host_port primitives, error codes, /terminals/edge boundary,
     expect(engine.store.getJob(abortedJobId)?.executionState).toBe("canceled");
     expect(sseEvents.some((e) => e.event === "job_cancel_requested")).toBe(true);
 
-    // Also test real edgeCli.ts & dist/terminals/edgeCli.js subprocesses (list, describe, invoke, job, non-loopback rejection, SIGINT cleanup)
+    // Also test real edgeCli.ts (and dist/terminals/edgeCli.js when built) subprocesses (list, describe, invoke, job, non-loopback rejection, SIGINT cleanup)
     const cliEnv = {
       AGENTSWITCH_TERMINAL_URL: base,
       AGENTSWITCH_TERMINAL_ID: "termA",
       AGENTSWITCH_TERMINAL_HOOK_TOKEN: "hook-secret-A",
     };
 
-    for (const cliPath of [EDGE_CLI_SCRIPT, DIST_EDGE_CLI]) {
+    const cliPaths = existsSync(DIST_EDGE_CLI) ? [EDGE_CLI_SCRIPT, DIST_EDGE_CLI] : [EDGE_CLI_SCRIPT];
+    for (const cliPath of cliPaths) {
       const listOut = await runCli(cliPath, ["list", "--kind", "local"], cliEnv);
       expect(listOut.code, listOut.stderr).toBe(0);
       expect(JSON.parse(listOut.stdout).providers).toHaveLength(1);
@@ -659,9 +660,9 @@ describe("Edge v1a: host_port primitives, error codes, /terminals/edge boundary,
       expect(badUrlOut.stderr).toContain("loopback");
     }
 
-    // SIGINT mid-invoke on compiled edgeCli.js cancels pending mobile job & exits cleanly with 130
+    // SIGINT mid-invoke on edgeCli cancels pending mobile job & exits cleanly with 130
     const child = spawn(process.execPath, [
-      DIST_EDGE_CLI,
+      EDGE_CLI_SCRIPT,
       "invoke",
       "device:ph2",
       "mobile.net.tcp_batch",
@@ -1465,6 +1466,8 @@ describe("Edge v1a: host_port primitives, error codes, /terminals/edge boundary,
 
     let releaseStatus!: () => void;
     const statusGate = new Promise<void>((r) => { releaseStatus = r; });
+    let markStatusReceived!: () => void;
+    const statusReceived = new Promise<void>((r) => { markStatusReceived = r; });
     cleanups.push(() => releaseStatus());
     const roTools = new EdgeTools({ engine, scopeOf: () => ({ sessionEpoch: "S1", rooms: [] }) });
     const roApp = new Hono();
@@ -1473,6 +1476,7 @@ describe("Edge v1a: host_port primitives, error codes, /terminals/edge boundary,
       const body = (await c.req.json()) as { tool: string; args: Record<string, unknown> };
       if (holdFirst && body.tool === "edge_job" && body.args.action === "status") {
         holdFirst = false;
+        markStatusReceived();
         await statusGate;
       }
       return c.json(await roTools.call("term-ro", body.tool, body.args));
@@ -1482,7 +1486,7 @@ describe("Edge v1a: host_port primitives, error codes, /terminals/edge boundary,
     cleanups.push(() => new Promise<void>((r) => roServer.close(() => r())));
     const roPort = (roServer.address() as AddressInfo).port;
 
-    const child = spawn(process.execPath, [DIST_EDGE_CLI, "job", "status", inv.job.id], {
+    const child = spawn(process.execPath, [EDGE_CLI_SCRIPT, "job", "status", inv.job.id], {
       env: {
         PATH: process.env.PATH ?? "",
         AGENTSWITCH_TERMINAL_URL: `http://127.0.0.1:${roPort}`,
@@ -1491,7 +1495,7 @@ describe("Edge v1a: host_port primitives, error codes, /terminals/edge boundary,
       },
       stdio: ["ignore", "pipe", "pipe"],
     });
-    await new Promise((r) => setTimeout(r, 150));
+    await statusReceived;
     child.kill("SIGINT");
     const exitCode = await new Promise<number | null>((r) => child.once("exit", (code) => r(code)));
     expect(exitCode).toBe(130);
