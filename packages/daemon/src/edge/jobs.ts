@@ -569,8 +569,11 @@ export class EdgeEngine {
     const setting = this.store.setDeviceEnabled(deviceId, enabled);
     if (!enabled) {
       this.deviceDisableEpoch.set(deviceId, (this.deviceDisableEpoch.get(deviceId) ?? 0) + 1);
-      // Cancel any in-flight leased jobs on the disabled mobile provider BEFORE pushing `device_disabled` (#7848, #7870)
-      const activeMobile = this.store.listActiveUncanceledJobs({ providerId: `device:${deviceId}`, states: ["accepted", "running"] });
+      // Cancel any in-flight or disconnected reconciling leased jobs on the disabled mobile provider BEFORE pushing `device_disabled` (#7848, #7870, #7885)
+      const activeMobile = this.store.listActiveUncanceledJobs({
+        providerId: `device:${deviceId}`,
+        states: ["accepted", "running", "reconciling"],
+      });
       for (const mj of activeMobile) {
         this.store.requestCancel(mj.id, { actor: "local-admin", now: this.now() });
       }
@@ -1583,13 +1586,10 @@ export class EdgeEngine {
       pairingEpoch: setting.pairingEpoch,
       detach: () => {
         this.streams.delete(listener);
-        // Only mark jobs `reconciling` if THIS stream was the currently active connection (never on stale replaced detach; #6636 ③)
+        // Only mark jobs `reconciling` if THIS stream was the currently active connection (never on stale replaced detach; #6636 ③, uncapped #7885)
         const wasActive = this.registry.disconnectConnectionEpoch(providerId, connectionEpoch);
         if (wasActive && !this.stopped) {
-          const active = this.store.listJobs({ providerId, states: ["accepted", "running"] });
-          for (const j of active) {
-            this.store.markReconciling(j.id, { dispatchEpoch: j.dispatchEpoch, now: this.now() });
-          }
+          this.store.markProviderJobsReconciling(providerId, this.now());
         }
       },
     };

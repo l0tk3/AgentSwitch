@@ -1145,6 +1145,19 @@ export class EdgeStore {
     });
   }
 
+  /** CAS 5b: Bulk transition ALL active `accepted / running` jobs for a disconnected provider to `reconciling` (uncapped; #7885). */
+  markProviderJobsReconciling(providerId: string, now = this.now()): number {
+    return this.tx(() => {
+      const res = this.db.prepare(`
+        UPDATE edge_jobs
+        SET execution_state = 'reconciling', updated_at = ?
+        WHERE provider_id = ?
+          AND execution_state IN ('accepted', 'running')
+      `).run(now, providerId);
+      return Number(res.changes);
+    });
+  }
+
   /** CAS 6: Terminal convergence (`accepted / running / reconciling → terminal`, NO `deadline_at > now` check!).
    *  Requires matching `(dispatchEpoch, pairingEpoch)` even on duplicate terminal ACK (#6636 ③). */
   completeTerminal(jobId: string, opts: {

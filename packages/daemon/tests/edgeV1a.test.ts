@@ -1574,4 +1574,65 @@ describe("Edge v1a: host_port primitives, error codes, /terminals/edge boundary,
       .events.filter((e) => e.eventType === "job_cancel_requested" && e.jobId === leased.job.id).length;
     expect(leasedEventsAfter).toBe(1);
   }, 15_000);
+
+  it("#7885: detach transitions >100 leases to reconciling and setDeviceEnabled(false) marks disconnected reconciling leases once", async () => {
+    const engine = new EdgeEngine({ home: mkHome() });
+    engine.start();
+    cleanups.push(() => engine.stop());
+
+    const reg = engine.registerMobileProvider({
+      deviceId: "ph-rec",
+      deviceName: "Recon Phone",
+      platform: "ios",
+      capabilities: [makeRawCapability("mobile.net.tcp_batch")],
+      canAcceptNewJob: true,
+      networkEpoch: "wifi-rec",
+    });
+
+    const ids: string[] = [];
+    for (let i = 0; i < 101; i++) {
+      const { job } = await engine.invoke({
+        requesterScope: `local:terminal:tr-${i}:s1`,
+        requesterTerminalId: `tr-${i}`,
+        requesterSessionEpoch: "s1",
+        providerId: "device:ph-rec",
+        capabilityId: "mobile.net.tcp_batch",
+        params: { targets: [{ ip: "192.168.1.1", port: 80 }] },
+        idempotencyKey: `rec-${i}`,
+        waitSec: 0,
+      });
+      const meta = engine.getPendingForDevice("ph-rec").jobs.find((j) => j.jobId === job.id)! as { paramsDigest: string };
+      engine.mobileApproval("ph-rec", job.id, {
+        decision: "approve",
+        snapshot: {
+          requesterScope: `local:terminal:tr-${i}:s1`,
+          pairingEpoch: reg.pairingEpoch,
+          networkEpoch: "wifi-rec",
+          providerId: "device:ph-rec",
+          capabilityId: "mobile.net.tcp_batch",
+          manifestHash: reg.manifestHash,
+          paramsDigest: meta.paramsDigest,
+          credentialRef: "none",
+          credentialVersion: "none",
+        },
+      });
+      ids.push(job.id);
+    }
+
+    const stream = engine.attachDeviceStream({ deviceId: "ph-rec", afterSeq: 0, send: () => {}, close: () => {} });
+    stream.detach();
+    expect(ids.filter((id) => engine.store.getJob(id)?.executionState === "reconciling")).toHaveLength(101);
+
+    const cursorBefore = engine.store.getDeviceSetting("ph-rec")!.eventSeq;
+    engine.setDeviceEnabled("ph-rec", false);
+    engine.setDeviceEnabled("ph-rec", true);
+    engine.setDeviceEnabled("ph-rec", false);
+
+    expect(ids.filter((id) => engine.store.getJob(id)?.cancelRequestedAt !== null)).toHaveLength(101);
+    expect(ids.filter((id) => engine.store.getJob(id)?.executionState === "reconciling")).toHaveLength(101);
+    const cancelEvs = engine.store
+      .listEventsAfter("ph-rec", reg.pairingEpoch, cursorBefore)
+      .events.filter((e) => e.eventType === "job_cancel_requested");
+    expect(cancelEvs).toHaveLength(101);
+  }, 15_000);
 });
