@@ -450,7 +450,7 @@ export class SeatRewind {
           // For in-place revert, wait until the old `agy` process actually exits and releases its lock before touching DB.
           const stopped = await org.stop(seat.terminal!, false, useInPlaceRevert);
           const afterStop = this.d.host()?.get(seat.terminal!);
-          if (!stopped && afterStop?.status !== "exited") {
+          if (!stopped && (useInPlaceRevert || afterStop?.status !== "exited")) {
             await cleanupFork();
             return { handle, ok: false, error: "原终端未能停止，已取消退回" };
           }
@@ -534,26 +534,18 @@ export class SeatRewind {
             }
             throw err;
           }
-          if (!this.seatStillMatches(roomId, handle, seat.terminal, session.id, seat.member)) {
-            return { handle, ok: false, error: "成员会话已变更，已取消退回" };
-          }
-          if (this.otherLiveTerminalHoldingSession(session.id, undefined)) {
-            return { handle, ok: false, error: "另一个终端正在使用该 Antigravity 会话，请先关闭后再退回" };
-          }
         }
 
         const targetId = made!.id;
         const inPlace = targetId === session.id;
         this.d.noteProfile(targetId, session.profile ?? null, "agy");
 
-        // For in-place revert, the DB and transcripts are ALREADY truncated before `org.resume` runs. Sync primary
-        // and sibling redelivery receipts NOW so a subsequent `resume` failure (e.g. 503) still preserves redelivery
-        // when the user manually resumes `SID` later (#7705).
+        // For in-place revert, the DB and transcripts are ALREADY truncated before `org.resume` runs. Sync every
+        // still-matching sibling seat independently FIRST (even if the primary seat left or was replaced during
+        // `revertAgy`, #7712), then sync the primary seat if it still matches, BEFORE `org.resume` (#7705).
         let allRebound = true;
         let inPlaceDone: (Rewound & { readonly cut: Cut; readonly missed: readonly number[] }) | null = null;
         if (inPlace) {
-          const drainedHanded = agyCutAtPoint(lines, cut.beforeStep, room.name)!.handed;
-          inPlaceDone = finish({ ...cut, handed: drainedHanded }, "", path, cut.line);
           for (const o of elsewhere) {
             if (!this.seatStillMatches(o.room, o.handle, o.terminal, session.id, o.member)) continue;
             try {
@@ -565,6 +557,14 @@ export class SeatRewind {
             } catch {
               allRebound = false;
             }
+          }
+          if (!this.seatStillMatches(roomId, handle, seat.terminal, session.id, seat.member)) {
+            return { handle, ok: false, error: "对话已退回，但成员会话已变更，已保留当前席位" };
+          }
+          const drainedHanded = agyCutAtPoint(lines, cut.beforeStep, room.name)!.handed;
+          inPlaceDone = finish({ ...cut, handed: drainedHanded }, "", path, cut.line);
+          if (this.otherLiveTerminalHoldingSession(session.id, undefined)) {
+            return { handle, ok: false, error: "对话已退回，但另一个终端正在使用该 Antigravity 会话，请先关闭后再恢复" };
           }
         }
 
@@ -581,7 +581,7 @@ export class SeatRewind {
         if (!this.seatStillMatches(roomId, handle, seat.terminal, session.id, seat.member, inPlace ? started.id : undefined)) {
           try { await org.stop(started.id); } catch { /* best effort */ }
           await cleanupFork();
-          return { handle, ok: false, error: "成员会话已变更，已取消退回" };
+          return { handle, ok: false, error: inPlace ? "对话已退回，但成员会话已变更，已保留当前席位" : "成员会话已变更，已取消退回" };
         }
         const now = this.d.host()?.get(started.id);
         const resumedWas = (now ? this.d.wasOf(now) : null) ?? seat.was!;
@@ -932,7 +932,7 @@ export class SeatRewind {
           // For in-place revert, wait until the old `agy` process actually exits and releases its lock before touching DB.
           const stopped = await org.stop(terminal, false, useInPlaceRevert);
           const afterStop = this.d.host()?.get(terminal);
-          if (!stopped && afterStop?.status !== "exited") {
+          if (!stopped && (useInPlaceRevert || afterStop?.status !== "exited")) {
             await cleanupFork();
             throw new RoomError(409, "原终端未能停止，已取消退回");
           }
@@ -1007,12 +1007,6 @@ export class SeatRewind {
             }
             throw err instanceof RoomError ? err : new RoomError(409, err instanceof Error ? err.message : String(err));
           }
-          if (sits.length > 0 && !sits.some(({ room, seat }) => this.seatStillMatches(room.id, seat.handle, terminal, session.id, seat.member))) {
-            throw new RoomError(409, "成员会话已变更，已取消退回");
-          }
-          if (this.otherLiveTerminalHoldingSession(session.id, undefined)) {
-            throw new RoomError(409, "另一个终端正在使用该 Antigravity 会话，请先关闭后再退回");
-          }
         }
 
         const targetId = made!.id;
@@ -1021,8 +1015,8 @@ export class SeatRewind {
 
         let allRebound = true;
         if (inPlace) {
-          // Sync redelivery receipts BEFORE `org.resume` so a resume failure (e.g. 503) still preserves redelivery
-          // once the user manually resumes `SID` later (#7705).
+          // Sync redelivery receipts for every still-matching seat BEFORE checking seat/holder exits or calling
+          // `org.resume`, so a post-commit leave, conflicting holder, or resume 503 never drops redelivery (#7705, #7712).
           for (const { room, seat } of sits) {
             if (!this.seatStillMatches(room.id, seat.handle, terminal, session.id, seat.member)) continue;
             try {
@@ -1033,6 +1027,12 @@ export class SeatRewind {
             } catch {
               allRebound = false;
             }
+          }
+          if (sits.length > 0 && !sits.some(({ room, seat }) => this.seatStillMatches(room.id, seat.handle, terminal, session.id, seat.member))) {
+            throw new RoomError(409, "对话已退回，但成员会话已变更，已保留当前席位");
+          }
+          if (this.otherLiveTerminalHoldingSession(session.id, undefined)) {
+            throw new RoomError(409, "对话已退回，但另一个终端正在使用该 Antigravity 会话，请先关闭后再恢复");
           }
         }
 

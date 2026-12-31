@@ -229,11 +229,13 @@ export function pickerPreviewMatches(selectedText: string, expectedPromptText?: 
 type AgyDbState = {
   readonly steps: readonly AgyStepSignature[];
   readonly payloadDigest: string;
+  readonly prefixDigest: string;
 };
 
-/** Reads all `(idx, step_type)` rows plus a SHA-256 digest of `step_payload` (when present) from an `agy` SQLite DB so
- *  we can both verify exact truncation and confirm whether a failed rewind left the DB genuinely untouched. */
-function readAgyDbState(dbPath: string): AgyDbState | null {
+/** Reads all `(idx, step_type)` rows plus SHA-256 digests of `step_payload` (full table and `< beforeStepIndex`
+ *  prefix) from an `agy` SQLite DB so we verify both kept-prefix payload integrity on success and byte-for-byte
+ *  unchanged DB before allowing caller recovery on failure (#7697, #7712). */
+function readAgyDbState(dbPath: string, beforeStepIndex?: number): AgyDbState | null {
   if (!existsSync(dbPath)) return null;
   let db: DatabaseSync | null = null;
   try {
@@ -246,21 +248,27 @@ function readAgyDbState(dbPath: string): AgyDbState | null {
       : db.prepare("SELECT idx, step_type FROM steps ORDER BY idx ASC").all()
     ) as { idx?: unknown; step_type?: unknown; step_payload?: unknown }[];
     const steps: AgyStepSignature[] = [];
-    const hash = createHash("sha256");
+    const fullHash = createHash("sha256");
+    const prefixHash = createHash("sha256");
+    const feed = (h: ReturnType<typeof createHash>, idx: number, stepType: number, p: unknown) => {
+      h.update(`${idx}:${stepType}:`);
+      if (hasPayload) {
+        if (p instanceof Uint8Array) h.update(`b${p.byteLength}:`).update(p);
+        else if (typeof p === "string") h.update(`s${p.length}:${p}`);
+        else h.update("null");
+      }
+      h.update("\n");
+    };
     for (const r of rows) {
       const idx = Number(r.idx), stepType = Number(r.step_type);
       if (!Number.isInteger(idx) || !Number.isInteger(stepType)) return null;
       steps.push({ idx, stepType });
-      hash.update(`${idx}:${stepType}:`);
-      if (hasPayload) {
-        const p = r.step_payload;
-        if (p instanceof Uint8Array) hash.update(`b${p.byteLength}:`).update(p);
-        else if (typeof p === "string") hash.update(`s${p.length}:${p}`);
-        else hash.update("null");
+      feed(fullHash, idx, stepType, r.step_payload);
+      if (beforeStepIndex !== undefined && idx < beforeStepIndex) {
+        feed(prefixHash, idx, stepType, r.step_payload);
       }
-      hash.update("\n");
     }
-    return { steps, payloadDigest: hash.digest("hex") };
+    return { steps, payloadDigest: fullHash.digest("hex"), prefixDigest: prefixHash.digest("hex") };
   } catch {
     return null;
   } finally {
@@ -307,7 +315,7 @@ export async function revertAgySession(opts: AgyRevertOptions): Promise<AgyRever
   const srcDb = join(home, "conversations", `${opts.sessionId}.db`);
   if (!existsSync(srcDb)) throw new Error("找不到该 Antigravity 会话的数据库文件");
 
-  const initialState = readAgyDbState(srcDb);
+  const initialState = readAgyDbState(srcDb, opts.beforeStepIndex);
   const allSteps = initialState?.steps ?? null;
   const expectedPrefix = allSteps ? allSteps.filter((s) => s.idx < opts.beforeStepIndex) : null;
   if (!initialState || !allSteps || !expectedPrefix || expectedPrefix.length === 0) {
@@ -606,15 +614,27 @@ export async function revertAgySession(opts: AgyRevertOptions): Promise<AgyRever
     throw new AgyRevertPostCommitError("agy 退回进程未确认退出，已中止同步并取消自动恢复，请检查会话状态");
   }
 
+  // Helper has confirmed exit and flushed SQLite WAL; inspect final DB state unconditionally (even for pre-Enter
+  // aborts) so callers only auto-resume when the DB is proven byte-for-byte unchanged (#7697, #7698, #7712).
+  const postState = readAgyDbState(srcDb);
+  const dbUnchanged =
+    postState !== null &&
+    stepsEqual(postState.steps, initialState.steps) &&
+    postState.payloadDigest === initialState.payloadDigest;
+
   if (!enterSent) {
     cleanupStaged();
+    if (!dbUnchanged) {
+      throw new AgyRevertPostCommitError("agy 取消退回后数据库内容已变更或不可读，已取消自动恢复，请检查会话状态");
+    }
     throw preExitError ?? new Error("agy 退回未执行");
   }
 
-  // Helper has confirmed exit and flushed SQLite WAL; inspect the final DB state once before committing staged
-  // transcripts or classifying errors (#7697, #7698). Only a confirmed unchanged DB permits caller recovery.
-  const postState = readAgyDbState(srcDb);
-  if (preExitError === null && postState !== null && stepsEqual(postState.steps, expectedPrefix)) {
+  const prefixMatches =
+    postState !== null &&
+    stepsEqual(postState.steps, expectedPrefix) &&
+    postState.payloadDigest === initialState.prefixDigest;
+  if (preExitError === null && prefixMatches) {
     try {
       for (const s of stagedTranscripts) {
         renameSync(s.tmp, s.path);
@@ -628,11 +648,7 @@ export async function revertAgySession(opts: AgyRevertOptions): Promise<AgyRever
   }
 
   cleanupStaged();
-  if (
-    postState !== null &&
-    stepsEqual(postState.steps, initialState.steps) &&
-    postState.payloadDigest === initialState.payloadDigest
-  ) {
+  if (dbUnchanged) {
     throw preExitError ?? new Error("agy 未按指定回退点完成对话截断，请重试");
   }
   throw new AgyRevertPostCommitError(

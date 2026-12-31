@@ -1576,6 +1576,21 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
     try {
       const own = transcript && before ? host.ownSession(id) : null;
       if (own || (wait && before)) await host.stopped(id);
+      // For in-place agy rewind (`wait=1` while holding `agy:<id>`), verify the stopped PTY actually exited on the
+      // expected session and note any un-noted local seat (including direct `rooms/kit.ts` additions) BEFORE
+      // `host.remove(id)` drops `host.get(id)` (#7715, #7717).
+      if (wait && before?.harness === "agy" && before.agentSessionId && starting.has(`agy:${before.agentSessionId}`)) {
+        const stopped = host.get(id);
+        if (!stopped || stopped.status !== "exited" || stopped.agentSessionId !== before.agentSessionId) {
+          return c.json({ error: "原终端仍在运行或会话已变更，已取消退回" }, 409);
+        }
+        const session = seatSessionOf(stopped);
+        if (session && deps.rooms) {
+          for (const { room, seat } of deps.rooms.roomsOf(id)) {
+            if (seat.kind === "session" && !seat.remote && !seat.session) deps.rooms.note(room.id, seat.handle, session);
+          }
+        }
+      }
       const info = host.remove(id);
       // Codex's record names a picture sent to it by its place in this folder: a copy outlives the folder
       // (docs/simple-view-v0.md §4). Claude Code keeps the picture in its own record. A picture that could not be

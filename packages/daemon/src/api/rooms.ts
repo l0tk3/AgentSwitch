@@ -38,7 +38,7 @@ import { rangeOf, viewerFor } from "./browse.js";
 import { LIFETIME_MAX_MS, LIFETIME_MIN_MS } from "../rooms/lifetime.js";
 import { roomOrg } from "./roomOrg.js";
 import { closeSeat, dissolveRoom, owesHandoff } from "../rooms/kit.js";
-import { parseBody, versionedJson, type ApiDeps } from "./shared.js";
+import { parseBody, sessionLocks, versionedJson, type ApiDeps } from "./shared.js";
 import { hostname } from "node:os";
 import { exportRoom, importRoom } from "../rooms/carry.js";
 import { recalledLine } from "./roomRewind.js";
@@ -386,7 +386,22 @@ export function mountRooms(app: Hono, deps: ApiDeps): void {
     if (!info) throw new RoomError(404, "这个节点上没有这个会话");
     if (info.status === "exited") throw new RoomError(409, "这个会话已经结束，恢复之后再拉进来");
     if (info.attachedBg) throw new RoomError(409, "Claude 后台查看终端不能加入群聊");
-    return rooms.seat(roomId, { terminal, was: wasOf(info), ...(canAdd === undefined ? {} : { canAdd }) });
+    if (info.harness === "agy") {
+      const agyId = info.agentSessionId ?? info.resumedFrom ?? null;
+      if (agyId && sessionLocks(deps).has(`agy:${agyId}`)) {
+        throw new RoomError(409, "这个 Antigravity 会话正在退回中，请稍后再拉入群聊");
+      }
+    }
+    const seated = rooms.seat(roomId, { terminal, was: wasOf(info), ...(canAdd === undefined ? {} : { canAdd }) });
+    // Persist verified agy session on creation so a terminal removed before `follow()` never leaves an un-noted seat (#7715).
+    const verifiedSession = info.harness === "agy" ? sessionOf(info) : null;
+    if (verifiedSession) {
+      try {
+        rooms.note(roomId, seated.handle, verifiedSession);
+      } catch { /* best effort */ }
+      return rooms.get(roomId).seats.find((s) => s.handle === seated.handle) ?? seated;
+    }
+    return seated;
   };
 
   // The dispatch desk first (调度台), then the newest talked-in.

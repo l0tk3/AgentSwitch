@@ -8,7 +8,9 @@ import { DatabaseSync } from "node:sqlite";
 import { Hono } from "hono";
 import { describe, expect, it } from "vitest";
 import { SeatRewind, type RewindDeps } from "../src/api/roomRewind.js";
+import { mountRooms } from "../src/api/rooms.js";
 import { mountSessions } from "../src/api/sessions.js";
+import type { ApiDeps } from "../src/api/shared.js";
 import { follow } from "../src/rooms/follow.js";
 import {
   agyCutAtPoint,
@@ -1014,6 +1016,48 @@ rl.on("line", (line) => {
       }
     }
   }, 20_000);
+  it("revertAgySession detects kept-prefix payload mutation and pre-Enter DB mutation as AgyRevertPostCommitError (#7712)", async () => {
+    for (const scenario of ["changed-prefix", "changed-before-enter"] as const) {
+      const dir = mkdtempSync(join(tmpdir(), `as-agy-rev-${scenario}-`));
+      const geminiDir = join(dir, "gemini");
+      const home = join(geminiDir, "antigravity-cli");
+      const dbPath = join(home, "conversations", `${OLD_ID}.db`);
+      const steps = [
+        { idx: 0, stepType: 14 }, { idx: 1, stepType: 1 },
+        { idx: 2, stepType: 14 }, { idx: 3, stepType: 1 },
+      ];
+      createTypedStepsDb(dbPath, steps);
+      const compact = agyTranscript(home, OLD_ID);
+      const full = agyFullTranscript(home, OLD_ID);
+      const original = `${steps.map((s) => JSON.stringify({ step_index: s.idx, type: s.stepType === 14 ? "USER_INPUT" : "PLANNER_RESPONSE", content: `step ${s.idx}` })).join("\n")}\n`;
+      for (const p of [compact, full]) {
+        mkdirSync(dirname(p), { recursive: true });
+        writeFileSync(p, original);
+      }
+      const err = await revertAgySession({
+        agyBinary: "/fake/agy",
+        geminiDir,
+        sessionId: OLD_ID,
+        cwd: dir,
+        beforeStepIndex: 2,
+        expectedPromptText: scenario === "changed-before-enter" ? "mismatched preview" : "second turn",
+        timeoutMs: 2_000,
+        spawnPty: makeFakeRevertPty({
+          dbPath,
+          items: ["first turn", "second turn"],
+          mode: "ok",
+          userStepByItem: [0, 2],
+          onBeforeExit: () => {
+            const live = new DatabaseSync(dbPath);
+            live.exec("UPDATE steps SET step_payload = X'07' WHERE idx = 0");
+            live.close();
+          },
+        }),
+      }).catch((e: Error) => e);
+      expect(err, scenario).toBeInstanceOf(AgyRevertPostCommitError);
+      for (const p of [compact, full]) expect(readFileSync(p, "utf8"), scenario).toBe(original);
+    }
+  });
 });
 
 describe("SeatRewind end-to-end for agy", () => {
@@ -1745,7 +1789,7 @@ describe("SeatRewind end-to-end for agy", () => {
     }
   });
 
-  it("preserves replacement seat and never deletes OLD_ID if seat changes during revertAgy", async () => {
+  it("preserves replacement seat, still redelivers intact sibling rooms, and never deletes OLD_ID if primary seat changes during revertAgy (#7712)", async () => {
     const s = setupSeat(
       async () => { throw new AgySubagentForkUnsupportedError(); },
       false,
@@ -1755,9 +1799,16 @@ describe("SeatRewind end-to-end for agy", () => {
         return { id: OLD_ID };
       },
     );
+    const siblingSeq = s.store.post(s.otherRoom.id, { from: "you", text: "sibling work", to: [s.otherHandle] }).seq;
+    s.store.setReceipt(s.otherRoom.id, siblingSeq, s.otherHandle, null);
+    writeFileSync(
+      s.transcriptPath,
+      `${readFileSync(s.transcriptPath, "utf8")}${JSON.stringify({ step_index: 20, source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", created_at: ts(20), content: `<USER_REQUEST>\n${roomEnv("design", siblingSeq, "sibling work")}\n</USER_REQUEST>` })}\n`,
+    );
     const res = await s.rewind.recall(s.room.id, 4);
-    expect(res.rewound[0]).toMatchObject({ ok: false, error: "成员会话已变更，已取消退回" });
+    expect(res.rewound[0]).toMatchObject({ ok: false, error: expect.stringMatching(/成员会话已变更/) });
     expect(s.store.get(s.room.id).seats.find((x) => x.handle === s.dev)).toMatchObject({ terminal: "replacement", session: { id: "replacement-session" } });
+    expect(s.store.get(s.otherRoom.id).receipts[siblingSeq]?.[s.otherHandle]).toBe("sent");
     expect(s.events).not.toContain(`POST /terminals/resume ${OLD_ID}`);
     expect(s.events).not.toContain(`DELETE /sessions/agy/${OLD_ID}`);
   });
@@ -1901,5 +1952,60 @@ describe("SeatRewind end-to-end for agy", () => {
         }
       }
     }
+  });
+
+  it("mountRooms rejects seating an agy terminal while its in-place rewind lock is held and notes agy session on creation (#7715)", async () => {
+    let lockedSeatStatus = 0;
+    const s = setupSeat(
+      async () => { throw new AgySubagentForkUnsupportedError(); },
+      false,
+      async () => ({ id: OLD_ID }),
+    );
+    const extraRoom = s.store.create({ name: "extra" });
+    const beforeRoom = s.store.create({ name: "before" });
+    const app = new Hono();
+    const rewindHost = (s.rewind as unknown as { d: { host: () => TerminalHost } }).d.host();
+    // Populate minimal `TerminalInfo` fields used by `mountRooms` (`notices`, `name`, object `profile`).
+    s.infos.set("t-agy-1", {
+      ...s.infos.get("t-agy-1")!,
+      name: "dev",
+      notices: [],
+      profile: { id: "work-key", name: "work-key" },
+    } as unknown as TerminalInfo);
+    const deps = {
+      rooms: s.store,
+      seatRewind: s.rewind,
+      terminals: { host: rewindHost, audit: { record() {} }, agents: ["agy"], elsewhere: async () => null },
+    } as unknown as ApiDeps;
+    mountRooms(app, deps);
+
+    // Before rewind: seating `t-agy-1` succeeds (201) AND immediately notes `OLD_ID` onto the seat.
+    const beforeRes = await app.request(`/rooms/${beforeRoom.id}/seats`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ terminal: "t-agy-1" }),
+    });
+    expect(beforeRes.status).toBe(201);
+    expect(s.store.get(beforeRoom.id).seats.find((x) => x.kind === "session" && x.left === undefined)?.session?.id).toBe(OLD_ID);
+
+    // During `DELETE /terminals/t-agy-1?wait=1` drain (while `agy:<OLD_ID>` lock is held and `t-agy-1` is still exiting):
+    // seating `t-agy-1` in a new room MUST return 409 and create no seat.
+    const d = (s.rewind as unknown as { d: { callLocal: (m: string, p: string, b?: unknown) => Promise<{ status: number; body: unknown }> } }).d;
+    const orig = d.callLocal;
+    d.callLocal = async (m, p, b) => {
+      if (m === "DELETE" && p === "/terminals/t-agy-1?wait=1") {
+        const res = await app.request(`/rooms/${extraRoom.id}/seats`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ terminal: "t-agy-1" }),
+        });
+        lockedSeatStatus = res.status;
+      }
+      return orig(m, p, b);
+    };
+    const rec = await s.rewind.recall(s.room.id, 4);
+    expect(rec.rewound[0]?.ok).toBe(true);
+    expect(lockedSeatStatus).toBe(409);
+    expect(s.store.get(extraRoom.id).seats.find((x) => x.kind === "session" && x.left === undefined)).toBeUndefined();
   });
 });
