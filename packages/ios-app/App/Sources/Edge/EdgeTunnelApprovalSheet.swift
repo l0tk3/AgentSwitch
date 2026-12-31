@@ -123,7 +123,7 @@ struct EdgeTunnelApprovalSheet: View {
         } header: {
             SectionLabel("Tunnel Scope & Limits")
         } footer: {
-            Text("默认不阻止息屏，仅对本次请求生效。未锁屏短暂切后台最多宽限 25 秒，锁屏或 App 上锁立即断开；可随时通过顶部横幅或灵动岛/锁屏实时活动一键停止。")
+            Text("默认不阻止息屏，仅对本次请求生效。未锁屏短暂切后台最多宽限 25 秒，锁屏或 App 上锁立即断开；可随时通过顶部横幅或灵动岛/锁屏实时活动一键停止（将同步撤销全部活跃及建立中隧道）。")
         }
     }
 

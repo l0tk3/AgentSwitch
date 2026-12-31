@@ -1535,6 +1535,54 @@ final class EdgeV1bTunnelTests: XCTestCase {
         XCTAssertFalse(gate.isCurrentEnd(endGen2), "Stale endAll(gen2) must see it was superseded by sync(gen3)")
         XCTAssertFalse(gate.shouldEnd(activityId: "fresh-act-3", forEndGen: endGen2), "Stale endAll(gen2) MUST NOT clobber newer round's fresh-act-3")
         XCTAssertTrue(gate.shouldEndAfterSupersededSync(activityId: "dup-act-1", forSyncGen: syncGen1), "Superseded duplicate distinct from fresh-act-3 SHOULD be cleaned")
+
+        // #8044: Two consecutive endAll reservations (A from revokeAndEndLiveActivityBeforeReleasingBgTask, then B
+        // from empty snapshot emitted during revoke) with NO intervening sync MUST NOT short-circuit A before actual
+        // dismissal / bounded timeout completes, AND a prior-epoch endAll before a later sync MUST still be rejected!
+        for (stubDelayMs, expectEndDoneBeforeRelease) in [(60, true), (900, false)] {
+            let g2 = EdgeTunnelLiveActivityEpochGate()
+            _ = g2.beginSync()
+            let endA = g2.beginEndAll()
+            let endB = g2.beginEndAll() // consecutive empty snapshot during revoke — NO intervening sync
+            XCTAssertTrue(g2.isCurrentEnd(endA), "Consecutive endB without sync must NOT invalidate endA")
+            XCTAssertTrue(g2.shouldEnd(activityId: "card-1", forEndGen: endA))
+            XCTAssertTrue(g2.isCurrentEnd(endB))
+
+            let events = OSAllocatedUnfairLock<[String]>(initialState: [])
+            let rel = EdgeTunnelOneShotRelease<Int>(handle: 7, invalid: 0) { _ in
+                events.withLock { $0.append("release") }
+            }
+            let t0 = ContinuousClock.now
+            await EdgeTunnelBoundedWait.runWithTimeout(timeoutSeconds: 0.18) {
+                guard g2.isCurrentEnd(endA), g2.shouldEnd(activityId: "card-1", forEndGen: endA) else { return }
+                events.withLock { $0.append("end-start") }
+                await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+                    DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(stubDelayMs)) { c.resume() }
+                }
+                events.withLock { $0.append("end-done") }
+            }
+            XCTAssertTrue(rel.releaseOnce())
+            XCTAssertFalse(rel.releaseOnce())
+            let dt = t0.duration(to: .now)
+            let dtSec = Double(dt.components.seconds) + Double(dt.components.attoseconds) / 1e18
+            let log = events.withLock { $0 }
+            if expectEndDoneBeforeRelease {
+                XCTAssertEqual(log, ["end-start", "end-done", "release"], "Fast cleanup after double endAll must finish end BEFORE release")
+                XCTAssertGreaterThanOrEqual(dtSec, 0.04)
+            } else {
+                XCTAssertEqual(log.first, "end-start", "Slow cleanup after double endAll must start end BEFORE release")
+                XCTAssertTrue(log.contains("release"))
+                XCTAssertGreaterThanOrEqual(dtSec, 0.14, "Must wait until bounded timeout before release (not <1ms short-circuit)")
+                XCTAssertLessThan(dtSec, 0.55)
+            }
+
+            // After a new sync + later end, stale endA from the prior epoch MUST be rejected
+            _ = g2.beginSync()
+            let endLater = g2.beginEndAll()
+            XCTAssertFalse(g2.isCurrentEnd(endA), "Prior-epoch endA must be rejected after a newer sync round")
+            XCTAssertFalse(g2.shouldEnd(activityId: "card-2", forEndGen: endA))
+            XCTAssertTrue(g2.isCurrentEnd(endLater))
+        }
     }
 
     // MARK: - Helpers

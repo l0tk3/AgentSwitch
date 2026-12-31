@@ -356,6 +356,7 @@ public final class EdgeTunnelLiveActivityEpochGate: @unchecked Sendable {
         var desiredActive: Bool = false
         var activeActivityId: String?
         var activeActivityGen: UInt64 = 0
+        var lastSyncGen: UInt64 = 0
     }
     private let box = LockedBox(State())
 
@@ -366,6 +367,7 @@ public final class EdgeTunnelLiveActivityEpochGate: @unchecked Sendable {
         box.withLock { s in
             s.generation &+= 1
             s.desiredActive = true
+            s.lastSyncGen = s.generation
             return s.generation
         }
     }
@@ -385,8 +387,11 @@ public final class EdgeTunnelLiveActivityEpochGate: @unchecked Sendable {
         box.withLock { $0.generation == gen && $0.desiredActive }
     }
 
+    /// Valid as long as teardown is still desired and NO newer `beginSync()` occurred after `gen` (#8044):
+    /// a second consecutive `beginEndAll()` (e.g. empty snapshot emitted mid-revoke) MUST NOT short-circuit
+    /// the original teardown holding `UIBackgroundTaskIdentifier`.
     public func isCurrentEnd(_ gen: UInt64) -> Bool {
-        box.withLock { $0.generation == gen && !$0.desiredActive }
+        box.withLock { !$0.desiredActive && gen >= $0.lastSyncGen }
     }
 
     /// Records the activity ID owned by `gen` if still current; returns `false` if superseded (caller MUST end it `.immediate`).
@@ -403,15 +408,11 @@ public final class EdgeTunnelLiveActivityEpochGate: @unchecked Sendable {
     /// Returns true if `endAll(gen)` is allowed to end `activityId` without clobbering a newer round's activity.
     public func shouldEnd(activityId: String, forEndGen gen: UInt64) -> Bool {
         box.withLock { s in
-            if s.generation == gen && !s.desiredActive {
-                return true
-            }
-            // A newer round started; NEVER kill the newer round's live activity!
-            if s.desiredActive && s.activeActivityGen > gen && s.activeActivityId == activityId {
+            guard !s.desiredActive, gen >= s.lastSyncGen else { return false }
+            if let activeId = s.activeActivityId, s.activeActivityGen > gen, activeId == activityId {
                 return false
             }
-            // Only clean up if this end generation is still authoritative
-            return s.generation <= gen
+            return true
         }
     }
 
