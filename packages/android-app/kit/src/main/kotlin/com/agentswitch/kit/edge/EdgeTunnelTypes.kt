@@ -169,6 +169,7 @@ data class EdgeTunnelSnapshot(
     val pendingApproval: EdgeTunnelUiItem? = null,
     val activeTunnels: List<EdgeTunnelUiItem> = emptyList(),
     val lastCloseReason: String? = null,
+    val closeEventSeq: Long = 0L,
 ) {
     val primaryActive: EdgeTunnelUiItem? get() = activeTunnels.firstOrNull()
 }

@@ -1,5 +1,6 @@
 package com.agentswitch.kit.edge
 
+import com.agentswitch.kit.api.APIError
 import com.agentswitch.kit.api.AgentSwitchAPI
 import com.agentswitch.kit.api.PinnedSessionTransport
 import java.io.EOFException
@@ -175,6 +176,7 @@ class EdgeTunnelManager(
     // Bounded in-memory tombstones so stopped/denied/closed tunnelIds can never be re-queued on duplicate SSE (#7947 A1).
     private val closedTunnelIds = LinkedHashSet<String>()
     private var lastCloseReason: String? = null
+    private var closeEventSeq: Long = 0L
     private var watchdogJob: Job? = null
     private val pingNonceCounter = AtomicLong(0L)
 
@@ -786,6 +788,16 @@ class EdgeTunnelManager(
             )
         } catch (e: CancellationException) {
             throw e
+        } catch (e: APIError.Http) {
+            // Distinguish HTTP 400 rejection on PUBLIC_ONLY (e.g. v1.8.8 Daemon requiring allowedSubnet or invalid params)
+            // from generic accept failures without falsely blaming every 400 on version mismatch (#8084, #8093).
+            val reason = if (approvedMode == EdgeTunnelEgressMode.PUBLIC_ONLY && e.status == 400) {
+                "public_egress_rejected"
+            } else {
+                "accept_failed"
+            }
+            closeTunnel(session.tunnelId, reason = reason, notifyServer = false)
+            return
         } catch (_: Throwable) {
             closeTunnel(session.tunnelId, reason = "accept_failed", notifyServer = false)
             return
@@ -2163,6 +2175,7 @@ class EdgeTunnelManager(
         session.state = EdgeTunnelState.CLOSED
         recordClosedTunnelIdLocked(session.tunnelId)
         lastCloseReason = reason
+        closeEventSeq += 1L
         val detachedStreams = ArrayList<TunnelStream>(session.streams.values)
         session.streams.clear()
         for (st in detachedStreams) {
@@ -2381,6 +2394,7 @@ class EdgeTunnelManager(
             pendingApproval = pending,
             activeTunnels = active,
             lastCloseReason = lastCloseReason,
+            closeEventSeq = closeEventSeq,
         )
     }
 

@@ -1898,6 +1898,38 @@ class EdgeV1bTunnelTests {
             assertEquals(wsBeforeOldCell, fakeWsConnector.connectCount.get(), "#8084: PUBLIC_ONLY + old Daemon must NEVER attach WS")
             assertTrue(oldCellManager.snapshot().activeTunnels.isEmpty())
 
+            // 4b-real) #8084 / #8093: Realistic v1.8.8 Daemon returning HTTP 400 (`edge_bad_request` for missing allowedSubnet) on PUBLIC_ONLY ->
+            // MUST record `public_egress_rejected` (distinct from generic `accept_failed`), increment `closeEventSeq`, and open 0 WS!
+            val http400Daemon = FakeTunnelHttpTransport(
+                acceptStatusOverride = { body ->
+                    if (body["decision"]?.jsonPrimitive?.content == "approve" && body["allowedSubnet"] == null) 400 else 200
+                },
+            )
+            val http400Api = makeApi(http400Daemon)
+            val wsBefore400 = fakeWsConnector.connectCount.get()
+            val seqBefore400 = oldCellManager.snapshot().closeEventSeq
+            oldCellManager.onTunnelOpenRequested(
+                http400Api, "fp1", "pe-1",
+                EdgeTunnelOpenRequest("tun-v188-400", "pe-1", "net:cellular:old-daemon", "Mac", "Term", 300, 180, wall.get() + 60_000L),
+            )
+            val p400 = oldCellManager.snapshot().pendingApproval!!
+            assertTrue(oldCellManager.approveTunnel("tun-v188-400", expectedPublicEgressEpoch = p400.publicEgressEpoch))
+            waitUntil { oldCellManager.activeNonTerminalCount == 0 && oldCellManager.snapshot().closeEventSeq > seqBefore400 }
+            assertEquals("public_egress_rejected", oldCellManager.snapshot().lastCloseReason)
+            assertEquals(wsBefore400, fakeWsConnector.connectCount.get(), "HTTP 400 on PUBLIC_ONLY must open 0 WS")
+            assertTrue(oldCellManager.snapshot().activeTunnels.isEmpty())
+
+            // Contrast: HTTP 400 on plain LAN_ONLY approval records generic `accept_failed` (NOT `public_egress_rejected`)!
+            val lan400Daemon = FakeTunnelHttpTransport(
+                acceptStatusOverride = { body -> if (body["decision"]?.jsonPrimitive?.content == "approve") 400 else 200 },
+            )
+            val lan400Api = makeApi(lan400Daemon)
+            val seqBeforeLan400 = manager.snapshot().closeEventSeq
+            manager.onTunnelOpenRequested(lan400Api, "fp1", "pe-1", sampleRequest("tun-lan-400", "net:wifi:dual-1"))
+            assertTrue(manager.approveTunnel("tun-lan-400", allowPublicEgress = false))
+            waitUntil { manager.activeNonTerminalCount == 0 && manager.snapshot().closeEventSeq > seqBeforeLan400 }
+            assertEquals("accept_failed", manager.snapshot().lastCloseReason)
+
             // 4c) #8087: Denied PUBLIC_ONLY request never appears in activeTunnels or claims public egress approved.
             oldCellManager.onTunnelOpenRequested(
                 oldDaemonApi, "fp1", "pe-1",
@@ -2093,6 +2125,7 @@ class EdgeV1bTunnelTests {
     private class FakeTunnelHttpTransport(
         private val echoEgressMode: Boolean = false,
         private val onAcceptPause: (() -> Unit)? = null,
+        private val acceptStatusOverride: ((JsonObject) -> Int)? = null,
     ) : HTTPTransport {
         val acceptCalls = CopyOnWriteArrayList<Pair<String, JsonObject>>()
         val closeCalls = CopyOnWriteArrayList<Pair<String, JsonObject>>()
@@ -2108,6 +2141,10 @@ class EdgeV1bTunnelTests {
                 acceptCalls.add(id to bodyObj)
                 if (bodyObj["decision"]?.jsonPrimitive?.content == "approve") {
                     onAcceptPause?.invoke()
+                }
+                val status = acceptStatusOverride?.invoke(bodyObj) ?: 200
+                if (status != 200) {
+                    return """{"error":"allowedSubnet required","code":"edge_bad_request"}""".toByteArray() to HTTPResponse(status)
                 }
                 val modeField = if (echoEgressMode) {
                     val reqMode = bodyObj["egressMode"]?.jsonPrimitive?.content

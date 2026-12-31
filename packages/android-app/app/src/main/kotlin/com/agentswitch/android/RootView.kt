@@ -190,6 +190,14 @@ fun RootView(model: AppModel, settings: AppSettings) {
                     model.appUpdater.checkIfDue()
                 }
             }
+            val tunnelCloseSeq = model.edge.tunnelSnapshot.closeEventSeq
+            LaunchedEffect(tunnelCloseSeq) {
+                if (tunnelCloseSeq > 0L) {
+                    com.agentswitch.android.edge.tunnelCloseNotice(model.edge.tunnelSnapshot.lastCloseReason)?.let { notice ->
+                        model.banner = notice
+                    }
+                }
+            }
         }
         val hidden = if (lock.locked) Modifier.clearAndSetSemantics { } else Modifier
         // Only web links open from model output (Markdown's inline parser also drops other schemes): an agentswitch://

@@ -786,6 +786,26 @@ class AndroidEdgeTunnelControllerTest {
             assertNotNull(lanAndPubCopy.costNotice)
             assertTrue(lanAndPubCopy.scopeDetail.contains("192.168.50.0/24") && lanAndPubCopy.scopeDetail.contains("公网"))
             assertEquals("192.168.50.0/24 + 公网", formatTunnelScope(wifiUi.copy(egressMode = EdgeTunnelEgressMode.LAN_AND_PUBLIC)))
+
+            // 4) Emoji surrogate-pair safety (#8093): 32 and 40 consecutive 🎆 never split surrogates or corrupt UTF-8 round-trip!
+            for (count in listOf(32, 40)) {
+                val emojiName = "🎆".repeat(count)
+                val copyEmoji = tunnelApprovalCopy(cellularUi.copy(requesterName = emojiName), allowPublicChecked = false)
+                val roundTripped = String(copyEmoji.headline.toByteArray(Charsets.UTF_8), Charsets.UTF_8)
+                assertEquals(copyEmoji.headline, roundTripped, "UTF-8 round-trip must be lossless for $count emoji")
+                assertFalse('\uFFFD' in roundTripped, "must not produce replacement character for $count emoji")
+            }
+
+            // 5) Rejection notices (#8084, #8093): clear unauthorized notice for 400 public rejection & missing field, without blaming all failures on version!
+            val pubRej = tunnelCloseNotice("public_egress_rejected")!!
+            assertTrue(pubRej.contains("未获授权") && pubRej.contains("版本") && pubRej.contains("可能"))
+            val unsup = tunnelCloseNotice("egress_unsupported")!!
+            assertTrue(unsup.contains("未获授权") && unsup.contains("版本"))
+            val genericFail = tunnelCloseNotice("accept_failed")!!
+            assertTrue(genericFail.contains("未获授权"))
+            assertFalse(genericFail.contains("版本"), "generic accept_failed must not assert Mac version is old")
+            assertNull(tunnelCloseNotice("user_stopped"))
+            assertNull(tunnelCloseNotice(null))
         } finally {
             scope.cancel()
         }

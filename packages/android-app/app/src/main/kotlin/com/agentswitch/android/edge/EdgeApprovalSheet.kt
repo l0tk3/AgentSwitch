@@ -177,9 +177,9 @@ internal fun EdgeSettingsPage(
             ) { on ->
                 edge.updateAllowPublicTunnelEgress(on)
             }
-            if (edge.tunnelSnapshot.lastCloseReason == "egress_unsupported") {
+            tunnelCloseNotice(edge.tunnelSnapshot.lastCloseReason)?.let { notice ->
                 NoteRow(
-                    "Mac 端版本过旧，暂不支持蜂窝/公网跳板出口，请升级 Mac 端后重试。",
+                    notice,
                     color = Theme.failed,
                 )
             }
@@ -882,8 +882,6 @@ fun EdgeTunnelApprovalSheet(
                 copy.pinnedSummary,
                 color = if (copy.includesPublic) Theme.failed else Theme.secondaryInk,
                 style = mono(11, FontWeight.SemiBold),
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
             )
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 SquareButton(
@@ -1075,7 +1073,7 @@ internal fun tunnelApprovalCopy(
     allowPublicChecked: Boolean,
     classic: Boolean = true,
 ): TunnelApprovalCopy {
-    val requesterShort = tunnel.requesterName.trim().let { if (it.length > 36) "${it.take(35)}…" else it }
+    val requesterShort = truncateCodePoints(tunnel.requesterName, 36)
     val ttlText = formatSeconds(tunnel.ttlSec)
     val stopLine = "默认关闭；点击 Allow 前不会建立连接。未开后台保活时切后台或锁屏立即断开，随时可在应用顶栏或设置一键停止。"
 
@@ -1136,6 +1134,32 @@ internal fun tunnelApprovalCopy(
             includesPublic = false,
         )
     }
+}
+
+/** Unicode code-point-safe truncation so surrogate-pair emoji are never split mid-character (#8093). */
+internal fun truncateCodePoints(raw: String, maxCodePoints: Int): String {
+    val trimmed = raw.trim()
+    if (maxCodePoints <= 0) return ""
+    if (trimmed.codePointCount(0, trimmed.length) <= maxCodePoints) return trimmed
+    val keep = (maxCodePoints - 1).coerceAtLeast(1)
+    val endIdx = trimmed.offsetByCodePoints(0, keep)
+    return "${trimmed.substring(0, endIdx)}…"
+}
+
+/**
+ * User-facing rejection notice for failed jump-tunnel authorization (`#8084`, `#8093`):
+ * - Clearly tells the user authorization was NOT granted and the tunnel was stopped.
+ * - For HTTP 400 on `PUBLIC_ONLY` (`public_egress_rejected`), notes that the Mac version may be older without falsely
+ *   claiming every 400 is strictly a version mismatch; generic `accept_failed` does not blame Mac version.
+ */
+internal fun tunnelCloseNotice(lastCloseReason: String?): String? = when (lastCloseReason) {
+    "egress_unsupported" ->
+        "跳板隧道未获授权：Mac 端未确认公网出口范围（可能是 Mac 端版本过旧），已终止；请检查并升级 Mac 端。"
+    "public_egress_rejected" ->
+        "跳板隧道未获授权：Mac 端拒绝了本次仅公网出口请求（可能因 Mac 端版本较旧暂不支持无 Wi-Fi 公网出口，或参数未通过校验），已终止；请检查 Mac 端版本后重试。"
+    "accept_failed", "accept_rejected" ->
+        "跳板隧道未获授权：Mac 端未接受本次授权请求，已终止。"
+    else -> null
 }
 
 internal fun formatTunnelScope(tunnel: EdgeTunnelUiItem): String = when (tunnel.egressMode) {
