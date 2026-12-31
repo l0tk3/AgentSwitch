@@ -10,6 +10,7 @@ import {
   type EdgeAuditRow,
   type EdgeDeliveryState,
   type EdgeDeviceSettingRow,
+  type EdgeErrorCode,
   type EdgeEventRow,
   type EdgeExecutionState,
   type EdgeGrantRow,
@@ -1135,6 +1136,33 @@ export class EdgeStore {
       if (Number(res.changes) !== 1) return null;
       const job = this.getJob(jobId)!;
       this.auditInTx(now, job.id, opts.actor, "job_denied", job.providerId, job.capabilityId, job.targetOrigin, "edge_denied");
+      return job;
+    });
+  }
+
+  failPending(jobId: string, opts: {
+    readonly providerId: string;
+    readonly pairingEpoch: string;
+    readonly errorCode: EdgeErrorCode;
+    readonly actor: string;
+    readonly now?: number;
+  }): EdgeJobRow | null {
+    return this.tx(() => {
+      const now = opts.now ?? this.now();
+      const res = this.db.prepare(`
+        UPDATE edge_jobs
+        SET execution_state = 'failed',
+            delivery_state = 'acked',
+            error_code = ?,
+            updated_at = ?
+        WHERE id = ?
+          AND provider_id = ?
+          AND execution_state = 'pending_approval'
+          AND pairing_epoch = ?
+      `).run(opts.errorCode, now, jobId, opts.providerId, opts.pairingEpoch);
+      if (Number(res.changes) !== 1) return null;
+      const job = this.getJob(jobId)!;
+      this.auditInTx(now, job.id, opts.actor, "job_failed", job.providerId, job.capabilityId, job.targetOrigin, opts.errorCode);
       return job;
     });
   }

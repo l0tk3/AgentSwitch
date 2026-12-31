@@ -50,7 +50,7 @@ export const EDGE_TOOLS: readonly EdgeKitTool[] = [
   },
   {
     name: "edge_invoke",
-    description: `Invoke one Edge capability on an explicitly named provider. Waits up to waitSec (default ${DEFAULT_EDGE_WAIT_SEC}s, max ${MAX_EDGE_WAIT_SEC}s); if pending approval or still running, returns the jobId immediately for polling via edge_job.`,
+    description: `Invoke one Edge capability on an explicitly named provider. Waits up to waitSec (default ${DEFAULT_EDGE_WAIT_SEC}s, max ${MAX_EDGE_WAIT_SEC}s) for completion (including ready mobile auto-approval); if awaiting manual approval or still running, returns the jobId immediately for polling via edge_job.`,
     inputSchema: {
       type: "object",
       required: ["providerId", "capabilityId", "idempotencyKey"],

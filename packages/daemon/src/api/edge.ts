@@ -99,6 +99,7 @@ const HeartbeatSchema = z.object({
 const ApprovalSchema = z.object({
   decision: z.enum(["approve", "deny"]),
   grantTtlSec: z.number().int().min(1).max(86_400).optional(),
+  errorCode: z.enum(EDGE_ERROR_CODES).optional(),
   snapshot: z.object({
     requesterScope: z.string().max(512).optional(),
     pairingEpoch: z.string().max(128).optional(),
@@ -533,6 +534,7 @@ export function mountEdge(app: Hono, deps: EdgeApiDeps): void {
       const out = engine.mobileApproval(callerAfter.deviceId, c.req.param("id"), {
         decision: parsed.data.decision,
         ...(parsed.data.grantTtlSec !== undefined ? { grantTtlSec: parsed.data.grantTtlSec } : {}),
+        ...(parsed.data.errorCode !== undefined ? { errorCode: parsed.data.errorCode } : {}),
         ...(parsed.data.snapshot ? { snapshot: parsed.data.snapshot } : {}),
       });
       return c.json({

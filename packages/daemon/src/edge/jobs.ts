@@ -672,8 +672,13 @@ export class EdgeEngine {
     }
 
     const waitSec = Math.min(Math.max(req.waitSec ?? DEFAULT_EDGE_WAIT_SEC, 0), MAX_EDGE_WAIT_SEC);
-    if (waitSec > 0 && job.executionState !== "pending_approval" && !TERMINAL_STATES.has(job.executionState)) {
-      await this.waitForJob(job.id, waitSec * 1000);
+    const waitThroughPending =
+      provider.kind === "mobile" &&
+      credentialRef === "none" &&
+      provider.availability.backhaulReady === "ready" &&
+      provider.availability.canAcceptNewJob === true;
+    if (waitSec > 0 && !TERMINAL_STATES.has(job.executionState) && (waitThroughPending || job.executionState !== "pending_approval")) {
+      await this.waitForJob(job.id, waitSec * 1000, waitThroughPending);
     }
     if (this.stopped) {
       throw new EdgeError(503, "edge_disabled", "Edge engine stopped while waiting for job");
@@ -689,7 +694,9 @@ export class EdgeEngine {
     const hint = latest.executionState === "pending_approval"
       ? (provider.kind === "local"
           ? "Awaiting local owner approval (Mac approval card or `agentswitch edge approve <jobId>`). Poll with edge_job."
-          : "Awaiting foreground user approval on paired device. Poll with edge_job.")
+          : credentialRef === "none"
+            ? "Awaiting mobile device auto-approval (ensure AgentSwitch is open in the foreground on the paired phone). Poll with edge_job."
+            : "Awaiting foreground user approval on paired device. Poll with edge_job.")
       : undefined;
     return { job: latest, ...(hint ? { hint } : {}) };
   }
@@ -1233,6 +1240,7 @@ export class EdgeEngine {
    *  atomically inserts optional grant + issues one-time `ExecLease` carrying `params` (A1, #6635 ①, #6636 ①). */
   mobileApproval(deviceId: string, jobId: string, input: {
     readonly decision: "approve" | "deny";
+    readonly errorCode?: EdgeErrorCode;
     readonly snapshot?: PartialApprovalSnapshot;
     readonly grantTtlSec?: number;
   }): { readonly job: EdgeJobRow; readonly lease?: ExecLease; readonly grant?: EdgeGrantRow } {
@@ -1243,15 +1251,23 @@ export class EdgeEngine {
     if (job.pairingEpoch !== setting.pairingEpoch) throw new EdgeError(409, "edge_stale_epoch");
 
     if (input.decision === "deny") {
-      const denied = this.store.denyPending(jobId, {
-        providerId,
-        pairingEpoch: setting.pairingEpoch,
-        actor: providerId,
-      });
-      if (!denied) throw new EdgeError(409, "edge_expired");
+      const failCode = input.errorCode && input.errorCode !== "edge_denied" ? input.errorCode : null;
+      const terminated = failCode
+        ? this.store.failPending(jobId, {
+            providerId,
+            pairingEpoch: setting.pairingEpoch,
+            errorCode: failCode,
+            actor: providerId,
+          })
+        : this.store.denyPending(jobId, {
+            providerId,
+            pairingEpoch: setting.pairingEpoch,
+            actor: providerId,
+          });
+      if (!terminated) throw new EdgeError(409, "edge_expired");
       this.pendingContexts.delete(jobId);
       this.notifyJob(jobId);
-      return { job: denied };
+      return { job: terminated };
     }
 
     const ctx = this.pendingContexts.get(jobId);
@@ -2211,23 +2227,31 @@ export class EdgeEngine {
     }
   }
 
-  private waitForJob(jobId: string, timeoutMs: number): Promise<void> {
-    const cur = this.store.getJob(jobId);
-    if (!cur || TERMINAL_STATES.has(cur.executionState) || cur.executionState === "pending_approval") {
-      return Promise.resolve();
-    }
+  private waitForJob(jobId: string, timeoutMs: number, waitThroughPending = false): Promise<void> {
+    const isSettled = (): boolean => {
+      if (this.stopped) return true;
+      const cur = this.store.getJob(jobId);
+      if (!cur) return true;
+      if (TERMINAL_STATES.has(cur.executionState)) return true;
+      if (!waitThroughPending && cur.executionState === "pending_approval") return true;
+      return false;
+    };
+    if (isSettled()) return Promise.resolve();
     return new Promise((resolvePromise) => {
       let set = this.waiters.get(jobId);
       if (!set) { set = new Set(); this.waiters.set(jobId, set); }
-      const onDone = () => {
+      const cleanup = () => {
         clearTimeout(timer);
-        set?.delete(onDone);
+        set?.delete(onWake);
         if (set && set.size === 0) this.waiters.delete(jobId);
         resolvePromise();
       };
-      const timer = setTimeout(onDone, timeoutMs);
+      const onWake = () => {
+        if (isSettled()) cleanup();
+      };
+      const timer = setTimeout(cleanup, timeoutMs);
       timer.unref();
-      set.add(onDone);
+      set.add(onWake);
     });
   }
 
