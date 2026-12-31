@@ -91,6 +91,7 @@ class EdgeCoordinator(
      * Credentialed jobs (`credentialRef != "none"`) ALWAYS require explicit manual approval.
      */
     private val autoApproveNonCredentialed: Boolean = false,
+    private val deviceInfoProvider: () -> EdgeDeviceInfo? = { null },
     private val onStateChanged: (EdgeUiSnapshot) -> Unit = {},
 ) {
     private val mutex = Mutex()
@@ -725,6 +726,7 @@ class EdgeCoordinator(
                     canAcceptNewJob = gate.canAcceptNewJob && !preKnownCorrupted,
                     activeJobs = registerActiveJobs,
                     networkEpoch = netEpoch,
+                    deviceInfo = deviceInfoProvider(),
                 ),
             )
         }
@@ -3328,6 +3330,7 @@ class EdgeCoordinator(
                             canAcceptNewJob = gate.canAcceptNewJob && !corrupted,
                             activeJobs = currentActiveJobSummaries(key),
                             networkEpoch = networkProvider()?.networkEpoch,
+                            deviceInfo = deviceInfoProvider(),
                         ),
                     )
                 }
@@ -3511,7 +3514,41 @@ class EdgeCoordinator(
                             true
                         }
                         if (!canSend) return
-                        val outcome = try {
+                        suspend fun cleanupLocalPendingAfterPreProbeDeny(markTerminal: Boolean) {
+                            val cleaned = withContext(NonCancellable) {
+                                mutex.withLock {
+                                    if (nodePurgeCount(key.nodeFingerprint) != myPurgeGen) return@withLock false
+                                    val latest = runCatching { store.load(key) }.getOrNull() ?: return@withLock false
+                                    if (latest.corrupted) return@withLock false
+                                    // Swallow cleanup disk I/O errors so they NEVER escape to CoroutineExceptionHandler (#7625);
+                                    // `attemptKey` stays committed (no duplicate deny) and next reconciliation clears it.
+                                    runCatching {
+                                        store.update(key) { prev ->
+                                            val curJob = prev.pendingJobs[job.jobId]
+                                            val samePending = curJob != null &&
+                                                curJob.state == EdgeExecutionState.PENDING_APPROVAL &&
+                                                curJob.dispatchEpoch == job.dispatchEpoch &&
+                                                (curJob.pairingEpoch.isBlank() || curJob.pairingEpoch == key.pairingEpoch) &&
+                                                job.jobId !in prev.activeLeases &&
+                                                job.jobId !in prev.pendingLeaseRequests
+                                            if (!samePending) {
+                                                prev
+                                            } else if (markTerminal) {
+                                                prev.copy(
+                                                    pendingJobs = prev.pendingJobs - job.jobId,
+                                                    canceledJobIds = prev.canceledJobIds + job.jobId,
+                                                    completedJobIds = prev.completedJobIds + job.jobId,
+                                                )
+                                            } else {
+                                                prev.copy(pendingJobs = prev.pendingJobs - job.jobId)
+                                            }
+                                        }
+                                    }.isSuccess
+                                }
+                            }
+                            if (cleaned) publish()
+                        }
+                        val reply200 = try {
                             callEdgeControl(
                                 api = api,
                                 key = key,
@@ -3526,44 +3563,26 @@ class EdgeCoordinator(
                                     ),
                                 )
                             }
-                            200
                         } catch (ce: CancellationException) {
                             throw ce
                         } catch (http: APIError.Http) {
-                            http.status
-                        } catch (_: Exception) {
-                            0
-                        }
-                        if (outcome == 200 || outcome == 409 || outcome == 404) {
-                            val cleaned = withContext(NonCancellable) {
-                                mutex.withLock {
-                                    if (nodePurgeCount(key.nodeFingerprint) != myPurgeGen) return@withLock false
-                                    val latest = store.load(key)
-                                    if (latest.corrupted) return@withLock false
-                                    store.update(key) { prev ->
-                                        val curJob = prev.pendingJobs[job.jobId]
-                                        val samePending = curJob != null &&
-                                            curJob.state == EdgeExecutionState.PENDING_APPROVAL &&
-                                            curJob.dispatchEpoch == job.dispatchEpoch &&
-                                            (curJob.pairingEpoch.isBlank() || curJob.pairingEpoch == key.pairingEpoch) &&
-                                            job.jobId !in prev.activeLeases &&
-                                            job.jobId !in prev.pendingLeaseRequests
-                                        if (!samePending) {
-                                            prev
-                                        } else if (outcome == 200) {
-                                            prev.copy(
-                                                pendingJobs = prev.pendingJobs - job.jobId,
-                                                canceledJobIds = prev.canceledJobIds + job.jobId,
-                                                completedJobIds = prev.completedJobIds + job.jobId,
-                                            )
-                                        } else {
-                                            prev.copy(pendingJobs = prev.pendingJobs - job.jobId)
-                                        }
-                                    }
-                                    true
-                                }
+                            if (http.status == 409 || http.status == 404) {
+                                cleanupLocalPendingAfterPreProbeDeny(markTerminal = false)
                             }
-                            if (cleaned) publish()
+                            return
+                        } catch (_: Exception) {
+                            return
+                        }
+                        // Only accept HTTP 200 terminal confirmation when ok=true, jobId & dispatchEpoch match,
+                        // no ExecLease was issued, and executionState is terminal `failed` or `denied` (#7625).
+                        val validTerminal200 = reply200.ok &&
+                            reply200.jobId == job.jobId &&
+                            reply200.lease == null &&
+                            reply200.dispatchEpoch == job.dispatchEpoch &&
+                            (reply200.executionState == EdgeExecutionState.FAILED.wire ||
+                                reply200.executionState == EdgeExecutionState.DENIED.wire)
+                        if (validTerminal200) {
+                            cleanupLocalPendingAfterPreProbeDeny(markTerminal = true)
                         }
                     }
                     try {

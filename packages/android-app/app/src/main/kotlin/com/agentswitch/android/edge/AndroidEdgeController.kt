@@ -1,6 +1,7 @@
 package com.agentswitch.android.edge
 
 import android.content.Context
+import android.os.Build
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -12,6 +13,7 @@ import com.agentswitch.kit.api.AgentSwitchAPI
 import com.agentswitch.kit.connection.ConnectionState
 import com.agentswitch.kit.edge.EdgeCapabilities
 import com.agentswitch.kit.edge.EdgeCoordinator
+import com.agentswitch.kit.edge.EdgeDeviceInfo
 import com.agentswitch.kit.edge.EdgeException
 import com.agentswitch.kit.edge.EdgeGateState
 import com.agentswitch.kit.edge.EdgeLocalApprovalDecisionRequest
@@ -59,6 +61,7 @@ class AndroidEdgeController(
     private val remoteLocalDisabledBackoffMs: Long = REMOTE_LOCAL_DISABLED_BACKOFF_MS,
     private val nowMs: () -> Long = { System.currentTimeMillis() },
     private val networkProviderOverride: (() -> EdgeNetworkBinding?)? = null,
+    private val deviceInfoOverride: (() -> EdgeDeviceInfo?)? = null,
 ) {
     private val network: AndroidEdgeNetwork? = context?.let {
         AndroidEdgeNetwork(it) {
@@ -155,6 +158,7 @@ class AndroidEdgeController(
         forbiddenPortsProvider = { EdgeSsrfGuard.DEFAULT_CONTROL_PORTS + pairedServerPorts },
         onPairingEpochObserved = { fp, did, serverEpoch -> handleObservedPairingEpoch(fp, did, serverEpoch) },
         autoApproveNonCredentialed = true,
+        deviceInfoProvider = { deviceInfoOverride?.invoke() ?: context?.let { detectAndroidDeviceInfo(it) } },
         onStateChanged = { next ->
             snapshot = next
             if (next.pairingEpoch != null && disabledByMac) {
@@ -823,6 +827,19 @@ class AndroidEdgeController(
         private const val REMOTE_LOCAL_POLL_MS = 4_000L
         private const val REMOTE_LOCAL_DISABLED_BACKOFF_MS = 20_000L
         private const val REMOTE_LOCAL_ERROR_BACKOFF_MS = 10_000L
+
+        internal fun detectAndroidDeviceInfo(context: Context): EdgeDeviceInfo {
+            val swDp = runCatching { context.resources?.configuration?.smallestScreenWidthDp ?: 0 }.getOrDefault(0)
+            val manufacturer = runCatching { Build.MANUFACTURER }.getOrNull()
+            val model = runCatching { Build.MODEL }.getOrNull()
+            val release = runCatching { Build.VERSION.RELEASE }.getOrNull()
+            return EdgeDeviceInfo.android(
+                isTablet = swDp >= 600,
+                manufacturer = manufacturer,
+                model = model,
+                osRelease = release,
+            )
+        }
     }
 }
 

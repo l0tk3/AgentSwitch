@@ -7,6 +7,7 @@ import com.agentswitch.kit.api.FixedEndpoint
 import com.agentswitch.kit.edge.EdgeCanonicalJson
 import com.agentswitch.kit.edge.EdgeCapabilities
 import com.agentswitch.kit.edge.EdgeCoordinator
+import com.agentswitch.kit.edge.EdgeDeviceInfo
 import com.agentswitch.kit.edge.EdgeFieldTransport
 import com.agentswitch.kit.edge.EdgeGapNotice
 import com.agentswitch.kit.edge.EdgeGateState
@@ -1909,6 +1910,170 @@ class EdgeAutoApproveTests {
             }
         } finally {
             server.close()
+        }
+    }
+
+    @Test
+    fun deviceInfoSanitizationEncodingManifestHashInvarianceAndRegisterPayload() = runTest {
+        // 1. Manufacturer deduping, phone/tablet classification, control-char stripping, and length clamping.
+        val pixel = EdgeDeviceInfo.android(isTablet = false, manufacturer = "Google", model = "Pixel 9 Pro", osRelease = "15")
+        assertEquals(EdgeDeviceInfo("android_phone", "Google Pixel 9 Pro", "Android 15"), pixel)
+
+        val deduped = EdgeDeviceInfo.android(isTablet = false, manufacturer = "Samsung", model = "SAMSUNG SM-S928B", osRelease = "Android 14")
+        assertEquals(EdgeDeviceInfo("android_phone", "SAMSUNG SM-S928B", "Android 14"), deduped)
+
+        val tablet = EdgeDeviceInfo.android(isTablet = true, manufacturer = "Google\u0000\n", model = "Pixel\tTablet\u0007", osRelease = "15\u0000")
+        assertEquals(EdgeDeviceInfo("android_tablet", "Google Pixel Tablet", "Android 15"), tablet)
+
+        val clamped = EdgeDeviceInfo.android(
+            isTablet = false,
+            manufacturer = "M".repeat(40),
+            model = "X".repeat(80),
+            osRelease = "1".repeat(80),
+        )
+        assertTrue((clamped.model?.length ?: 0) <= EdgeDeviceInfo.MAX_MODEL_LENGTH)
+        assertTrue((clamped.osVersion?.length ?: 0) <= EdgeDeviceInfo.MAX_OS_VERSION_LENGTH)
+
+        val minimal = EdgeDeviceInfo.android(isTablet = false, manufacturer = "  ", model = null, osRelease = "")
+        assertEquals(EdgeDeviceInfo("android_phone", null, null), minimal)
+
+        // 2. manifestHash is strictly invariant to deviceInfo (dynamic metadata excluded from manifestHash).
+        val caps = EdgeCapabilities.phase1Manifests()
+        val mhBaseline = EdgeCanonicalJson.computeManifestHash(caps)
+        val regBodies = CopyOnWriteArrayList<JsonObject>()
+        val transport = FakeTransport({ req, _ ->
+            if (req.path == "/edge/providers/register") {
+                req.jsonBody?.let { regBodies.add(it) }
+                """{"provider":{"providerId":"device:dev-1","pairingEpoch":"pe-1","manifestHash":"$mhBaseline"}}""".toByteArray() to httpResponse(req.url, 200)
+            } else {
+                """{"snapshot":true,"cursor":1,"pairingEpoch":"pe-1","jobs":[]}""".toByteArray() to httpResponse(req.url, 200)
+            }
+        })
+        val api = AgentSwitchAPI(FixedEndpoint(lan), transport, token = "tok")
+
+        // With deviceInfo injected: present in /register body, capabilities manifestHash unchanged.
+        val coWithInfo = EdgeCoordinator(
+            store = MemoryEdgePartitionStore(),
+            networkProvider = { fakeBinding() },
+            availabilityProvider = { avail to avail },
+            nowMs = { 100_000L },
+            ioDispatcher = Dispatchers.Unconfined,
+            deviceInfoProvider = { pixel },
+        )
+        coWithInfo.syncAndReconcile(api, "fp-mac", "dev-1", this)
+        coWithInfo.onCapabilitiesChanged()
+        assertEquals(2, regBodies.size)
+        for (body in regBodies) {
+            val di = body["deviceInfo"]?.jsonObject
+            assertEquals("android_phone", di?.get("deviceType")?.jsonPrimitive?.content)
+            assertEquals("Google Pixel 9 Pro", di?.get("model")?.jsonPrimitive?.content)
+            assertEquals("Android 15", di?.get("osVersion")?.jsonPrimitive?.content)
+        }
+        assertEquals(mhBaseline, EdgeCanonicalJson.computeManifestHash(caps))
+
+        // With deviceInfo == null: "deviceInfo" key MUST be omitted completely (backward-compatible), while "networkEpoch": null is kept!
+        regBodies.clear()
+        val coNullInfo = EdgeCoordinator(
+            store = MemoryEdgePartitionStore(),
+            networkProvider = { null },
+            availabilityProvider = { avail to avail },
+            nowMs = { 100_000L },
+            ioDispatcher = Dispatchers.Unconfined,
+            deviceInfoProvider = { null },
+        )
+        coNullInfo.syncAndReconcile(api, "fp-mac", "dev-1", this)
+        assertEquals(1, regBodies.size)
+        assertFalse(regBodies[0].containsKey("deviceInfo"), "null deviceInfo must be omitted from register payload")
+        assertTrue(regBodies[0].containsKey("networkEpoch"), "explicit networkEpoch: null must still be preserved")
+    }
+
+    @Test
+    fun preProbeDenyValidates200EnvelopeGuardsCleanupDiskIoAndPropagatesResolverCancellation() {
+        val modes = listOf("ok", "denied", "disk", "disk409", "false", "id", "state", "epoch", "cancel", "lost")
+        for (mode in modes) {
+            runBlocking {
+                val mh = EdgeCanonicalJson.computeManifestHash(EdgeCapabilities.phase1Manifests())
+                val digest = EdgeCanonicalJson.sha256Hex("{}")
+                val thrown = CopyOnWriteArrayList<Throwable>()
+                val scope = CoroutineScope(
+                    coroutineContext + SupervisorJob() + kotlinx.coroutines.CoroutineExceptionHandler { _, e -> thrown.add(e) },
+                )
+                val backing = MemoryEdgePartitionStore()
+                val store = object : EdgePartitionStore by backing {
+                    override fun update(
+                        key: EdgePartitionKey,
+                        transform: (EdgePartitionState) -> EdgePartitionState,
+                    ): EdgePartitionState = backing.update(key) { prev ->
+                        val next = transform(prev)
+                        if (mode.startsWith("disk") && "old" in prev.pendingJobs && "old" !in next.pendingJobs) {
+                            throw java.io.IOException("mock disk full")
+                        }
+                        next
+                    }
+                }
+                val posts = CopyOnWriteArrayList<String>()
+                val transport = FakeTransport({ req, _ ->
+                    val data = when (req.path) {
+                        "/edge/providers/register" ->
+                            """{"provider":{"providerId":"device:dev-1","pairingEpoch":"pe-1","manifestHash":"$mh"}}"""
+                        "/edge/jobs/pending" -> """
+                            {"snapshot":true,"cursor":2,"pairingEpoch":"pe-1","jobs":[{
+                              "jobId":"old","providerId":"device:dev-1","pairingEpoch":"pe-1","dispatchEpoch":0,
+                              "capabilityId":"mobile.net.diag","manifestHash":"$mh","requesterScope":"local:terminal:t1:s1",
+                              "targetOrigin":"https://unit.invalid:8443","targetIdentity":null,
+                              "executionState":"pending_approval","createdAt":99000,"deadlineAt":200000,"effectiveRisk":"scoped_read",
+                              "credentialRef":"none","credentialVersion":"none","paramsDigest":"$digest"}]}
+                        """.trimIndent()
+                        "/edge/jobs/old/approval" -> {
+                            posts.add(req.jsonBody?.get("decision")?.jsonPrimitive?.content.orEmpty())
+                            when (mode) {
+                                "lost" -> throw java.io.IOException("mock lost reply")
+                                "disk409" -> return@FakeTransport """{"error":"edge_expired"}""".toByteArray() to httpResponse(req.url, 409)
+                                "id" -> """{"ok":true,"jobId":"other","executionState":"failed"}"""
+                                "false" -> """{"ok":false,"jobId":"old","executionState":"failed"}"""
+                                "state" -> """{"ok":true,"jobId":"old","executionState":"pending_approval"}"""
+                                "epoch" -> """{"ok":true,"jobId":"old","executionState":"failed","dispatchEpoch":2}"""
+                                "denied" -> """{"ok":true,"jobId":"old","executionState":"denied"}"""
+                                else -> """{"ok":true,"jobId":"old","executionState":"failed"}"""
+                            }
+                        }
+                        else -> """{"ok":true}"""
+                    }
+                    data.toByteArray() to httpResponse(req.url, 200)
+                })
+                val api = AgentSwitchAPI(FixedEndpoint(lan), transport, token = "tok")
+                val co = EdgeCoordinator(
+                    store = store,
+                    networkProvider = {
+                        fakeBinding(
+                            resolve = {
+                                if (mode == "cancel") throw kotlinx.coroutines.CancellationException("mock resolver cancel")
+                                throw java.net.UnknownHostException("mock NXDOMAIN")
+                            },
+                        )
+                    },
+                    availabilityProvider = { avail to avail },
+                    nowMs = { 100_000L },
+                    ioDispatcher = Dispatchers.Unconfined,
+                    autoApproveNonCredentialed = true,
+                )
+                try {
+                    co.updateGate(EdgeGateState(enabled = true, isForeground = true, isDeviceUnlocked = true, isAppUnlocked = true))
+                    val (key, _) = co.syncAndReconcile(api, "fp-mac", "dev-1", scope)
+                    repeat(6) { kotlinx.coroutines.yield() }
+                    assertEquals(if (mode == "cancel") emptyList() else listOf("deny"), posts.toList(), "mode=$mode posts")
+                    assertTrue(thrown.isEmpty(), "mode=$mode uncaught launch exception: $thrown")
+                    val st = store.load(key)
+                    assertEquals(mode in setOf("ok", "denied"), "old" in st.completedJobIds, "mode=$mode terminal marker")
+                    if (mode == "lost") {
+                        co.syncAndReconcile(api, "fp-mac", "dev-1", scope)
+                        repeat(6) { kotlinx.coroutines.yield() }
+                        assertEquals(listOf("deny"), posts.toList(), "lost deny must not storm on next sync")
+                    }
+                } finally {
+                    scope.cancel()
+                }
+            }
         }
     }
 }

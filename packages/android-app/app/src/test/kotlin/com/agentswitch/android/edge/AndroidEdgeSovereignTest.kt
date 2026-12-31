@@ -10,6 +10,7 @@ import com.agentswitch.kit.api.HTTPResponse
 import com.agentswitch.kit.api.HTTPTransport
 import com.agentswitch.kit.edge.EdgeCapabilities
 import com.agentswitch.kit.edge.EdgeCanonicalJson
+import com.agentswitch.kit.edge.EdgeDeviceInfo
 import com.agentswitch.kit.edge.EdgeNetworkBinding
 import com.agentswitch.kit.edge.EdgeNodeAllowList
 import com.agentswitch.kit.edge.EdgePartitionKey
@@ -578,13 +579,17 @@ class AndroidEdgeSovereignTest {
             val approvedIds = CopyOnWriteArrayList<String>()
             val resultIds = CopyOnWriteArrayList<Pair<String, String>>()
 
+            val registerBodies = CopyOnWriteArrayList<JsonObject>()
             val transport = ScriptedTransport { req, path ->
                 when (path) {
                     "/edge/local-approvals/pending" -> jsonResp(403, """{"error":"edge_disabled"}""")
-                    "/edge/providers/register" -> jsonResp(
-                        200,
-                        """{"provider":{"providerId":"device:dev-a","pairingEpoch":"pe-auto","manifestHash":"$manifestHash"}}""",
-                    )
+                    "/edge/providers/register" -> {
+                        req.body?.decodeToString()?.let { registerBodies.add(KitJson.parseToJsonElement(it).jsonObject) }
+                        jsonResp(
+                            200,
+                            """{"provider":{"providerId":"device:dev-a","pairingEpoch":"pe-auto","manifestHash":"$manifestHash"}}""",
+                        )
+                    }
                     "/edge/jobs/pending" -> jsonResp(
                         200,
                         """
@@ -674,6 +679,7 @@ class AndroidEdgeSovereignTest {
                 writeSetting = { k, v -> prefs[k] = v },
                 remoteLocalDisabledBackoffMs = 500L,
                 networkProviderOverride = { fakeNet },
+                deviceInfoOverride = { EdgeDeviceInfo.android(isTablet = true, manufacturer = "Samsung", model = "Galaxy Tab S9", osRelease = "14") },
             )
 
             // Disabled node -> 0 register, 0 auto-approvals.
@@ -689,6 +695,10 @@ class AndroidEdgeSovereignTest {
             assertEquals(listOf("job-auto-1"), approvedIds.toList())
             assertEquals("job-secret-1", controller.activeApproval?.jobId)
             assertEquals(listOf("job-secret-1"), controller.snapshot.pendingJobs.map { it.jobId })
+            val regDeviceInfo = registerBodies.firstOrNull()?.get("deviceInfo")?.jsonObject
+            assertEquals("android_tablet", regDeviceInfo?.get("deviceType")?.jsonPrimitive?.content)
+            assertEquals("Samsung Galaxy Tab S9", regDeviceInfo?.get("model")?.jsonPrimitive?.content)
+            assertEquals("Android 14", regDeviceInfo?.get("osVersion")?.jsonPrimitive?.content)
         } finally {
             scope.cancel()
         }

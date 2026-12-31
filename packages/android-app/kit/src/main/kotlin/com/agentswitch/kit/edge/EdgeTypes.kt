@@ -154,6 +154,76 @@ data class EdgeActiveJobSummary(
     val resumable: Boolean,
 )
 
+/**
+ * Strict non-PII hardware/OS metadata sent on `POST /edge/providers/register` (`#7603`/`#7620`).
+ * Dynamic provider metadata only — NEVER included in `manifestHash`.
+ */
+@Serializable
+data class EdgeDeviceInfo(
+    val deviceType: String,
+    val model: String? = null,
+    val osVersion: String? = null,
+) {
+    companion object {
+        const val TYPE_ANDROID_PHONE = "android_phone"
+        const val TYPE_ANDROID_TABLET = "android_tablet"
+        const val MAX_MODEL_LENGTH = 80
+        const val MAX_OS_VERSION_LENGTH = 64
+
+        /**
+         * Build sanitized non-PII Android `EdgeDeviceInfo`:
+         * - `deviceType`: `"android_tablet"` when [isTablet] (`smallestScreenWidthDp >= 600`), else `"android_phone"`.
+         * - `model`: deduplicated `"$manufacturer $model"` with control chars stripped and clamped to ≤ 80 chars.
+         * - `osVersion`: `"Android $osRelease"` with control chars stripped and clamped to ≤ 64 chars.
+         */
+        fun android(
+            isTablet: Boolean,
+            manufacturer: String?,
+            model: String?,
+            osRelease: String?,
+        ): EdgeDeviceInfo {
+            val cleanManufacturer = sanitize(manufacturer)
+            val cleanModel = sanitize(model)
+            val combinedModel = when {
+                cleanModel.isEmpty() -> cleanManufacturer
+                cleanManufacturer.isEmpty() -> cleanModel
+                cleanModel.startsWith(cleanManufacturer, ignoreCase = true) -> cleanModel
+                else -> "$cleanManufacturer $cleanModel"
+            }.take(MAX_MODEL_LENGTH).trim().ifEmpty { null }
+
+            val cleanRelease = sanitize(osRelease)
+            val osVersion = if (cleanRelease.isEmpty()) {
+                null
+            } else {
+                val prefixed = if (cleanRelease.startsWith("Android", ignoreCase = true)) {
+                    cleanRelease
+                } else {
+                    "Android $cleanRelease"
+                }
+                prefixed.take(MAX_OS_VERSION_LENGTH).trim().ifEmpty { null }
+            }
+
+            return EdgeDeviceInfo(
+                deviceType = if (isTablet) TYPE_ANDROID_TABLET else TYPE_ANDROID_PHONE,
+                model = combinedModel,
+                osVersion = osVersion,
+            )
+        }
+
+        internal fun sanitize(raw: String?): String {
+            if (raw.isNullOrBlank()) return ""
+            val sb = StringBuilder(raw.length)
+            for (ch in raw) {
+                when {
+                    ch.isWhitespace() -> sb.append(' ')
+                    !ch.isISOControl() -> sb.append(ch)
+                }
+            }
+            return sb.toString().replace(Regex("\\s+"), " ").trim()
+        }
+    }
+}
+
 @Serializable
 data class EdgeRegisterRequest(
     val platform: String = "android",
@@ -161,6 +231,7 @@ data class EdgeRegisterRequest(
     val canAcceptNewJob: Boolean,
     val activeJobs: List<EdgeActiveJobSummary> = emptyList(),
     val networkEpoch: String? = null,
+    val deviceInfo: EdgeDeviceInfo? = null,
 )
 
 @Serializable

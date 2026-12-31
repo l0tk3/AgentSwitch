@@ -66,6 +66,20 @@ internal fun encodeEdgeRegisterBody(request: EdgeRegisterRequest): JsonObject = 
         JsonArray(request.activeJobs.map { KitJson.encodeToJsonElement(EdgeActiveJobSummary.serializer(), it) }),
     )
     put("networkEpoch", request.networkEpoch?.let { JsonPrimitive(it) } ?: JsonNull)
+    request.deviceInfo?.let { info ->
+        put(
+            "deviceInfo",
+            buildJsonObject {
+                put("deviceType", JsonPrimitive(info.deviceType))
+                EdgeDeviceInfo.sanitize(info.model).take(EdgeDeviceInfo.MAX_MODEL_LENGTH).trim()
+                    .takeIf { it.isNotEmpty() }
+                    ?.let { put("model", JsonPrimitive(it)) }
+                EdgeDeviceInfo.sanitize(info.osVersion).take(EdgeDeviceInfo.MAX_OS_VERSION_LENGTH).trim()
+                    .takeIf { it.isNotEmpty() }
+                    ?.let { put("osVersion", JsonPrimitive(it)) }
+            },
+        )
+    }
 }
 
 internal fun encodeEdgeHeartbeatBody(request: EdgeHeartbeatRequest): JsonObject = buildJsonObject {

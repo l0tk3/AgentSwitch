@@ -17,6 +17,7 @@ import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
 import javax.net.ssl.X509TrustManager
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -197,6 +198,8 @@ object EdgeFieldTransport {
         val dnsStart = System.nanoTime()
         val rawAddresses = try {
             binding.resolveAll(target.hostname)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: EdgeException) {
             throw e
         } catch (e: Exception) {
@@ -280,6 +283,8 @@ object EdgeFieldTransport {
                 tlsMs = tlsMs,
                 tlsIdentity = tlsIdentity,
             )
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: EdgeException) {
             throw e
         } catch (e: Exception) {
@@ -345,6 +350,8 @@ object EdgeFieldTransport {
         val effectivePolicy = policy.copy(localInterfaceIps = policy.localInterfaceIps.ifEmpty { binding.localInterfaceIps() })
         val rawAddresses = try {
             binding.resolveAll(target.hostname)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: EdgeException) {
             throw e
         } catch (e: Exception) {
