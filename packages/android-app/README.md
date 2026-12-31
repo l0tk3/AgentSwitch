@@ -137,9 +137,14 @@ keyPassword=…
 ```
 
 or by the same four values in the environment: `AGENTSWITCH_ANDROID_KEYSTORE`,
-`AGENTSWITCH_ANDROID_KEYSTORE_PASSWORD`, `AGENTSWITCH_ANDROID_KEY_ALIAS`, `AGENTSWITCH_ANDROID_KEY_PASSWORD`. Making
+`AGENTSWITCH_ANDROID_KEYSTORE_PASSWORD`, `AGENTSWITCH_ANDROID_KEY_ALIAS`, `AGENTSWITCH_ANDROID_KEY_PASSWORD`.
+GitHub Actions tag releases (`refs/tags/v*` in `.github/workflows/ci.yml`) require four repository secrets —
+`AGENTSWITCH_ANDROID_KEYSTORE_BASE64` (base64 of the keystore file), `AGENTSWITCH_ANDROID_KEYSTORE_PASSWORD`,
+`AGENTSWITCH_ANDROID_KEY_ALIAS`, and `AGENTSWITCH_ANDROID_KEY_PASSWORD` — set `AGENTSWITCH_ANDROID_REQUIRE_RELEASE_KEY=1`,
+verify the APK signature against the keystore certificate via `apksigner`, and publish `AgentSwitch-android.apk`
+alongside `SHA256SUMS.txt`. Making
 one: `keytool -genkeypair -keystore release.jks -storetype PKCS12 -alias agentswitch -keyalg RSA -keysize 4096
--validity 10000`. Keep the key outside the repository and keep a copy: without it no update can be installed over the
+-validity 10000` (for PKCS12 keystores, `storePassword` and `keyPassword` must be identical). Keep the key outside the repository and keep a copy: without it no update can be installed over the
 app. An update installs only over a build signed with the same key, so a build from another machine, or one from
 before the key, needs the app removed first — and removing it removes the pairing.
 `apksigner verify --print-certs app/build/outputs/apk/release/app-release.apk` says which key signed a package.

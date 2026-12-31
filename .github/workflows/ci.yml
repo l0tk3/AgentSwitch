@@ -1,8 +1,9 @@
 # Tests and builds every package on GitHub's runners, with the commands each package's README gives. No job calls a
 # real model: the scripts that do stay in each package's scripts/ and are run by hand (CLAUDE.md). Only a version tag's
-# Mac app uses secrets, to be signed with the Developer ID and notarized; on other runs it is signed ad hoc.
-# What it builds — the Linux runtimes (started once as a throw-away node) and the Mac app — is kept as the run's
-# artifacts for a week; the iPhone and Android apps are built and tested, not kept.
+# Mac and Android apps use signing secrets (Developer ID + notarization on macOS; the fixed release keystore on Android);
+# on other runs they are signed ad hoc / with the runner's debug key.
+# What it builds — the Linux runtimes (started once as a throw-away node), the Mac app, and on version tags the signed
+# Android APK — is kept as the run's artifacts for a week; the iPhone app is built and tested, not kept.
 name: CI
 
 on:
@@ -251,15 +252,82 @@ jobs:
       - uses: gradle/actions/setup-gradle@v6
       - name: Android platform 36
         run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "platforms;android-36" > /dev/null'
+      # On version tags, require and decode the fixed Android release signing keystore so upgrades install in place.
+      # Fails closed if any secret is missing — a debug-signed APK is never published to GitHub Releases.
+      - name: Prepare release signing keystore (release)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          AGENTSWITCH_ANDROID_KEYSTORE_BASE64: ${{ secrets.AGENTSWITCH_ANDROID_KEYSTORE_BASE64 }}
+          AGENTSWITCH_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.AGENTSWITCH_ANDROID_KEYSTORE_PASSWORD }}
+          AGENTSWITCH_ANDROID_KEY_ALIAS: ${{ secrets.AGENTSWITCH_ANDROID_KEY_ALIAS }}
+          AGENTSWITCH_ANDROID_KEY_PASSWORD: ${{ secrets.AGENTSWITCH_ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          for var in AGENTSWITCH_ANDROID_KEYSTORE_BASE64 AGENTSWITCH_ANDROID_KEYSTORE_PASSWORD AGENTSWITCH_ANDROID_KEY_ALIAS AGENTSWITCH_ANDROID_KEY_PASSWORD; do
+            if [ -z "${!var:-}" ]; then
+              echo "Missing required Android release secret: $var (refusing to publish a debug-signed APK)" >&2
+              exit 1
+            fi
+          done
+          umask 077
+          ks="$RUNNER_TEMP/android-release.jks"
+          printf '%s' "$AGENTSWITCH_ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > "$ks"
+          test -s "$ks"
+          keytool -list -keystore "$ks" -storepass:env AGENTSWITCH_ANDROID_KEYSTORE_PASSWORD -alias "$AGENTSWITCH_ANDROID_KEY_ALIAS" > /dev/null
       # As README "Build and test" gives them. The release build runs :app:checkOpenSourceLicenses (Settings › About ›
       # 开源许可 against the libraries it carries) and, without a release key, is signed with the runner's debug key.
-      - run: ./gradlew --no-daemon :kit:test :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease
+      - name: Test and build debug and release APKs
+        env:
+          AGENTSWITCH_ANDROID_REQUIRE_RELEASE_KEY: ${{ startsWith(github.ref, 'refs/tags/v') && '1' || '' }}
+          AGENTSWITCH_ANDROID_KEYSTORE: ${{ startsWith(github.ref, 'refs/tags/v') && format('{0}/android-release.jks', runner.temp) || '' }}
+          AGENTSWITCH_ANDROID_KEYSTORE_PASSWORD: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.AGENTSWITCH_ANDROID_KEYSTORE_PASSWORD || '' }}
+          AGENTSWITCH_ANDROID_KEY_ALIAS: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.AGENTSWITCH_ANDROID_KEY_ALIAS || '' }}
+          AGENTSWITCH_ANDROID_KEY_PASSWORD: ${{ startsWith(github.ref, 'refs/tags/v') && secrets.AGENTSWITCH_ANDROID_KEY_PASSWORD || '' }}
+        run: ./gradlew --no-daemon :kit:test :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease
       # The version the release APK was built with, whatever the build script's text says (check-version.mjs reads that).
       - name: The release's version is VERSION
         run: |
           built=$(jq -r '.elements[] | "\(.versionName) \(.versionCode)"' app/build/outputs/apk/release/output-metadata.json)
           echo "release APK: $built"
           [[ "$built" =~ ^"$(cat ../../VERSION)"\ [1-9][0-9]*$ ]]
+      - name: Verify release APK signature and stage artifact (release)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          AGENTSWITCH_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.AGENTSWITCH_ANDROID_KEYSTORE_PASSWORD }}
+          AGENTSWITCH_ANDROID_KEY_ALIAS: ${{ secrets.AGENTSWITCH_ANDROID_KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          apk="app/build/outputs/apk/release/app-release.apk"
+          test -s "$apk"
+          unzip -tq "$apk"
+          apksigner=$(find "$ANDROID_HOME/build-tools" -maxdepth 2 \( -type f -o -type l \) -name apksigner | sort -V | tail -n 1)
+          test -x "$apksigner"
+          "$apksigner" verify --verbose --print-certs "$apk" > "$RUNNER_TEMP/apk-certs.txt"
+          if grep -qi 'CN=Android Debug' "$RUNNER_TEMP/apk-certs.txt"; then
+            echo "Release APK is signed with Android Debug certificate; refusing to publish" >&2
+            exit 1
+          fi
+          signer_count=$(grep -cE '^Signer #[0-9]+ certificate SHA-256 digest:' "$RUNNER_TEMP/apk-certs.txt")
+          test "$signer_count" -eq 1
+          expected_sha256=$(keytool -exportcert -keystore "$RUNNER_TEMP/android-release.jks" \
+            -storepass:env AGENTSWITCH_ANDROID_KEYSTORE_PASSWORD \
+            -alias "$AGENTSWITCH_ANDROID_KEY_ALIAS" | sha256sum | awk '{print tolower($1)}')
+          actual_sha256=$(awk '/^Signer #1 certificate SHA-256 digest:/ { print tolower($NF); exit }' "$RUNNER_TEMP/apk-certs.txt")
+          test -n "$expected_sha256"
+          test "$actual_sha256" = "$expected_sha256"
+          cp "$apk" "$RUNNER_TEMP/AgentSwitch-android.apk"
+      - uses: actions/upload-artifact@v7
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          path: ${{ runner.temp }}/AgentSwitch-android.apk
+          archive: false
+          retention-days: 7
+      - name: Remove release signing keystore
+        if: always() && startsWith(github.ref, 'refs/tags/v')
+        run: |
+          set -euo pipefail
+          rm -f "$RUNNER_TEMP/android-release.jks" "$RUNNER_TEMP/apk-certs.txt"
+          [ ! -e "$RUNNER_TEMP/android-release.jks" ]
       - if: failure()
         uses: actions/upload-artifact@v7
         with:
@@ -302,6 +370,11 @@ jobs:
           name: agentswitch-runtime-linux-aarch64.tar.gz
           path: release
           skip-decompress: true
+      - uses: actions/download-artifact@v8
+        with:
+          name: AgentSwitch-android.apk
+          path: release
+          skip-decompress: true
       - name: Verify packages and publish
         working-directory: release
         env:
@@ -317,11 +390,15 @@ jobs:
           fi
           cp ../source/packages/linux/scripts/install.sh agentswitch-install.sh
           bash -n agentswitch-install.sh
-          assets=(AgentSwitch-mac-arm64.zip agentswitch-runtime-linux-x86_64.tar.gz agentswitch-runtime-linux-aarch64.tar.gz agentswitch-install.sh)
+          assets=(AgentSwitch-mac-arm64.zip agentswitch-runtime-linux-x86_64.tar.gz agentswitch-runtime-linux-aarch64.tar.gz agentswitch-install.sh AgentSwitch-android.apk)
           for asset in "${assets[@]}"; do test -s "$asset"; done
           unzip -tq AgentSwitch-mac-arm64.zip
           tar -tzf agentswitch-runtime-linux-x86_64.tar.gz > /dev/null
           tar -tzf agentswitch-runtime-linux-aarch64.tar.gz > /dev/null
+          unzip -tq AgentSwitch-android.apk
+          apk_entries=$(unzip -Z1 AgentSwitch-android.apk)
+          grep -qx 'AndroidManifest.xml' <<< "$apk_entries"
+          grep -qx 'classes.dex' <<< "$apk_entries"
           sha256sum "${assets[@]}" > SHA256SUMS.txt
           # Use the concise version section from CHANGELOG.md when present (#5920), else fall back to GitHub auto notes.
           rm -f release-notes.md

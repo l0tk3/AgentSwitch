@@ -65,6 +65,13 @@ jobs:
           run-id: ${{ inputs.run_id }}
           github-token: ${{ github.token }}
           skip-decompress: true
+      - uses: actions/download-artifact@v8
+        with:
+          name: AgentSwitch-android.apk
+          path: release
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ github.token }}
+          skip-decompress: true
       - name: Verify packages and publish
         working-directory: release
         env:
@@ -78,19 +85,24 @@ jobs:
             echo 'Expected a version tag such as v0.1.0 or v0.1.0-beta.1' >&2
             exit 1
           fi
-          assets=(AgentSwitch-mac-arm64.zip agentswitch-runtime-linux-x86_64.tar.gz agentswitch-runtime-linux-aarch64.tar.gz)
+          assets=(AgentSwitch-mac-arm64.zip agentswitch-runtime-linux-x86_64.tar.gz agentswitch-runtime-linux-aarch64.tar.gz AgentSwitch-android.apk)
           for asset in "${assets[@]}"; do test -s "$asset"; done
           unzip -tq AgentSwitch-mac-arm64.zip
           tar -tzf agentswitch-runtime-linux-x86_64.tar.gz > /dev/null
           tar -tzf agentswitch-runtime-linux-aarch64.tar.gz > /dev/null
+          unzip -tq AgentSwitch-android.apk
+          apk_entries=$(unzip -Z1 AgentSwitch-android.apk)
+          grep -qx 'AndroidManifest.xml' <<< "$apk_entries"
+          grep -qx 'classes.dex' <<< "$apk_entries"
           sha256sum "${assets[@]}" > SHA256SUMS.txt
           cat > release-notes.md <<'NOTES'
           Packages built and tested from this version tag:
-          - macOS Apple Silicon: AgentSwitch-mac-arm64.zip (ad-hoc signed, not notarized).
+          - macOS Apple Silicon: AgentSwitch-mac-arm64.zip.
           - Linux: self-contained runtimes for x86_64 and aarch64.
-          - SHA256SUMS.txt: SHA-256 checksums for all three packages.
+          - Android: AgentSwitch-android.apk (release-signed).
+          - SHA256SUMS.txt: SHA-256 checksums for all release packages.
 
-          iOS simulator compilation is checked, but this release does not include an IPA or Android APK.
+          iOS simulator compilation is checked, but this release does not include an IPA.
           Downloading or publishing this release does not update an existing installation automatically.
           NOTES
           if draft=$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft 2>/dev/null); then

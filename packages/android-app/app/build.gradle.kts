@@ -9,7 +9,9 @@ plugins {
 
 // The release key, where there is one (README, "Signing"): `keystore.properties` beside `settings.gradle.kts` — never
 // checked in — or the same four values from the environment (a release job). Without either a release build is signed
-// with the debug key of the machine, so that anyone can still build one.
+// with the debug key of the machine, so that anyone can still build one. Setting
+// `AGENTSWITCH_ANDROID_REQUIRE_RELEASE_KEY=1` (tag releases in CI) fails closed instead of falling back to debug.
+val requireReleaseKey = System.getenv("AGENTSWITCH_ANDROID_REQUIRE_RELEASE_KEY")?.trim() == "1"
 val releaseKey: Map<String, String>? = run {
     val env = mapOf(
         "storeFile" to "AGENTSWITCH_ANDROID_KEYSTORE", "storePassword" to "AGENTSWITCH_ANDROID_KEYSTORE_PASSWORD",
@@ -18,7 +20,15 @@ val releaseKey: Map<String, String>? = run {
     val file = rootProject.file("keystore.properties")
     val saved = if (file.isFile) Properties().apply { file.inputStream().use { load(it) } } else null
     val values = env.mapValues { (name, variable) -> (saved?.getProperty(name) ?: System.getenv(variable))?.trim().orEmpty() }
-    if (values.values.all { it.isNotEmpty() }) values else null
+    val resolved = if (values.values.all { it.isNotEmpty() }) values else null
+    if (requireReleaseKey && resolved == null) {
+        throw GradleException("AGENTSWITCH_ANDROID_REQUIRE_RELEASE_KEY=1 requires keystore.properties or all four AGENTSWITCH_ANDROID_KEYSTORE* environment variables.")
+    }
+    if (resolved != null) {
+        val ks = rootProject.file(resolved.getValue("storeFile"))
+        if (!ks.isFile) throw GradleException("Configured Android release keystore does not exist: ${ks.path}")
+    }
+    resolved
 }
 
 android {
@@ -59,7 +69,10 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
-            signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.findByName("release") ?: run {
+                if (requireReleaseKey) throw GradleException("Release signing configuration missing while AGENTSWITCH_ANDROID_REQUIRE_RELEASE_KEY=1.")
+                signingConfigs.getByName("debug")
+            }
         }
     }
 
