@@ -58,6 +58,101 @@ public struct EdgeVerifiedDialPlan: Sendable, Equatable {
     }
 }
 
+/// Strictly non-PII active Wi-Fi interface summary (§2.1, NEVER collects SSID/BSSID/MAC/Location).
+public struct EdgeWifiInterfaceInfo: Sendable, Equatable {
+    public let available: Bool
+    public let interfaceName: String
+    public let ipv4: String?
+    public let prefixLength: Int?
+    public let cidr: String?
+    public let ipv6: [String]
+    public let gateway: String?
+    public let dnsServers: [String]
+    public let vpnActive: Bool
+    public let vpnLockdown: Bool
+
+    public init(
+        available: Bool,
+        interfaceName: String,
+        ipv4: String?,
+        prefixLength: Int?,
+        cidr: String?,
+        ipv6: [String] = [],
+        gateway: String? = nil,
+        dnsServers: [String] = [],
+        vpnActive: Bool = false,
+        vpnLockdown: Bool = false
+    ) {
+        self.available = available
+        self.interfaceName = interfaceName
+        self.ipv4 = ipv4
+        self.prefixLength = prefixLength
+        self.cidr = cidr
+        self.ipv6 = ipv6
+        self.gateway = gateway
+        self.dnsServers = dnsServers
+        self.vpnActive = vpnActive
+        self.vpnLockdown = vpnLockdown
+    }
+
+    public var jsonValue: EdgeJSONValue {
+        .object([
+            "available": .bool(available),
+            "interfaceName": .string(interfaceName),
+            "ipv4": ipv4.map { .string($0) } ?? .null,
+            "prefixLength": prefixLength.map { .int(Int64($0)) } ?? .null,
+            "cidr": cidr.map { .string($0) } ?? .null,
+            "ipv6": .array(ipv6.map { .string($0) }),
+            "gateway": gateway.map { .string($0) } ?? .null,
+            "dnsServers": .array(dnsServers.map { .string($0) }),
+            "vpnActive": .bool(vpnActive),
+            "vpnLockdown": .bool(vpnLockdown),
+        ])
+    }
+}
+
+/// Internal testable representation of a `getifaddrs` entry (no private APIs, no MAC/SSID).
+internal struct EdgeRawInterfaceRecord: Sendable, Equatable {
+    let name: String
+    let isUp: Bool
+    let isRunning: Bool
+    let isLoopback: Bool
+    let family: Int // 4 or 6
+    let address: String
+    let prefixLength: Int?
+}
+
+/// Canonical parsed `host_port` target (§1.2: `192.168.31.10:22`, `[fd00::10]:22`, `printer.local:9100`).
+public struct EdgeParsedHostPort: Sendable, Equatable {
+    public let host: String
+    public let port: Int
+    public let isIpLiteral: Bool
+    public let ipFamily: Int? // 4 or 6 when `isIpLiteral == true`
+    public let canonical: String
+
+    public init(host: String, port: Int, isIpLiteral: Bool, ipFamily: Int?, canonical: String) {
+        self.host = host
+        self.port = port
+        self.isIpLiteral = isIpLiteral
+        self.ipFamily = ipFamily
+        self.canonical = canonical
+    }
+}
+
+public struct EdgeVerifiedHostPortPlan: Sendable, Equatable {
+    public let target: EdgeParsedHostPort
+    public let pinnedIp: String
+    public let family: Int
+    public let allResolved: [EdgeResolvedAddress]
+
+    public init(target: EdgeParsedHostPort, pinnedIp: String, family: Int, allResolved: [EdgeResolvedAddress]) {
+        self.target = target
+        self.pinnedIp = pinnedIp
+        self.family = family
+        self.allResolved = allResolved
+    }
+}
+
 public struct EdgeSSRFPolicy: Sendable {
     public typealias LookupAllFn = @Sendable (String) async throws -> [EdgeResolvedAddress]
     public typealias LocalIpsFn = @Sendable () -> Set<String>
@@ -90,7 +185,7 @@ public struct EdgeSSRFPolicy: Sendable {
 
 /// Single-lock one-shot continuation bridge eliminating any `(done, cont)` race between `onCancel`,
 /// deadline timers, and `NWConnection`/DNS callbacks (#6880 ②③).
-fileprivate final class SingleShotContinuation<T: Sendable>: @unchecked Sendable {
+internal final class SingleShotContinuation<T: Sendable>: @unchecked Sendable {
     private struct State {
         var done = false
         var earlyResult: Result<T, Error>?
@@ -549,6 +644,511 @@ public enum EdgeSSRF {
         }
         return norm.ip
     }
+
+    internal static func extractRemoteEndpoint(connection: NWConnection) -> (ip: String, port: Int)? {
+        guard let remote = connection.currentPath?.remoteEndpoint,
+              case .hostPort(let rHost, let rPort) = remote else {
+            return nil
+        }
+        let rawHost: String
+        switch rHost {
+        case .ipv4(let addr): rawHost = addr.debugDescription
+        case .ipv6(let addr): rawHost = addr.debugDescription
+        case .name(let name, _): rawHost = name
+        @unknown default: return nil
+        }
+        guard let norm = normalizeIp(rawHost) else { return nil }
+        return (norm.ip, Int(rPort.rawValue))
+    }
+
+    // MARK: - Edge v1a Non-PII Wi-Fi Observation, `host_port`, & Hard LAN ACLs (#7846)
+
+    /// Returns true if `rawIp` falls inside Fake-IP / benchmark range `198.18.0.0/15`.
+    public static func isFakeIp(_ rawIp: String) -> Bool {
+        guard let norm = normalizeIp(rawIp), norm.family == 4, let n = ipv4ToUInt32(norm.ip) else {
+            return false
+        }
+        return inCidr4(n, "198.18.0.0", 15)
+    }
+
+    /// Returns true strictly for RFC-1918 IPv4 (`10/8`, `172.16/12`, `192.168/16`) or IPv6 ULA (`fc00::/7`) LAN addresses
+    /// that must bind physical Wi-Fi to bypass VPN/Fake-IP (§2.2, §2.3, §2.6).
+    public static func isPrivateRfc1918OrUlaIp(_ rawIp: String) -> Bool {
+        guard let norm = normalizeIp(rawIp) else { return false }
+        if norm.family == 4 {
+            guard let n = ipv4ToUInt32(norm.ip) else { return false }
+            return inCidr4(n, "10.0.0.0", 8)
+                || inCidr4(n, "172.16.0.0", 12)
+                || inCidr4(n, "192.168.0.0", 16)
+        }
+        let groups = norm.ip.split(separator: ":").compactMap { UInt16($0, radix: 16) }
+        guard groups.count == 8 else { return false }
+        let isAwsImds6 = groups == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254]
+        return !isAwsImds6 && (groups[0] & 0xfe00) == 0xfc00
+    }
+
+    /// Public POSIX `getifaddrs()` reader for active Wi-Fi (`en0`) subnet & VPN tunnel presence (§2.1).
+    /// Zero private APIs; NEVER reads SSID, BSSID, MAC addresses, or Location.
+    public static func collectWifiInterfaceInfo(hasWifiPath: Bool, hasOtherInterface: Bool) -> EdgeWifiInterfaceInfo? {
+        guard hasWifiPath else { return nil }
+        var records: [EdgeRawInterfaceRecord] = []
+        var ptr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ptr) == 0, let first = ptr else { return nil }
+        defer { freeifaddrs(first) }
+
+        var cur: UnsafeMutablePointer<ifaddrs>? = first
+        while let iface = cur {
+            let flags = Int32(iface.pointee.ifa_flags)
+            let isUp = (flags & IFF_UP) != 0
+            let isRunning = (flags & IFF_RUNNING) != 0
+            let isLoopback = (flags & IFF_LOOPBACK) != 0
+            let name = String(cString: iface.pointee.ifa_name)
+            if let sa = iface.pointee.ifa_addr {
+                let family = Int32(sa.pointee.sa_family)
+                if family == AF_INET || family == AF_INET6 {
+                    var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                    let len = socklen_t(sa.pointee.sa_len)
+                    if getnameinfo(sa, len, &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0 {
+                        let rawAddr = String(decoding: host.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
+                        let prefixLen: Int?
+                        if let nm = iface.pointee.ifa_netmask {
+                            prefixLen = netmaskPrefixLength(nm, family: family)
+                        } else {
+                            prefixLen = nil
+                        }
+                        records.append(EdgeRawInterfaceRecord(
+                            name: name,
+                            isUp: isUp,
+                            isRunning: isRunning,
+                            isLoopback: isLoopback,
+                            family: family == AF_INET ? 4 : 6,
+                            address: rawAddr,
+                            prefixLength: prefixLen
+                        ))
+                    }
+                }
+            }
+            cur = iface.pointee.ifa_next
+        }
+        return extractWifiInterfaceInfo(from: records, hasWifiPath: hasWifiPath, hasOtherInterface: hasOtherInterface)
+    }
+
+    private static func netmaskPrefixLength(_ sa: UnsafePointer<sockaddr>, family: Int32) -> Int? {
+        if family == AF_INET {
+            let sin = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
+            let mask = UInt32(bigEndian: sin.sin_addr.s_addr)
+            return contiguousPrefixLength32(mask)
+        }
+        if family == AF_INET6 {
+            let sin6 = sa.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee }
+            let bytes = withUnsafeBytes(of: sin6.sin6_addr) { Array($0) }
+            var count = 0
+            var seenZero = false
+            for b in bytes {
+                for bit in (0..<8).reversed() {
+                    let isOne = ((b >> bit) & 1) == 1
+                    if isOne {
+                        if seenZero { return nil }
+                        count += 1
+                    } else {
+                        seenZero = true
+                    }
+                }
+            }
+            return count
+        }
+        return nil
+    }
+
+    private static func contiguousPrefixLength32(_ mask: UInt32) -> Int? {
+        var count = 0
+        var seenZero = false
+        for bit in (0..<32).reversed() {
+            let isOne = ((mask >> bit) & 1) == 1
+            if isOne {
+                if seenZero { return nil }
+                count += 1
+            } else {
+                seenZero = true
+            }
+        }
+        return count
+    }
+
+    internal static func uint32ToIpv4(_ value: UInt32) -> String {
+        "\((value >> 24) & 0xff).\((value >> 16) & 0xff).\((value >> 8) & 0xff).\(value & 0xff)"
+    }
+
+    internal static func ipv4SubnetRange(ip: String, prefixLength: Int) -> (network: UInt32, broadcast: UInt32)? {
+        guard prefixLength >= 0 && prefixLength <= 32, let n = ipv4ToUInt32(ip) else { return nil }
+        let mask: UInt32 = prefixLength == 0 ? 0 : (UInt32.max << UInt32(32 - prefixLength))
+        let network = n & mask
+        let broadcast = network | ~mask
+        return (network, broadcast)
+    }
+
+    internal static func extractWifiInterfaceInfo(
+        from records: [EdgeRawInterfaceRecord],
+        hasWifiPath: Bool,
+        hasOtherInterface: Bool,
+        gateway: String? = nil,
+        dnsServers: [String] = []
+    ) -> EdgeWifiInterfaceInfo? {
+        guard hasWifiPath else { return nil }
+        let active = records.filter { $0.isUp && $0.isRunning && !$0.isLoopback }
+
+        // Detect VPN tunnel interfaces (`utun*`, `ipsec*`, `ppp*`) with non-link-local / non-loopback address
+        var vpnDetected = hasOtherInterface
+        if !vpnDetected {
+            for r in active {
+                let lower = r.name.lowercased()
+                guard lower.hasPrefix("utun") || lower.hasPrefix("ipsec") || lower.hasPrefix("ppp") else { continue }
+                guard let norm = normalizeIp(r.address) else { continue }
+                if norm.family == 4 {
+                    if let n = ipv4ToUInt32(norm.ip), !inCidr4(n, "127.0.0.0", 8), !inCidr4(n, "169.254.0.0", 16) {
+                        vpnDetected = true
+                        break
+                    }
+                } else {
+                    let groups = norm.ip.split(separator: ":").compactMap { UInt16($0, radix: 16) }
+                    if groups.count == 8 {
+                        let isLoopback = groups[0..<7].allSatisfy { $0 == 0 } && groups[7] == 1
+                        let isLinkLocal = (groups[0] & 0xffc0) == 0xfe80
+                        if !isLoopback && !isLinkLocal && !groups.allSatisfy({ $0 == 0 }) {
+                            vpnDetected = true
+                            break
+                        }
+                    }
+                }
+            }
+        }
+
+        // Prefer `en0` (iOS physical Wi-Fi); allow other `en*` only if `en0` has no valid non-Fake-IP addresses
+        let en0Records = active.filter { $0.name == "en0" }
+        let candidateIfaceName: String
+        let wifiRecords: [EdgeRawInterfaceRecord]
+        if !en0Records.isEmpty {
+            candidateIfaceName = "en0"
+            wifiRecords = en0Records
+        } else if let fallback = active.first(where: { $0.name.hasPrefix("en") }) {
+            candidateIfaceName = fallback.name
+            wifiRecords = active.filter { $0.name == fallback.name }
+        } else {
+            return nil
+        }
+
+        var chosenIpv4: String?
+        var chosenPrefix: Int?
+        var chosenCidr: String?
+        var ipv6List: [String] = []
+        var seenV6 = Set<String>()
+
+        for r in wifiRecords {
+            guard let norm = normalizeIp(r.address) else { continue }
+            if norm.family == 4 {
+                guard let n = ipv4ToUInt32(norm.ip) else { continue }
+                // Exclude loopback, link-local, and Fake-IP 198.18.0.0/15 (§2.1)
+                if inCidr4(n, "127.0.0.0", 8) || inCidr4(n, "169.254.0.0", 16) || inCidr4(n, "198.18.0.0", 15) {
+                    continue
+                }
+                if chosenIpv4 == nil {
+                    chosenIpv4 = norm.ip
+                    if let pfx = r.prefixLength, pfx >= 1 && pfx <= 32,
+                       let range = ipv4SubnetRange(ip: norm.ip, prefixLength: pfx) {
+                        chosenPrefix = pfx
+                        chosenCidr = "\(uint32ToIpv4(range.network))/\(pfx)"
+                    }
+                }
+            } else {
+                let groups = norm.ip.split(separator: ":").compactMap { UInt16($0, radix: 16) }
+                guard groups.count == 8 else { continue }
+                let isAllZero = groups.allSatisfy { $0 == 0 }
+                let isLoopback = groups[0..<7].allSatisfy { $0 == 0 } && groups[7] == 1
+                let isLinkLocal = (groups[0] & 0xffc0) == 0xfe80
+                let isMulticast = (groups[0] & 0xff00) == 0xff00
+                if isAllZero || isLoopback || isLinkLocal || isMulticast { continue }
+                if seenV6.insert(norm.ip).inserted {
+                    ipv6List.append(norm.ip)
+                }
+            }
+        }
+
+        // Filter Fake-IP from DNS servers and gateway (§2.1)
+        let cleanDns = dnsServers.compactMap { raw -> String? in
+            guard let norm = normalizeIp(raw), !isFakeIp(norm.ip) else { return nil }
+            return norm.ip
+        }
+        let cleanGateway: String? = gateway.flatMap { raw in
+            guard let norm = normalizeIp(raw), !isFakeIp(norm.ip) else { return nil }
+            return norm.ip
+        }
+
+        guard chosenIpv4 != nil || !ipv6List.isEmpty else { return nil }
+        return EdgeWifiInterfaceInfo(
+            available: true,
+            interfaceName: candidateIfaceName,
+            ipv4: chosenIpv4,
+            prefixLength: chosenPrefix,
+            cidr: chosenCidr,
+            ipv6: ipv6List.sorted(),
+            gateway: cleanGateway,
+            dnsServers: cleanDns,
+            vpnActive: vpnDetected,
+            vpnLockdown: false
+        )
+    }
+
+    /// Strict canonical `host_port` parser (§1.2):
+    /// - IPv4: `192.168.31.10:22` (rejects ambiguous IPv4 spellings)
+    /// - IPv6: `[fd00::10]:22` (brackets required; zone ID `%en0` rejected)
+    /// - Hostname: `printer.local:9100` (ASCII DNS 1..253 chars, no scheme/path/query/fragment/userinfo/whitespace/control)
+    /// - Port: `1..65535` (no leading `+`, no leading zeroes)
+    public static func parseHostPort(_ raw: String) throws -> EdgeParsedHostPort {
+        guard !raw.isEmpty else {
+            throw EdgeFailure(.edgeSSRFBlocked, localDetail: "host_port target is empty")
+        }
+        // Reject whitespace, control chars, scheme, path, query, fragment, userinfo, backslash
+        for scalar in raw.unicodeScalars {
+            if scalar.value <= 0x20 || scalar.value >= 0x7F {
+                throw EdgeFailure(.edgeSSRFBlocked, localDetail: "host_port contains whitespace, control, or non-ASCII characters")
+            }
+        }
+        if raw.contains("://") || raw.contains("/") || raw.contains("?") || raw.contains("#") || raw.contains("@") || raw.contains("\\") {
+            throw EdgeFailure(.edgeSSRFBlocked, localDetail: "host_port must not contain scheme, path, query, fragment, or userinfo")
+        }
+
+        let hostPart: String
+        let portStr: String
+        let bracketedIPv6: Bool
+
+        if raw.hasPrefix("[") {
+            guard let closeIdx = raw.firstIndex(of: "]") else {
+                throw EdgeFailure(.edgeSSRFBlocked, localDetail: "unclosed IPv6 bracket in host_port")
+            }
+            let afterClose = raw.index(after: closeIdx)
+            guard afterClose < raw.endIndex, raw[afterClose] == ":" else {
+                throw EdgeFailure(.edgeSSRFBlocked, localDetail: "IPv6 host_port requires :port after ]")
+            }
+            hostPart = String(raw[raw.index(after: raw.startIndex)..<closeIdx])
+            portStr = String(raw[raw.index(after: afterClose)...])
+            bracketedIPv6 = true
+            // Zone ID `%en0` strictly rejected (§1.2)
+            guard !hostPart.isEmpty, !hostPart.contains("%"), !hostPart.contains("["), !hostPart.contains("]") else {
+                throw EdgeFailure(.edgeSSRFBlocked, localDetail: "invalid IPv6 literal or forbidden zone ID in host_port")
+            }
+        } else {
+            guard !raw.contains("["), !raw.contains("]") else {
+                throw EdgeFailure(.edgeSSRFBlocked, localDetail: "malformed brackets in host_port")
+            }
+            guard let colonIdx = raw.lastIndex(of: ":") else {
+                throw EdgeFailure(.edgeSSRFBlocked, localDetail: "host_port requires :port")
+            }
+            hostPart = String(raw[..<colonIdx])
+            portStr = String(raw[raw.index(after: colonIdx)...])
+            // Unbracketed IPv6 has multiple colons -> strictly rejected (§1.2)
+            guard !hostPart.contains(":") else {
+                throw EdgeFailure(.edgeSSRFBlocked, localDetail: "IPv6 host_port must enclose address in brackets")
+            }
+            bracketedIPv6 = false
+        }
+
+        // Strict port: digits only, 1..65535, no leading '+', no leading zero
+        guard !portStr.isEmpty,
+              portStr.count <= 5,
+              portStr.first != "0",
+              portStr.allSatisfy({ $0.isASCII && $0.isNumber }),
+              let port = Int(portStr),
+              (1...65535).contains(port) else {
+            throw EdgeFailure(.edgeSSRFBlocked, localDetail: "invalid port in host_port")
+        }
+
+        let lowerHost = hostPart.lowercased()
+        if bracketedIPv6 {
+            var addr6 = in6_addr()
+            guard inet_pton(AF_INET6, lowerHost, &addr6) == 1, let norm = normalizeIp(lowerHost) else {
+                throw EdgeFailure(.edgeSSRFBlocked, localDetail: "invalid IPv6 literal in host_port")
+            }
+            if norm.family == 4 {
+                // Reject IPv4-mapped IPv6 ambiguity in host_port or normalize to canonical IPv6 form
+                return EdgeParsedHostPort(host: norm.ip, port: port, isIpLiteral: true, ipFamily: 4, canonical: "\(norm.ip):\(port)")
+            }
+            // Emit shortest canonical RFC 5952 IPv6 via inet_ntop
+            var outBuf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+            let canonicalV6: String
+            if inet_ntop(AF_INET6, &addr6, &outBuf, socklen_t(INET6_ADDRSTRLEN)) != nil {
+                canonicalV6 = String(cString: outBuf).lowercased()
+            } else {
+                canonicalV6 = norm.ip
+            }
+            return EdgeParsedHostPort(host: norm.ip, port: port, isIpLiteral: true, ipFamily: 6, canonical: "[\(canonicalV6)]:\(port)")
+        }
+
+        // Reject ambiguous IPv4 spellings (`0177.0.0.1`, `127.1`, `0x7f000001`, decimal integers)
+        if hasAmbiguousIpSpelling(lowerHost) {
+            throw EdgeFailure(.edgeSSRFBlocked, localDetail: "ambiguous IP spelling forbidden in host_port")
+        }
+
+        // Strict dotted-quad IPv4
+        var addr4 = in_addr()
+        if inet_pton(AF_INET, lowerHost, &addr4) == 1, let norm = normalizeIp(lowerHost), norm.family == 4 {
+            return EdgeParsedHostPort(host: norm.ip, port: port, isIpLiteral: true, ipFamily: 4, canonical: "\(norm.ip):\(port)")
+        }
+
+        // Strict ASCII DNS hostname (1..253 chars, labels 1..63 chars, [a-z0-9-], no leading/trailing '-', no empty labels)
+        guard !lowerHost.isEmpty, lowerHost.count <= 253, !lowerHost.hasPrefix("."), !lowerHost.hasSuffix(".") else {
+            throw EdgeFailure(.edgeSSRFBlocked, localDetail: "invalid hostname in host_port")
+        }
+        let labels = lowerHost.split(separator: ".", omittingEmptySubsequences: false)
+        for label in labels {
+            guard !label.isEmpty, label.count <= 63, label.first != "-", label.last != "-" else {
+                throw EdgeFailure(.edgeSSRFBlocked, localDetail: "invalid hostname label in host_port")
+            }
+            guard label.allSatisfy({ ch in
+                (ch >= "a" && ch <= "z") || (ch >= "0" && ch <= "9") || ch == "-"
+            }) else {
+                throw EdgeFailure(.edgeSSRFBlocked, localDetail: "illegal character in host_port hostname")
+            }
+        }
+        return EdgeParsedHostPort(host: lowerHost, port: port, isIpLiteral: false, ipFamily: nil, canonical: "\(lowerHost):\(port)")
+    }
+
+    /// Resolve and SSRF-verify a `host_port` target (blocks loopback, own IPs, metadata, link-local, multicast,
+    /// `198.18.0.0/15`, IPv6 transition/reserved, forbidden control ports, and mixed-record DNS responses).
+    public static func resolveAndVerifyHostPort(
+        _ raw: String,
+        policy: EdgeSSRFPolicy,
+        deadline: ContinuousClock.Instant? = nil
+    ) async throws -> EdgeVerifiedHostPortPlan {
+        let parsed = try parseHostPort(raw)
+        if policy.forbiddenPorts().contains(parsed.port) {
+            throw EdgeFailure(.edgeSSRFBlocked, localDetail: "target port \(parsed.port) is a protected control port")
+        }
+        let localIps = policy.localInterfaceIps()
+        let rawResolved: [EdgeResolvedAddress]
+        if parsed.isIpLiteral, let fam = parsed.ipFamily {
+            rawResolved = [EdgeResolvedAddress(address: parsed.host, family: fam)]
+        } else {
+            do {
+                if let deadline {
+                    rawResolved = try await lookupWithDeadline(hostname: parsed.host, lookupAll: policy.lookupAll, deadline: deadline)
+                } else {
+                    rawResolved = try await policy.lookupAll(parsed.host)
+                }
+            } catch let err as EdgeFailure {
+                throw err
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                throw EdgeFailure(.edgeSSRFBlocked, localDetail: "DNS lookup failed", targetUnreachable: true)
+            }
+        }
+        guard !rawResolved.isEmpty else {
+            throw EdgeFailure(.edgeSSRFBlocked, localDetail: "DNS returned no addresses", targetUnreachable: true)
+        }
+        var verified: [EdgeResolvedAddress] = []
+        for entry in rawResolved {
+            guard let norm = normalizeIp(entry.address) else {
+                throw EdgeFailure(.edgeSSRFBlocked, localDetail: "invalid resolved IP")
+            }
+            let hostPortKey = "\(norm.ip):\(parsed.port)"
+            if !policy.testAllowLoopbackHosts.contains(hostPortKey) {
+                let cls = classifyIp(norm.ip, localIps: localIps)
+                if cls == .forbidden {
+                    throw EdgeFailure(.edgeSSRFBlocked, localDetail: "resolved address includes a forbidden destination")
+                }
+                if cls == .privateLAN && !policy.allowApprovedPrivate {
+                    throw EdgeFailure(.edgeSSRFBlocked, localDetail: "private LAN destination requires explicit approval")
+                }
+            }
+            verified.append(EdgeResolvedAddress(address: norm.ip, family: norm.family))
+        }
+        let pinned = verified[0]
+        return EdgeVerifiedHostPortPlan(target: parsed, pinnedIp: pinned.address, family: pinned.family, allResolved: verified)
+    }
+
+    /// Strict per-target hard ACL for `mobile.net.tcp_batch` (§2.2):
+    /// - Literal IP ONLY (no DNS).
+    /// - Must lie inside phone's active Wi-Fi private RFC-1918 subnet (clamped to `/24` around phone's IPv4 if prefix `< 24`)
+    ///   or IPv6 ULA `/64` prefix.
+    /// - Rejects own IPs, IPv4 network & directed broadcast, loopback, link-local/metadata, multicast, `198.18.0.0/15`,
+    ///   public IPs, and forbidden AgentSwitch control ports.
+    public static func isAllowedTcpBatchTarget(
+        ip rawIp: String,
+        port: Int,
+        wifi: EdgeWifiInterfaceInfo,
+        localIps: Set<String>,
+        forbiddenPorts: Set<Int>
+    ) -> Bool {
+        guard wifi.available, (1...65535).contains(port), !forbiddenPorts.contains(port) else {
+            return false
+        }
+        guard !rawIp.contains("%"), !hasAmbiguousIpSpelling(rawIp), let norm = normalizeIp(rawIp) else {
+            return false
+        }
+        // Reject any local interface IP or non-private/forbidden IP
+        if localIps.contains(norm.ip) || !isPrivateRfc1918OrUlaIp(norm.ip) || classifyIp(norm.ip, localIps: localIps) != .privateLAN {
+            return false
+        }
+        if norm.family == 4 {
+            guard let wifiV4 = wifi.ipv4,
+                  let wifiPrefix = wifi.prefixLength,
+                  wifiPrefix >= 8 && wifiPrefix <= 30,
+                  isPrivateRfc1918OrUlaIp(wifiV4),
+                  let wifiNorm = normalizeIp(wifiV4),
+                  let targetU32 = ipv4ToUInt32(norm.ip),
+                  let wifiU32 = ipv4ToUInt32(wifiNorm.ip) else {
+                return false
+            }
+            if targetU32 == wifiU32 { return false }
+            // Check against full Wi-Fi subnet network & directed broadcast
+            guard let fullRange = ipv4SubnetRange(ip: wifiNorm.ip, prefixLength: wifiPrefix) else { return false }
+            if targetU32 == fullRange.network || targetU32 == fullRange.broadcast { return false }
+            // If Wi-Fi prefix < 24, restrict strictly to the /24 containing phone's own IPv4 (§2.2)
+            let effectivePrefix = max(wifiPrefix, 24)
+            guard let effRange = ipv4SubnetRange(ip: wifiNorm.ip, prefixLength: effectivePrefix) else { return false }
+            guard targetU32 > effRange.network && targetU32 < effRange.broadcast else { return false }
+            return true
+        } else {
+            // IPv6 ULA: must match /64 prefix of one of phone's active Wi-Fi ULA IPv6 addresses and not equal phone's own IPv6
+            let targetGroups = norm.ip.split(separator: ":").compactMap { UInt16($0, radix: 16) }
+            guard targetGroups.count == 8 else { return false }
+            for v6 in wifi.ipv6 where isPrivateRfc1918OrUlaIp(v6) {
+                guard let v6Norm = normalizeIp(v6), v6Norm.family == 6 else { continue }
+                if v6Norm.ip == norm.ip { return false }
+                let wifiGroups = v6Norm.ip.split(separator: ":").compactMap { UInt16($0, radix: 16) }
+                guard wifiGroups.count == 8 else { continue }
+                if targetGroups[0..<4] == wifiGroups[0..<4] {
+                    // Reject subnet-router anycast (all-zero interface ID)
+                    if targetGroups[4..<8].allSatisfy({ $0 == 0 }) { return false }
+                    return true
+                }
+            }
+            return false
+        }
+    }
+
+    /// Strict unicast-only check for `mobile.net.udp` (§2.5): blocks broadcast (`255.255.255.255`),
+    /// active Wi-Fi IPv4 directed broadcast & network address, multicast, loopback, own IP, link-local/metadata, `198.18.0.0/15`.
+    public static func isBroadcastOrDisallowedUdpIp(
+        _ rawIp: String,
+        wifi: EdgeWifiInterfaceInfo?,
+        localIps: Set<String>
+    ) -> Bool {
+        guard let norm = normalizeIp(rawIp) else { return true }
+        if classifyIp(norm.ip, localIps: localIps) == .forbidden { return true }
+        if norm.family == 4 {
+            guard let targetU32 = ipv4ToUInt32(norm.ip) else { return true }
+            if targetU32 == UInt32.max || targetU32 == 0 { return true }
+            if let wifi, let wifiV4 = wifi.ipv4, let wifiPrefix = wifi.prefixLength,
+               wifiPrefix >= 8 && wifiPrefix <= 30,
+               let range = ipv4SubnetRange(ip: wifiV4, prefixLength: wifiPrefix) {
+                if targetU32 == range.broadcast || targetU32 == range.network {
+                    return true
+                }
+            }
+        }
+        return false
+    }
 }
 
 // MARK: - Isolated Pinned-IP Field Network Stack (§2.3, #6725 ①: direct NWConnection, ZERO second DNS lookup)
@@ -635,6 +1235,7 @@ public final class EdgeFieldClient: Sendable {
         let observedIdentity = LockedBox<String?>(nil)
         let trustFailure = LockedBox<EdgeFailure?>(nil)
 
+        let requireWifi = EdgeSSRF.isPrivateRfc1918OrUlaIp(plan.pinnedIp)
         let params: NWParameters
         if isTLS {
             let tlsOptions = Self.makeTLSOptions(
@@ -645,9 +1246,9 @@ public final class EdgeFieldClient: Sendable {
                 trustFailure: trustFailure,
                 verifyQueue: queue
             )
-            params = Self.makeFieldTLSParameters(tlsOptions: tlsOptions)
+            params = Self.makeFieldTLSParameters(tlsOptions: tlsOptions, requireWifi: requireWifi)
         } else {
-            params = Self.makeFieldTCPParameters()
+            params = Self.makeFieldTCPParameters(requireWifi: requireWifi)
         }
 
         // Dial strictly the verified pinned IP (ZERO second DNS lookup!)
@@ -792,8 +1393,10 @@ public final class EdgeFieldClient: Sendable {
         }
         let host = NWEndpoint.Host(ip)
 
+        let requireWifi = EdgeSSRF.isPrivateRfc1918OrUlaIp(ip)
+
         // Phase 1: TCP connect to pinned IP + verify peer endpoint
-        let tcpParams = Self.makeFieldTCPParameters()
+        let tcpParams = Self.makeFieldTCPParameters(requireWifi: requireWifi)
         let tcpQueue = DispatchQueue(label: "com.agentswitch.edge.diag.tcp")
         let tcpConn = NWConnection(host: host, port: nwPort, using: tcpParams)
         let tcpTrustErr = LockedBox<EdgeFailure?>(nil)
@@ -820,7 +1423,7 @@ public final class EdgeFieldClient: Sendable {
             trustFailure: tlsTrustErr,
             verifyQueue: tlsQueue
         )
-        let tlsParams = Self.makeFieldTLSParameters(tlsOptions: tlsOptions)
+        let tlsParams = Self.makeFieldTLSParameters(tlsOptions: tlsOptions, requireWifi: requireWifi)
         let tlsConn = NWConnection(host: host, port: nwPort, using: tlsParams)
         defer { tlsConn.cancel() }
 
@@ -837,23 +1440,43 @@ public final class EdgeFieldClient: Sendable {
 
     // MARK: - Field Connection Parameters & TLS Verification / Raw HTTP/1.1 Framing
 
-    /// Direct field-network TCP parameters: bypass system HTTP/SOCKS proxies and disable peer-to-peer (#7589).
-    internal static func makeFieldTCPParameters() -> NWParameters {
+    /// Direct field-network TCP parameters: bypass system HTTP/SOCKS proxies, disable peer-to-peer,
+    /// and optionally bind physical Wi-Fi for private LAN targets (#7589, #7846 §2.6).
+    internal static func makeFieldTCPParameters(requireWifi: Bool = false) -> NWParameters {
         let params = NWParameters.tcp
         params.includePeerToPeer = false
         params.preferNoProxies = true
+        if requireWifi {
+            params.requiredInterfaceType = .wifi
+        }
         return params
     }
 
-    /// Direct field-network TLS parameters: bypass system HTTP/SOCKS proxies and disable peer-to-peer (#7589).
-    internal static func makeFieldTLSParameters(tlsOptions: NWProtocolTLS.Options) -> NWParameters {
+    /// Direct field-network TLS parameters: bypass system HTTP/SOCKS proxies, disable peer-to-peer,
+    /// and optionally bind physical Wi-Fi for private LAN targets (#7589, #7846 §2.6).
+    internal static func makeFieldTLSParameters(tlsOptions: NWProtocolTLS.Options, requireWifi: Bool = false) -> NWParameters {
         let params = NWParameters(tls: tlsOptions, tcp: NWProtocolTCP.Options())
         params.includePeerToPeer = false
         params.preferNoProxies = true
+        if requireWifi {
+            params.requiredInterfaceType = .wifi
+        }
         return params
     }
 
-    private static func makeTLSOptions(
+    /// Direct field-network UDP parameters: bypass system HTTP/SOCKS proxies, disable peer-to-peer,
+    /// and optionally bind physical Wi-Fi for private LAN targets (#7846 §2.4, §2.5).
+    internal static func makeFieldUDPParameters(requireWifi: Bool = false) -> NWParameters {
+        let params = NWParameters.udp
+        params.includePeerToPeer = false
+        params.preferNoProxies = true
+        if requireWifi {
+            params.requiredInterfaceType = .wifi
+        }
+        return params
+    }
+
+    internal static func makeTLSOptions(
         sniHost: String,
         expectedPin: String?,
         allowSelfSignedForTests: Bool,
@@ -899,12 +1522,12 @@ public final class EdgeFieldClient: Sendable {
         return tlsOptions
     }
 
-    private static func isPolicyDenied(_ err: NWError) -> Bool {
+    internal static func isPolicyDenied(_ err: NWError) -> Bool {
         if case .dns(let code) = err, code == -65570 { return true }
         return err.localizedDescription.contains("-65570")
     }
 
-    private static func waitForReady(
+    internal static func waitForReady(
         conn: NWConnection,
         queue: DispatchQueue,
         deadline: ContinuousClock.Instant,
@@ -1002,7 +1625,7 @@ public final class EdgeFieldClient: Sendable {
         return data
     }
 
-    private static func sendAll(conn: NWConnection, data: Data, deadline: ContinuousClock.Instant) async throws {
+    internal static func sendAll(conn: NWConnection, data: Data, deadline: ContinuousClock.Instant) async throws {
         let rem = remainingSeconds(until: deadline)
         guard rem > 0 else {
             throw EdgeFailure(.edgeExpired, localDetail: "deadline expired before send", requestSent: false)
@@ -1250,13 +1873,13 @@ public final class EdgeFieldClient: Sendable {
         }
     }
 
-    private static func remainingSeconds(until deadline: ContinuousClock.Instant) -> TimeInterval {
+    internal static func remainingSeconds(until deadline: ContinuousClock.Instant) -> TimeInterval {
         let d = deadline - ContinuousClock.now
         let secs = Double(d.components.seconds) + Double(d.components.attoseconds) / 1e18
         return max(0, secs)
     }
 
-    private static func elapsedMs(since start: ContinuousClock.Instant) -> Int {
+    internal static func elapsedMs(since start: ContinuousClock.Instant) -> Int {
         let d = ContinuousClock.now - start
         let ms = Double(d.components.seconds) * 1000.0 + Double(d.components.attoseconds) / 1e15
         return max(1, Int(ms.rounded()))

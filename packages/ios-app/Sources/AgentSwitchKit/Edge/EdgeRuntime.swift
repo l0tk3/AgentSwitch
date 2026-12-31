@@ -113,6 +113,7 @@ public actor EdgeRuntime {
     private var inMemoryRejectedIntentsByPartition: [EdgePartitionKey: [String: EdgeLeaseRequestIntent]] = [:]
     private var runningTasks: [String: Task<Void, Never>] = [:]
     private var runningNetworkJobIds: Set<String> = []
+    private var runningTcpBatchJobIds: Set<String> = []
     private var inFlightSubmitJobIds: Set<String> = []
     /// Monotonic counter incremented whenever `gate.canAcceptNewJob` closes (lock/background/disable),
     /// ensuring an auto-approved job suspended across a lock→unlock cycle cannot resume execution (`#7422 ①`).
@@ -232,6 +233,7 @@ public actor EdgeRuntime {
         for t in runningTasks.values { t.cancel() }
         runningTasks.removeAll()
         runningNetworkJobIds.removeAll()
+        runningTcpBatchJobIds.removeAll()
         autoApprovedJobIds.removeAll()
         sentJobIds.removeAll()
         cancelAllAutoApproveTasks(clearAttempted: true)
@@ -334,6 +336,8 @@ public actor EdgeRuntime {
         autoApprovedJobIds.removeAll()
         for task in runningTasks.values { task.cancel() }
         runningTasks.removeAll()
+        runningNetworkJobIds.removeAll()
+        runningTcpBatchJobIds.removeAll()
     }
 
     public var currentSnapshot: EdgeRuntimeSnapshot {
@@ -410,7 +414,11 @@ public actor EdgeRuntime {
             gateEpoch += 1
             cancelAllAutoApproveTasks(clearAttempted: false)
             // Immediately cancel unsent auto-approved workers on lock/background/disable; preserve already-sent evidence (#7422 ①).
+            // Also immediately cancel active `mobile.net.tcp_batch` probes on lock/background to guarantee 0 leaked sockets (§2.2).
             for jobId in autoApprovedJobIds where !sentJobIds.contains(jobId) {
+                runningTasks[jobId]?.cancel()
+            }
+            for jobId in runningTcpBatchJobIds {
                 runningTasks[jobId]?.cancel()
             }
         }
@@ -818,6 +826,7 @@ public actor EdgeRuntime {
             for t in runningTasks.values { t.cancel() }
             runningTasks.removeAll()
             runningNetworkJobIds.removeAll()
+            runningTcpBatchJobIds.removeAll()
             autoApprovedJobIds.removeAll()
             sentJobIds.removeAll()
             cancelAllAutoApproveTasks(clearAttempted: true)
@@ -903,7 +912,7 @@ public actor EdgeRuntime {
               job.resolvedCredentialVersion != "pending_device" else {
             return false
         }
-        if job.targetOrigin != nil {
+        if job.targetOrigin != nil || EdgeMobileCapabilities.isNetworkProbeCapability(job.capabilityId) {
             guard localNetwork != .denied,
                   let net = networkEpoch,
                   !net.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -932,7 +941,7 @@ public actor EdgeRuntime {
             autoApprovingJobIds.insert(job.jobId)
             autoApproveTokens[job.jobId] = token
             autoApproveAttemptKeysByJob[job.jobId] = attemptKey
-            if job.targetOrigin != nil {
+            if job.targetOrigin != nil || EdgeMobileCapabilities.isNetworkProbeCapability(job.capabilityId) {
                 autoApproveNetworkJobIds.insert(job.jobId)
             }
             let jobId = job.jobId
@@ -1626,6 +1635,17 @@ public actor EdgeRuntime {
             }
         }
         let resolvedCredVersion = credentialVersion ?? job.resolvedCredentialVersion
+        // §1.3 strict credential & persistent grant bans for new raw L4 / DNS capabilities
+        if EdgeMobileCapabilities.isRawL4NoCredentialOnly(job.capabilityId) {
+            guard job.resolvedCredentialRef == "none",
+                  job.resolvedCredentialVersion != "pending_device",
+                  resolvedCredVersion != "pending_device" else {
+                throw EdgeFailure(.edgeBadRequest, localDetail: "credentials are forbidden for \(job.capabilityId)")
+            }
+            if let ttl = grantTtlSec, ttl > 0 {
+                throw EdgeFailure(.edgeBadRequest, localDetail: "persistent grants are forbidden for \(job.capabilityId)")
+            }
+        }
         if job.resolvedCredentialVersion == "pending_device" && resolvedCredVersion == "pending_device" {
             throw EdgeFailure(.edgeBadRequest, localDetail: "concrete credentialVersion required for local_device_secret")
         }
@@ -2244,8 +2264,17 @@ public actor EdgeRuntime {
         try commit(nextState)
         emitSnapshot()
 
-        if saved.snapshot.targetOrigin != nil {
+        // §1.3: hard-reject any credentialed execution on raw L4 / DNS capabilities
+        if EdgeMobileCapabilities.isRawL4NoCredentialOnly(job.capabilityId),
+           job.resolvedCredentialRef != "none" || saved.snapshot.credentialRef != "none" {
+            throw EdgeFailure(.edgeDenied, localDetail: "credentials are forbidden for \(job.capabilityId)")
+        }
+
+        if saved.snapshot.targetOrigin != nil || EdgeMobileCapabilities.isNetworkProbeCapability(job.capabilityId) {
             runningNetworkJobIds.insert(job.jobId)
+        }
+        if EdgeMobileCapabilities.isRawL4NoCredentialOnly(job.capabilityId) {
+            runningTcpBatchJobIds.insert(job.jobId)
         }
         if expectedGateEpoch != nil {
             autoApprovedJobIds.insert(job.jobId)
@@ -2278,6 +2307,7 @@ public actor EdgeRuntime {
             if partitionKey == expectedKey {
                 runningTasks.removeValue(forKey: job.jobId)
                 runningNetworkJobIds.remove(job.jobId)
+                runningTcpBatchJobIds.remove(job.jobId)
                 autoApprovedJobIds.remove(job.jobId)
                 sentJobIds.remove(job.jobId)
                 emitSnapshot()

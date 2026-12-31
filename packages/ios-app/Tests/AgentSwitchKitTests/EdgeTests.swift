@@ -170,9 +170,21 @@ final class EdgeTests: XCTestCase {
         let capsGranted = EdgeMobileCapabilities.manifests(localNetwork: .granted)
         let capsDenied = EdgeMobileCapabilities.manifests(localNetwork: .denied)
 
-        XCTAssertEqual(capsUndetermined.map(\.id), ["mobile.net.path", "mobile.net.diag", "mobile.net.http"])
+        XCTAssertEqual(
+            capsUndetermined.map(\.id),
+            [
+                "mobile.net.path",
+                "mobile.net.tcp_batch",
+                "mobile.net.tcp",
+                "mobile.net.dns",
+                "mobile.net.udp",
+                "mobile.net.diag",
+                "mobile.net.http",
+            ]
+        )
         XCTAssertEqual(capsUndetermined[0].runtimeAvailability.status, .available)
         XCTAssertEqual(capsUndetermined[1].runtimeAvailability.status, .needsUserAction)
+        XCTAssertEqual(capsUndetermined[1].runtimeAvailability.reason, "ios_local_network_permission_undetermined")
         XCTAssertEqual(capsGranted[1].runtimeAvailability.status, .available)
         XCTAssertEqual(capsDenied[1].runtimeAvailability.status, .unavailable)
         XCTAssertEqual(capsDenied[1].runtimeAvailability.reason, "permission_denied")

@@ -53,8 +53,9 @@ struct EdgeApprovalSheet: View {
     private var needsLocalNetAuth: Bool { job.targetOrigin != nil && edge.localNetwork.state == .undetermined }
     private var localNetDenied: Bool { job.targetOrigin != nil && edge.localNetwork.state == .denied }
     private var canGrantTTL: Bool {
-        // Queued manual confirmation never creates a new TTL grant (#6789 P0-3); plaintext http:// never gets a grant
+        // Queued manual confirmation never creates a new TTL grant (#6789 P0-3); plaintext http:// and raw L4/DNS capabilities never get a grant (§1.3)
         guard job.executionState == .pendingApproval else { return false }
+        guard !EdgeMobileCapabilities.isRawL4NoCredentialOnly(job.capabilityId) else { return false }
         guard job.targetOrigin == nil || (isHttpsTarget && resolvedIdentity?.lowercased().hasPrefix("tls_sha256:") == true) else {
             return false
         }

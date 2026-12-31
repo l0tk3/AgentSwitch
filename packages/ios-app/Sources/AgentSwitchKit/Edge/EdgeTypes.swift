@@ -3,7 +3,7 @@ import Foundation
 
 // MARK: - Fixed Safe Enums (docs/edge-tools-v0.md, packages/daemon/src/edge/types.ts)
 
-/// Fixed safe error codes returned on remote `/edge/*` routes (15 items, never echo URLs, hostnames, params, or secrets).
+/// Fixed safe error codes returned on remote `/edge/*` routes (18 items, never echo URLs, hostnames, params, or secrets).
 public enum EdgeErrorCode: String, Codable, CaseIterable, Sendable, Hashable {
     case edgeDenied = "edge_denied"
     case edgeExpired = "edge_expired"
@@ -20,6 +20,9 @@ public enum EdgeErrorCode: String, Codable, CaseIterable, Sendable, Hashable {
     case edgeCapabilityUnavailable = "edge_capability_unavailable"
     case edgeStaleEpoch = "edge_stale_epoch"
     case edgeInternalError = "edge_internal_error"
+    case edgeWifiUnavailable = "edge_wifi_unavailable"
+    case edgeVpnLockdown = "edge_vpn_lockdown"
+    case edgePermissionDenied = "edge_permission_denied"
 }
 
 /// Fixed safe progress step codes (§1.3, #6637): arbitrary free-form step text is forbidden.
@@ -360,7 +363,7 @@ public enum EdgeCanonical {
 
 public struct EdgeTargetSpec: Codable, Sendable, Hashable {
     public let required: Bool
-    public let kind: String // "origin" | "none"
+    public let kind: String // "origin" | "host_port" | "none"
     public let schemes: [String]?
     public let identityPinning: [String]?
 

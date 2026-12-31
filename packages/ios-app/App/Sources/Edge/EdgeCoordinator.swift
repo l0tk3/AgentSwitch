@@ -263,6 +263,7 @@ final class EdgeCoordinator {
 
         if endpoint?.kind == .lan {
             localNetwork.markGrantedFromLAN()
+            syncPathSnapshotPermission()
         }
 
         // Collect ALL paired Mac control ports + default daemon 4713 + Clash 4714 dynamically (#6711, #6735 P1)
@@ -379,6 +380,7 @@ final class EdgeCoordinator {
                 Task { @MainActor [weak self] in
                     guard let self, self.bindingGen == gen else { return }
                     self.localNetwork.markPolicyDenied()
+                    self.syncPathSnapshotPermission()
                 }
             }
         )
@@ -475,10 +477,30 @@ final class EdgeCoordinator {
 
     func requestLocalNetworkPermission() async {
         await localNetwork.requestForegroundPermission()
+        syncPathSnapshotPermission()
         if let rt = runtime {
             await rt.updateNetwork(localNetwork: localNetwork.state, networkEpoch: pathSnapshot.networkEpoch)
             _ = try? await rt.registerAndReconcile()
         }
+    }
+
+    private func syncPathSnapshotPermission() {
+        let cur = pathSnapshot
+        let updated = EdgeNetworkPathSnapshot(
+            status: cur.status,
+            interfaceTypes: cur.interfaceTypes,
+            isExpensive: cur.isExpensive,
+            isConstrained: cur.isConstrained,
+            supportsIPv4: cur.supportsIPv4,
+            supportsIPv6: cur.supportsIPv6,
+            networkEpoch: cur.networkEpoch,
+            observedAtMs: cur.observedAtMs,
+            backhaulReady: cur.backhaulReady,
+            localNetworkPermission: localNetwork.state,
+            wifi: cur.wifi
+        )
+        pathSnapshot = updated
+        pathBox.withLock { $0 = updated }
     }
 
     @discardableResult
@@ -899,6 +921,7 @@ final class EdgeCoordinator {
             } catch let err as EdgeFailure where err.localNetworkPolicyDenied {
                 guard self.probeGen == myProbeGen else { return }
                 self.localNetwork.markPolicyDenied()
+                self.syncPathSnapshotPermission()
                 if let rt = self.runtime {
                     await rt.updateNetwork(localNetwork: .denied, networkEpoch: self.pathSnapshot.networkEpoch)
                 }
@@ -969,6 +992,7 @@ final class EdgeCoordinator {
             if presentedApproval?.jobId == job.jobId { presentedApproval = nil }
         } catch let err as EdgeFailure where err.localNetworkPolicyDenied {
             localNetwork.markPolicyDenied()
+            syncPathSnapshotPermission()
             if let rt = runtime {
                 await rt.updateNetwork(localNetwork: .denied, networkEpoch: pathSnapshot.networkEpoch)
             }
@@ -1006,6 +1030,7 @@ final class EdgeCoordinator {
             if presentedApproval?.jobId == job.jobId { presentedApproval = nil }
         } catch let err as EdgeFailure where err.localNetworkPolicyDenied {
             localNetwork.markPolicyDenied()
+            syncPathSnapshotPermission()
             if let rt = runtime {
                 await rt.updateNetwork(localNetwork: .denied, networkEpoch: pathSnapshot.networkEpoch)
             }
@@ -1182,6 +1207,10 @@ final class EdgeCoordinator {
             let newEpoch: String? = path.status == .satisfied
                 ? "net-\(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16).lowercased())"
                 : nil
+            let wifiInfo = EdgeSSRF.collectWifiInterfaceInfo(
+                hasWifiPath: path.usesInterfaceType(.wifi),
+                hasOtherInterface: path.usesInterfaceType(.other)
+            )
             let snap = EdgeNetworkPathSnapshot(
                 status: status,
                 interfaceTypes: types,
@@ -1191,7 +1220,8 @@ final class EdgeCoordinator {
                 supportsIPv6: path.supportsIPv6,
                 networkEpoch: newEpoch,
                 observedAtMs: Int64(Date().timeIntervalSince1970 * 1000),
-                backhaulReady: .unknown
+                backhaulReady: .unknown,
+                wifi: wifiInfo
             )
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -1213,7 +1243,9 @@ final class EdgeCoordinator {
                     supportsIPv6: snap.supportsIPv6,
                     networkEpoch: snap.networkEpoch,
                     observedAtMs: snap.observedAtMs,
-                    backhaulReady: self.snapshot.backhaulReady
+                    backhaulReady: self.snapshot.backhaulReady,
+                    localNetworkPermission: self.localNetwork.state,
+                    wifi: snap.wifi
                 )
                 self.pathSnapshot = updated
                 self.pathBox.withLock { $0 = updated }
