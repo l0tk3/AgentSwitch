@@ -1510,7 +1510,7 @@ class EdgeCoordinator(
                 return false
             }
             is EdgeStreamEvent.TunnelOpenRequested -> {
-                if (event.request.pairingEpoch.isNotBlank() && event.request.pairingEpoch != key.pairingEpoch) {
+                if (event.request.pairingEpoch.isBlank() || event.request.pairingEpoch != key.pairingEpoch) {
                     return true
                 }
                 val accepted = mutex.withLock {
@@ -1537,6 +1537,9 @@ class EdgeCoordinator(
                 return !sessionRevoked && activeApi === api && activePartition == key
             }
             is EdgeStreamEvent.TunnelClosed -> {
+                if (event.pairingEpoch.isNullOrBlank() || event.pairingEpoch != key.pairingEpoch) {
+                    return true
+                }
                 val accepted = mutex.withLock {
                     if (sessionRevoked || activeApi !== api || activePartition != key) return false
                     if (store.load(key).corrupted) return@withLock false

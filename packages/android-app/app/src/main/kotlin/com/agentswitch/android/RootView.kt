@@ -189,14 +189,13 @@ fun RootView(model: AppModel, settings: AppSettings) {
                         Pages(nav)
                         // A tapped link's page, over where the link was (LinkOpener).
                         model.linkedPage?.let { tab -> key(tab.id) { LinkedPage(tab) } }
-                        // Active jump tunnel banner with explicit Stop action (Edge v1b §1.1).
-                        if (model.isPaired && !lock.locked) {
-                            model.edge.tunnelSnapshot.primaryActive?.let { activeTunnel ->
-                                com.agentswitch.android.edge.EdgeActiveTunnelBanner(
-                                    tunnel = activeTunnel,
-                                    onStop = { model.edge.stopTunnel(activeTunnel.tunnelId) },
-                                )
-                            }
+                        // Active jump tunnel banner showing total count, per-tunnel Stop, and Stop All (Edge v1b §1.1, #7942 ②).
+                        if (model.isPaired && !lock.locked && model.edge.tunnelSnapshot.activeTunnels.isNotEmpty()) {
+                            com.agentswitch.android.edge.EdgeActiveTunnelBanner(
+                                tunnels = model.edge.tunnelSnapshot.activeTunnels,
+                                onStopOne = { id -> model.edge.stopTunnel(id) },
+                                onStopAll = { model.edge.stopAllTunnels() },
+                            )
                         }
                         // What the app says in passing, over all of them; the pairing page shows it itself.
                         if (model.isPaired) model.banner?.let { BannerStrip(it) { model.banner = null } }

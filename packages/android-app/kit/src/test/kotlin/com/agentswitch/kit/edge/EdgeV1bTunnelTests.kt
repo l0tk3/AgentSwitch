@@ -149,9 +149,10 @@ class EdgeV1bTunnelTests {
         val badRst = EdgeTunnelCodec.encodeRaw(EdgeTunnelCodec.TYPE_RST, 4L, byteArrayOf(0x7F))
         assertIs<EdgeTunnelCodec.DecodeResult.StreamProtocolError>(EdgeTunnelCodec.decode(badRst))
 
-        // Safe relative WS path check rejects query/fragment/host injection
+        // Safe relative WS path check strictly requires `/edge/tunnel/ws`
         assertEquals(listOf("edge", "tunnel", "ws"), OkHttpEdgeTunnelWebSocketConnector.parseSafeRelativeWsSegments("/edge/tunnel/ws"))
         assertFailsWith<EdgeException> { OkHttpEdgeTunnelWebSocketConnector.parseSafeRelativeWsSegments("/edge/tunnel/ws?token=leak") }
+        assertFailsWith<EdgeException> { OkHttpEdgeTunnelWebSocketConnector.parseSafeRelativeWsSegments("/other/ws") }
         assertFailsWith<EdgeException> { OkHttpEdgeTunnelWebSocketConnector.parseSafeRelativeWsSegments("https://evil/ws") }
         assertFailsWith<EdgeException> { OkHttpEdgeTunnelWebSocketConnector.parseSafeRelativeWsSegments("/edge/../secret") }
     }
@@ -191,6 +192,189 @@ class EdgeV1bTunnelTests {
 
         val reply = EdgeTunnelAcceptReply(ok = true, tunnelId = "etun_abc", attachToken = "SUPER_SECRET_TOKEN")
         assertFalse(reply.toString().contains("SUPER_SECRET_TOKEN"))
+    }
+
+    @Test
+    fun strictConsentRejectsMissingRequesterOutOfRangeDurationsAndExpiredRequests() = runBlocking {
+        // 1) SSE parser MUST NOT invent placeholder requesterName/requesterLabel or default 300/180/0 (#7942 ①).
+        val invalidSsePayloads = listOf(
+            // Missing requesterName
+            """{"seq":1,"pairingEpoch":"pe-1","payload":{"tunnelId":"t1","networkEpoch":"n1","requesterLabel":"Term","ttlSec":300,"idleTimeoutSec":180,"expiresAt":1899000000000}}""",
+            // Blank requesterLabel
+            """{"seq":2,"pairingEpoch":"pe-1","payload":{"tunnelId":"t2","networkEpoch":"n1","requesterName":"Mac","requesterLabel":"  ","ttlSec":300,"idleTimeoutSec":180,"expiresAt":1899000000000}}""",
+            // Out-of-range ttlSec < 60
+            """{"seq":3,"pairingEpoch":"pe-1","payload":{"tunnelId":"t3","networkEpoch":"n1","requesterName":"Mac","requesterLabel":"Term","ttlSec":1,"idleTimeoutSec":180,"expiresAt":1899000000000}}""",
+            // Out-of-range idleTimeoutSec < 30
+            """{"seq":4,"pairingEpoch":"pe-1","payload":{"tunnelId":"t4","networkEpoch":"n1","requesterName":"Mac","requesterLabel":"Term","ttlSec":300,"idleTimeoutSec":1,"expiresAt":1899000000000}}""",
+            // Out-of-range ttlSec > 900
+            """{"seq":5,"pairingEpoch":"pe-1","payload":{"tunnelId":"t5","networkEpoch":"n1","requesterName":"Mac","requesterLabel":"Term","ttlSec":901,"idleTimeoutSec":180,"expiresAt":1899000000000}}""",
+            // Missing or zero expiresAt
+            """{"seq":6,"pairingEpoch":"pe-1","payload":{"tunnelId":"t6","networkEpoch":"n1","requesterName":"Mac","requesterLabel":"Term","ttlSec":300,"idleTimeoutSec":180,"expiresAt":0}}""",
+            // Missing ttlSec
+            """{"seq":7,"pairingEpoch":"pe-1","payload":{"tunnelId":"t7","networkEpoch":"n1","requesterName":"Mac","requesterLabel":"Term","idleTimeoutSec":180,"expiresAt":1899000000000}}""",
+        )
+        for (raw in invalidSsePayloads) {
+            assertIs<EdgeStreamEvent.Ignored>(EdgeStreamParser.parse("tunnel_open_requested", raw, null), "must reject malformed consent payload: $raw")
+        }
+
+        // 2) EdgeTunnelManager independently rejects invalid requester, out-of-range durations, and already-expired expiresAt.
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val clock = FakeBootClock(10_000L)
+            val wall = AtomicLong(1_800_000_000_000L)
+            val binding = FakeWifiBinding(networkEpoch = "net:wifi:c", socketFactory = TrackingSocketFactory())
+            val fakeHttp = FakeTunnelHttpTransport()
+            val fakeWsConnector = FakeWsConnector()
+            val api = makeApi(fakeHttp)
+
+            val manager = EdgeTunnelManager(
+                scope = scope,
+                networkProvider = { binding },
+                bootMonoMs = clock::now,
+                wallNowMs = wall::get,
+                wsConnector = fakeWsConnector,
+                watchdogIntervalMs = 50_000L,
+            )
+            manager.onGateChanged(EdgeGateState(enabled = true, isForeground = true, isDeviceUnlocked = true, isAppUnlocked = true))
+
+            // Blank requesterName -> edge_bad_request, never enters PENDING_APPROVAL
+            manager.onTunnelOpenRequested(
+                api, "fp1", "pe-1",
+                EdgeTunnelOpenRequest("t-no-name", "pe-1", "net:wifi:c", " ", "Term", 300, 180, wall.get() + 60_000L),
+            )
+            assertNull(manager.snapshot().pendingApproval)
+            waitUntil { fakeHttp.acceptCalls.any { it.first == "t-no-name" && it.second["errorCode"]?.jsonPrimitive?.content == "edge_bad_request" } }
+
+            // Out-of-range ttlSec=1 / idleTimeoutSec=1 -> edge_bad_request (never silently raised to 60s/30s!)
+            manager.onTunnelOpenRequested(
+                api, "fp1", "pe-1",
+                EdgeTunnelOpenRequest("t-short-ttl", "pe-1", "net:wifi:c", "Mac", "Term", 1, 1, wall.get() + 60_000L),
+            )
+            assertNull(manager.snapshot().pendingApproval)
+            waitUntil { fakeHttp.acceptCalls.any { it.first == "t-short-ttl" && it.second["errorCode"]?.jsonPrimitive?.content == "edge_bad_request" } }
+
+            // Already-expired expiresAt -> edge_expired, never surfaced!
+            manager.onTunnelOpenRequested(
+                api, "fp1", "pe-1",
+                EdgeTunnelOpenRequest("t-expired", "pe-1", "net:wifi:c", "Mac", "Term", 300, 180, wall.get() - 1_000L),
+            )
+            assertNull(manager.snapshot().pendingApproval)
+            waitUntil { fakeHttp.acceptCalls.any { it.first == "t-expired" && it.second["errorCode"]?.jsonPrimitive?.content == "edge_expired" } }
+
+            // Tight expiresAt (5s remaining < 30s default) bounds local approval deadline to 5s!
+            manager.onTunnelOpenRequested(
+                api, "fp1", "pe-1",
+                EdgeTunnelOpenRequest("t-tight", "pe-1", "net:wifi:c", "Mac", "Term", 300, 180, wall.get() + 5_000L),
+            )
+            assertEquals(5_000L, manager.snapshot().pendingApproval?.approvalRemainingMs)
+            clock.advance(5_000L)
+            assertFalse(manager.approveTunnel("t-tight"))
+            assertEquals(0, manager.activeNonTerminalCount)
+            assertEquals(EdgeErrorCode.EDGE_EXPIRED.wire, manager.snapshot().lastCloseReason)
+            assertEquals(0, fakeWsConnector.connectCount.get())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun auditRegressionsA1StoppedReplayA2PostWriteExpiryA3InboundPingA4StrictWsPath(): Unit = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val clock = FakeBootClock(10_000L)
+            val fakeHttp = FakeTunnelHttpTransport()
+            val fakeWsConnector = FakeWsConnector()
+            val api = makeApi(fakeHttp)
+
+            // A1: Stopped or denied tunnelId MUST NOT be re-queued on duplicate/replayed SSE open_requested
+            val bindingA1 = FakeWifiBinding(networkEpoch = "net:wifi:a1", socketFactory = TrackingSocketFactory())
+            val m1 = EdgeTunnelManager(scope, { bindingA1 }, bootMonoMs = clock::now, wsConnector = fakeWsConnector, watchdogIntervalMs = 60_000L)
+            m1.onGateChanged(EdgeGateState(enabled = true, isForeground = true, isDeviceUnlocked = true, isAppUnlocked = true))
+            val reqA1 = sampleRequest("tun-stop-replay", "net:wifi:a1")
+            m1.onTunnelOpenRequested(api, "fp1", "pe-1", reqA1)
+            assertEquals("tun-stop-replay", m1.snapshot().pendingApproval?.tunnelId)
+            m1.closeTunnel("tun-stop-replay", reason = "user_stopped", notifyServer = false)
+            assertNull(m1.snapshot().pendingApproval)
+            m1.onTunnelOpenRequested(api, "fp1", "pe-1", reqA1)
+            assertNull(m1.snapshot().pendingApproval, "A1: stopped tunnelId must never re-queue")
+            assertEquals(0, m1.activeNonTerminalCount)
+
+            // A2: runStreamWriter must re-check assertFresh() AFTER blocking out.write() and send 0 WINDOW after sleep expiry
+            val writeEntered = java.util.concurrent.CountDownLatch(1)
+            val writeRelease = java.util.concurrent.CountDownLatch(1)
+            val blockingFactory = object : SocketFactory() {
+                override fun createSocket(): Socket = object : Socket() {
+                    override fun connect(endpoint: SocketAddress?, timeout: Int) {}
+                    override fun getInetAddress(): InetAddress = InetAddress.getByName("192.168.31.10")
+                    override fun getPort(): Int = 22
+                    override fun getInputStream(): java.io.InputStream = object : java.io.InputStream() {
+                        override fun read(): Int {
+                            try { Thread.sleep(5_000) } catch (_: InterruptedException) {}
+                            return -1
+                        }
+                        override fun read(b: ByteArray, off: Int, len: Int): Int {
+                            try { Thread.sleep(5_000) } catch (_: InterruptedException) {}
+                            return -1
+                        }
+                    }
+                    override fun getOutputStream(): java.io.OutputStream = object : java.io.OutputStream() {
+                        override fun write(b: Int) {}
+                        override fun write(b: ByteArray, off: Int, len: Int) {
+                            writeEntered.countDown()
+                            writeRelease.await(3, TimeUnit.SECONDS)
+                        }
+                    }
+                }
+                override fun createSocket(host: String?, port: Int) = createSocket()
+                override fun createSocket(host: String?, port: Int, localHost: InetAddress?, localPort: Int) = createSocket()
+                override fun createSocket(host: InetAddress?, port: Int) = createSocket()
+                override fun createSocket(address: InetAddress?, port: Int, localAddress: InetAddress?, localPort: Int) = createSocket()
+            }
+            val bindingA2 = FakeWifiBinding(networkEpoch = "net:wifi:a2", socketFactory = blockingFactory)
+            val clockA2 = FakeBootClock(10_000L)
+            val m2 = EdgeTunnelManager(scope, { bindingA2 }, bootMonoMs = clockA2::now, wsConnector = fakeWsConnector, watchdogIntervalMs = 60_000L)
+            m2.onGateChanged(EdgeGateState(enabled = true, isForeground = true, isDeviceUnlocked = true, isAppUnlocked = true))
+            m2.onTunnelOpenRequested(api, "fp1", "pe-1", sampleRequest("tun-a2", "net:wifi:a2", ttlSec = 60, idleSec = 30))
+            assertTrue(m2.approveTunnel("tun-a2"))
+            waitUntil { fakeWsConnector.lastHeaders["X-Edge-Tunnel-Id"] == "tun-a2" }
+            val wsA2 = fakeWsConnector.openLast()
+            wsA2.deliverFromServer(EdgeTunnelCodec.encodeOpen(1L, EdgeTunnelOpenPayload("192.168.31.10", 22, "ipv4")))
+            assertIs<EdgeTunnelCodec.Frame.OpenOk>(wsA2.awaitFrame(streamId = 1L))
+            wsA2.deliverFromServer(EdgeTunnelCodec.encodeData(1L, ByteArray(20_000) { 0x41 }))
+            assertTrue(writeEntered.await(2, TimeUnit.SECONDS))
+            clockA2.advance(70_000L) // > 60s TTL during blocked write()
+            writeRelease.countDown()
+            waitUntil { m2.activeNonTerminalCount == 0 }
+            val closingFrame = assertIs<EdgeTunnelCodec.Frame.Rst>(wsA2.awaitFrame(streamId = 1L))
+            assertEquals(EdgeTunnelRstReason.TUNNEL_CLOSING, closingFrame.reason)
+            assertNull(wsA2.pollFrame(streamId = 1L, timeoutMs = 150L), "A2: must not send WINDOW after sleep expiry")
+
+            // A3: Inbound PING must NOT refresh lastPongMonoMs when peer never sends PONG
+            val clockA3 = FakeBootClock(10_000L)
+            val m3 = EdgeTunnelManager(scope, { bindingA1 }, bootMonoMs = clockA3::now, wsConnector = fakeWsConnector, watchdogIntervalMs = 60_000L)
+            m3.onGateChanged(EdgeGateState(enabled = true, isForeground = true, isDeviceUnlocked = true, isAppUnlocked = true))
+            m3.onTunnelOpenRequested(api, "fp1", "pe-1", sampleRequest("tun-a3", "net:wifi:a1", ttlSec = 300, idleSec = 180))
+            assertTrue(m3.approveTunnel("tun-a3"))
+            waitUntil { fakeWsConnector.lastHeaders["X-Edge-Tunnel-Id"] == "tun-a3" }
+            val wsA3 = fakeWsConnector.openLast()
+            clockA3.advance(10_000L)
+            wsA3.deliverFromServer(EdgeTunnelCodec.encodePing(1L))
+            assertEquals(1L, assertIs<EdgeTunnelCodec.Frame.Pong>(wsA3.awaitFrame(streamId = 0L)).nonce)
+            clockA3.advance(10_000L)
+            wsA3.deliverFromServer(EdgeTunnelCodec.encodePing(2L))
+            assertEquals(2L, assertIs<EdgeTunnelCodec.Frame.Pong>(wsA3.awaitFrame(streamId = 0L)).nonce)
+            clockA3.advance(6_000L) // 26s total with ZERO inbound PONG (> 25s deadline)
+            m3.sweep()
+            assertEquals(0, m3.activeNonTerminalCount, "A3: 26s without PONG must trip pong_timeout")
+            assertEquals("pong_timeout", m3.snapshot().lastCloseReason)
+
+            // A4: wsPath strictly pinned to /edge/tunnel/ws
+            assertFailsWith<EdgeException> {
+                OkHttpEdgeTunnelWebSocketConnector.parseSafeRelativeWsSegments("/edge/admin/arbitrary")
+            }
+        } finally {
+            scope.cancel()
+        }
     }
 
     // =========================================================================

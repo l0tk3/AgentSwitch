@@ -44,24 +44,27 @@ class AndroidEdgeTunnelControllerTest {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         val settings = HashMap<String, String>()
         val mono = AtomicLong(10_000L)
-        val wsClosed = AtomicBoolean(false)
-        var lastListener: EdgeTunnelWebSocketListener? = null
-        var lastWs: EdgeTunnelWebSocket? = null
+        val wsClosedById = java.util.concurrent.ConcurrentHashMap<String, AtomicBoolean>()
+        val listenersById = java.util.concurrent.ConcurrentHashMap<String, EdgeTunnelWebSocketListener>()
+        val socketsById = java.util.concurrent.ConcurrentHashMap<String, EdgeTunnelWebSocket>()
+        val localPerm = java.util.concurrent.atomic.AtomicReference("granted")
 
-        val fakeConnector = EdgeTunnelWebSocketConnector { _, _, _, _, listener ->
-            wsClosed.set(false)
+        val fakeConnector = EdgeTunnelWebSocketConnector { _, _, headers, _, listener ->
+            val id = headers["X-Edge-Tunnel-Id"].orEmpty()
+            val closedFlag = AtomicBoolean(false)
+            wsClosedById[id] = closedFlag
             val ws = object : EdgeTunnelWebSocket {
-                override fun sendBinary(bytes: ByteArray): Boolean = !wsClosed.get()
+                override fun sendBinary(bytes: ByteArray): Boolean = !closedFlag.get()
                 override fun close(code: Int, reason: String): Boolean {
-                    wsClosed.set(true)
+                    closedFlag.set(true)
                     return true
                 }
                 override fun cancel() {
-                    wsClosed.set(true)
+                    closedFlag.set(true)
                 }
             }
-            lastListener = listener
-            lastWs = ws
+            listenersById[id] = listener
+            socketsById[id] = ws
             ws
         }
 
@@ -71,6 +74,7 @@ class AndroidEdgeTunnelControllerTest {
             override val wifiSocketFactory: SocketFactory = SocketFactory.getDefault()
             override fun resolveAll(hostname: String): List<InetAddress> = emptyList()
             override fun isLost(): Boolean = false
+            override fun localNetworkPermission(): String = localPerm.get()
             override fun observeNetPath(): JsonObject = buildJsonObject {}
             override fun wifiInfo(): EdgeWifiInfo = EdgeWifiInfo(
                 available = true,
@@ -144,6 +148,33 @@ class AndroidEdgeTunnelControllerTest {
             controller.updateNodeEnabled(macA.fingerprint, macA.deviceId, true)
             controller.syncRuntime(api = api, profile = macA, connected = true, inFront = true, locked = false, pairedPorts = setOf(4713))
 
+            val exp = System.currentTimeMillis() + 300_000L
+
+            suspend fun openAndActivate(id: String, label: String) {
+                controller.tunnelManager.onTunnelOpenRequested(
+                    api = api,
+                    nodeFingerprint = macA.fingerprint,
+                    pairingEpoch = "pe-a",
+                    request = EdgeTunnelOpenRequest(
+                        tunnelId = id,
+                        pairingEpoch = "pe-a",
+                        networkEpoch = "net:wifi:app-1",
+                        requesterName = "Mac A",
+                        requesterLabel = label,
+                        ttlSec = 300,
+                        idleTimeoutSec = 180,
+                        expiresAt = exp,
+                    ),
+                )
+                assertTrue(controller.approveTunnel(id))
+                repeat(50) {
+                    if (socketsById[id] != null) return@repeat
+                    delay(20L)
+                }
+                assertNotNull(socketsById[id])
+                listenersById[id]!!.onOpen(socketsById[id]!!)
+            }
+
             // 1) Request arrives -> pending approval shown (default OFF, never auto-approved)
             controller.tunnelManager.onTunnelOpenRequested(
                 api = api,
@@ -157,6 +188,7 @@ class AndroidEdgeTunnelControllerTest {
                     requesterLabel = "Terminal #1",
                     ttlSec = 300,
                     idleTimeoutSec = 180,
+                    expiresAt = exp,
                 ),
             )
             assertEquals("tun-app-1", controller.tunnelSnapshot.pendingApproval?.tunnelId)
@@ -165,65 +197,64 @@ class AndroidEdgeTunnelControllerTest {
             // Allow -> attaches WS -> ACTIVE banner appears
             assertTrue(controller.approveTunnel("tun-app-1"))
             repeat(50) {
-                if (lastWs != null) return@repeat
+                if (socketsById["tun-app-1"] != null) return@repeat
                 delay(20L)
             }
-            assertNotNull(lastWs)
-            lastListener!!.onOpen(lastWs!!)
+            listenersById["tun-app-1"]!!.onOpen(socketsById["tun-app-1"]!!)
             assertEquals(EdgeTunnelState.ACTIVE, controller.tunnelSnapshot.primaryActive?.state)
 
             // Stop -> closes immediately, never auto-reopens
             controller.stopTunnel("tun-app-1")
-            assertTrue(wsClosed.get())
+            assertTrue(wsClosedById["tun-app-1"]!!.get())
             assertNull(controller.tunnelSnapshot.primaryActive)
 
-            // 2) Background (`inFront = false`) tears down active tunnel synchronously
-            lastWs = null
-            controller.tunnelManager.onTunnelOpenRequested(
-                api = api,
-                nodeFingerprint = macA.fingerprint,
-                pairingEpoch = "pe-a",
-                request = EdgeTunnelOpenRequest("tun-app-2", "pe-a", "net:wifi:app-1", "Mac A", "T2", 300, 180),
-            )
-            assertTrue(controller.approveTunnel("tun-app-2"))
-            repeat(50) {
-                if (lastWs != null) return@repeat
-                delay(20L)
-            }
-            lastListener.onOpen(lastWs!!)
+            // 2) Two concurrent active tunnels (#7942 ②): both visible in activeTunnels; stopping #1 leaves #2 visible; stopAllTunnels closes both!
+            openAndActivate("tun-multi-1", "Term #1")
+            openAndActivate("tun-multi-2", "Term #2")
+            assertEquals(listOf("tun-multi-1", "tun-multi-2"), controller.tunnelSnapshot.activeTunnels.map { it.tunnelId })
+            controller.stopTunnel("tun-multi-1")
+            assertTrue(wsClosedById["tun-multi-1"]!!.get())
+            assertFalse(wsClosedById["tun-multi-2"]!!.get())
+            assertEquals(listOf("tun-multi-2"), controller.tunnelSnapshot.activeTunnels.map { it.tunnelId })
+            openAndActivate("tun-multi-3", "Term #3")
+            assertEquals(2, controller.tunnelSnapshot.activeTunnels.size)
+            controller.stopAllTunnels()
+            assertTrue(wsClosedById["tun-multi-2"]!!.get())
+            assertTrue(wsClosedById["tun-multi-3"]!!.get())
+            assertTrue(controller.tunnelSnapshot.activeTunnels.isEmpty())
+
+            // 3) Local network permission denied on SAME Wi-Fi immediately revokes active tunnel (#7938 ②)
+            openAndActivate("tun-perm", "Term Perm")
+            assertEquals(1, controller.tunnelSnapshot.activeTunnels.size)
+            localPerm.set("denied")
+            controller.onLocalNetworkPermissionResult(granted = false, permanentlyDenied = true)
+            assertTrue(wsClosedById["tun-perm"]!!.get())
+            assertTrue(controller.tunnelSnapshot.activeTunnels.isEmpty())
+            localPerm.set("granted")
+
+            // 4) Background (`inFront = false`) tears down active tunnel synchronously
+            openAndActivate("tun-app-2", "T2")
             controller.syncRuntime(api = api, profile = macA, connected = true, inFront = false, locked = false)
-            assertTrue(wsClosed.get())
+            assertTrue(wsClosedById["tun-app-2"]!!.get())
             assertNull(controller.tunnelSnapshot.primaryActive)
 
-            // 3) Wake expiry ahead of timers clears expired pending approval
+            // 5) Wake expiry ahead of timers clears expired pending approval
             controller.syncRuntime(api = api, profile = macA, connected = true, inFront = true, locked = false)
             controller.tunnelManager.onTunnelOpenRequested(
                 api = api,
                 nodeFingerprint = macA.fingerprint,
                 pairingEpoch = "pe-a",
-                request = EdgeTunnelOpenRequest("tun-app-3", "pe-a", "net:wifi:app-1", "Mac A", "T3", 300, 180),
+                request = EdgeTunnelOpenRequest("tun-app-3", "pe-a", "net:wifi:app-1", "Mac A", "T3", 300, 180, exp),
             )
             assertNotNull(controller.tunnelSnapshot.pendingApproval)
             mono.addAndGet(31_000L)
             controller.onWake()
             assertNull(controller.tunnelSnapshot.pendingApproval)
 
-            // 4) Switching Mac or forgetting Mac tears down active tunnels immediately
-            lastWs = null
-            controller.tunnelManager.onTunnelOpenRequested(
-                api = api,
-                nodeFingerprint = macA.fingerprint,
-                pairingEpoch = "pe-a",
-                request = EdgeTunnelOpenRequest("tun-app-4", "pe-a", "net:wifi:app-1", "Mac A", "T4", 300, 180),
-            )
-            assertTrue(controller.approveTunnel("tun-app-4"))
-            repeat(50) {
-                if (lastWs != null) return@repeat
-                delay(20L)
-            }
-            lastListener.onOpen(lastWs!!)
+            // 6) Switching Mac tears down active tunnels immediately
+            openAndActivate("tun-app-4", "T4")
             controller.syncRuntime(api = api, profile = macB, connected = true, inFront = true, locked = false)
-            assertTrue(wsClosed.get())
+            assertTrue(wsClosedById["tun-app-4"]!!.get())
             assertNull(controller.tunnelSnapshot.primaryActive)
             assertFalse(controller.tunnelManager.hasWatchdogRunning)
         } finally {

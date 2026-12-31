@@ -108,19 +108,14 @@ class OkHttpEdgeTunnelWebSocketConnector : EdgeTunnelWebSocketConnector {
     }
 
     companion object {
+        const val EXPECTED_WS_PATH: String = "/edge/tunnel/ws"
+
         internal fun parseSafeRelativeWsSegments(wsPath: String): List<String> {
             val trimmed = wsPath.trim()
-            if (!trimmed.startsWith("/") || trimmed.startsWith("//") ||
-                '?' in trimmed || '#' in trimmed || '\\' in trimmed || "://" in trimmed ||
-                trimmed.any { it.isWhitespace() || it.isISOControl() }
-            ) {
-                throw EdgeException(EdgeErrorCode.EDGE_BAD_REQUEST, "invalid tunnel wsPath")
+            if (trimmed != EXPECTED_WS_PATH) {
+                throw EdgeException(EdgeErrorCode.EDGE_BAD_REQUEST, "tunnel wsPath must be exactly $EXPECTED_WS_PATH")
             }
-            val segments = trimmed.split('/').filter { it.isNotEmpty() }
-            if (segments.isEmpty() || segments.any { it == "." || it == ".." }) {
-                throw EdgeException(EdgeErrorCode.EDGE_BAD_REQUEST, "invalid tunnel wsPath segments")
-            }
-            return segments
+            return listOf("edge", "tunnel", "ws")
         }
     }
 }
@@ -146,6 +141,7 @@ class EdgeTunnelManager(
     private val networkProvider: () -> EdgeNetworkBinding?,
     private val forbiddenPortsProvider: () -> Set<Int> = { EdgeSsrfGuard.DEFAULT_CONTROL_PORTS },
     private val bootMonoMs: () -> Long,
+    private val wallNowMs: () -> Long = System::currentTimeMillis,
     private val wsConnector: EdgeTunnelWebSocketConnector = OkHttpEdgeTunnelWebSocketConnector(),
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val watchdogIntervalMs: Long = DEFAULT_WATCHDOG_INTERVAL_MS,
@@ -168,6 +164,8 @@ class EdgeTunnelManager(
 
     private var gate: EdgeGateState = EdgeGateState()
     private val tunnels = LinkedHashMap<String, TunnelSession>()
+    // Bounded in-memory tombstones so stopped/denied/closed tunnelIds can never be re-queued on duplicate SSE (#7947 A1).
+    private val closedTunnelIds = LinkedHashSet<String>()
     private var lastCloseReason: String? = null
     private var watchdogJob: Job? = null
     private val pingNonceCounter = AtomicLong(0L)
@@ -351,7 +349,24 @@ class EdgeTunnelManager(
                 immediateDenyCode = "clock_untrusted"
                 return@synchronized Triple(td, td.isNotEmpty(), buildSnapshotLocked(null))
             }
-            if (request.pairingEpoch.isNotBlank() && request.pairingEpoch != pairingEpoch) {
+            val requesterName = request.requesterName.trim()
+            val requesterLabel = request.requesterLabel.trim()
+            if (requesterName.isEmpty() ||
+                requesterLabel.isEmpty() ||
+                request.ttlSec !in MIN_TTL_SEC..MAX_TTL_SEC ||
+                request.idleTimeoutSec !in MIN_IDLE_TIMEOUT_SEC..MAX_IDLE_TIMEOUT_SEC ||
+                request.expiresAt <= 0L
+            ) {
+                immediateDenyCode = EdgeErrorCode.EDGE_BAD_REQUEST.wire
+                return@synchronized Triple(td, td.isNotEmpty(), buildSnapshotLocked(nowMono))
+            }
+            val wallNow = wallNowMs()
+            val wallRemainingMs = request.expiresAt - wallNow
+            if (wallRemainingMs <= 0L) {
+                immediateDenyCode = EdgeErrorCode.EDGE_EXPIRED.wire
+                return@synchronized Triple(td, td.isNotEmpty(), buildSnapshotLocked(nowMono))
+            }
+            if (request.pairingEpoch.isBlank() || request.pairingEpoch != pairingEpoch) {
                 immediateDenyCode = EdgeErrorCode.EDGE_STALE_EPOCH.wire
                 return@synchronized Triple(td, td.isNotEmpty(), buildSnapshotLocked(nowMono))
             }
@@ -363,12 +378,16 @@ class EdgeTunnelManager(
                 immediateDenyCode = EdgeErrorCode.EDGE_WIFI_UNAVAILABLE.wire
                 return@synchronized Triple(td, td.isNotEmpty(), buildSnapshotLocked(nowMono))
             }
+            if (binding.localNetworkPermission() != "granted") {
+                immediateDenyCode = EdgeErrorCode.EDGE_PERMISSION_DENIED.wire
+                return@synchronized Triple(td, td.isNotEmpty(), buildSnapshotLocked(nowMono))
+            }
             if (wifi.vpnLockdown) {
                 immediateDenyCode = EdgeErrorCode.EDGE_VPN_LOCKDOWN.wire
                 return@synchronized Triple(td, td.isNotEmpty(), buildSnapshotLocked(nowMono))
             }
             val currentNetEpoch = binding.networkEpoch
-            if (currentNetEpoch.isNullOrBlank() || (request.networkEpoch.isNotBlank() && request.networkEpoch != currentNetEpoch)) {
+            if (currentNetEpoch.isNullOrBlank() || request.networkEpoch.isBlank() || request.networkEpoch != currentNetEpoch) {
                 immediateDenyCode = EdgeErrorCode.EDGE_STALE_EPOCH.wire
                 return@synchronized Triple(td, td.isNotEmpty(), buildSnapshotLocked(nowMono))
             }
@@ -385,30 +404,30 @@ class EdgeTunnelManager(
                 immediateDenyCode = EdgeErrorCode.EDGE_SSRF_BLOCKED.wire
                 return@synchronized Triple(td, td.isNotEmpty(), buildSnapshotLocked(nowMono))
             }
-            if (tunnelId in tunnels || tunnels.size >= MAX_NON_TERMINAL_TUNNELS) {
+            if (tunnelId in tunnels || tunnelId in closedTunnelIds || tunnels.size >= MAX_NON_TERMINAL_TUNNELS) {
                 immediateDenyCode = EdgeErrorCode.EDGE_CONFLICT.wire
                 return@synchronized Triple(td, td.isNotEmpty(), buildSnapshotLocked(nowMono))
             }
 
-            val ttlSec = request.ttlSec.coerceIn(MIN_TTL_SEC, MAX_TTL_SEC)
-            val idleSec = request.idleTimeoutSec.coerceIn(MIN_IDLE_TIMEOUT_SEC, MAX_IDLE_TIMEOUT_SEC)
+            // Never permit local approval window to outlive either the 30s monotonic limit or the server's advertised expiresAt (#7942 ①).
+            val approvalBudgetMs = minOf(APPROVAL_TIMEOUT_MS, wallRemainingMs)
             val session = TunnelSession(
                 tunnelId = tunnelId,
                 api = api,
                 nodeFingerprint = nodeFingerprint,
                 pairingEpoch = pairingEpoch,
                 networkEpoch = currentNetEpoch,
-                requesterName = request.requesterName.ifBlank { "Mac" },
-                requesterLabel = request.requesterLabel.ifBlank { "Terminal" },
-                ttlSec = ttlSec,
-                idleTimeoutSec = idleSec,
+                requesterName = requesterName,
+                requesterLabel = requesterLabel,
+                ttlSec = request.ttlSec,
+                idleTimeoutSec = request.idleTimeoutSec,
                 expiresAtWall = request.expiresAt,
                 dnsServer = validatedDns,
                 allowedSubnet = allowedSubnet,
                 binding = binding,
                 state = EdgeTunnelState.PENDING_APPROVAL,
                 createdMonoMs = nowMono,
-                approvalDeadlineMonoMs = nowMono + APPROVAL_TIMEOUT_MS,
+                approvalDeadlineMonoMs = nowMono + approvalBudgetMs,
             )
             val unregister = binding.registerCancelable {
                 onNetworkChanged()
@@ -461,6 +480,7 @@ class EdgeTunnelManager(
             if (session.binding.isLost() ||
                 session.binding.isWifiLost() ||
                 curBinding == null ||
+                curBinding.localNetworkPermission() != "granted" ||
                 curBinding.networkEpoch != session.networkEpoch ||
                 curWifi == null ||
                 !curWifi.available ||
@@ -468,7 +488,18 @@ class EdgeTunnelManager(
                 computeAllowedSubnet(curWifi) != session.allowedSubnet
             ) {
                 tunnels.remove(tunnelId)
-                td.add(detachSessionLocked(session, reason = EdgeErrorCode.EDGE_STALE_EPOCH.wire, notifyServer = true))
+                val reason = if (curBinding?.localNetworkPermission() != "granted") {
+                    EdgeErrorCode.EDGE_PERMISSION_DENIED.wire
+                } else {
+                    EdgeErrorCode.EDGE_STALE_EPOCH.wire
+                }
+                td.add(detachSessionLocked(session, reason = reason, notifyServer = true))
+                if (tunnels.isEmpty()) stopWatchdogLocked()
+                return@synchronized Triple(td, true, buildSnapshotLocked(nowMono))
+            }
+            if (session.expiresAtWall <= 0L || wallNowMs() >= session.expiresAtWall) {
+                tunnels.remove(tunnelId)
+                td.add(detachSessionLocked(session, reason = EdgeErrorCode.EDGE_EXPIRED.wire, notifyServer = false))
                 if (tunnels.isEmpty()) stopWatchdogLocked()
                 return@synchronized Triple(td, true, buildSnapshotLocked(nowMono))
             }
@@ -574,7 +605,7 @@ class EdgeTunnelManager(
             if (nowMono == null || tunnels[session.tunnelId] !== session || session.state != EdgeTunnelState.ACCEPTED) {
                 return@synchronized false to td
             }
-            if (!reply.ok || attachToken == null) {
+            if (!reply.ok || attachToken == null || wsPath.trim() != OkHttpEdgeTunnelWebSocketConnector.EXPECTED_WS_PATH) {
                 tunnels.remove(session.tunnelId)
                 td.add(detachSessionLocked(session, reason = "accept_rejected", notifyServer = false))
                 if (tunnels.isEmpty()) stopWatchdogLocked()
@@ -785,12 +816,13 @@ class EdgeTunnelManager(
     ) {
         when (frame) {
             is EdgeTunnelCodec.Frame.Ping -> {
-                // PING/PONG updates liveness ONLY — NEVER resets idleTimeout (`lastActivityMonoMs`) (§4.2)!
-                synchronized(stateLock) {
-                    if (tunnels[session.tunnelId] !== session || session.state != EdgeTunnelState.ACTIVE) return
-                    session.lastPongMonoMs = nowMono
+                // Inbound PING must NEVER refresh `lastPongMonoMs` (which tracks peer PONG liveness) or `lastActivityMonoMs` (§4.2, #7947 A3).
+                val alive = synchronized(stateLock) {
+                    tunnels[session.tunnelId] === session && session.state == EdgeTunnelState.ACTIVE
                 }
-                socket.sendBinary(EdgeTunnelCodec.encodePong(frame.nonce))
+                if (alive) {
+                    socket.sendBinary(EdgeTunnelCodec.encodePong(frame.nonce))
+                }
             }
             is EdgeTunnelCodec.Frame.Pong -> {
                 synchronized(stateLock) {
@@ -1222,20 +1254,26 @@ class EdgeTunnelManager(
                         out.write(item.bytes)
                         out.flush()
 
-                        // Batched credit replenishment once >= 16 KiB written/drained (§2.2).
-                        val (ws, grantDelta) = synchronized(stateLock) {
-                            if (stream.closed || tunnels[session.tunnelId] !== session || session.state != EdgeTunnelState.ACTIVE) {
-                                return
+                        // Re-check inline freshness AFTER blocking `out.write()` before sending WINDOW credit (§4.2, #7947 A2).
+                        val (ws, grantDelta, postWriteTeardowns) = synchronized(stateLock) {
+                            val nowMono = sampleBootMonoLocked()
+                            val td = assertFreshLocked(nowMono)
+                            if (nowMono == null || stream.closed || tunnels[session.tunnelId] !== session || session.state != EdgeTunnelState.ACTIVE) {
+                                return@synchronized Triple(null, 0L, td)
                             }
                             stream.unackedWrittenBytes += item.bytes.size
                             if (!stream.remoteFinReceived && stream.unackedWrittenBytes >= EdgeTunnelCodec.WINDOW_REPLENISH_THRESHOLD) {
                                 val delta = stream.unackedWrittenBytes
                                 stream.unackedWrittenBytes = 0
                                 stream.peerRemainingCredit += delta
-                                session.ws to delta.toLong()
+                                Triple(session.ws, delta.toLong(), td)
                             } else {
-                                null to 0L
+                                Triple(null, 0L, td)
                             }
+                        }
+                        if (postWriteTeardowns.isNotEmpty()) {
+                            executeTeardowns(postWriteTeardowns)
+                            publishNow()
                         }
                         if (grantDelta > 0L && ws != null) {
                             ws.sendBinary(EdgeTunnelCodec.encodeWindow(stream.streamId, grantDelta))
@@ -1243,10 +1281,18 @@ class EdgeTunnelManager(
                     }
                     is StreamWriteItem.Fin -> {
                         runCatching { socket.shutdownOutput() }
-                        val bothClosed = synchronized(stateLock) {
-                            if (stream.closed || tunnels[session.tunnelId] !== session) return
+                        val (bothClosed, finTeardowns) = synchronized(stateLock) {
+                            val nowMono = sampleBootMonoLocked()
+                            val td = assertFreshLocked(nowMono)
+                            if (nowMono == null || stream.closed || tunnels[session.tunnelId] !== session) {
+                                return@synchronized false to td
+                            }
                             stream.remoteFinApplied = true
-                            stream.localFinSent && stream.remoteFinApplied
+                            (stream.localFinSent && stream.remoteFinApplied) to td
+                        }
+                        if (finTeardowns.isNotEmpty()) {
+                            executeTeardowns(finTeardowns)
+                            publishNow()
                         }
                         if (bothClosed) {
                             destroyStream(session, stream.streamId, sendRst = null)
@@ -1697,6 +1743,7 @@ class EdgeTunnelManager(
                     "gate_closed"
                 }
                 s.binding.isLost() || s.binding.isWifiLost() -> EdgeErrorCode.EDGE_WIFI_UNAVAILABLE.wire
+                s.binding.localNetworkPermission() != "granted" -> EdgeErrorCode.EDGE_PERMISSION_DENIED.wire
                 s.state == EdgeTunnelState.PENDING_APPROVAL && nowMono >= s.approvalDeadlineMonoMs ->
                     EdgeErrorCode.EDGE_EXPIRED.wire
                 (s.state == EdgeTunnelState.ACCEPTED || s.state == EdgeTunnelState.OPENING) &&
@@ -1735,6 +1782,7 @@ class EdgeTunnelManager(
     ): TeardownPlan {
         val prevState = session.state
         session.state = EdgeTunnelState.CLOSED
+        recordClosedTunnelIdLocked(session.tunnelId)
         lastCloseReason = reason
         val detachedStreams = ArrayList<TunnelStream>(session.streams.values)
         session.streams.clear()
@@ -1880,6 +1928,19 @@ class EdgeTunnelManager(
     private fun stopWatchdogLocked() {
         watchdogJob?.cancel()
         watchdogJob = null
+    }
+
+    private fun recordClosedTunnelIdLocked(tunnelId: String) {
+        closedTunnelIds.add(tunnelId)
+        while (closedTunnelIds.size > MAX_CLOSED_TUNNEL_TOMBSTONES) {
+            val iter = closedTunnelIds.iterator()
+            if (iter.hasNext()) {
+                iter.next()
+                iter.remove()
+            } else {
+                break
+            }
+        }
     }
 
     private fun publishNow() {
@@ -2096,6 +2157,7 @@ class EdgeTunnelManager(
 
     companion object {
         const val MAX_NON_TERMINAL_TUNNELS: Int = 2
+        const val MAX_CLOSED_TUNNEL_TOMBSTONES: Int = 512
         const val APPROVAL_TIMEOUT_MS: Long = 30_000L
         const val ATTACH_TIMEOUT_MS: Long = 10_000L
         const val PING_INTERVAL_MS: Long = 10_000L

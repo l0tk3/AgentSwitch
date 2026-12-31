@@ -802,21 +802,21 @@ fun EdgeTunnelApprovalSheet(
 }
 
 /**
- * Persistent top banner shown while a jump tunnel is active (`Edge-v1b-Contract-7846.md` §1.1, Classic + Pixel).
- * Tapping **Stop** tears down the tunnel immediately and never auto-reopens.
+ * Persistent top banner shown while one or more jump tunnels are active (`Edge-v1b-Contract-7846.md` §1.1, `#7942 ②`,
+ * Classic + Pixel). Explicitly displays total active count, every active tunnel row with its own **Stop** button, and
+ * a clearly scoped **Stop All** action whenever 2 tunnels are active concurrently so stopping one never hides the other.
  */
 @Composable
 fun EdgeActiveTunnelBanner(
-    tunnel: EdgeTunnelUiItem,
-    onStop: () -> Unit,
+    tunnels: List<EdgeTunnelUiItem>,
+    onStopOne: (String) -> Unit,
+    onStopAll: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    if (tunnels.isEmpty()) return
     val classic = LocalLook.current.isClassic
     val shape = RoundedCornerShape(if (classic) 14.dp else 0.dp)
-    val stateLabel = when (tunnel.state) {
-        EdgeTunnelState.ACTIVE -> "${tunnel.activeStreams} stream${if (tunnel.activeStreams == 1) "" else "s"}"
-        else -> "Connecting…"
-    }
+    val multiple = tunnels.size > 1
 
     Box(
         modifier
@@ -827,7 +827,7 @@ fun EdgeActiveTunnelBanner(
     ) {
         Box(Modifier.widthIn(max = 480.dp)) {
             if (!classic) DitherShadow(Modifier.matchParentSize().offset(4.dp, 4.dp))
-            Row(
+            Column(
                 (if (classic) {
                     Modifier
                         .floatingShadow(shape)
@@ -840,45 +840,97 @@ fun EdgeActiveTunnelBanner(
                         .border(1.dp, Theme.ink)
                         .padding(horizontal = 10.dp, vertical = 7.dp)
                 }),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(
-                        if (classic) "Jump Tunnel · ${tunnel.requesterName}" else "[TUNNEL · ${tunnel.requesterName}]",
-                        color = Theme.waiting,
-                        style = mono(11, FontWeight.SemiBold),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        "${tunnel.allowedSubnet} · $stateLabel",
-                        color = Theme.ink,
-                        style = code(12),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                Box(
-                    Modifier
-                        .background(Theme.failed, RoundedCornerShape(if (classic) 8.dp else 0.dp))
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                            role = Role.Button,
-                            onClick = onStop,
+                if (multiple) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Text(
+                            if (classic) "Jump Tunnels (${tunnels.size} active)" else "[TUNNELS · ${tunnels.size} ACTIVE]",
+                            Modifier.weight(1f),
+                            color = Theme.waiting,
+                            style = mono(11, FontWeight.SemiBold),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
-                        .padding(horizontal = 12.dp, vertical = 6.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        if (classic) "Stop" else "STOP",
-                        color = Theme.base,
-                        style = mono(12, FontWeight.SemiBold),
-                    )
+                        TunnelStopChip(
+                            label = if (classic) "Stop All" else "STOP ALL",
+                            classic = classic,
+                            onClick = onStopAll,
+                        )
+                    }
+                }
+                tunnels.forEachIndexed { idx, tunnel ->
+                    if (idx > 0) HairRule()
+                    val stateLabel = when (tunnel.state) {
+                        EdgeTunnelState.ACTIVE -> "${tunnel.activeStreams} stream${if (tunnel.activeStreams == 1) "" else "s"}"
+                        else -> "Connecting…"
+                    }
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                if (multiple) {
+                                    "${tunnel.requesterName} · ${tunnel.requesterLabel}"
+                                } else if (classic) {
+                                    "Jump Tunnel (1) · ${tunnel.requesterName}"
+                                } else {
+                                    "[TUNNEL 1/1 · ${tunnel.requesterName}]"
+                                },
+                                color = if (multiple) Theme.ink else Theme.waiting,
+                                style = mono(11, FontWeight.SemiBold),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                "${tunnel.allowedSubnet} · $stateLabel",
+                                color = if (multiple) Theme.secondaryInk else Theme.ink,
+                                style = code(12),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        TunnelStopChip(
+                            label = if (classic) "Stop" else "STOP",
+                            classic = classic,
+                            onClick = { onStopOne(tunnel.tunnelId) },
+                        )
+                    }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun TunnelStopChip(
+    label: String,
+    classic: Boolean,
+    onClick: () -> Unit,
+) {
+    Box(
+        Modifier
+            .background(Theme.failed, RoundedCornerShape(if (classic) 8.dp else 0.dp))
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                role = Role.Button,
+                onClick = onClick,
+            )
+            .padding(horizontal = 10.dp, vertical = 5.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            label,
+            color = Theme.base,
+            style = mono(12, FontWeight.SemiBold),
+        )
     }
 }
 

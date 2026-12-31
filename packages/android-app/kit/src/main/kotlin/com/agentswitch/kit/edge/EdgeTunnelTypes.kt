@@ -52,18 +52,18 @@ enum class EdgeTunnelRstReason(val byteValue: Byte, val wire: String) {
 
 /**
  * Non-secret tunnel approval request delivered on SSE `tunnel_open_requested` (`Edge-v1b-Contract-7846.md` §1.2, §3.2).
- * NEVER carries `attachToken`.
+ * NEVER carries `attachToken`. All informed-consent fields are required (no silent placeholder defaults).
  */
 @Serializable
 data class EdgeTunnelOpenRequest(
     val tunnelId: String,
-    val pairingEpoch: String = "",
-    val networkEpoch: String = "",
-    val requesterName: String = "",
-    val requesterLabel: String = "",
-    val ttlSec: Int = 300,
-    val idleTimeoutSec: Int = 180,
-    val expiresAt: Long = 0L,
+    val pairingEpoch: String,
+    val networkEpoch: String,
+    val requesterName: String,
+    val requesterLabel: String,
+    val ttlSec: Int,
+    val idleTimeoutSec: Int,
+    val expiresAt: Long,
     val dnsServer: String? = null,
 )
 

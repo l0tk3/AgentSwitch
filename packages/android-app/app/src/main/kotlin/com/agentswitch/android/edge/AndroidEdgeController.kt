@@ -378,9 +378,12 @@ class AndroidEdgeController(
         startStream(api, profile.fingerprint, profile.deviceId)
     }
 
-    /** Handle Android 17 (`targetSdk >= 37`) `ACCESS_LOCAL_NETWORK` permission result & re-register capabilities (#6706). */
+    /** Handle Android 17 (`targetSdk >= 37`) `ACCESS_LOCAL_NETWORK` permission result & re-register capabilities (#6706, #7938). */
     fun onLocalNetworkPermissionResult(granted: Boolean, permanentlyDenied: Boolean) {
         network?.markLocalNetworkPermissionDenied(!granted && permanentlyDenied)
+        if (!granted) {
+            tunnelManager.closeAll(com.agentswitch.kit.edge.EdgeErrorCode.EDGE_PERMISSION_DENIED.wire, notifyServer = true)
+        }
         scope.launch { coordinator.onCapabilitiesChanged() }
     }
 
@@ -502,8 +505,11 @@ class AndroidEdgeController(
     /** Explicit foreground user denial (`Deny` button) for a pending jump tunnel (§1.1). */
     fun denyTunnel(tunnelId: String) = tunnelManager.denyTunnel(tunnelId)
 
-    /** Explicit user `Stop` action on an active jump tunnel — closes immediately and never auto-reopens (§1.1). */
+    /** Explicit user `Stop` action on one active jump tunnel — closes immediately and never auto-reopens (§1.1). */
     fun stopTunnel(tunnelId: String) = tunnelManager.closeTunnel(tunnelId, reason = "user_stopped", notifyServer = true)
+
+    /** Explicit user `Stop All` action when multiple jump tunnels are active concurrently (`#7942 ②`). */
+    fun stopAllTunnels() = tunnelManager.closeAll(reason = "user_stopped", notifyServer = true)
 
     // -------------------------------------------------------------------------
     // Remote Mac Local Approvals (`/edge/local-approvals/*`, isolated from mobile runtime)
