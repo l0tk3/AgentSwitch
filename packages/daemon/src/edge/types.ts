@@ -24,6 +24,7 @@ export const EDGE_ERROR_CODES = [
   "edge_wifi_unavailable",
   "edge_vpn_lockdown",
   "edge_permission_denied",
+  "edge_unsupported",
 ] as const;
 
 export type EdgeErrorCode = (typeof EDGE_ERROR_CODES)[number];

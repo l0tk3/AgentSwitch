@@ -3,8 +3,10 @@
  *  connection time before any TLS. Requests go to the remote app through @hono/node-server's request listener. */
 
 import { getRequestListener, type HttpBindings } from "@hono/node-server";
+import type { IncomingMessage } from "node:http";
 import { createServer, type Server } from "node:https";
 import type { AddressInfo, Socket } from "node:net";
+import type { Duplex } from "node:stream";
 import { guardConnection, isAllowedSource } from "./address.js";
 import type { TlsMaterial } from "./tls.js";
 
@@ -18,6 +20,8 @@ export type ListenOptions = {
   readonly host?: string;
   readonly allowSource?: (address: string | undefined) => boolean;
   readonly log?: (message: string) => void;
+  /** Optional authenticated WebSocket upgrade handler (e.g. Edge v1b `/edge/tunnel/ws`). Runs ONLY after source IP guard. */
+  readonly onUpgrade?: (req: IncomingMessage, socket: Duplex, head: Buffer) => void;
 };
 
 function bind(server: Server, port: number, host: string): Promise<void> {
@@ -47,6 +51,21 @@ export async function listenRemote(opts: ListenOptions): Promise<RemoteListener>
   server.headersTimeout = 70_000;
   // Ahead of the TLS server's own listener: a refused socket never starts a handshake.
   server.prependListener("connection", (socket: Socket) => { guardConnection(socket, allow); });
+  // HTTP Upgrade bypasses Hono; enforce source guard explicitly and reject unrecognized upgrades cleanly (#7896 ④).
+  server.on("upgrade", (req: IncomingMessage, socket: Duplex, head: Buffer) => {
+    const remoteAddr = (socket as unknown as { remoteAddress?: string }).remoteAddress;
+    if (!allow(remoteAddr)) {
+      try { socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"); } catch { /* ignore */ }
+      try { socket.destroy(); } catch { /* ignore */ }
+      return;
+    }
+    if (opts.onUpgrade) {
+      opts.onUpgrade(req, socket, head);
+      return;
+    }
+    try { socket.end("HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"); } catch { /* ignore */ }
+    try { socket.destroy(); } catch { /* ignore */ }
+  });
   // Handshake failures (a refused socket, a scanner, a phone that does not pin this certificate) are not our errors, but
   // one from an allowed network is said once per address and 10 s (2026-09-26: over Tailscale the app's handshakes
   // died unseen while Safari's went through).

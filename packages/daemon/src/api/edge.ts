@@ -17,6 +17,7 @@ import { z } from "zod";
 import { remoteCaller, type RemoteCaller } from "../core/caller.js";
 import type { EdgeEngine } from "../edge/jobs.js";
 import type { EdgeTools } from "../edge/tools.js";
+import type { EdgeTunnelManager } from "../edge/tunnels.js";
 import {
   ALLOWED_PROGRESS_STEPS,
   EDGE_DEVICE_TYPES,
@@ -43,6 +44,7 @@ export type EdgeDevicesView = {
 
 export type EdgeApiDeps = {
   readonly engine: EdgeEngine;
+  readonly tunnels?: EdgeTunnelManager;
   readonly devices: EdgeDevicesView;
   readonly nodeBook?: Pick<NodeBook, "byInbound">;
   readonly sseHeartbeatMs?: number;
@@ -195,10 +197,22 @@ const RemoteLocalDecisionSchema = z.object({
 });
 
 const TerminalEdgeCallSchema = z.object({
-  tool: z.enum(["edge_list", "edge_describe", "edge_invoke", "edge_job"]),
+  tool: z.enum(["edge_list", "edge_describe", "edge_invoke", "edge_job", "edge_tunnel"]),
   args: z.record(z.string(), z.unknown()).default({}),
   cancelOnAbort: z.boolean().optional(),
 }).strict();
+
+const TunnelAcceptSchema = z.object({
+  decision: z.enum(["approve", "deny"]),
+  errorCode: z.enum(EDGE_ERROR_CODES).optional(),
+  pairingEpoch: z.string().min(1).max(128),
+  networkEpoch: z.string().min(1).max(128),
+  allowedSubnet: z.string().min(3).max(64).nullable().optional(),
+});
+
+const TunnelCloseSchema = z.object({
+  reason: z.string().max(64).optional(),
+});
 
 const TERMINAL_EDGE_MAX_BODY_BYTES = 256 * 1024;
 
@@ -374,6 +388,21 @@ export function mountEdge(app: Hono, deps: EdgeApiDeps): void {
     return c.json({ pending: engine.listAdminPending() });
   });
 
+  app.get("/edge/tunnels", (c) => {
+    const blocked = requireLocalOnly(c);
+    if (blocked) return blocked;
+    return c.json({ tunnels: deps.tunnels ? deps.tunnels.listAdminTunnels() : [] });
+  });
+
+  app.delete("/edge/tunnels/:id", (c) => {
+    const blocked = requireLocalOnly(c);
+    if (blocked) return blocked;
+    if (!deps.tunnels) return c.json({ error: "edge_not_found" }, 404);
+    const closed = deps.tunnels.adminCloseTunnel(c.req.param("id"));
+    if (!closed) return c.json({ error: "edge_not_found" }, 404);
+    return c.json({ ok: true });
+  });
+
   app.post("/edge/admin/jobs/:id/decision", async (c) => {
     const blocked = requireLocalOnly(c);
     if (blocked) return blocked;
@@ -424,7 +453,8 @@ export function mountEdge(app: Hono, deps: EdgeApiDeps): void {
       }
       const answer = await te.tools.call(id, parsed.data.tool, parsed.data.args, {
         signal: c.req.raw.signal,
-        cancelOnAbort: parsed.data.cancelOnAbort === true,
+        // `edge_tunnel` NEVER exempts caller abort from cancellation (#7899 ②)
+        cancelOnAbort: parsed.data.tool === "edge_tunnel" ? true : parsed.data.cancelOnAbort === true,
       });
       // Re-verify terminal liveness & session generation AFTER async tool wait so revoked/rotated callers never get stale output (#7848)
       if (te.verifyTerminal(id, token) !== genBefore) {
@@ -698,6 +728,50 @@ export function mountEdge(app: Hono, deps: EdgeApiDeps): void {
         jobId: out.job.id,
         executionState: out.job.executionState,
       });
+    } catch (err) {
+      return safeError(c, err, true);
+    }
+  });
+
+  // =========================================================================
+  // 2a. PHONE-ONLY JUMP TUNNEL CONTROL ROUTES (on REMOTE_ROUTES; Edge v1b)
+  // =========================================================================
+
+  app.post("/edge/tunnels/:id/accept", async (c) => {
+    const caller = requirePhoneCaller(c, deps);
+    if (caller instanceof Response) return caller;
+    const raw = await c.req.json().catch(() => null);
+    const callerAfter = requirePhoneCaller(c, deps);
+    if (callerAfter instanceof Response) return callerAfter;
+    if (!deps.tunnels) return c.json({ error: "edge_disabled" }, 503);
+    const parsed = TunnelAcceptSchema.safeParse(raw);
+    if (!parsed.success) return c.json({ error: "edge_bad_request" }, 400);
+    try {
+      const out = deps.tunnels.mobileAccept(callerAfter.deviceId, c.req.param("id"), {
+        decision: parsed.data.decision,
+        ...(parsed.data.errorCode !== undefined ? { errorCode: parsed.data.errorCode } : {}),
+        pairingEpoch: parsed.data.pairingEpoch,
+        networkEpoch: parsed.data.networkEpoch,
+        ...(parsed.data.allowedSubnet !== undefined ? { allowedSubnet: parsed.data.allowedSubnet } : {}),
+      });
+      return c.json(out);
+    } catch (err) {
+      return safeError(c, err, true);
+    }
+  });
+
+  app.post("/edge/tunnels/:id/close", async (c) => {
+    const caller = requirePhoneCaller(c, deps);
+    if (caller instanceof Response) return caller;
+    const raw = await c.req.json().catch(() => ({}));
+    const callerAfter = requirePhoneCaller(c, deps);
+    if (callerAfter instanceof Response) return callerAfter;
+    if (!deps.tunnels) return c.json({ ok: true, tunnelId: c.req.param("id"), state: "closed" });
+    const parsed = TunnelCloseSchema.safeParse(raw ?? {});
+    if (!parsed.success) return c.json({ error: "edge_bad_request" }, 400);
+    try {
+      const out = deps.tunnels.mobileClose(callerAfter.deviceId, c.req.param("id"), parsed.data.reason);
+      return c.json(out);
     } catch (err) {
       return safeError(c, err, true);
     }

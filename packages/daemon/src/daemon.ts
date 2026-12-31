@@ -70,6 +70,7 @@ import { DEFAULT_PHONE_PORT, listenPhone, PHONE_PATH, type PhoneListener } from 
 import type { PhoneReach } from "./clash/integration.js";
 import { forgetClaudeLogin } from "./profiles/claudeLogin.js";
 import { isAllowedSource } from "./remote/address.js";
+import { authenticate } from "./remote/devices.js";
 import { listenRemote, type RemoteListener } from "./remote/server.js";
 import { mergeLogged } from "./models/discovery.js";
 import { CodexHookTrust, codexHookArgs } from "./terminals/codexHooks.js";
@@ -120,6 +121,7 @@ import { PasswordBook } from "./vault/passwords.js";
 import { EdgeEngine } from "./edge/jobs.js";
 import { pcPlatform } from "./edge/pcProvider.js";
 import { EdgeTools } from "./edge/tools.js";
+import { EdgeTunnelManager, type EdgeTunnelManagerDeps, type TunnelBootClock } from "./edge/tunnels.js";
 import {
   defaultDeviceInfoForPlatform,
   defaultDeviceInfoForRawMobilePlatform,
@@ -271,6 +273,8 @@ export type Daemon = {
   readonly modelGate: ModelGate | null;
   /** Edge Capability Layer engine (docs/edge-tools-v0.md). */
   readonly edge: EdgeEngine;
+  /** Edge v1b reverse jump-host tunnel manager (strictly in-memory, zero extra Mac listening ports). */
+  readonly edgeTunnels: EdgeTunnelManager;
   /** What the terminals leave running after they ended (docs/terminal-v0.md §11), or null when not cleaned. */
   readonly leftovers: Leftovers | null;
   /** The Mac's own sessions as they are watched (docs/control-v0.md §3), or null when off. */
@@ -299,6 +303,9 @@ export type BuildOverrides = {
   readonly remote?: RemoteRuntime | null;
   /** Tests: a short SSE heartbeat period. */
   readonly sseHeartbeatMs?: number;
+  /** Tests: injectable boot-monotonic clock and limits for Edge v1b tunnels. */
+  readonly edgeTunnelClock?: TunnelBootClock;
+  readonly edgeTunnelLimits?: EdgeTunnelManagerDeps["limits"];
   /** Tests: how terminals start (a fake agent); also turns terminals on whatever cfg.terminals says. */
   readonly terminalLauncher?: Launcher;
   /** Tests: whether a session is open in another program (default: this Mac's agents; none with a fake launcher). */
@@ -672,8 +679,71 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
     }
     return tracked.epoch;
   };
+  const edgeTunnels = new EdgeTunnelManager({
+    engine: {
+      get enabled() { return edge.enabled; },
+      currentEnableEpoch: () => edge.currentEnableEpoch(),
+      deviceDisableEpochOf: (deviceId) => edge.deviceDisableEpochOf(deviceId),
+      getMobileProvider: (deviceId) => edge.getMobileProviderForTunnel(deviceId),
+      sendEphemeralDeviceEvent: (deviceId, pairingEpoch, eventType, payload) =>
+        edge.sendEphemeralDeviceEvent(deviceId, pairingEpoch, eventType, payload),
+      recordAudit: (entry) => {
+        edge.store.audit({
+          ts: entry.ts,
+          jobId: entry.tunnelId,
+          actor: entry.actor,
+          event: entry.event,
+          providerId: entry.providerId,
+          capabilityId: "mobile.net.tunnel",
+          targetOrigin: entry.allowedSubnet,
+          errorCode: entry.reason,
+        });
+      },
+    },
+    nodeName: () => edgeNodesRef?.self().name ?? macName(),
+    isTerminalAlive: (terminalId, expectedSessionEpoch) => {
+      if (!edgeTerminalsRef) return true;
+      const info = edgeTerminalsRef.get(terminalId);
+      if (!info || info.status === "exited") return false;
+      return resolveTerminalSessionEpoch(terminalId) === expectedSessionEpoch;
+    },
+    verifyTerminalHook: (id, token) => {
+      if (!edgeTerminalsRef) return null;
+      try {
+        edgeTerminalsRef.profileOf(id, token);
+        const info = edgeTerminalsRef.get(id);
+        if (info === null || info.status === "exited") return null;
+        const sessionEpoch = resolveTerminalSessionEpoch(id);
+        return { terminalId: id, sessionEpoch, generation: `${sessionEpoch}:${info.createdAt}` };
+      } catch {
+        return null;
+      }
+    },
+    authenticateRemotePhone: (authHeader) => {
+      const dev = authenticate(devices, authHeader);
+      if (!dev || dev.revokedAt !== null || dev.role !== "phone") return null;
+      return { deviceId: dev.id, role: "phone" };
+    },
+    ...(overrides.edgeTunnelClock ? { clock: overrides.edgeTunnelClock } : {}),
+    ...(overrides.edgeTunnelLimits ? { limits: overrides.edgeTunnelLimits } : {}),
+  });
+  edgeTunnels.start();
+  edge.attachTunnelHooks({
+    onDisableAll: (reason) => { edgeTunnels.closeAll(reason); },
+    onDisableDevice: (deviceId, reason) => { edgeTunnels.closeTunnelsForDevice(deviceId, reason); },
+    onRevokeDevice: (deviceId) => { edgeTunnels.closeTunnelsForDevice(deviceId, "device_revoked"); },
+    onCancelTerminal: (terminalId, exceptSessionEpoch) => {
+      edgeTunnels.closeTunnelsForTerminal(terminalId, {
+        ...(exceptSessionEpoch !== undefined ? { exceptSessionEpoch } : {}),
+        reason: exceptSessionEpoch !== undefined ? "session_switched" : "terminal_exited",
+      });
+    },
+    onStop: () => { edgeTunnels.stop(); },
+  });
   const edgeTools = new EdgeTools({
     engine: edge,
+    tunnels: edgeTunnels,
+    terminalLabelOf: (terminalId) => edgeTerminalsRef?.get(terminalId)?.name ?? terminalId,
     sessionClientOf,
     isAlive: (terminalId, expectedSessionEpoch) => {
       if (!edgeTerminalsRef) return true;
@@ -1096,7 +1166,7 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
     if (fedPeer.hasActiveBindings() || fedTicks % 6 === 1) void fedPeer.reconcileAllHosts();
   }, 5_000);
   roomFedTick.unref();
-  const apiDeps: ApiDeps = { terminalsTaken, acp: acpAgents, seatRewind, rooms, roomKit, dispatchDesk, roomDelivery, roomPolicy, roomSettings, terminalSettings, roomFederation: { host: fedHost, peer: fedPeer, nodes }, edge: { engine: edge, devices, nodeBook: nodes.book, terminalEdge: { tools: edgeTools, verifyTerminal: (id, token) => { if (!terminalHost) return null; try { terminalHost.profileOf(id, token); const info = terminalHost.get(id); if (info === null || info.status === "exited") return null; return `${resolveTerminalSessionEpoch(id)}:${info.createdAt}`; } catch { return null; } } }, ...(overrides.sseHeartbeatMs ? { sseHeartbeatMs: overrides.sseHeartbeatMs } : {}) }, onTerminalClientActivity: noteTerminalClientActivity, onTerminalRemoved: (id) => { terminalClients.delete(id); edgeTerminalEpochs.delete(id); edge.cancelJobsForTerminal(id); }, roomsChanged: () => { roomDelivery.look(); modelGate?.changed(); }, ...(vault && modelGate ? { redaction: { store: vault, gate: modelGate } } : {}), ...(passwords ? { passwords } : {}), push: { settings: pushSettings, targets: pushTargets, deviceName: (id: string) => { const d = devices.getDevice(id); return d && d.revokedAt === null ? d.name : null; } }, ...(vaultKeys ? { seal: (value: string, use?: string) => sealValue(vaultKeys[0]!, value, use), unseal: (token: string, use: string) => openValue(vaultKeys, token, use) } : {}), callLocal: (method, path, body) => roomAsk ? roomAsk(method, path, body) : Promise.resolve({ status: 503, body: { error: "the service is not ready" } }), ...(cfg.forgetLogins ? { forgetClaudeLogin: (dir: string | null) => forgetClaudeLogin(dir, join(process.env.HOME ?? homedir(), ".claude")) } : {}), addons: new Addons({ binaries: agentBinaries }), profileHealth, sessionFolders, liveElsewhere: () => nodesMade?.lives() ?? [], nodeName: () => nodesMade?.self().name ?? macName(), remoteKeyboard: () => loadMesh(cfg.home).keyboard, fileAccess, exits, profiles, sessionKeys, apiKeys, ...(profileBrowsers ? { profileBrowsers } : {}), clash, ...(browser ? { browser } : {}), ...(engineKit ? { engineKit } : {}), ...(sessions ? { sessions } : {}), ...(terminals ? { terminals } : {}), ...(agentBinaries.codex ? { codexHandoff: (req: { readonly threadId: string; readonly cwd: string; readonly codexHome: string }) => prepareCodexChatGPTHandoff({ binary: agentBinaries.codex!, threadId: req.threadId, cwd: req.cwd, codexHome: req.codexHome || dirname(sessionSources.codexSessions) }) } : {}), targets, cwdRules: defaultCwdRules(process.env, cfg.home), home: cfg.home, ...(cfg.appBundle ? { appBundle: cfg.appBundle } : {}), uploads, version: VERSION, ...(overrides.sseHeartbeatMs ? { sseHeartbeatMs: overrides.sseHeartbeatMs } : {}) };
+  const apiDeps: ApiDeps = { terminalsTaken, acp: acpAgents, seatRewind, rooms, roomKit, dispatchDesk, roomDelivery, roomPolicy, roomSettings, terminalSettings, roomFederation: { host: fedHost, peer: fedPeer, nodes }, edge: { engine: edge, tunnels: edgeTunnels, devices, nodeBook: nodes.book, terminalEdge: { tools: edgeTools, verifyTerminal: (id, token) => { if (!terminalHost) return null; try { terminalHost.profileOf(id, token); const info = terminalHost.get(id); if (info === null || info.status === "exited") return null; return `${resolveTerminalSessionEpoch(id)}:${info.createdAt}`; } catch { return null; } } }, ...(overrides.sseHeartbeatMs ? { sseHeartbeatMs: overrides.sseHeartbeatMs } : {}) }, onTerminalClientActivity: noteTerminalClientActivity, onTerminalRemoved: (id) => { terminalClients.delete(id); edgeTerminalEpochs.delete(id); edge.cancelJobsForTerminal(id); }, roomsChanged: () => { roomDelivery.look(); modelGate?.changed(); }, ...(vault && modelGate ? { redaction: { store: vault, gate: modelGate } } : {}), ...(passwords ? { passwords } : {}), push: { settings: pushSettings, targets: pushTargets, deviceName: (id: string) => { const d = devices.getDevice(id); return d && d.revokedAt === null ? d.name : null; } }, ...(vaultKeys ? { seal: (value: string, use?: string) => sealValue(vaultKeys[0]!, value, use), unseal: (token: string, use: string) => openValue(vaultKeys, token, use) } : {}), callLocal: (method, path, body) => roomAsk ? roomAsk(method, path, body) : Promise.resolve({ status: 503, body: { error: "the service is not ready" } }), ...(cfg.forgetLogins ? { forgetClaudeLogin: (dir: string | null) => forgetClaudeLogin(dir, join(process.env.HOME ?? homedir(), ".claude")) } : {}), addons: new Addons({ binaries: agentBinaries }), profileHealth, sessionFolders, liveElsewhere: () => nodesMade?.lives() ?? [], nodeName: () => nodesMade?.self().name ?? macName(), remoteKeyboard: () => loadMesh(cfg.home).keyboard, fileAccess, exits, profiles, sessionKeys, apiKeys, ...(profileBrowsers ? { profileBrowsers } : {}), clash, ...(browser ? { browser } : {}), ...(engineKit ? { engineKit } : {}), ...(sessions ? { sessions } : {}), ...(terminals ? { terminals } : {}), ...(agentBinaries.codex ? { codexHandoff: (req: { readonly threadId: string; readonly cwd: string; readonly codexHome: string }) => prepareCodexChatGPTHandoff({ binary: agentBinaries.codex!, threadId: req.threadId, cwd: req.cwd, codexHome: req.codexHome || dirname(sessionSources.codexSessions) }) } : {}), targets, cwdRules: defaultCwdRules(process.env, cfg.home), home: cfg.home, ...(cfg.appBundle ? { appBundle: cfg.appBundle } : {}), uploads, version: VERSION, ...(overrides.sseHeartbeatMs ? { sseHeartbeatMs: overrides.sseHeartbeatMs } : {}) };
   apiDepsRef = apiDeps;
   const api = createApp(apiDeps);
   // What is pushed: this node's own card and notifications, as a paired phone's GET /live has them.
@@ -1126,9 +1196,9 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
   if (terminalHost) dispatchDesk.watch();
   const fileScopes = { get: (id: string) => scopeOf(cfg.home, id), set: (id: string, scope: Parameters<typeof setScope>[2]) => setScope(cfg.home, id, scope) };
   const app = mountNodes(mountRemoteAdmin(new Hono().route("/", api), { store: devices, remote, onRevoke: (id) => { nodes.inboundGone(id); pushTargets.forget(id); edge.onDeviceRevoked(id); }, fileScopes }), { nodes, home: cfg.home });
-  return { app, api, remote, nodes, devices, targets, clash, clashPhone, terminals: terminalHost, terminalsTaken, modelGate, edge, leftovers, sessions: sessions ?? null, browser: browser?.host ?? null, setLocalPort: (port) => { localPort = port; }, deviceGone: (id) => { pushTargets.forget(id); edge.onDeviceRevoked(id); },
+  return { app, api, remote, nodes, devices, targets, clash, clashPhone, terminals: terminalHost, terminalsTaken, modelGate, edge, edgeTunnels, leftovers, sessions: sessions ?? null, browser: browser?.host ?? null, setLocalPort: (port) => { localPort = port; }, deviceGone: (id) => { pushTargets.forget(id); edge.onDeviceRevoked(id); },
     stopBrowser: async () => { await Promise.all([profileBrowsers?.stop(), browser?.shutdown()]); },
-    close: () => { clearInterval(roomLooks); clearInterval(roomEnds); clearInterval(roomFedTick); fedHost.close(); edge.stop(); modelGate?.stop(); dispatchDesk.close(); sessionTitles.flush(); nodes.close(); thumbnails.close(); leftovers?.stop(); terminalHost?.closeAll(); void profileBrowsers?.stop(); void exits.stop(); void browser?.shutdown(); pusher.stop(); devices.close(); pushTargets.close(); } };
+    close: () => { clearInterval(roomLooks); clearInterval(roomEnds); clearInterval(roomFedTick); fedHost.close(); edgeTunnels.stop(); edge.stop(); modelGate?.stop(); dispatchDesk.close(); sessionTitles.flush(); nodes.close(); thumbnails.close(); leftovers?.stop(); terminalHost?.closeAll(); void profileBrowsers?.stop(); void exits.stop(); void browser?.shutdown(); pusher.stop(); devices.close(); pushTargets.close(); } };
 }
 
 /** The port a proxy's address names, or undefined. */
@@ -1256,15 +1326,32 @@ export async function serve(cfg: DaemonConfig): Promise<{ daemon: Daemon; close:
 /** The 127.0.0.1 listener (web UI, CLI, Mac app): the local app behind the browser guard (api/localGuard.ts: Host,
  *  Origin, JSON bodies) and, when given, the local token (api/localAuth.ts). The remote listener forwards into
  *  `daemon.api` in process and never passes either. */
-export function listenLocal(daemon: Pick<Daemon, "app">, port: number, onListening?: (info: AddressInfo) => void, auth?: LocalAuth): ServerType {
-  return listen({ fetch: guardLocal((request, env) => auth?.check(request) ?? daemon.app.fetch(request, env)), hostname: "127.0.0.1", port }, onListening);
+export function listenLocal(daemon: Pick<Daemon, "app"> & Partial<Pick<Daemon, "edgeTunnels">>, port: number, onListening?: (info: AddressInfo) => void, auth?: LocalAuth): ServerType {
+  const server = listen({ fetch: guardLocal((request, env) => auth?.check(request) ?? daemon.app.fetch(request, env)), hostname: "127.0.0.1", port }, onListening);
+  // Zero-port Edge v1b local stream upgrade (`/terminals/edge/tunnel-stream`): runs on the existing 127.0.0.1 server
+  // with explicit loopback, Origin rejection, and live terminal hook-token ownership verification.
+  server.on("upgrade", (req, socket, head) => {
+    if (daemon.edgeTunnels) {
+      daemon.edgeTunnels.handleLocalStreamUpgrade(req, socket, head);
+      return;
+    }
+    try { socket.end("HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"); } catch { /* ignore */ }
+    try { socket.destroy(); } catch { /* ignore */ }
+  });
+  return server;
 }
 
 /** app-v0 §2: the HTTPS listener for paired phones, before the local one, so a taken port fails start-up cleanly. */
-export async function startRemote(daemon: Pick<Daemon, "api" | "devices"> & Partial<Pick<Daemon, "deviceGone">> & { readonly nodes?: Nodes }, remote: RemoteRuntime, host?: string): Promise<RemoteListener> {
+export async function startRemote(daemon: Pick<Daemon, "api" | "devices"> & Partial<Pick<Daemon, "deviceGone" | "edgeTunnels">> & { readonly nodes?: Nodes }, remote: RemoteRuntime, host?: string): Promise<RemoteListener> {
   const app = createRemoteApp({ store: daemon.devices, pairing: remote.pairing, presence: remote.presence, gateKey: remote.gateKey, addresses: remote.addresses, local: daemon.api, ...(daemon.nodes ? { nodes: daemon.nodes } : {}), ...(daemon.deviceGone ? { onGone: (id: string) => daemon.deviceGone!(id) } : {}) });
   try {
-    const listener = await listenRemote({ fetch: app.fetch, tls: remote.tls, port: remote.port, ...(host ? { host } : {}) });
+    const listener = await listenRemote({
+      fetch: app.fetch,
+      tls: remote.tls,
+      port: remote.port,
+      ...(host ? { host } : {}),
+      ...(daemon.edgeTunnels ? { onUpgrade: (req, socket, head) => daemon.edgeTunnels!.handleRemoteWsUpgrade(req, socket, head) } : {}),
+    });
     console.error(`agentswitchd remote listening on https://*:${listener.port}  fingerprint=${remote.tls.fingerprint} name="${remote.name}"`);
     return listener;
   } catch (err) {

@@ -281,6 +281,13 @@ export class EdgeEngine {
   >();
   private readonly deviceDisableEpoch = new Map<string, number>();
   private readonly streams = new Set<StreamListener>();
+  private tunnelHooks: {
+    readonly onDisableAll: (reason: string) => void;
+    readonly onDisableDevice: (deviceId: string, reason: string) => void;
+    readonly onRevokeDevice: (deviceId: string) => void;
+    readonly onCancelTerminal: (terminalId: string, exceptSessionEpoch?: string) => void;
+    readonly onStop: () => void;
+  } | null = null;
   private sweepTimer: ReturnType<typeof setInterval> | null = null;
   private enableEpoch = 0;
   private stopped = false;
@@ -342,11 +349,70 @@ export class EdgeEngine {
     return () => this.assertCallActive(startEnableEpoch, opts);
   }
 
+  /** Attach in-memory Edge v1b tunnel revocation hooks so engine disable/revoke/stop/terminal-cancel tear down tunnels synchronously. */
+  attachTunnelHooks(hooks: {
+    readonly onDisableAll: (reason: string) => void;
+    readonly onDisableDevice: (deviceId: string, reason: string) => void;
+    readonly onRevokeDevice: (deviceId: string) => void;
+    readonly onCancelTerminal: (terminalId: string, exceptSessionEpoch?: string) => void;
+    readonly onStop: () => void;
+  } | null): void {
+    this.tunnelHooks = hooks;
+  }
+
+  /** Send a strictly in-memory ephemeral SSE notification to active mobile streams matching `(deviceId, pairingEpoch)`.
+   *  NEVER persisted to SQLite (`edge_events`) so cold starts replay zero stale tunnel notifications (Edge v1b §4.1). */
+  sendEphemeralDeviceEvent(
+    deviceId: string,
+    pairingEpoch: string,
+    eventType: string,
+    payload: Record<string, unknown>,
+  ): boolean {
+    if (this.stopped) return false;
+    let delivered = false;
+    for (const s of [...this.streams]) {
+      if (s.deviceId === deviceId && s.pairingEpoch === pairingEpoch) {
+        s.send(eventType, payload);
+        delivered = true;
+      }
+    }
+    return delivered;
+  }
+
+  /** Resolve live mobile provider authorization snapshot for Edge v1b tunnels. */
+  getMobileProviderForTunnel(deviceId: string): {
+    readonly providerId: string;
+    readonly pairingEpoch: string;
+    readonly networkEpoch: string | null;
+    readonly online: boolean;
+    readonly edgeEnabled: boolean;
+    readonly revoked: boolean;
+  } | null {
+    const providerId = `device:${deviceId}`;
+    const phones = this.deps.pairedPhones?.();
+    const paired = phones?.find((p) => p.id === deviceId && p.role === "phone");
+    const revoked = paired ? paired.revokedAt !== null : false;
+    const setting = this.store.getDeviceSetting(deviceId);
+    const live = this.registry.get(providerId);
+    if (!paired && !live && !setting) return null;
+    const ensured = setting ?? this.store.ensureDeviceSetting(deviceId, { role: "phone" });
+    const hasStream = [...this.streams].some((s) => s.deviceId === deviceId && s.pairingEpoch === ensured.pairingEpoch);
+    return {
+      providerId,
+      pairingEpoch: ensured.pairingEpoch,
+      networkEpoch: live?.availability.networkEpoch ?? null,
+      online: Boolean((live && live.availability.backhaulReady === "ready") || hasStream),
+      edgeEnabled: ensured.edgeEnabled,
+      revoked,
+    };
+  }
+
   setEnabled(on: boolean): void {
     if (this._enabled === on) return;
     this._enabled = on;
     if (!on && !this.stopped) {
       this.enableEpoch++;
+      this.tunnelHooks?.onDisableAll("edge_disabled");
       const now = this.now();
       const active = this.store.listActiveUncanceledJobs();
       const affectedDevices = new Map<string, { readonly deviceId: string; readonly pairingEpoch: string }>();
@@ -410,6 +476,7 @@ export class EdgeEngine {
     if (this.stopped) return;
     this.stopped = true;
     this.enableEpoch++;
+    this.tunnelHooks?.onStop();
     if (this.sweepTimer) { clearInterval(this.sweepTimer); this.sweepTimer = null; }
     for (const ac of this.runningAborts.values()) ac.abort();
     this.runningAborts.clear();
@@ -440,6 +507,7 @@ export class EdgeEngine {
   /** Cancel all non-terminal local-origin jobs AND revoke old persistent grants for a terminal that exited, was removed, or rotated session (#7846, #7848, #7856). */
   cancelJobsForTerminal(terminalId: string, opts?: { readonly exceptSessionEpoch?: string }): number {
     if (this.stopped || !terminalId) return 0;
+    this.tunnelHooks?.onCancelTerminal(terminalId, opts?.exceptSessionEpoch);
     const now = this.now();
     this.store.revokeGrantsForTerminal(terminalId, {
       ...(opts?.exceptSessionEpoch !== undefined ? { exceptSessionEpoch: opts.exceptSessionEpoch } : {}),
@@ -569,6 +637,7 @@ export class EdgeEngine {
     const setting = this.store.setDeviceEnabled(deviceId, enabled);
     if (!enabled) {
       this.deviceDisableEpoch.set(deviceId, (this.deviceDisableEpoch.get(deviceId) ?? 0) + 1);
+      this.tunnelHooks?.onDisableDevice(deviceId, "device_disabled");
       // Cancel any in-flight or disconnected reconciling leased jobs on the disabled mobile provider BEFORE pushing `device_disabled` (#7848, #7870, #7885)
       const activeMobile = this.store.listActiveUncanceledJobs({
         providerId: `device:${deviceId}`,
@@ -608,6 +677,7 @@ export class EdgeEngine {
   /** Disconnect and invalidate a device or peer node on revocation/unpairing (§2.1, #6636 ②). */
   onDeviceRevoked(deviceId: string): void {
     this.deviceDisableEpoch.set(deviceId, (this.deviceDisableEpoch.get(deviceId) ?? 0) + 1);
+    this.tunnelHooks?.onRevokeDevice(deviceId);
     this.store.revokeOrRotateDevice(deviceId, { disable: true });
     this.registry.remove(`device:${deviceId}`);
     for (const s of [...this.streams]) {

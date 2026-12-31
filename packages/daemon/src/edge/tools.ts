@@ -2,6 +2,7 @@
  *  Always listed whenever the Edge subsystem is enabled so `LISTS_ONCE` CLIs (Codex, OpenCode, Grok, agy) have them. */
 
 import type { EdgeEngine } from "./jobs.js";
+import type { EdgeTunnelManager } from "./tunnels.js";
 import {
   DEFAULT_EDGE_WAIT_SEC,
   EdgeError,
@@ -85,6 +86,25 @@ export const EDGE_TOOLS: readonly EdgeKitTool[] = [
       additionalProperties: false,
     },
   },
+  {
+    name: "edge_tunnel",
+    description:
+      "Open, inspect, or close a temporary reverse jump-host L4 TCP tunnel through an explicitly named mobile provider (Edge v1b). Default OFF: every open requires explicit foreground confirmation on the phone showing Mac name, terminal label, active private Wi-Fi subnet, and TTL. Returns non-secret metadata only (zero credentials, zero extra Mac listening ports); consume via `node \"$AGENTSWITCH_EDGE_CLI\" tunnel stdio <tunnelId> <host> <port>` (e.g. ssh ProxyCommand) or `tunnel http <tunnelId> <METHOD> <url>`.",
+    inputSchema: {
+      type: "object",
+      required: ["action"],
+      properties: {
+        action: { type: "string", enum: ["open", "status", "close"] },
+        providerId: { type: "string", description: "Mobile provider id (device:<id>) required for action=open." },
+        tunnelId: { type: "string", description: "Tunnel id required for action=status or action=close." },
+        ttlSec: { type: "number", minimum: 60, maximum: 900 },
+        idleTimeoutSec: { type: "number", minimum: 30, maximum: 600 },
+        dnsServer: { type: "string", description: "Optional private LAN DNS IP inside phone Wi-Fi subnet for domain targets." },
+        waitSec: { type: "number", minimum: 0, maximum: 25 },
+      },
+      additionalProperties: false,
+    },
+  },
 ];
 
 export type TerminalScopeInfo = {
@@ -135,6 +155,8 @@ export function buildLocalRequesterScope(
 export class EdgeTools {
   constructor(private readonly o: {
     readonly engine: EdgeEngine;
+    readonly tunnels?: EdgeTunnelManager;
+    readonly terminalLabelOf?: (terminalId: string) => string | null;
     readonly scopeOf: (terminalId: string) => TerminalScopeInfo;
     readonly sessionClientOf?: (terminalId: string) => EdgeSessionClient | null;
     /** Verify caller terminal & session epoch are still active across async waits (#7848). */
@@ -383,6 +405,54 @@ export class EdgeTools {
             };
           }
           return { text: JSON.stringify({ error: "edge_bad_request", detail: "action must be status, result, or cancel" }), isError: true };
+        }
+
+        case "edge_tunnel": {
+          if (!this.o.tunnels) {
+            return { text: JSON.stringify({ error: "edge_disabled", detail: "jump tunnels are not enabled" }), isError: true };
+          }
+          const action = typeof args.action === "string" ? args.action : "";
+          if (action === "open") {
+            const providerId = typeof args.providerId === "string" ? args.providerId : "";
+            const ttlSec = typeof args.ttlSec === "number" ? args.ttlSec : undefined;
+            const idleTimeoutSec = typeof args.idleTimeoutSec === "number" ? args.idleTimeoutSec : undefined;
+            const dnsServer = typeof args.dnsServer === "string" ? args.dnsServer : undefined;
+            const waitSec = typeof args.waitSec === "number" ? args.waitSec : undefined;
+            const info = await this.o.tunnels.openTunnel({
+              providerId,
+              ownerTerminalId: terminal,
+              ownerSessionEpoch: termInfo.sessionEpoch,
+              requesterLabel: this.o.terminalLabelOf?.(terminal) ?? terminal,
+              ...(ttlSec !== undefined ? { ttlSec } : {}),
+              ...(idleTimeoutSec !== undefined ? { idleTimeoutSec } : {}),
+              ...(dnsServer !== undefined ? { dnsServer } : {}),
+              ...(waitSec !== undefined ? { waitSec } : {}),
+              ...(opts?.signal ? { signal: opts.signal } : {}),
+            });
+            this.o.engine.assertCallActive(startEnableEpoch, lifecycle);
+            return { text: JSON.stringify(info, null, 2) };
+          }
+          if (action === "status") {
+            const tunnelId = typeof args.tunnelId === "string" ? args.tunnelId : "";
+            if (!tunnelId) return { text: JSON.stringify({ error: "edge_bad_request", detail: "tunnelId is required" }), isError: true };
+            const info = this.o.tunnels.getTunnelStatus({
+              tunnelId,
+              ownerTerminalId: terminal,
+              ownerSessionEpoch: termInfo.sessionEpoch,
+            });
+            return { text: JSON.stringify(info, null, 2) };
+          }
+          if (action === "close") {
+            const tunnelId = typeof args.tunnelId === "string" ? args.tunnelId : "";
+            if (!tunnelId) return { text: JSON.stringify({ error: "edge_bad_request", detail: "tunnelId is required" }), isError: true };
+            const info = this.o.tunnels.closeTunnelForTerminal({
+              tunnelId,
+              ownerTerminalId: terminal,
+              ownerSessionEpoch: termInfo.sessionEpoch,
+            });
+            return { text: JSON.stringify(info, null, 2) };
+          }
+          return { text: JSON.stringify({ error: "edge_bad_request", detail: "action must be open, status, or close" }), isError: true };
         }
 
         default:
