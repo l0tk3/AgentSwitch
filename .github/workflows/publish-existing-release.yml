@@ -41,31 +41,46 @@ jobs:
           test "$(jq -r .head_branch run.json)" = "$RELEASE_TAG"
           test "$(jq -r .head_sha run.json)" = "$(gh api "repos/$GH_REPO/commits/$RELEASE_TAG" --jq .sha)"
           gh api "repos/$GH_REPO/actions/runs/$SOURCE_RUN/jobs?per_page=100" > jobs.json
-          # On version tags the iOS simulator job is intentionally skipped. It still appears in the jobs API.
-          # Verify the identity and conclusion of every required build, not just a count of successful jobs.
+          # On version tags the iOS simulator job is intentionally skipped, and Android CI may also be skipped (#7982).
+          # Verify exact identity and conclusion of every required job; allow Android skipped ONLY when no APK is published.
           jq -e '
             [
               "daemon · typecheck, vitest, build",
               "secret-gate · pytest",
               "Linux runtime · x86_64",
               "Linux runtime · aarch64",
-              "macOS · swift test & AgentSwitch.app",
-              "Android · kit tests, app tests, debug and release builds"
+              "macOS · swift test & AgentSwitch.app"
             ] as $required |
+            "Android · kit tests, app tests, debug and release builds" as $android |
             [.jobs[] | select(.name != "Publish GitHub Release")
               | select(.name != "iOS · AgentSwitchKit, simulator build" or .conclusion != "skipped")] as $jobs |
-            ([$jobs[].name] | sort) == ($required | sort) and all($jobs[]; .conclusion == "success")
+            ([$jobs[] | select(.name == $android)] | length) == 1 and
+            ([$jobs[] | select(.name == $android) | .conclusion] | all(. == "success" or . == "skipped")) and
+            ([$jobs[] | select(.name != $android) | .name] | sort) == ($required | sort) and
+            all($jobs[] | select(.name != $android); .conclusion == "success")
           ' jobs.json
+          android_conclusion=$(jq -r '
+            [.jobs[] | select(.name == "Android · kit tests, app tests, debug and release builds") | .conclusion][0]
+          ' jobs.json)
           echo "sha=$(jq -r .head_sha run.json)" >> "$GITHUB_OUTPUT"
-          gh api "repos/$GH_REPO/actions/runs/$SOURCE_RUN/artifacts?per_page=100" > artifacts.json
-          if jq -e '[.artifacts[] | select(.name == "AgentSwitch-android.apk" and .expired == true)] | length > 0' artifacts.json > /dev/null; then
-            echo "AgentSwitch-android.apk artifact exists on run $SOURCE_RUN but has expired; refusing to publish without it" >&2
-            exit 1
-          fi
-          if jq -e '[.artifacts[] | select(.name == "AgentSwitch-android.apk" and .expired == false)] | length == 1' artifacts.json > /dev/null; then
+          gh api --paginate --slurp "repos/$GH_REPO/actions/runs/$SOURCE_RUN/artifacts?per_page=100" \
+            | jq '{ artifacts: [.[].artifacts[]] }' > artifacts.json
+          apk_count=$(jq '[.artifacts[] | select(.name == "AgentSwitch-android.apk")] | length' artifacts.json)
+          if [[ "$apk_count" -eq 0 ]]; then
+            echo "apk_published=false" >> "$GITHUB_OUTPUT"
+          elif [[ "$apk_count" -eq 1 ]]; then
+            if [[ "$android_conclusion" != "success" ]]; then
+              echo "Unexpected AgentSwitch-android.apk artifact while Android job conclusion is $android_conclusion" >&2
+              exit 1
+            fi
+            if ! jq -e '[.artifacts[] | select(.name == "AgentSwitch-android.apk")][0].expired == false' artifacts.json > /dev/null; then
+              echo "AgentSwitch-android.apk artifact is expired or missing boolean expired=false; refusing to publish" >&2
+              exit 1
+            fi
             echo "apk_published=true" >> "$GITHUB_OUTPUT"
           else
-            echo "apk_published=false" >> "$GITHUB_OUTPUT"
+            echo "Unexpected duplicate AgentSwitch-android.apk artifacts ($apk_count) on run $SOURCE_RUN; refusing to publish" >&2
+            exit 1
           fi
       - uses: actions/checkout@v7
         with:
@@ -119,6 +134,10 @@ jobs:
             echo 'Expected a version tag such as v0.1.0 or v0.1.0-beta.1' >&2
             exit 1
           fi
+          case "$APK_PUBLISHED" in
+            true|false) ;;
+            *) echo "Invalid APK_PUBLISHED=$APK_PUBLISHED (expected true or false)" >&2; exit 1 ;;
+          esac
           cp ../source/packages/linux/scripts/install.sh agentswitch-install.sh
           bash -n agentswitch-install.sh
           assets=(AgentSwitch-mac-arm64.zip agentswitch-runtime-linux-x86_64.tar.gz agentswitch-runtime-linux-aarch64.tar.gz agentswitch-install.sh)
@@ -139,6 +158,7 @@ jobs:
             grep -qx 'classes.dex' <<< "$apk_entries"
           fi
           sha256sum "${assets[@]}" > SHA256SUMS.txt
+          expected_json=$(printf '%s\n' "${assets[@]}" SHA256SUMS.txt | jq -R . | jq -s 'sort')
           # Use the concise version section from CHANGELOG.md when present (#5920), else fall back to GitHub auto notes.
           rm -f release-notes.md
           if [[ -f ../source/CHANGELOG.md ]]; then
@@ -148,10 +168,18 @@ jobs:
               found { print }
             ' ../source/CHANGELOG.md > release-notes.md
           fi
-          if draft=$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft 2>/dev/null); then
+          if rel_json=$(gh release view "$RELEASE_TAG" --json isDraft,assets 2>/dev/null); then
+            draft=$(jq -r '.isDraft' <<< "$rel_json")
             if [[ "$draft" != true ]]; then
               echo "Release $RELEASE_TAG is already published; leaving its assets unchanged."
               exit 0
+            fi
+            # Refuse to reuse a draft that already carries unexpected/stale remote assets (e.g. an old APK; never auto-delete; #7987 ②)
+            if ! jq -e --argjson expected "$expected_json" '
+              ([(.assets // [])[].name] - $expected) | length == 0
+            ' <<< "$rel_json" > /dev/null; then
+              echo "Existing draft release $RELEASE_TAG contains unexpected remote assets; refusing to publish" >&2
+              exit 1
             fi
           else
             options=()
@@ -165,5 +193,10 @@ jobs:
             fi
           fi
           gh release upload "$RELEASE_TAG" "${assets[@]}" SHA256SUMS.txt --clobber
+          # Verify the final remote asset set matches the verified manifest exactly before publishing (#7987 ②)
+          final_json=$(gh release view "$RELEASE_TAG" --json isDraft,assets)
+          jq -e --argjson expected "$expected_json" '
+            .isDraft == true and (([(.assets // [])[].name] | sort) == $expected)
+          ' <<< "$final_json" > /dev/null
           gh release edit "$RELEASE_TAG" --draft=false
 

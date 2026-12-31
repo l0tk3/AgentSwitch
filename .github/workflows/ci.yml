@@ -236,6 +236,9 @@ jobs:
 
   android-app:
     name: Android · kit tests, app tests, debug and release builds
+    # Release tags temporarily skip Android CI until Android release signing secrets are configured (#7982);
+    # branch pushes and PRs still run full Android unit tests and APK builds.
+    if: "!startsWith(github.ref, 'refs/tags/v')"
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     outputs:
@@ -357,7 +360,7 @@ jobs:
   release:
     name: Publish GitHub Release
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [daemon, secret-gate, linux-runtime, mac-app, android-app]
+    needs: [daemon, secret-gate, linux-runtime, mac-app]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -387,19 +390,14 @@ jobs:
           name: agentswitch-runtime-linux-aarch64.tar.gz
           path: release
           skip-decompress: true
-      - uses: actions/download-artifact@v8
-        if: needs.android-app.outputs.apk_published == 'true'
-        with:
-          name: AgentSwitch-android.apk
-          path: release
-          skip-decompress: true
       - name: Verify packages and publish
         working-directory: release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ github.ref_name }}
-          APK_PUBLISHED: ${{ needs.android-app.outputs.apk_published }}
+          # Android CI is skipped on version tags until release signing secrets are configured (#7982).
+          APK_PUBLISHED: "false"
         shell: bash
         run: |
           set -euo pipefail
@@ -407,6 +405,10 @@ jobs:
             echo 'Expected a version tag such as v0.1.0 or v0.1.0-beta.1' >&2
             exit 1
           fi
+          case "$APK_PUBLISHED" in
+            true|false) ;;
+            *) echo "Invalid APK_PUBLISHED=$APK_PUBLISHED (expected true or false)" >&2; exit 1 ;;
+          esac
           cp ../source/packages/linux/scripts/install.sh agentswitch-install.sh
           bash -n agentswitch-install.sh
           assets=(AgentSwitch-mac-arm64.zip agentswitch-runtime-linux-x86_64.tar.gz agentswitch-runtime-linux-aarch64.tar.gz agentswitch-install.sh)
@@ -427,6 +429,7 @@ jobs:
             grep -qx 'classes.dex' <<< "$apk_entries"
           fi
           sha256sum "${assets[@]}" > SHA256SUMS.txt
+          expected_json=$(printf '%s\n' "${assets[@]}" SHA256SUMS.txt | jq -R . | jq -s 'sort')
           # Use the concise version section from CHANGELOG.md when present (#5920), else fall back to GitHub auto notes.
           rm -f release-notes.md
           if [[ -f ../source/CHANGELOG.md ]]; then
@@ -436,10 +439,18 @@ jobs:
               found { print }
             ' ../source/CHANGELOG.md > release-notes.md
           fi
-          if draft=$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft 2>/dev/null); then
+          if rel_json=$(gh release view "$RELEASE_TAG" --json isDraft,assets 2>/dev/null); then
+            draft=$(jq -r '.isDraft' <<< "$rel_json")
             if [[ "$draft" != true ]]; then
               echo "Release $RELEASE_TAG is already published; leaving its assets unchanged."
               exit 0
+            fi
+            # Refuse to reuse a draft that already carries unexpected/stale remote assets (e.g. an old APK; never auto-delete; #7987 ②)
+            if ! jq -e --argjson expected "$expected_json" '
+              ([(.assets // [])[].name] - $expected) | length == 0
+            ' <<< "$rel_json" > /dev/null; then
+              echo "Existing draft release $RELEASE_TAG contains unexpected remote assets; refusing to publish" >&2
+              exit 1
             fi
           else
             options=()
@@ -453,4 +464,9 @@ jobs:
             fi
           fi
           gh release upload "$RELEASE_TAG" "${assets[@]}" SHA256SUMS.txt --clobber
+          # Verify the final remote asset set matches the verified manifest exactly before publishing (#7987 ②)
+          final_json=$(gh release view "$RELEASE_TAG" --json isDraft,assets)
+          jq -e --argjson expected "$expected_json" '
+            .isDraft == true and (([(.assets // [])[].name] | sort) == $expected)
+          ' <<< "$final_json" > /dev/null
           gh release edit "$RELEASE_TAG" --draft=false
