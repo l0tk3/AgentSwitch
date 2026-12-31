@@ -357,6 +357,10 @@ public final class EdgeTunnelLiveActivityEpochGate: @unchecked Sendable {
         var activeActivityId: String?
         var activeActivityGen: UInt64 = 0
         var lastSyncGen: UInt64 = 0
+        /// Activity IDs for which `.end(..., dismissalPolicy: .immediate)` has already been invoked (#8053).
+        /// Once ending, an ActivityKit instance can never be un-ended, so `sync` MUST NOT reuse it even if
+        /// ActivityKit still lists it as `.active` until `.end()` resolves.
+        var endingActivityIds: Set<String> = []
     }
     private let box = LockedBox(State())
 
@@ -414,6 +418,38 @@ public final class EdgeTunnelLiveActivityEpochGate: @unchecked Sendable {
             }
             return true
         }
+    }
+
+    /// Atomically checks `shouldEnd` and marks `activityId` as permanently ending so concurrent `sync` rounds
+    /// NEVER reuse an activity whose `.end()` is already in flight (#8053).
+    /// Idempotent across consecutive `endAll` calls so a caller holding `bgTask` still waits for dismissal (#8044).
+    public func beginEnding(activityId: String, forEndGen gen: UInt64) -> Bool {
+        box.withLock { s in
+            guard !s.desiredActive, gen >= s.lastSyncGen else { return false }
+            if let activeId = s.activeActivityId, s.activeActivityGen > gen, activeId == activityId {
+                return false
+            }
+            if s.endingActivityIds.count >= 64 {
+                s.endingActivityIds.removeAll(keepingCapacity: true)
+            }
+            s.endingActivityIds.insert(activityId)
+            return true
+        }
+    }
+
+    /// Marks `activityId` as ending before a non-`endAll` `.end()` call (duplicate cleanup or superseded sync).
+    public func markEnding(activityId: String) {
+        box.withLock { s in
+            if s.endingActivityIds.count >= 64 {
+                s.endingActivityIds.removeAll(keepingCapacity: true)
+            }
+            s.endingActivityIds.insert(activityId)
+        }
+    }
+
+    /// Returns true if `.end()` has already been started on `activityId` (must never be reused by `sync`, #8053).
+    public func isEnding(activityId: String) -> Bool {
+        box.withLock { $0.endingActivityIds.contains(activityId) }
     }
 
     /// Returns true if a superseded `sync(gen)` MUST end `activityId` `.immediate` after an `await` (e.g. `update`/`request`):

@@ -1729,6 +1729,51 @@ final class EdgeV1bTunnelTests: XCTestCase {
         await oldEndTask.value
         XCTAssertFalse(endedIds.withLock { $0.contains("new-round-card") }, "In-flight oldEnd MUST NOT kill independent new round's card (#8049)")
         XCTAssertTrue(revGate.isCurrentSync(newRoundSync), "New round's card must remain current after oldEnd completes")
+
+        // #8053 same-card ending race: old card "A" has entered `await end()` while STILL listed as `.active` by
+        // ActivityKit (`hideAtStart == false`). A new round arrives before `end("A")` resolves. Because `beginEnding`
+        // marked "A" as retiring, `sync` MUST NOT reuse "A" (filters `!isEnding("A")`) and instead requests fresh "B";
+        // when `end("A")` finishes, "B" remains alive in the visible activity list!
+        for hideAtStart in [true, false] {
+            let g3 = EdgeTunnelLiveActivityEpochGate()
+            let visible = OSAllocatedUnfairLock<[String]>(initialState: ["A"])
+            let oldEnd3 = g3.beginEndAll()
+            let releaseEndA = OSAllocatedUnfairLock<CheckedContinuation<Void, Never>?>(initialState: nil)
+            let endStarted = OSAllocatedUnfairLock<Bool>(initialState: false)
+            let endATask = Task {
+                guard g3.isCurrentEnd(oldEnd3) else { return }
+                for id in visible.withLock({ $0 }) {
+                    guard g3.beginEnding(activityId: id, forEndGen: oldEnd3) else { continue }
+                    if hideAtStart {
+                        visible.withLock { $0.removeAll { $0 == id } }
+                    }
+                    endStarted.withLock { $0 = true }
+                    await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+                        releaseEndA.withLock { $0 = c }
+                    }
+                    visible.withLock { $0.removeAll { $0 == id } }
+                }
+            }
+            try await waitUntil(timeoutMs: 1_000) { endStarted.withLock { $0 } && releaseEndA.withLock { $0 != nil } }
+
+            // New round arrives while A.end() is still in flight (and A may still appear in `visible`!)
+            let newGen = g3.beginSync()
+            let reusable = visible.withLock { $0 }.filter { !g3.isEnding(activityId: $0) }
+            XCTAssertTrue(reusable.isEmpty, "Ending card A MUST NOT be reusable (hideAtStart=\(hideAtStart))")
+            visible.withLock { $0.append("B") }
+            XCTAssertTrue(g3.registerStartedActivity(id: "B", for: newGen))
+
+            // Complete A.end() -> A is removed, B MUST remain visible!
+            releaseEndA.withLock { c -> CheckedContinuation<Void, Never>? in
+                let cur = c
+                c = nil
+                return cur
+            }?.resume()
+            await endATask.value
+            XCTAssertEqual(visible.withLock { $0 }, ["B"], "New round card B MUST survive after A.end() finishes (hideAtStart=\(hideAtStart))")
+            XCTAssertTrue(g3.isCurrentSync(newGen))
+            XCTAssertFalse(g3.isEnding(activityId: "B"))
+        }
         await mgr.invalidate()
     }
 

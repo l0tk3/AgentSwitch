@@ -70,11 +70,13 @@ final class EdgeTunnelLiveActivityController: @unchecked Sendable {
         guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
 
         let existing = Activity<EdgeTunnelActivityAttributes>.activities.filter {
-            $0.activityState == .active || $0.activityState == .stale
+            ($0.activityState == .active || $0.activityState == .stale)
+                && !epochGate.isEnding(activityId: $0.id)
         }
         let primaryActivity = existing.first
         for extra in existing.dropFirst() {
             guard epochGate.isCurrentSync(gen) else { return }
+            epochGate.markEnding(activityId: extra.id)
             await extra.end(nil, dismissalPolicy: .immediate)
         }
         guard epochGate.isCurrentSync(gen) else { return }
@@ -96,6 +98,7 @@ final class EdgeTunnelLiveActivityController: @unchecked Sendable {
             await primaryActivity.update(content)
             // Re-check after await: end ONLY if superseded by a teardown (never kill a newer sync's reused activity)
             if epochGate.shouldEndAfterSupersededSync(activityId: primaryActivity.id, forSyncGen: gen) {
+                epochGate.markEnding(activityId: primaryActivity.id)
                 await primaryActivity.end(nil, dismissalPolicy: .immediate)
             }
         } else {
@@ -109,6 +112,7 @@ final class EdgeTunnelLiveActivityController: @unchecked Sendable {
                 // Re-check IMMEDIATELY after Activity.request: if superseded by `endAll` or duplicate, kill zombie `.immediate` (#8030 J2)!
                 guard epochGate.registerStartedActivity(id: started.id, for: gen) else {
                     if epochGate.shouldEndAfterSupersededSync(activityId: started.id, forSyncGen: gen) {
+                        epochGate.markEnding(activityId: started.id)
                         await started.end(nil, dismissalPolicy: .immediate)
                     }
                     return
@@ -134,7 +138,7 @@ final class EdgeTunnelLiveActivityController: @unchecked Sendable {
         let gen = generation ?? reserveEndGeneration()
         guard epochGate.isCurrentEnd(gen) else { return }
         for activity in Activity<EdgeTunnelActivityAttributes>.activities {
-            guard epochGate.shouldEnd(activityId: activity.id, forEndGen: gen) else { continue }
+            guard epochGate.beginEnding(activityId: activity.id, forEndGen: gen) else { continue }
             await activity.end(nil, dismissalPolicy: .immediate)
         }
     }
