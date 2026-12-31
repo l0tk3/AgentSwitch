@@ -330,13 +330,13 @@ object EdgeStreamParser {
                 )
             }
             "tunnel_closed", "tunnel_canceled", "tunnel_expired" -> {
-                val tunnelId = payload["tunnelId"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
-                    ?: obj["tunnelId"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                val tunnelId = strictNonBlankString(payload, "tunnelId")
+                    ?: strictNonBlankString(obj, "tunnelId")
                     ?: return EdgeStreamEvent.Ignored(eventType, rawElement)
-                val pairingEpoch = payload["pairingEpoch"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
-                    ?: envelopePairingEpoch
-                val reason = payload["reason"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
-                    ?: payload["closeReason"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                val pairingEpoch = strictNonBlankString(payload, "pairingEpoch")
+                    ?: strictNonBlankString(obj, "pairingEpoch")
+                val reason = strictNonBlankString(payload, "reason")
+                    ?: strictNonBlankString(payload, "closeReason")
                     ?: eventType
                 EdgeStreamEvent.TunnelClosed(
                     seq = seq,
@@ -392,34 +392,37 @@ object EdgeStreamParser {
 
     /**
      * Strictly parses non-secret `tunnel_open_requested` metadata (`Edge-v1b-Contract-7846.md` §1.2, §3.2).
-     * Never reads or forwards any `attachToken` field from SSE, and never invents placeholder values for missing
-     * requester identity, duration/idle bounds, or expiry (`#7942 ①`).
+     * Never reads or forwards any `attachToken` field from SSE, never invents placeholder values, and strictly checks
+     * JSON primitive types (`isString` for strings, `!isString` for integers) so JSON booleans/numbers like `false`/`123`
+     * are NEVER coerced into requester names or labels (`#7942 ①`, `#7961`).
      */
     private fun decodeTunnelOpenRequest(
         payload: JsonObject,
         envelope: JsonObject,
         fallbackPairingEpoch: String?,
     ): EdgeTunnelOpenRequest? {
-        val tunnelId = payload["tunnelId"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
-            ?: envelope["tunnelId"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+        val tunnelId = strictNonBlankString(payload, "tunnelId")
+            ?: strictNonBlankString(envelope, "tunnelId")
             ?: return null
-        val pairingEpoch = payload["pairingEpoch"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
-            ?: fallbackPairingEpoch?.trim()?.takeIf { it.isNotEmpty() }
+        val pairingEpoch = strictNonBlankString(payload, "pairingEpoch")
+            ?: strictNonBlankString(envelope, "pairingEpoch")
             ?: return null
-        val networkEpoch = payload["networkEpoch"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
-            ?: envelope["networkEpoch"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+        val networkEpoch = strictNonBlankString(payload, "networkEpoch")
+            ?: strictNonBlankString(envelope, "networkEpoch")
             ?: return null
-        val requesterName = payload["requesterName"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
-            ?: return null
-        val requesterLabel = payload["requesterLabel"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
-            ?: return null
-        val ttlSec = payload["ttlSec"]?.jsonPrimitive?.intOrNull ?: return null
-        val idleTimeoutSec = payload["idleTimeoutSec"]?.jsonPrimitive?.intOrNull ?: return null
-        val expiresAt = payload["expiresAt"]?.jsonPrimitive?.longOrNull ?: return null
+        val requesterName = strictNonBlankString(payload, "requesterName") ?: return null
+        val requesterLabel = strictNonBlankString(payload, "requesterLabel") ?: return null
+        val ttlSec = strictInt(payload, "ttlSec") ?: return null
+        val idleTimeoutSec = strictInt(payload, "idleTimeoutSec") ?: return null
+        val expiresAt = strictLong(payload, "expiresAt") ?: return null
         if (ttlSec !in EdgeTunnelManager.MIN_TTL_SEC..EdgeTunnelManager.MAX_TTL_SEC) return null
         if (idleTimeoutSec !in EdgeTunnelManager.MIN_IDLE_TIMEOUT_SEC..EdgeTunnelManager.MAX_IDLE_TIMEOUT_SEC) return null
         if (expiresAt <= 0L) return null
-        val dnsServer = payload["dnsServer"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+        val rawDnsEl = payload["dnsServer"]
+        val dnsServer = when {
+            rawDnsEl == null || rawDnsEl is JsonNull -> null
+            else -> strictNonBlankString(payload, "dnsServer") ?: return null
+        }
         return EdgeTunnelOpenRequest(
             tunnelId = tunnelId,
             pairingEpoch = pairingEpoch,
@@ -431,5 +434,23 @@ object EdgeStreamParser {
             expiresAt = expiresAt,
             dnsServer = dnsServer,
         )
+    }
+
+    private fun strictNonBlankString(obj: JsonObject, key: String): String? {
+        val prim = obj[key] as? JsonPrimitive ?: return null
+        if (!prim.isString) return null
+        return prim.content.trim().takeIf { it.isNotEmpty() }
+    }
+
+    private fun strictInt(obj: JsonObject, key: String): Int? {
+        val prim = obj[key] as? JsonPrimitive ?: return null
+        if (prim.isString) return null
+        return prim.intOrNull
+    }
+
+    private fun strictLong(obj: JsonObject, key: String): Long? {
+        val prim = obj[key] as? JsonPrimitive ?: return null
+        if (prim.isString) return null
+        return prim.longOrNull
     }
 }

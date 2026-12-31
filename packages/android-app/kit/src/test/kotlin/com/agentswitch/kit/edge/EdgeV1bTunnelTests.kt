@@ -212,10 +212,24 @@ class EdgeV1bTunnelTests {
             """{"seq":6,"pairingEpoch":"pe-1","payload":{"tunnelId":"t6","networkEpoch":"n1","requesterName":"Mac","requesterLabel":"Term","ttlSec":300,"idleTimeoutSec":180,"expiresAt":0}}""",
             // Missing ttlSec
             """{"seq":7,"pairingEpoch":"pe-1","payload":{"tunnelId":"t7","networkEpoch":"n1","requesterName":"Mac","requesterLabel":"Term","idleTimeoutSec":180,"expiresAt":1899000000000}}""",
+            // Non-string JSON boolean for requesterName (#7961)
+            """{"seq":8,"pairingEpoch":"pe-1","payload":{"tunnelId":"t8","networkEpoch":"n1","requesterName":false,"requesterLabel":"Term","ttlSec":300,"idleTimeoutSec":180,"expiresAt":1899000000000}}""",
+            // Non-string JSON number for requesterLabel (#7961)
+            """{"seq":9,"pairingEpoch":"pe-1","payload":{"tunnelId":"t9","networkEpoch":"n1","requesterName":"Mac","requesterLabel":123,"ttlSec":300,"idleTimeoutSec":180,"expiresAt":1899000000000}}""",
+            // Stringified number for ttlSec (#7961)
+            """{"seq":10,"pairingEpoch":"pe-1","payload":{"tunnelId":"t10","networkEpoch":"n1","requesterName":"Mac","requesterLabel":"Term","ttlSec":"300","idleTimeoutSec":180,"expiresAt":1899000000000}}""",
+            // Non-string JSON number for optional dnsServer (#7961)
+            """{"seq":11,"pairingEpoch":"pe-1","payload":{"tunnelId":"t11","networkEpoch":"n1","requesterName":"Mac","requesterLabel":"Term","ttlSec":300,"idleTimeoutSec":180,"expiresAt":1899000000000,"dnsServer":123}}""",
         )
         for (raw in invalidSsePayloads) {
             assertIs<EdgeStreamEvent.Ignored>(EdgeStreamParser.parse("tunnel_open_requested", raw, null), "must reject malformed consent payload: $raw")
         }
+
+        // Legitimate numeric-looking JSON strings MUST still be preserved (#7961).
+        val numericStringRaw = """{"seq":12,"pairingEpoch":"pe-1","payload":{"tunnelId":"t12","networkEpoch":"n1","requesterName":"4090","requesterLabel":"123","ttlSec":300,"idleTimeoutSec":180,"expiresAt":1899000000000}}"""
+        val numericStringEv = assertIs<EdgeStreamEvent.TunnelOpenRequested>(EdgeStreamParser.parse("tunnel_open_requested", numericStringRaw, "12"))
+        assertEquals("4090", numericStringEv.request.requesterName)
+        assertEquals("123", numericStringEv.request.requesterLabel)
 
         // 2) EdgeTunnelManager independently rejects invalid requester, out-of-range durations, and already-expired expiresAt.
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
