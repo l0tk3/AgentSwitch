@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.8.5
+
+- **New Year's Day Holiday Theme (`S1` Starlight + `L1` Morning Frost across Mac, iOS & Android)**:
+  - Adds the seasonal **New Year's Day** theme across Classic Dark/Light and Pixel Dark/Light with Midnight Champagne Gold dark palettes, crisp Morning Frost (`L1`) blue-gold light palettes, `S1` double-star hairpin avatar accents, top-bar sky GPU fireworks (`CALayer` on Mac/iOS, zero per-frame allocations on Android), champagne fairy lights, and `Decorations Only` support (while keeping raw terminal canvases untouched).
+  - Automatic cross-year Gregorian scheduling (`Dec 31 20:00` → `Jan 2 00:00` local time, safe across non-Gregorian system calendars and cross-holiday transitions) with full motion gating (reduced motion, low-power mode, occluded/minimized/background/inactive windows).
+
 ## v1.8.4
 
 - **CI Layer Decoupling Fix (Daemon)**: Replaces two `import type` references from `src/edge/jobs.ts` to `src/nodes/*` with structural interfaces (`EdgePeerRecord`, `EdgePeerMesh`) so `tests/layers.test.ts` passes cleanly with zero runtime change.
