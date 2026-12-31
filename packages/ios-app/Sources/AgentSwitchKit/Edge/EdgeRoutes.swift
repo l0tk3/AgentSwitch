@@ -1,6 +1,85 @@
 import Foundation
+#if canImport(UIKit)
+import UIKit
+#endif
 
 // MARK: - Wire Payloads for Phone-Only `/edge/*` Routes (packages/daemon/src/api/edge.ts)
+
+/// Strictly non-PII hardware & OS metadata reported in `POST /edge/providers/register` (`#7603`, `#7620`).
+/// Excluded from `manifestHash` — never contains serial numbers, UDIDs, IPs, SSIDs, or personal identifiers.
+public struct EdgeDeviceInfo: Codable, Sendable, Equatable {
+    public let deviceType: String
+    public let model: String?
+    public let osVersion: String?
+
+    public init(deviceType: String, model: String? = nil, osVersion: String? = nil) {
+        self.deviceType = deviceType
+        self.model = Self.sanitize(model, maxLength: 80)
+        self.osVersion = Self.sanitize(osVersion, maxLength: 64)
+    }
+
+    internal static func sanitize(_ raw: String?, maxLength: Int) -> String? {
+        guard let raw else { return nil }
+        let filtered = raw.unicodeScalars.filter {
+            !$0.properties.isDefaultIgnorableCodePoint && !CharacterSet.controlCharacters.contains($0)
+        }
+        let trimmed = String(String.UnicodeScalarView(filtered)).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return String(trimmed.prefix(maxLength))
+    }
+
+    /// Non-PII hardware machine identifier via POSIX `uname().machine` (e.g. `"iPhone17,1"`, `"iPad16,3"`).
+    internal static func hardwareMachineIdentifier() -> String? {
+        var info = utsname()
+        guard uname(&info) == 0 else { return nil }
+        let machine = info.machine
+        let cap = MemoryLayout.size(ofValue: machine)
+        let raw = withUnsafePointer(to: machine) { ptr in
+            ptr.withMemoryRebound(to: CChar.self, capacity: cap) {
+                String(cString: $0)
+            }
+        }
+        return sanitize(raw, maxLength: 80)
+    }
+
+    /// Formats `OperatingSystemVersion` as `"iOS x.y"` or `"iOS x.y.z"` (omitting `.0` patch).
+    internal static func formatOSVersion(_ version: OperatingSystemVersion, prefix: String = "iOS") -> String {
+        if version.patchVersion > 0 {
+            return "\(prefix) \(version.majorVersion).\(version.minorVersion).\(version.patchVersion)"
+        }
+        return "\(prefix) \(version.majorVersion).\(version.minorVersion)"
+    }
+
+    /// Nonisolated helper for deterministic construction & unit testing across iPhone/iPad forms.
+    public static func current(isPad: Bool?) -> EdgeDeviceInfo {
+        let machine = hardwareMachineIdentifier()
+        let resolvedIsPad: Bool
+        if let isPad {
+            resolvedIsPad = isPad
+        } else if let m = machine?.lowercased(), m.hasPrefix("ipad") {
+            resolvedIsPad = true
+        } else {
+            resolvedIsPad = false
+        }
+        let osVer = formatOSVersion(ProcessInfo.processInfo.operatingSystemVersion, prefix: "iOS")
+        return EdgeDeviceInfo(
+            deviceType: resolvedIsPad ? "ipad" : "iphone",
+            model: machine,
+            osVersion: osVer
+        )
+    }
+
+    #if canImport(UIKit)
+    @MainActor
+    public static func current() -> EdgeDeviceInfo {
+        current(isPad: UIDevice.current.userInterfaceIdiom == .pad)
+    }
+    #else
+    public static func current() -> EdgeDeviceInfo {
+        current(isPad: nil)
+    }
+    #endif
+}
 
 public struct EdgeRegisterBody: Encodable, Sendable {
     public let platform: String
@@ -8,23 +87,26 @@ public struct EdgeRegisterBody: Encodable, Sendable {
     public let canAcceptNewJob: Bool
     public let activeJobs: [EdgeActiveJobSummary]
     public let networkEpoch: String?
+    public let deviceInfo: EdgeDeviceInfo?
 
     public init(
         platform: String = "ios",
         capabilities: [EdgeCapabilityManifest],
         canAcceptNewJob: Bool,
         activeJobs: [EdgeActiveJobSummary] = [],
-        networkEpoch: String? = nil
+        networkEpoch: String? = nil,
+        deviceInfo: EdgeDeviceInfo? = nil
     ) {
         self.platform = platform
         self.capabilities = capabilities
         self.canAcceptNewJob = canAcceptNewJob
         self.activeJobs = activeJobs
         self.networkEpoch = networkEpoch
+        self.deviceInfo = deviceInfo
     }
 
     private enum CodingKeys: String, CodingKey {
-        case platform, capabilities, canAcceptNewJob, activeJobs, networkEpoch
+        case platform, capabilities, canAcceptNewJob, activeJobs, networkEpoch, deviceInfo
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -34,6 +116,7 @@ public struct EdgeRegisterBody: Encodable, Sendable {
         try c.encode(canAcceptNewJob, forKey: .canAcceptNewJob)
         try c.encode(activeJobs, forKey: .activeJobs)
         try c.encode(networkEpoch, forKey: .networkEpoch)
+        try c.encodeIfPresent(deviceInfo, forKey: .deviceInfo)
     }
 }
 

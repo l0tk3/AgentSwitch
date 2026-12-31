@@ -1727,6 +1727,91 @@ final class EdgeTests: XCTestCase {
         XCTAssertEqual(structuredDenyObj["decision"] as? String, "deny")
         XCTAssertEqual(structuredDenyObj["errorCode"] as? String, "edge_ssrf_blocked")
     }
+
+    func testEdgeDeviceInfoWireEncodingSanitizationAndManifestHashInvariance() async throws {
+        // 1) EdgeRegisterBody omits deviceInfo when nil and encodes it cleanly when present (#7603, #7620)
+        let caps = EdgeMobileCapabilities.manifests(localNetwork: .granted)
+        let baseHash = EdgeCanonical.manifestHash(for: caps)
+
+        let omittedData = try JSONEncoder().encode(
+            EdgeRegisterBody(platform: "ios", capabilities: caps, canAcceptNewJob: true, networkEpoch: "net-1")
+        )
+        let omittedObj = try XCTUnwrap(JSONSerialization.jsonObject(with: omittedData) as? [String: Any])
+        XCTAssertNil(omittedObj["deviceInfo"], "deviceInfo must be omitted from JSON when nil")
+
+        let phoneInfo = EdgeDeviceInfo(deviceType: "iphone", model: "iPhone17,1", osVersion: "iOS 18.4")
+        let withInfoData = try JSONEncoder().encode(
+            EdgeRegisterBody(platform: "ios", capabilities: caps, canAcceptNewJob: true, networkEpoch: "net-1", deviceInfo: phoneInfo)
+        )
+        let withInfoObj = try XCTUnwrap(JSONSerialization.jsonObject(with: withInfoData) as? [String: Any])
+        let encodedInfo = try XCTUnwrap(withInfoObj["deviceInfo"] as? [String: Any])
+        XCTAssertEqual(encodedInfo["deviceType"] as? String, "iphone")
+        XCTAssertEqual(encodedInfo["model"] as? String, "iPhone17,1")
+        XCTAssertEqual(encodedInfo["osVersion"] as? String, "iOS 18.4")
+
+        // 2) Sanitization strips control chars, clamps model <= 80 & osVersion <= 64, and drops blank strings to nil
+        let dirty = EdgeDeviceInfo(
+            deviceType: "ipad",
+            model: "  \u{0000}\u{0007}" + String(repeating: "A", count: 100) + "\n",
+            osVersion: "\t\u{001B}" + String(repeating: "9", count: 80)
+        )
+        XCTAssertEqual(dirty.deviceType, "ipad")
+        XCTAssertEqual(dirty.model?.count, 80)
+        XCTAssertEqual(dirty.model, String(repeating: "A", count: 80))
+        XCTAssertEqual(dirty.osVersion?.count, 64)
+        XCTAssertEqual(dirty.osVersion, String(repeating: "9", count: 64))
+
+        let blanks = EdgeDeviceInfo(deviceType: "iphone", model: " \r\n\u{0000} ", osVersion: "")
+        XCTAssertNil(blanks.model)
+        XCTAssertNil(blanks.osVersion)
+
+        // 3) OS version formatting & current(isPad:) produce non-PII iphone/ipad metadata
+        XCTAssertEqual(
+            EdgeDeviceInfo.formatOSVersion(OperatingSystemVersion(majorVersion: 18, minorVersion: 4, patchVersion: 0)),
+            "iOS 18.4"
+        )
+        XCTAssertEqual(
+            EdgeDeviceInfo.formatOSVersion(OperatingSystemVersion(majorVersion: 18, minorVersion: 4, patchVersion: 1)),
+            "iOS 18.4.1"
+        )
+        let curPhone = EdgeDeviceInfo.current(isPad: false)
+        let curPad = EdgeDeviceInfo.current(isPad: true)
+        XCTAssertEqual(curPhone.deviceType, "iphone")
+        XCTAssertEqual(curPad.deviceType, "ipad")
+        XCTAssertNotNil(curPhone.model)
+        XCTAssertTrue(curPhone.osVersion?.hasPrefix("iOS ") == true)
+        XCTAssertEqual(EdgeCanonical.manifestHash(for: EdgeMobileCapabilities.manifests(localNetwork: .granted)), baseHash)
+
+        // 4) EdgeRuntime forwards injected deviceInfo verbatim in POST /edge/providers/register
+        let mockAPI = MockEdgeBackhaulAPI(
+            pairingEpoch: "pe-1",
+            manifestHash: baseHash,
+            pendingCursor: 1,
+            pendingJobs: [],
+            leaseToReturn: EdgeExecLease(
+                jobId: "unused",
+                approvalDigest: "d",
+                pairingEpoch: "pe-1",
+                dispatchEpoch: 1,
+                leaseExpiresAt: 60_000,
+                canonicalParamsJson: "{}"
+            )
+        )
+        let rt = EdgeRuntime(
+            nodeFingerprint: "fp-meta",
+            deviceId: "dev-meta",
+            api: mockAPI,
+            store: MemoryEdgePartitionStore(),
+            executor: StubExecutor { _ in EdgeExecutionOutput(result: [:]) },
+            gate: EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true),
+            localNetwork: .granted,
+            networkEpoch: "net-1",
+            deviceInfo: phoneInfo,
+            nowMs: { 2_000 }
+        )
+        _ = try await rt.registerAndReconcile()
+        XCTAssertEqual(mockAPI.registeredBodies.last?.deviceInfo, phoneInfo)
+    }
 }
 
 // MARK: - Local Loopback HTTP/1.1 Stub Server & Test Doubles
@@ -1882,6 +1967,7 @@ private final class MockEdgeBackhaulAPI: EdgeBackhaulAPI, @unchecked Sendable {
     var overrideClaimGrantId: String?? = nil
     var progressError: Error?
     var approvalResponder: (@Sendable (String, EdgeApprovalBody) async throws -> EdgeApprovalReply)?
+    var registeredBodies: [EdgeRegisterBody] = []
 
     init(pairingEpoch: String, manifestHash: String, pendingCursor: Int, pendingJobs: [EdgePendingJob], leaseToReturn: EdgeExecLease) {
         self.pairingEpoch = pairingEpoch
@@ -1892,7 +1978,8 @@ private final class MockEdgeBackhaulAPI: EdgeBackhaulAPI, @unchecked Sendable {
     }
 
     func edgeRegisterProvider(_ body: EdgeRegisterBody) async throws -> EdgeRegisteredProvider {
-        EdgeRegisteredProvider(providerId: "device:dev-1", pairingEpoch: pairingEpoch, manifestHash: manifestHash)
+        lock.withLock { registeredBodies.append(body) }
+        return EdgeRegisteredProvider(providerId: "device:dev-1", pairingEpoch: pairingEpoch, manifestHash: manifestHash)
     }
 
     func edgeHeartbeat(_ body: EdgeHeartbeatBody) async throws -> EdgeHeartbeatReply {

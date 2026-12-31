@@ -78,6 +78,7 @@ public actor EdgeRuntime {
     private let store: any EdgePartitionStoring
     private let executor: any EdgeCapabilityExecuting
     private let autoApproveNoCredential: Bool
+    private let deviceInfo: EdgeDeviceInfo?
     private let forbiddenPorts: @Sendable () -> Set<Int>
     private let targetIdentityProber: (@Sendable (_ origin: String, _ allowApprovedPrivate: Bool, _ timeoutSec: Double) async throws -> String?)?
     private let nowMs: @Sendable () -> Int64
@@ -290,6 +291,7 @@ public actor EdgeRuntime {
         localNetwork: EdgeLocalNetworkAvailability = .undetermined,
         networkEpoch: String? = nil,
         autoApproveNoCredential: Bool = true,
+        deviceInfo: EdgeDeviceInfo? = nil,
         forbiddenPorts: @escaping @Sendable () -> Set<Int> = { [4713, 4714] },
         targetIdentityProber: (@Sendable (_ origin: String, _ allowApprovedPrivate: Bool, _ timeoutSec: Double) async throws -> String?)? = nil,
         nowMs: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) },
@@ -306,6 +308,7 @@ public actor EdgeRuntime {
         self.localNetwork = localNetwork
         self.networkEpoch = networkEpoch
         self.autoApproveNoCredential = autoApproveNoCredential
+        self.deviceInfo = deviceInfo
         self.forbiddenPorts = forbiddenPorts
         self.targetIdentityProber = targetIdentityProber
         self.nowMs = nowMs
@@ -538,7 +541,8 @@ public actor EdgeRuntime {
             capabilities: caps,
             canAcceptNewJob: gate.canAcceptNewJob,
             activeJobs: activeSummaries(),
-            networkEpoch: networkEpoch
+            networkEpoch: networkEpoch,
+            deviceInfo: deviceInfo
         )
         let provider: EdgeRegisteredProvider
         do {
@@ -1270,11 +1274,16 @@ public actor EdgeRuntime {
 
         var shouldClearLocal = false
         do {
-            _ = try await api.edgeSubmitApproval(
+            let reply = try await api.edgeSubmitApproval(
                 jobId: job.jobId,
                 body: EdgeApprovalBody(decision: "deny", errorCode: wireErrorCode)
             )
-            shouldClearLocal = true
+            // Validate deny reply envelope before clearing local pending job (#7630, #7631).
+            shouldClearLocal = reply.ok
+                && reply.jobId == job.jobId
+                && reply.dispatchEpoch == job.dispatchEpoch
+                && reply.lease == nil
+                && (reply.executionState == .failed || reply.executionState == .denied)
         } catch {
             guard !invalidated, partitionKey == expectedKey else { return }
             if Self.isExplicitDisabledError(error) {

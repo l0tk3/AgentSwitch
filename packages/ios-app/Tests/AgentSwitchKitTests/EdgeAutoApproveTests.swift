@@ -1237,6 +1237,59 @@ final class EdgeAutoApproveTests: XCTestCase {
             await rtLate.waitForAllRunningJobs()
             let persistedLate = try lateStore.load(for: EdgePartitionKey(nodeFingerprint: fp, deviceId: "dev-1", pairingEpoch: "pe-1"))
             XCTAssertEqual(persistedLate.pendingJobs["late-deny-card"]?.dispatchEpoch, 1, "Late deny 200 must never wipe a newer dispatchEpoch card")
+
+            // 6) Fast-fail deny reply envelope validation (#7630, #7631):
+            //    ONLY ok==true + matching jobId/dispatchEpoch + lease==nil + failed/denied clears local pending job;
+            //    untrusted replies keep local pending job intact and never retry.
+            let replyModes: [(mode: String, reply: EdgeApprovalReply, shouldClear: Bool)] = [
+                ("failed", EdgeApprovalReply(ok: true, jobId: "env-failed", executionState: .failed, dispatchEpoch: 0, lease: nil), true),
+                ("denied", EdgeApprovalReply(ok: true, jobId: "env-denied", executionState: .denied, dispatchEpoch: 0, lease: nil), true),
+                ("notOK", EdgeApprovalReply(ok: false, jobId: "env-notOK", executionState: .failed, dispatchEpoch: 0, lease: nil), false),
+                ("wrongId", EdgeApprovalReply(ok: true, jobId: "other-job", executionState: .failed, dispatchEpoch: 0, lease: nil), false),
+                ("wrongEpoch", EdgeApprovalReply(ok: true, jobId: "env-wrongEpoch", executionState: .failed, dispatchEpoch: 1, lease: nil), false),
+                ("stillPending", EdgeApprovalReply(ok: true, jobId: "env-stillPending", executionState: .pendingApproval, dispatchEpoch: 0, lease: nil), false),
+                ("withLease", EdgeApprovalReply(
+                    ok: true,
+                    jobId: "env-withLease",
+                    executionState: .failed,
+                    dispatchEpoch: 0,
+                    lease: EdgeExecLease(
+                        jobId: "env-withLease",
+                        approvalDigest: "ad",
+                        pairingEpoch: "pe-1",
+                        networkEpoch: "net-A",
+                        dispatchEpoch: 1,
+                        leaseExpiresAt: 90_000,
+                        canonicalParamsJson: canonDiag
+                    )
+                ), false),
+            ]
+            for item in replyModes {
+                let job = makeHttpsDiagJob(jobId: "env-\(item.mode)")
+                let apiEnv = AutoApproveMockAPI(epoch: "pe-1", pendingJobs: [job], canonicalParams: canonDiag, networkEpoch: "net-A")
+                apiEnv.setDenyReplyOverride(item.reply)
+                let envStore = MemoryEdgePartitionStore()
+                let rtEnv = EdgeRuntime(
+                    nodeFingerprint: fp,
+                    deviceId: "dev-1",
+                    api: apiEnv,
+                    store: envStore,
+                    executor: AutoApproveMockExecutor(),
+                    gate: open,
+                    localNetwork: .granted,
+                    networkEpoch: "net-A",
+                    targetIdentityProber: { _, _, _ in throw EdgeFailure(.edgeExpired, localDetail: "timeout") },
+                    nowMs: { 2_000 }
+                )
+                _ = try await rtEnv.registerAndReconcile()
+                await rtEnv.waitForAllRunningJobs()
+                let persisted = try envStore.load(for: EdgePartitionKey(nodeFingerprint: fp, deviceId: "dev-1", pairingEpoch: "pe-1"))
+                XCTAssertEqual(apiEnv.approvals.map(\.body.decision), ["deny"], item.mode)
+                XCTAssertEqual(persisted.pendingJobs[job.jobId] == nil, item.shouldClear, item.mode)
+                _ = try await rtEnv.registerAndReconcile()
+                await rtEnv.waitForAllRunningJobs()
+                XCTAssertEqual(apiEnv.approvals.count, 1, "\(item.mode): untrusted deny reply must not trigger retry storm")
+            }
         }
     }
 }
@@ -1373,6 +1426,7 @@ private final class AutoApproveMockAPI: EdgeBackhaulAPI, @unchecked Sendable {
         var networkEpoch: String?
         var approvalError: Error?
         var approvalPause: ProbeSuspendGate?
+        var denyReplyOverride: EdgeApprovalReply? = nil
         var approvals: [ApprovalRecord] = []
         var results: [EdgeResultBody] = []
     }
@@ -1394,6 +1448,7 @@ private final class AutoApproveMockAPI: EdgeBackhaulAPI, @unchecked Sendable {
     func setPendingError(_ err: Error?) { lock.withLock { $0.pendingError = err } }
     func setApprovalError(_ err: Error?) { lock.withLock { $0.approvalError = err } }
     func setApprovalPause(_ pause: ProbeSuspendGate?) { lock.withLock { $0.approvalPause = pause } }
+    func setDenyReplyOverride(_ reply: EdgeApprovalReply?) { lock.withLock { $0.denyReplyOverride = reply } }
     var approvals: [ApprovalRecord] { lock.withLock { $0.approvals } }
     var results: [EdgeResultBody] { lock.withLock { $0.results } }
 
@@ -1428,6 +1483,9 @@ private final class AutoApproveMockAPI: EdgeBackhaulAPI, @unchecked Sendable {
         if let pause { try? await pause.suspend() }
         if let err { throw err }
         if body.decision == "deny" {
+            if let override = lock.withLock({ $0.denyReplyOverride }) {
+                return override
+            }
             let state: EdgeExecutionState = (body.errorCode != nil && body.errorCode != EdgeErrorCode.edgeDenied.rawValue) ? .failed : .denied
             return EdgeApprovalReply(ok: true, jobId: jobId, executionState: state, dispatchEpoch: 0, lease: nil)
         }
