@@ -1270,7 +1270,7 @@ final class EdgeCoordinator {
             } else {
                 tunnelNoticeTracker.recordApproveFailureFallback(
                     tunnelId: req.tunnelId,
-                    lastCloseReason: tunnelSnapshot.lastCloseReason,
+                    snapshot: tunnelSnapshot,
                     errorMessage: error.localizedDescription
                 )
                 tunnelNotice = tunnelNoticeTracker.tunnelNotice

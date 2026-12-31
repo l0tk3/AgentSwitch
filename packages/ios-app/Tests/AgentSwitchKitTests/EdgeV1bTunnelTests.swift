@@ -2463,6 +2463,42 @@ final class EdgeV1bTunnelTests: XCTestCase {
         XCTAssertNotNil(retryTracker.tunnelNotice)
         retryTracker.willApprove(tunnelId: "A")
         XCTAssertNil(retryTracker.tunnelNotice)
+
+        // 6) #8114 cross-tunnel attribution guard & delayed fallback after acknowledgement:
+        for reason in ["public_egress_rejected", "egress_unsupported"] {
+            let snapA = EdgeTunnelSnapshot(lastCloseReason: reason, lastClosedTunnelId: "A", closeEventSeq: 1)
+            let expectedA = EdgeTunnelCloseNotice.message(forCloseReason: reason)!
+
+            // 6a) Delayed fallback for A arriving AFTER user already tapped "知道了" MUST NOT resurface A's notice!
+            var delayed = EdgeTunnelNoticeTracker()
+            delayed.applySnapshot(snapA)
+            XCTAssertEqual(delayed.tunnelNotice, expectedA)
+            delayed.dismiss()
+            XCTAssertNil(delayed.tunnelNotice)
+            delayed.recordApproveFailureFallback(tunnelId: "A", snapshot: snapA, errorMessage: "late A error")
+            XCTAssertNil(delayed.tunnelNotice, "Acknowledged A notice MUST NOT resurface on delayed fallback (\(reason))")
+
+            // 6b) A's notice dismissed -> B fails with generic error BEFORE (and AFTER) B's close snapshot arrives:
+            //     MUST NOT attribute A's `lastCloseReason` to B!
+            for snapshotFirst in [false, true] {
+                var cross = EdgeTunnelNoticeTracker()
+                cross.applySnapshot(snapA)
+                cross.dismiss()
+                cross.willApprove(tunnelId: "B")
+                let snapBClosed = EdgeTunnelSnapshot(lastCloseReason: "accept_failed", lastClosedTunnelId: "B", closeEventSeq: 2)
+                let currentSnap = snapshotFirst ? snapBClosed : snapA
+                if snapshotFirst {
+                    cross.applySnapshot(snapBClosed)
+                }
+                cross.recordApproveFailureFallback(tunnelId: "B", snapshot: currentSnap, errorMessage: "synthetic B")
+                if !snapshotFirst {
+                    cross.applySnapshot(snapBClosed)
+                }
+                XCTAssertNotEqual(cross.tunnelNotice, expectedA, "B's generic failure MUST NOT borrow A's \(reason) (snapshotFirst=\(snapshotFirst))")
+                XCTAssertEqual(cross.tunnelNotice, "跳板隧道未获授权：synthetic B")
+                XCTAssertEqual(cross.tunnelNoticeTunnelId, "B")
+            }
+        }
     }
 
     // MARK: - Helpers

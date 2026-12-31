@@ -334,6 +334,7 @@ public struct EdgeTunnelNoticeTracker: Sendable, Equatable {
     public private(set) var tunnelNotice: String?
     public private(set) var tunnelNoticeTunnelId: String?
     public private(set) var lastCloseEventSeq: Int = 0
+    private var dismissedTunnelIds: Set<String> = []
 
     public init() {}
 
@@ -343,28 +344,51 @@ public struct EdgeTunnelNoticeTracker: Sendable, Equatable {
         if let msg = EdgeTunnelCloseNotice.message(forCloseReason: snapshot.lastCloseReason) {
             tunnelNotice = msg
             tunnelNoticeTunnelId = snapshot.lastClosedTunnelId
+            if let tid = snapshot.lastClosedTunnelId {
+                dismissedTunnelIds.remove(tid)
+            }
         }
     }
 
     /// Clears an existing notice ONLY if it belonged to the SAME `tunnelId` being retried;
     /// approving an unrelated tunnel B NEVER wipes A's unacknowledged notice (`#8110`).
     public mutating func willApprove(tunnelId: String) {
+        dismissedTunnelIds.remove(tunnelId)
         if let existingId = tunnelNoticeTunnelId, existingId == tunnelId {
             tunnelNotice = nil
             tunnelNoticeTunnelId = nil
         }
     }
 
-    /// Fallback notice when `approve` fails after the sheet dismissed and no newer notice was recorded.
-    public mutating func recordApproveFailureFallback(tunnelId: String, lastCloseReason: String?, errorMessage: String) {
-        if tunnelNotice == nil {
-            tunnelNotice = EdgeTunnelCloseNotice.message(forCloseReason: lastCloseReason)
-                ?? "跳板隧道未获授权：\(errorMessage)"
-            tunnelNoticeTunnelId = tunnelId
+    /// Fallback notice when `approve` fails after the sheet dismissed and no newer notice was recorded (`#8114`):
+    /// - Never resurfaces a notice the user already acknowledged via `dismiss()` for this same `tunnelId`.
+    /// - Only reads `snapshot.lastCloseReason` when `snapshot.lastClosedTunnelId == tunnelId` (never attributes A's
+    ///   previous close reason to B when B's failure arrives ahead of B's close snapshot).
+    public mutating func recordApproveFailureFallback(
+        tunnelId: String,
+        snapshot: EdgeTunnelSnapshot,
+        errorMessage: String
+    ) {
+        guard !dismissedTunnelIds.contains(tunnelId) else { return }
+        guard tunnelNotice == nil else { return }
+        if snapshot.lastClosedTunnelId == tunnelId,
+           let matchedReasonMsg = EdgeTunnelCloseNotice.message(forCloseReason: snapshot.lastCloseReason) {
+            tunnelNotice = matchedReasonMsg
+        } else if errorMessage.hasPrefix("公网/蜂窝跳板出口未获授权") || errorMessage.hasPrefix("跳板隧道未获授权") {
+            tunnelNotice = errorMessage
+        } else {
+            tunnelNotice = "跳板隧道未获授权：\(errorMessage)"
         }
+        tunnelNoticeTunnelId = tunnelId
     }
 
     public mutating func dismiss() {
+        if let tid = tunnelNoticeTunnelId {
+            if dismissedTunnelIds.count >= 64 {
+                dismissedTunnelIds.removeAll(keepingCapacity: true)
+            }
+            dismissedTunnelIds.insert(tid)
+        }
         tunnelNotice = nil
         tunnelNoticeTunnelId = nil
     }
@@ -373,6 +397,7 @@ public struct EdgeTunnelNoticeTracker: Sendable, Equatable {
         tunnelNotice = nil
         tunnelNoticeTunnelId = nil
         lastCloseEventSeq = 0
+        dismissedTunnelIds.removeAll()
     }
 }
 
