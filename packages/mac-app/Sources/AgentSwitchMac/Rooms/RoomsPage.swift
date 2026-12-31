@@ -318,6 +318,11 @@ private struct RoomsColumns: View {
                 if look.isClassic { HairRule(color: .clear, vertical: true) }
             }
             center.frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(alignment: .top) {
+                    if holidayTheme.isNewYear {
+                        ChristmasSnowfallBand(height: 176, density: 34, backdropSoft: true)
+                    }
+                }
                 .overlay(alignment: .trailing) { membersOver }
                 .animation(.easeOut(duration: 0.2), value: state.roomsMembersOver)
             if state.roomsMembers, membersFit, !model.topicsPage, let room = model.room {
@@ -329,8 +334,6 @@ private struct RoomsColumns: View {
         .background(alignment: .top) {
             if holidayTheme.isChristmas {
                 ChristmasSnowfallBand(height: 96, density: 34)
-            } else if holidayTheme.isNewYear {
-                ChristmasWinterSky(height: 96)
             }
         }
         // The bar's Members button is the Chat Room page's (the Dispatch page has none).

@@ -166,14 +166,16 @@ enum NewYearPalette {
     static let skyMidDark = Color(nsColor: .rgb(0x0E152B))
 
     // Aerial fireworks & starlight bursts (sRGB hex)
-    static let fireworkCoreDarkHex: UInt32 = 0xFFF7DC
-    static let fireworkGoldDarkHex: UInt32 = 0xF5C451
-    static let fireworkCrimsonDarkHex: UInt32 = 0xFF5A6E
-    static let fireworkCyanDarkHex: UInt32 = 0x6AD8FF
-    static let fireworkCoreLightHex: UInt32 = 0xFFF9E6
-    static let fireworkGoldLightHex: UInt32 = 0xC68A1C
-    static let fireworkCrimsonLightHex: UInt32 = 0xC93545
-    static let fireworkCyanLightHex: UInt32 = 0x24468E
+    static let fireworkCoreDarkHex: UInt32 = 0xFFFBE6
+    static let fireworkGoldDarkHex: UInt32 = 0xFFD257
+    static let fireworkCrimsonDarkHex: UInt32 = 0xFF6478
+    static let fireworkCyanDarkHex: UInt32 = 0x6BE0FF
+    static let fireworkRoseDarkHex: UInt32 = 0xFFB067
+    static let fireworkCoreLightHex: UInt32 = 0xFFFDF2
+    static let fireworkGoldLightHex: UInt32 = 0xC8820E
+    static let fireworkCrimsonLightHex: UInt32 = 0xD43648
+    static let fireworkCyanLightHex: UInt32 = 0x2456B0
+    static let fireworkRoseLightHex: UInt32 = 0xB8528C
 
     // Champagne garland charms (hex + SwiftUI Color)
     static let wireLightHex: UInt32 = 0xB89342

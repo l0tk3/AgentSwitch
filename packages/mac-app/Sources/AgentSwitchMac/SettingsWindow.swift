@@ -391,7 +391,7 @@ struct SettingsView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .overlay(alignment: .top) {
                         if holidayTheme.decorationsActive {
-                            ChristmasSnowfallBand(height: 36, density: 20)
+                            ChristmasSnowfallBand(height: holidayTheme.isNewYear ? 40 : 36, density: 20)
                         }
                     }
             }
@@ -454,7 +454,9 @@ struct SettingsView: View {
                     .id(navigation.tab)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(alignment: .top) {
-                        if holidayTheme.decorationsActive { ChristmasSnowfallBand(height: 72, density: 22) }
+                        if holidayTheme.decorationsActive {
+                            ChristmasSnowfallBand(height: holidayTheme.isNewYear ? 104 : 72, density: 22)
+                        }
                     }
             }
             .background(Look.ground)

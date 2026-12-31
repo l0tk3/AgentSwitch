@@ -280,7 +280,7 @@ struct TerminalRecordPane: View {
                 if holidayTheme.isChristmas {
                     ChristmasSnowfallBand(height: 96, density: 28)
                 } else if holidayTheme.isNewYear {
-                    ChristmasWinterSky(height: 96)
+                    ChristmasSnowfallBand(height: 156, density: 28, backdropSoft: true)
                 }
             }
         }
