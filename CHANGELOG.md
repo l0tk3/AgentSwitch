@@ -1,5 +1,20 @@
 # Changelog
 
+## v1.8.8
+
+- **Edge Tools Composable Mobile Network Primitives (`v1a` — Daemon, iOS & Android)**:
+  - Extends `mobile.net.path` with non-PII physical Wi-Fi subnet/gateway/DNS/VPN-Lockdown metadata and local network permission status (zero SSID/MAC/Location PII).
+  - Adds four composable no-credential L3/L4 primitives (`mobile.net.tcp_batch`, `mobile.net.tcp`, `mobile.net.dns`, `mobile.net.udp`) with `host_port` targets, physical Wi-Fi interface binding around VPN/Fake-IP, phone-side hard ACLs, and non-reusable revocation epochs across screen lock, backgrounding, permission denial, and network transitions.
+  - Exposes a local-only scriptable CLI (`$AGENTSWITCH_EDGE_CLI` via `POST /terminals/edge`) bound strictly to each terminal's live session generation, alongside eager session-switch revocation and uncapped disconnect/disable job cleanup.
+- **Edge Tools Reverse Jump-Host L4 TCP Tunnel (`v1b` — Daemon, iOS & Android)**:
+  - Implements zero-new-dependency pinned `wss://` 9-byte binary TCP multiplexing (`OPEN`/`DATA`/`WINDOW`/`FIN` half-close/`RST`/`PING`/`PONG` with 64 KiB initial window, 256 KiB overflow cap, and 16-stream concurrency cap) without occupying short-job slots.
+  - Enforces strict user consent and isolation: jump tunnels are default OFF, require explicit foreground confirmation on the phone (showing Mac name, terminal label, active private Wi-Fi subnet, and TTL) with an always-visible top banner `Stop` / `Stop All` kill-switch that never auto-reopens, and keep tunnel state & single-use `attachToken` strictly in memory.
+  - Zero extra Mac listening ports and zero SOCKS5 password issuance: terminals consume active tunnels through Daemon's existing loopback listener (`GET /terminals/edge/tunnel-stream`) via `edgeCli tunnel open|status|close|stdio|http` (`stdio` works natively with `ssh -o ProxyCommand`), with hardware sleep-inclusive monotonic clocks (`CLOCK_MONOTONIC_RAW` on macOS/iOS, `SystemClock.elapsedRealtime()` on Android, `/proc/uptime` on Linux) checked synchronously ahead of timers.
+- **New Year's Day 3-Level GPU Physics Fireworks (macOS & iOS)**:
+  - Upgrades New Year's Day fireworks to native 3-level `CAEmitterLayer` GPU physics particles (launch → 3D burst → gravity-driven willow trails) with shared sRGB sprite caching, title/content corridor avoidance, zero-size recovery, and zero changes to existing holiday scheduling, persisted state, or `Jan 2 00:00` auto-revert logic.
+- **Android Self-Update Support & CI Guard**:
+  - Adds GitHub Releases self-update check, SHA-256 verification, cache hold protection, and fail-closed APK signature/version verification in the Android client; release tags skip Android CI and APK publication cleanly while formal Android release signing secrets remain unconfigured (`v1.8.8` publishes macOS + Linux packages and iOS TestFlight Build 90).
+
 ## v1.8.7
 
 - **Antigravity (`agy`) Chat-Only Rewind for Subagent Conversations (Daemon)**:
