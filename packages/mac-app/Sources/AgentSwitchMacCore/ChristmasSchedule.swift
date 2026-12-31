@@ -36,10 +36,20 @@ public enum HolidayTheme: String, CaseIterable, Codable, Sendable, Identifiable 
         }
     }
 
+    /// Returns a Gregorian calendar inheriting `calendar.timeZone` so Gregorian holiday dates (Dec 25 / Dec 31–Jan 1)
+    /// and display years (`2027`) stay valid even on non-Gregorian device calendars (e.g. Islamic or Buddhist).
+    public static func gregorianCalendar(from calendar: Calendar = .current) -> Calendar {
+        if calendar.identifier == .gregorian { return calendar }
+        var gregorian = Calendar(identifier: .gregorian)
+        gregorian.timeZone = calendar.timeZone
+        return gregorian
+    }
+
     /// Calendar year displayed on New Year's Day badges (e.g. `2027` on both Dec 31, 2026 evening and Jan 1, 2027).
     public static func newYearDisplayYear(at now: Date = Date(), calendar: Calendar = .current) -> Int {
-        let year = calendar.component(.year, from: now)
-        let month = calendar.component(.month, from: now)
+        let g = gregorianCalendar(from: calendar)
+        let year = g.component(.year, from: now)
+        let month = g.component(.month, from: now)
         return month >= 11 ? year + 1 : year
     }
 
@@ -51,20 +61,21 @@ public enum HolidayTheme: String, CaseIterable, Codable, Sendable, Identifiable 
     /// Active local-time window in `year` for this holiday, or `nil` for `.none`.
     /// For `.newYear`, `year` is the celebrated New Year (e.g. `2027` spans Dec 31, 2026 20:00 ..< Jan 2, 2027 00:00).
     public func window(in year: Int, calendar: Calendar = .current) -> DateInterval? {
+        let g = Self.gregorianCalendar(from: calendar)
         switch self {
         case .none:
             return nil
         case .christmas:
             guard
-                let start = calendar.date(from: DateComponents(year: year, month: 12, day: 25, hour: 8, minute: 0, second: 0)),
-                let end = calendar.date(from: DateComponents(year: year, month: 12, day: 26, hour: 0, minute: 0, second: 0)),
+                let start = g.date(from: DateComponents(year: year, month: 12, day: 25, hour: 8, minute: 0, second: 0)),
+                let end = g.date(from: DateComponents(year: year, month: 12, day: 26, hour: 0, minute: 0, second: 0)),
                 end > start
             else { return nil }
             return DateInterval(start: start, end: end)
         case .newYear:
             guard
-                let start = calendar.date(from: DateComponents(year: year - 1, month: 12, day: 31, hour: 20, minute: 0, second: 0)),
-                let end = calendar.date(from: DateComponents(year: year, month: 1, day: 2, hour: 0, minute: 0, second: 0)),
+                let start = g.date(from: DateComponents(year: year - 1, month: 12, day: 31, hour: 20, minute: 0, second: 0)),
+                let end = g.date(from: DateComponents(year: year, month: 1, day: 2, hour: 0, minute: 0, second: 0)),
                 end > start
             else { return nil }
             return DateInterval(start: start, end: end)
@@ -89,10 +100,11 @@ public enum HolidaySchedule {
     /// For cross-year windows such as New Year's Day (Dec 31 20:00 – Jan 2 00:00), both Dec 31 evening and Jan 1
     /// return the same occurrence year so a dismissal on Dec 31 never re-triggers at midnight on Jan 1.
     public static func activeOccurrence(at now: Date = Date(), calendar: Calendar = .current) -> (holiday: HolidayTheme, year: Int)? {
-        let year = calendar.component(.year, from: now)
+        let g = HolidayTheme.gregorianCalendar(from: calendar)
+        let year = g.component(.year, from: now)
         for candidateYear in (year - 1)...(year + 1) {
             for holiday in HolidayTheme.seasonalCases {
-                guard let interval = holiday.window(in: candidateYear, calendar: calendar) else { continue }
+                guard let interval = holiday.window(in: candidateYear, calendar: g) else { continue }
                 if now >= interval.start && now < interval.end {
                     return (holiday, candidateYear)
                 }
@@ -201,37 +213,49 @@ public enum HolidaySchedule {
     ) -> Bool {
         _ = migrateLegacyTheme(defaults: defaults)
 
-        if let occurrence = activeOccurrence(at: now, calendar: calendar) {
-            guard isAutoEnabled(in: defaults) else { return false }
-            let appliedKey = HolidayTheme.appliedYearKey(for: occurrence.holiday.id)
-            guard defaults.integer(forKey: appliedKey) != occurrence.year else { return false }
-            defaults.set(occurrence.year, forKey: appliedKey)
-            if loadActive(from: defaults) != occurrence.holiday {
-                defaults.set(occurrence.holiday.rawValue, forKey: HolidayTheme.activeKey)
-                defaults.set(true, forKey: HolidayTheme.autoAppliedKey)
-                if defaults === UserDefaults.standard { PaletteCache.shared.forget() }
-                return true
+        let occurrence = activeOccurrence(at: now, calendar: calendar)
+        var current = defaults.string(forKey: HolidayTheme.activeKey).flatMap(HolidayTheme.init(rawValue:)) ?? .none
+        var changed = false
+
+        // 1. Clear any stale auto-applied holiday whose window has ended before evaluating new windows.
+        if defaults.bool(forKey: HolidayTheme.autoAppliedKey), current != occurrence?.holiday {
+            defaults.set(false, forKey: HolidayTheme.autoAppliedKey)
+            if current != .none {
+                defaults.set(HolidayTheme.none.rawValue, forKey: HolidayTheme.activeKey)
+                current = .none
+                changed = true
             }
-            return false
         }
 
-        let current = loadActive(from: defaults)
-        if current != .none, defaults.bool(forKey: HolidayTheme.autoAppliedKey) {
-            defaults.set(HolidayTheme.none.rawValue, forKey: HolidayTheme.activeKey)
-            defaults.set(false, forKey: HolidayTheme.autoAppliedKey)
-            if defaults === UserDefaults.standard { PaletteCache.shared.forget() }
-            return true
+        // 2. Preserve any active manual selection (or still-active auto selection) without burning another holiday's year.
+        guard current == .none else {
+            if changed, defaults === UserDefaults.standard { PaletteCache.shared.forget() }
+            return changed
         }
-        return false
+
+        // 3. Only when idle (`current == .none`), auto-enter an active seasonal holiday if enabled & not yet applied/dismissed.
+        if let occurrence, isAutoEnabled(in: defaults) {
+            let appliedKey = HolidayTheme.appliedYearKey(for: occurrence.holiday.id)
+            if defaults.integer(forKey: appliedKey) != occurrence.year {
+                defaults.set(occurrence.year, forKey: appliedKey)
+                defaults.set(occurrence.holiday.rawValue, forKey: HolidayTheme.activeKey)
+                defaults.set(true, forKey: HolidayTheme.autoAppliedKey)
+                changed = true
+            }
+        }
+
+        if changed, defaults === UserDefaults.standard { PaletteCache.shared.forget() }
+        return changed
     }
 
     /// Earliest upcoming holiday window start or end strictly after `now` across all registered holidays.
     public static func nextBoundary(after now: Date, calendar: Calendar = .current) -> Date {
-        let year = calendar.component(.year, from: now)
+        let g = HolidayTheme.gregorianCalendar(from: calendar)
+        let year = g.component(.year, from: now)
         var earliest: Date?
-        for candidateYear in year...(year + 1) {
+        for candidateYear in (year - 1)...(year + 1) {
             for holiday in HolidayTheme.seasonalCases {
-                guard let interval = holiday.window(in: candidateYear, calendar: calendar) else { continue }
+                guard let interval = holiday.window(in: candidateYear, calendar: g) else { continue }
                 for edge in [interval.start, interval.end] where edge > now {
                     if let current = earliest {
                         if edge < current { earliest = edge }
@@ -245,7 +269,7 @@ public enum HolidaySchedule {
     }
 }
 
-/// Pure policy deciding whether Christmas decorative Core Animation layers should animate.
+/// Pure policy deciding whether seasonal decorative Core Animation layers should animate.
 /// Returns `true` only when every gate allows motion; otherwise layers pause on their static fallback.
 public enum ChristmasMotionPolicy {
     public static func shouldAnimate(
@@ -254,8 +278,9 @@ public enum ChristmasMotionPolicy {
         lowPowerMode: Bool,
         onScreen: Bool,
         windowVisible: Bool,
-        windowMiniaturized: Bool
+        windowMiniaturized: Bool,
+        appActive: Bool = true
     ) -> Bool {
-        !previewOnly && !reduceMotion && !lowPowerMode && onScreen && windowVisible && !windowMiniaturized
+        !previewOnly && !reduceMotion && !lowPowerMode && onScreen && windowVisible && !windowMiniaturized && appActive
     }
 }

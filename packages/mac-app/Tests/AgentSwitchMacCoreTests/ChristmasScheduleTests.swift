@@ -309,6 +309,11 @@ final class ChristmasScheduleTests: XCTestCase {
             previewOnly: false, reduceMotion: false, lowPowerMode: false,
             onScreen: true, windowVisible: true, windowMiniaturized: true
         ))
+        XCTAssertFalse(ChristmasMotionPolicy.shouldAnimate(
+            previewOnly: false, reduceMotion: false, lowPowerMode: false,
+            onScreen: true, windowVisible: true, windowMiniaturized: false,
+            appActive: false
+        ))
     }
 
     func testNewYearCrossYearWindowAndDismissDoesNotRetriggerAtMidnight() {
@@ -358,5 +363,54 @@ final class ChristmasScheduleTests: XCTestCase {
         XCTAssertEqual(HolidayTheme.newYearDisplayYear(at: at(2027, 1, 1, 10, 0), calendar: cal), 2027)
         XCTAssertTrue(HolidayTheme.newYear.decorationsActive)
         XCTAssertFalse(HolidayTheme.none.decorationsActive)
+    }
+
+    func testColdNewYearAfterAutoChristmasAndManualHolidayPreservation() {
+        // 1. Auto-applied Christmas skipped across Dec 26 -> cold launch on Dec 31 clears expired Christmas and enters New Year cleanly.
+        XCTAssertTrue(HolidaySchedule.reconcile(now: date(2026, 12, 25, 21, 0, 0), defaults: defaults, calendar: calendar))
+        XCTAssertEqual(HolidaySchedule.loadActive(from: defaults), .christmas)
+        XCTAssertTrue(HolidaySchedule.reconcile(now: date(2026, 12, 31, 21, 0, 0), defaults: defaults, calendar: calendar))
+        XCTAssertEqual(HolidaySchedule.loadActive(from: defaults), .newYear)
+        XCTAssertFalse(HolidaySchedule.reconcile(now: date(2027, 1, 1, 21, 0, 0), defaults: defaults, calendar: calendar))
+        XCTAssertEqual(HolidaySchedule.loadActive(from: defaults), .newYear)
+        XCTAssertTrue(HolidaySchedule.reconcile(now: date(2027, 1, 2, 0, 0, 0), defaults: defaults, calendar: calendar))
+        XCTAssertEqual(HolidaySchedule.loadActive(from: defaults), .none)
+
+        // 2. Manual Christmas selection survives New Year window without burning New Year's applied year.
+        defaults.removePersistentDomain(forName: suiteName)
+        HolidaySchedule.userChose(.christmas, now: date(2026, 12, 28, 21, 0, 0), defaults: defaults, calendar: calendar)
+        XCTAssertFalse(HolidaySchedule.reconcile(now: date(2026, 12, 31, 21, 0, 0), defaults: defaults, calendar: calendar))
+        XCTAssertEqual(HolidaySchedule.loadActive(from: defaults), .christmas)
+        XCTAssertEqual(defaults.integer(forKey: HolidayTheme.appliedYearKey(for: HolidayTheme.newYear.id)), 0)
+        XCTAssertFalse(HolidaySchedule.reconcile(now: date(2027, 1, 2, 0, 0, 0), defaults: defaults, calendar: calendar))
+        XCTAssertEqual(HolidaySchedule.loadActive(from: defaults), .christmas)
+
+        // 3. Manual New Year selection survives Christmas window.
+        defaults.removePersistentDomain(forName: suiteName)
+        HolidaySchedule.userChose(.newYear, now: date(2026, 12, 20, 21, 0, 0), defaults: defaults, calendar: calendar)
+        XCTAssertFalse(HolidaySchedule.reconcile(now: date(2026, 12, 25, 21, 0, 0), defaults: defaults, calendar: calendar))
+        XCTAssertEqual(HolidaySchedule.loadActive(from: defaults), .newYear)
+        XCTAssertFalse(HolidaySchedule.reconcile(now: date(2026, 12, 27, 21, 0, 0), defaults: defaults, calendar: calendar))
+        XCTAssertEqual(HolidaySchedule.loadActive(from: defaults), .newYear)
+    }
+
+    func testNonGregorianCalendarsUseGregorianHolidayWindowsAndDisplayYear() {
+        let shanghai = TimeZone(identifier: "Asia/Shanghai")!
+        var greg = Calendar(identifier: .gregorian)
+        greg.timeZone = shanghai
+        let dec31 = greg.date(from: DateComponents(year: 2026, month: 12, day: 31, hour: 21, minute: 0, second: 0))!
+        let jan2 = greg.date(from: DateComponents(year: 2027, month: 1, day: 2, hour: 0, minute: 0, second: 0))!
+
+        var buddhist = Calendar(identifier: .buddhist)
+        buddhist.timeZone = shanghai
+        XCTAssertEqual(HolidayTheme.newYearDisplayYear(at: dec31, calendar: buddhist), 2027)
+        XCTAssertEqual(HolidaySchedule.nextBoundary(after: dec31, calendar: buddhist), jan2)
+
+        var islamic = Calendar(identifier: .islamicCivil)
+        islamic.timeZone = shanghai
+        XCTAssertTrue(HolidaySchedule.reconcile(now: dec31, defaults: defaults, calendar: islamic))
+        XCTAssertEqual(HolidaySchedule.loadActive(from: defaults), .newYear)
+        XCTAssertEqual(HolidayTheme.newYearDisplayYear(at: dec31, calendar: islamic), 2027)
+        XCTAssertEqual(HolidaySchedule.nextBoundary(after: dec31, calendar: islamic), jan2)
     }
 }

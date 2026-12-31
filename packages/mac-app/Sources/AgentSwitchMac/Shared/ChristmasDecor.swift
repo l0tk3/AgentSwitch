@@ -70,6 +70,12 @@ private final class ChristmasMotionMonitor {
             center.addObserver(forName: .NSProcessInfoPowerStateDidChange, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated { self?.refresh() }
             },
+            center.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.refresh() }
+            },
+            center.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.refresh() }
+            },
         ]
         workspaceObservers = [
             NSWorkspace.shared.notificationCenter.addObserver(
@@ -153,13 +159,15 @@ private final class ChristmasMotionMonitor {
         let windowMiniaturized = window?.isMiniaturized ?? false
         let lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
         let reduced = reduceMotion || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let appActive = NSApp?.isActive ?? true
         return ChristmasMotionPolicy.shouldAnimate(
             previewOnly: AppDelegate.previewOnly,
             reduceMotion: reduced,
             lowPowerMode: lowPower,
             onScreen: onScreen,
             windowVisible: windowVisible,
-            windowMiniaturized: windowMiniaturized
+            windowMiniaturized: windowMiniaturized,
+            appActive: appActive
         )
     }
 }
@@ -1446,11 +1454,13 @@ private final class ChristmasFairyLightsNSView: NSView {
     }
 
     func configure(classic: Bool, dark: Bool, newYear: Bool, reduceMotion: Bool, onScreen: Bool) {
-        let changed = self.classic != classic || self.dark != dark || self.newYear != newYear
+        let holidayChanged = self.newYear != newYear
+        let changed = self.classic != classic || self.dark != dark || holidayChanged
         self.classic = classic
         self.dark = dark
         self.newYear = newYear
         if changed { renderKey = nil }
+        if holidayChanged { stopAnimations() }
         monitor.update(onScreen: onScreen, reduceMotion: reduceMotion)
         if changed {
             syncLayers()
