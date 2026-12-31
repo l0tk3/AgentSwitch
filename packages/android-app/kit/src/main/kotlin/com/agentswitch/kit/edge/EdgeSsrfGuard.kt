@@ -192,7 +192,11 @@ object EdgeSsrfGuard {
                 ?: throw EdgeException(EdgeErrorCode.EDGE_SSRF_BLOCKED, "invalid IPv6 literal in host_port")
             val norm = normalizeIp(rawHost)
                 ?: throw EdgeException(EdgeErrorCode.EDGE_SSRF_BLOCKED, "invalid IPv6 literal in host_port")
-            val canonicalHost = if (norm.family == 4) "::ffff:${norm.ip}" else formatCanonicalIpv6(groups)
+            // Reject IPv4-mapped IPv6 (`[::ffff:...]`) for strict parity with Daemon `parseHostPortTarget`.
+            if (norm.family != 6) {
+                throw EdgeException(EdgeErrorCode.EDGE_SSRF_BLOCKED, "IPv4-mapped IPv6 is not allowed in host_port")
+            }
+            val canonicalHost = formatCanonicalIpv6(groups)
             return ParsedHostPort(
                 hostname = canonicalHost,
                 port = port,
@@ -284,7 +288,7 @@ object EdgeSsrfGuard {
         return "${formatCanonicalIpv6(groups)}/64"
     }
 
-    /** True if [targetIp] equals the directed broadcast address of `(wifiIpv4, wifiPrefixLength)` or `255.255.255.255`. */
+    /** True if [targetIp] equals `255.255.255.255`, the Wi-Fi IPv4 directed broadcast address, or the Wi-Fi IPv4 network address. */
     fun isDirectedBroadcast(targetIp: String, wifiIpv4: String?, wifiPrefixLength: Int?): Boolean {
         val norm = normalizeIp(targetIp) ?: return true
         if (norm.family != 4) return false
@@ -294,7 +298,8 @@ object EdgeSsrfGuard {
         val mask = (0xffffffffL shl (32 - wifiPrefixLength)) and 0xffffffffL
         val net = ipv4ToLong(wifiNorm.ip) and mask
         val bcast = net or (mask.inv() and 0xffffffffL)
-        return ipv4ToLong(norm.ip) == bcast
+        val ipLong = ipv4ToLong(norm.ip)
+        return ipLong == bcast || ipLong == net
     }
 
     /**

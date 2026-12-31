@@ -436,10 +436,6 @@ class AndroidEdgeNetwork(
                         return sock
                     } catch (e: Throwable) {
                         runCatching { sock.close() }
-                        if (detectLockdown && isBindEperm(e)) {
-                            vpnLockdownObserved.set(true)
-                            throw EdgeException(EdgeErrorCode.EDGE_VPN_LOCKDOWN, "OS VPN lockdown refused physical Wi-Fi socket connect")
-                        }
                         throw e
                     }
                 }

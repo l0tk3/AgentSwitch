@@ -1176,4 +1176,196 @@ class EdgeV1aPrimitivesTests {
             }
         }
     }
+
+    @Test
+    fun auditN1ToN4RegressionsBannerPlusTlsPermDeniedEofStopIpv4MappedAndManualBatchLockCancel() = runBlocking {
+        // N1: tcp_batch with BOTH grabBannerBytes > 0 AND probeTls = true still grabs plaintext banner (e.g. SSH).
+        val sshServer = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
+        val sshThread = Thread {
+            repeat(2) {
+                runCatching {
+                    sshServer.accept().use { s ->
+                        s.getOutputStream().write("SSH-2.0-BothBannerAndTls\r\n".toByteArray(Charsets.UTF_8))
+                        s.getOutputStream().flush()
+                        Thread.sleep(100)
+                    }
+                }
+            }
+        }.apply { isDaemon = true; start() }
+        val n1Tracker = TrackingSocketFactory()
+        try {
+            val n1Res = EdgeNetPrimitives.executeTcpBatch(
+                params = buildJsonObject {
+                    put("targets", buildJsonArray { add(buildJsonObject { put("ip", JsonPrimitive("127.0.0.1")); put("port", JsonPrimitive(sshServer.localPort)) }) })
+                    put("grabBannerBytes", JsonPrimitive(128))
+                    put("probeTls", JsonPrimitive(true))
+                },
+                binding = testBinding(factory = n1Tracker),
+                policy = EdgeSsrfGuard.Policy(testAllowLoopbackHosts = setOf("127.0.0.1")),
+                deadlineMs = System.currentTimeMillis() + 5_000L,
+            )
+            val row = n1Res["results"]!!.jsonArray[0].jsonObject
+            assertEquals("open", row["status"]!!.jsonPrimitive.content)
+            val banner = String(Base64.getDecoder().decode(row["bannerBase64"]!!.jsonPrimitive.content), Charsets.UTF_8)
+            assertEquals("SSH-2.0-BothBannerAndTls\r\n", banner)
+            assertEquals(0, n1Tracker.openSockets.get())
+        } finally {
+            sshServer.close()
+            sshThread.join(1000)
+        }
+
+        // N2: connect-time SecurityException maps to perm_denied (NOT EDGE_VPN_LOCKDOWN) in both tcp and tcp_batch.
+        val connectDeniedFactory = object : SocketFactory() {
+            override fun createSocket(): Socket = object : Socket(Proxy.NO_PROXY) {
+                override fun connect(endpoint: java.net.SocketAddress?, timeout: Int) {
+                    throw SecurityException("Permission denied (missing ACCESS_LOCAL_NETWORK)")
+                }
+            }
+            override fun createSocket(host: String?, port: Int): Socket = throw UnsupportedOperationException()
+            override fun createSocket(host: String?, port: Int, localHost: InetAddress?, localPort: Int): Socket = throw UnsupportedOperationException()
+            override fun createSocket(host: InetAddress?, port: Int): Socket = throw UnsupportedOperationException()
+            override fun createSocket(address: InetAddress?, port: Int, localAddress: InetAddress?, localPort: Int): Socket = throw UnsupportedOperationException()
+        }
+        val n2Tcp = EdgeNetPrimitives.executeNetTcp(
+            targetHostPort = "127.0.0.1:22",
+            params = JsonObject(emptyMap()),
+            binding = testBinding(factory = connectDeniedFactory),
+            policy = EdgeSsrfGuard.Policy(testAllowLoopbackHosts = setOf("127.0.0.1")),
+            deadlineMs = System.currentTimeMillis() + 5_000L,
+        )
+        assertFalse(n2Tcp["connected"]!!.jsonPrimitive.boolean)
+        assertEquals("perm_denied", n2Tcp["status"]!!.jsonPrimitive.content)
+
+        val n2Batch = EdgeNetPrimitives.executeTcpBatch(
+            params = buildJsonObject {
+                put("targets", buildJsonArray { add(buildJsonObject { put("ip", JsonPrimitive("127.0.0.1")); put("port", JsonPrimitive(22)) }) })
+            },
+            binding = testBinding(factory = connectDeniedFactory),
+            policy = EdgeSsrfGuard.Policy(testAllowLoopbackHosts = setOf("127.0.0.1")),
+            deadlineMs = System.currentTimeMillis() + 5_000L,
+        )
+        assertEquals("perm_denied", n2Batch["results"]!!.jsonArray[0].jsonObject["status"]!!.jsonPrimitive.content)
+
+        // N3: multi-step TCP exchange stops cleanly after step 1 receives EOF without crashing on step 2 write.
+        val eofServer = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
+        val eofThread = Thread {
+            runCatching {
+                eofServer.accept().use { s ->
+                    s.getOutputStream().write("220 BYE\r\n".toByteArray(Charsets.UTF_8))
+                    s.getOutputStream().flush()
+                    s.shutdownOutput()
+                    Thread.sleep(50)
+                }
+            }
+        }.apply { isDaemon = true; start() }
+        try {
+            val n3Res = EdgeNetPrimitives.executeNetTcp(
+                targetHostPort = "127.0.0.1:${eofServer.localPort}",
+                params = buildJsonObject {
+                    put(
+                        "exchanges",
+                        buildJsonArray {
+                            add(buildJsonObject { put("readMaxBytes", JsonPrimitive(256)); put("readTimeoutMs", JsonPrimitive(1000)) })
+                            add(buildJsonObject { put("sendBase64", JsonPrimitive(Base64.getEncoder().encodeToString("QUIT\r\n".toByteArray()))); put("readMaxBytes", JsonPrimitive(256)) })
+                        },
+                    )
+                },
+                binding = testBinding(),
+                policy = EdgeSsrfGuard.Policy(testAllowLoopbackHosts = setOf("127.0.0.1")),
+                deadlineMs = System.currentTimeMillis() + 5_000L,
+            )
+            assertTrue(n3Res["connected"]!!.jsonPrimitive.boolean)
+            val steps = n3Res["exchanges"]!!.jsonArray
+            assertEquals(1, steps.size)
+            assertTrue(steps[0].jsonObject["eof"]!!.jsonPrimitive.boolean)
+        } finally {
+            eofServer.close()
+            eofThread.join(1000)
+        }
+
+        // N4: parseHostPortTarget rejects IPv4-mapped IPv6; UDP rejects Wi-Fi network address (.0) across ALL resolved IPs.
+        for (mapped in listOf("[::ffff:192.168.1.1]:22", "[::ffff:7f00:1]:22")) {
+            val e = assertFailsWith<EdgeException> { EdgeSsrfGuard.parseHostPortTarget(mapped) }
+            assertEquals(EdgeErrorCode.EDGE_SSRF_BLOCKED, e.code)
+        }
+        assertTrue(EdgeSsrfGuard.isDirectedBroadcast("192.168.31.0", "192.168.31.42", 24))
+        val multiIpBinding = object : EdgeNetworkBinding by testBinding() {
+            override fun resolveAll(hostname: String): List<InetAddress> =
+                listOf(InetAddress.getByName("192.168.31.10"), InetAddress.getByName("192.168.31.0"))
+        }
+        val udpNetErr = assertFailsWith<EdgeException> {
+            EdgeNetPrimitives.executeNetUdp(
+                targetHostPort = "dual.local:5353",
+                params = buildJsonObject { put("payloadBase64", JsonPrimitive(Base64.getEncoder().encodeToString("hi".toByteArray()))) },
+                binding = multiIpBinding,
+                policy = EdgeSsrfGuard.Policy(allowApprovedPrivate = true),
+                deadlineMs = System.currentTimeMillis() + 5_000L,
+            )
+        }
+        assertEquals(EdgeErrorCode.EDGE_SSRF_BLOCKED, udpNetErr.code)
+
+        // N4c: manually-approved mobile.net.tcp_batch MUST cancel immediately on lock/background with 0 leaked sockets (§2.2).
+        val holdServer = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
+        val accepted = CountDownLatch(1)
+        val holdThread = Thread {
+            runCatching {
+                holdServer.accept().use { s ->
+                    accepted.countDown()
+                    s.getInputStream().read()
+                }
+            }
+        }.apply { isDaemon = true; start() }
+        val manualBatchTracker = TrackingSocketFactory()
+        val mh = EdgeCanonicalJson.computeManifestHash(EdgeCapabilities.phase1Manifests())
+        val batchParams = """{"targets":[{"ip":"127.0.0.1","port":${holdServer.localPort}}],"grabBannerBytes":64,"timeoutMs":2000}"""
+        val batchDigest = EdgeCanonicalJson.sha256Hex(batchParams)
+        val now = System.currentTimeMillis()
+        val deadline = now + 60_000L
+        val cancelResultLatch = CountDownLatch(1)
+        val transport = FakeTransport({ req, _ ->
+            val data = when (req.path) {
+                "/edge/providers/register" ->
+                    """{"provider":{"providerId":"device:dev-1","pairingEpoch":"pe-1","manifestHash":"$mh"}}"""
+                "/edge/jobs/pending" -> """
+                    {"snapshot":true,"cursor":1,"pairingEpoch":"pe-1","jobs":[{
+                      "jobId":"manual-batch","providerId":"device:dev-1","pairingEpoch":"pe-1","dispatchEpoch":0,
+                      "capabilityId":"mobile.net.tcp_batch","manifestHash":"$mh","requesterScope":"local:terminal:t1:s1",
+                      "executionState":"pending_approval","createdAt":$now,"deadlineAt":$deadline,"effectiveRisk":"scoped_read",
+                      "credentialRef":"none","credentialVersion":"none","paramsDigest":"$batchDigest"}]}
+                """.trimIndent()
+                "/edge/jobs/manual-batch/approval" -> {
+                    val escaped = batchParams.replace("\"", "\\\"")
+                    """{"ok":true,"jobId":"manual-batch","executionState":"accepted","dispatchEpoch":1,"lease":{"jobId":"manual-batch","approvalDigest":"ad-mb","pairingEpoch":"pe-1","dispatchEpoch":1,"leaseExpiresAt":$deadline,"networkEpoch":"net:wifi:v1a-test","canonicalParamsJson":"$escaped"}}"""
+                }
+                "/edge/jobs/manual-batch/result" -> {
+                    cancelResultLatch.countDown()
+                    """{"ok":true,"deliveryAcked":true,"jobId":"manual-batch","executionState":"failed"}"""
+                }
+                else -> """{"ok":true}"""
+            }
+            data.toByteArray() to httpResponse(req.url, 200)
+        })
+        val api = AgentSwitchAPI(FixedEndpoint(APIEndpoint("192.168.1.5", 4713, EndpointKind.Lan)), transport, token = "tok")
+        val coord = EdgeCoordinator(
+            store = MemoryEdgePartitionStore(),
+            networkProvider = { testBinding(factory = manualBatchTracker) },
+            availabilityProvider = { EdgeRuntimeAvailability(EdgeRuntimeStatus.AVAILABLE.wire) to EdgeRuntimeAvailability(EdgeRuntimeStatus.AVAILABLE.wire) },
+            testAllowLoopbackHosts = setOf("127.0.0.1"),
+            autoApproveNonCredentialed = false,
+        )
+        val bgScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.Default)
+        try {
+            coord.updateGate(EdgeGateState(enabled = true, isForeground = true, isDeviceUnlocked = true, isAppUnlocked = true))
+            coord.syncAndReconcile(api, "fp-mac", "dev-1", bgScope)
+            coord.approveJob("manual-batch", scope = bgScope)
+            assertTrue(accepted.await(3, TimeUnit.SECONDS))
+            coord.updateGate(EdgeGateState(enabled = true, isForeground = false, isDeviceUnlocked = false, isAppUnlocked = false))
+            assertTrue(cancelResultLatch.await(3, TimeUnit.SECONDS), "manual tcp_batch must cancel and report failed on lock/background")
+            assertEquals(0, manualBatchTracker.openSockets.get(), "manual tcp_batch must leak 0 sockets on lock/background")
+        } finally {
+            bgScope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
+            holdServer.close()
+            holdThread.join(1000)
+        }
+    }
 }

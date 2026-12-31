@@ -255,26 +255,10 @@ object EdgeNetPrimitives {
                                 }
 
                                 var bannerB64: String? = null
+                                var bannerEof = false
                                 var tlsIdentity: String? = null
 
-                                if (probeTls) {
-                                    val tlsRem = (budgetDeadlineMs - nowMs()).coerceAtMost(timeoutMs.toLong())
-                                    if (tlsRem > 20L) {
-                                        val sf = customTls?.sslSocketFactory ?: inspectOnlySslFactory
-                                        try {
-                                            sslSocket = (sf.createSocket(rawSocket, norm.ip, target.port, true) as SSLSocket).apply {
-                                                soTimeout = tlsRem.toInt()
-                                            }
-                                            activeSockets.add(sslSocket)
-                                            sslSocket.startHandshake()
-                                            val leaf = sslSocket.session.peerCertificates.firstOrNull() as? X509Certificate
-                                            tlsIdentity = leaf?.let { EdgeFieldTransport.tlsIdentityOf(it) }
-                                        } catch (_: Exception) {
-                                            // Non-TLS service on open TCP port -> tlsIdentity remains null, status stays "open".
-                                            tlsIdentity = null
-                                        }
-                                    }
-                                } else if (grabBannerBytes > 0) {
+                                if (grabBannerBytes > 0) {
                                     val bannerRem = minOf(300L, budgetDeadlineMs - nowMs())
                                     if (bannerRem > 10L) {
                                         rawSocket.soTimeout = bannerRem.toInt()
@@ -284,11 +268,52 @@ object EdgeNetPrimitives {
                                         } catch (_: SocketTimeoutException) {
                                             0
                                         } catch (_: IOException) {
-                                            0
+                                            currentCoroutineContext().ensureActive()
+                                            -1
                                         }
-                                        if (read > 0) {
+                                        if (read < 0) {
+                                            bannerEof = true
+                                        } else if (read > 0) {
                                             val slice = buf.copyOf(read)
                                             bannerB64 = redactBytesToBase64(slice, redactor)
+                                        }
+                                    }
+                                }
+
+                                if (probeTls) {
+                                    val tlsRem = (budgetDeadlineMs - nowMs()).coerceAtMost(timeoutMs.toLong())
+                                    if (tlsRem > 20L) {
+                                        val sf = customTls?.sslSocketFactory ?: inspectOnlySslFactory
+                                        var tlsBaseSocket: Socket? = null
+                                        try {
+                                            val base = if (bannerB64 != null || bannerEof) {
+                                                val fresh = createBoundSocket(wifiFactory)
+                                                tlsBaseSocket = fresh
+                                                activeSockets.add(fresh)
+                                                fresh.soTimeout = tlsRem.toInt()
+                                                fresh.connect(InetSocketAddress(addr, target.port), tlsRem.toInt())
+                                                fresh
+                                            } else {
+                                                rawSocket
+                                            }
+                                            sslSocket = (sf.createSocket(base, norm.ip, target.port, true) as SSLSocket).apply {
+                                                soTimeout = tlsRem.toInt()
+                                            }
+                                            activeSockets.add(sslSocket)
+                                            sslSocket.startHandshake()
+                                            val leaf = sslSocket.session.peerCertificates.firstOrNull() as? X509Certificate
+                                            tlsIdentity = leaf?.let { EdgeFieldTransport.tlsIdentityOf(it) }
+                                        } catch (ce: CancellationException) {
+                                            throw ce
+                                        } catch (_: Exception) {
+                                            currentCoroutineContext().ensureActive()
+                                            // Non-TLS service on open TCP port -> tlsIdentity remains null, status stays "open".
+                                            tlsIdentity = null
+                                        } finally {
+                                            tlsBaseSocket?.let {
+                                                runCatching { it.close() }
+                                                activeSockets.remove(it)
+                                            }
                                         }
                                     }
                                 }
@@ -326,14 +351,6 @@ object EdgeNetPrimitives {
                                 currentCoroutineContext().ensureActive()
                                 if (budgetHit.get() || nowMs() >= budgetDeadlineMs) {
                                     budgetHit.set(true)
-                                    return@withPermit
-                                }
-                                if (isVpnLockdownFailure(t)) {
-                                    fatalError.compareAndSet(
-                                        null,
-                                        EdgeException(EdgeErrorCode.EDGE_VPN_LOCKDOWN, "OS VPN lockdown refused physical Wi-Fi binding"),
-                                    )
-                                    closeAllSockets()
                                     return@withPermit
                                 }
                                 val status = mapConnectErrorStatus(t)
@@ -522,13 +539,12 @@ object EdgeNetPrimitives {
                         rawSocket.connect(InetSocketAddress(pinnedAddr, target.port), connectBudget)
                     } catch (e: CancellationException) {
                         throw e
+                    } catch (e: EdgeException) {
+                        throw e
                     } catch (t: Throwable) {
                         currentCoroutineContext().ensureActive()
                         if (binding.isLost() || (isPrivateDest && binding.isWifiLost())) {
                             throw EdgeException(EdgeErrorCode.EDGE_STALE_EPOCH, "bound network lost during TCP connect")
-                        }
-                        if (isVpnLockdownFailure(t)) {
-                            throw EdgeException(EdgeErrorCode.EDGE_VPN_LOCKDOWN, "OS VPN lockdown refused physical Wi-Fi binding")
                         }
                         val connectMs = elapsedMs(connectStart)
                         return@withCancellableClose buildJsonObject {
@@ -678,6 +694,7 @@ object EdgeNetPrimitives {
                             put("durationMs", JsonPrimitive(elapsedMs(stepStart)))
                         },
                     )
+                    if (eof) break
                 }
 
                     buildJsonObject {
@@ -1010,10 +1027,14 @@ object EdgeNetPrimitives {
         val pinnedNorm = EdgeSsrfGuard.normalizeIp(pinnedAddr)?.ip
             ?: throw EdgeException(EdgeErrorCode.EDGE_SSRF_BLOCKED, "unable to normalize pinned IP")
 
-        // Unicast ONLY: explicitly reject 255.255.255.255 and active Wi-Fi directed broadcast (§2.5).
+        // Unicast ONLY: explicitly reject 255.255.255.255, active Wi-Fi directed broadcast, and Wi-Fi network address across ALL resolved IPs (§2.5).
         val wifi = binding.wifiInfo()
-        if (EdgeSsrfGuard.isDirectedBroadcast(pinnedNorm, wifi?.ipv4, wifi?.prefixLength)) {
-            throw EdgeException(EdgeErrorCode.EDGE_SSRF_BLOCKED, "broadcast UDP destinations are forbidden")
+        for (addr in validated) {
+            val ip = EdgeSsrfGuard.normalizeIp(addr)?.ip
+                ?: throw EdgeException(EdgeErrorCode.EDGE_SSRF_BLOCKED, "unable to normalize resolved IP")
+            if (EdgeSsrfGuard.isDirectedBroadcast(ip, wifi?.ipv4, wifi?.prefixLength)) {
+                throw EdgeException(EdgeErrorCode.EDGE_SSRF_BLOCKED, "broadcast or network UDP destinations are forbidden")
+            }
         }
 
         val isPrivateDest = EdgeSsrfGuard.isPrivateRfc1918OrUla(pinnedNorm) &&

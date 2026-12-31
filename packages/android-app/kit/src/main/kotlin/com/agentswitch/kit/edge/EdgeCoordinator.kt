@@ -2825,8 +2825,9 @@ class EdgeCoordinator(
         val execJob = scope.launch(start = CoroutineStart.LAZY) {
             executeJobWithLease(pinned, job, saved.snapshot, lease, canonicalParams)
         }
+        val cancelOnGateClose = pinned.autoApproved || job.capabilityId in EdgeCapabilities.NON_GRANTABLE_CAPABILITIES
         val cancelImmediately = mutex.withLock {
-            val staleAuto = pinned.autoApproved && (!gate.canAcceptNewJob || gateGeneration.get() != pinned.gateGeneration)
+            val staleAuto = cancelOnGateClose && (!gate.canAcceptNewJob || gateGeneration.get() != pinned.gateGeneration)
             val staleSession = sessionRevoked ||
                 sessionGeneration.get() != pinned.sessionGeneration ||
                 nodePurgeCount(key.nodeFingerprint) != pinned.nodePurgeGen
@@ -2834,7 +2835,7 @@ class EdgeCoordinator(
                 true
             } else {
                 runningJobs[key to job.jobId] = execJob
-                if (pinned.autoApproved) {
+                if (cancelOnGateClose) {
                     autoApprovedRunningKeys.add(key to job.jobId)
                 }
                 false
@@ -2873,11 +2874,11 @@ class EdgeCoordinator(
         if (!g.isDeviceUnlocked || !g.isAppUnlocked) {
             throw EdgeException(EdgeErrorCode.EDGE_DENIED, "device or app locked before execution")
         }
-        if ((requireForeground || pinned.autoApproved) && !g.isForeground) {
+        if ((requireForeground || pinned.autoApproved || capabilityId in EdgeCapabilities.NON_GRANTABLE_CAPABILITIES) && !g.isForeground) {
             throw EdgeException(EdgeErrorCode.EDGE_DENIED, "app left foreground before execution")
         }
-        if (pinned.autoApproved && gateGeneration.get() != pinned.gateGeneration) {
-            throw EdgeException(EdgeErrorCode.EDGE_STALE_EPOCH, "gate closed during auto-approved job")
+        if ((pinned.autoApproved || capabilityId in EdgeCapabilities.NON_GRANTABLE_CAPABILITIES) && gateGeneration.get() != pinned.gateGeneration) {
+            throw EdgeException(EdgeErrorCode.EDGE_STALE_EPOCH, "gate closed during foreground-bound job")
         }
         val (pathAvail, localAvail) = availabilityProvider()
         val capAvail = if (capabilityId == EdgeCapabilities.MOBILE_NET_PATH) pathAvail else localAvail
@@ -3222,7 +3223,7 @@ class EdgeCoordinator(
                             expectedPurgeGen = pinned.nodePurgeGen,
                         )
                     }
-                } else if (pinned.autoApproved && gateGeneration.get() != pinned.gateGeneration) {
+                } else if ((pinned.autoApproved || job.capabilityId in EdgeCapabilities.NON_GRANTABLE_CAPABILITIES) && gateGeneration.get() != pinned.gateGeneration) {
                     withContext(NonCancellable) {
                         submitAndPersistResult(
                             api,
