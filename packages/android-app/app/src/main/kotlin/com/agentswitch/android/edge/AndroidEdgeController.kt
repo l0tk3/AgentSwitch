@@ -2,6 +2,7 @@ package com.agentswitch.android.edge
 
 import android.content.Context
 import android.os.Build
+import android.os.SystemClock
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -25,9 +26,16 @@ import com.agentswitch.kit.edge.EdgePendingJob
 import com.agentswitch.kit.edge.EdgeRuntimeAvailability
 import com.agentswitch.kit.edge.EdgeRuntimeStatus
 import com.agentswitch.kit.edge.EdgeSsrfGuard
+import com.agentswitch.kit.edge.EdgeStreamEvent
+import com.agentswitch.kit.edge.EdgeTunnelManager
+import com.agentswitch.kit.edge.EdgeTunnelSnapshot
+import com.agentswitch.kit.edge.EdgeTunnelState
+import com.agentswitch.kit.edge.EdgeTunnelUiItem
+import com.agentswitch.kit.edge.EdgeTunnelWebSocketConnector
 import com.agentswitch.kit.edge.EdgeUiSnapshot
 import com.agentswitch.kit.edge.FileEdgePartitionStore
 import com.agentswitch.kit.edge.MemoryEdgePartitionStore
+import com.agentswitch.kit.edge.OkHttpEdgeTunnelWebSocketConnector
 import com.agentswitch.kit.edge.edgeLocalApprovalDecide
 import com.agentswitch.kit.edge.edgeLocalApprovalsPending
 import com.agentswitch.kit.pairing.ServerProfile
@@ -60,13 +68,20 @@ class AndroidEdgeController(
     private val remoteLocalPollMs: Long = REMOTE_LOCAL_POLL_MS,
     private val remoteLocalDisabledBackoffMs: Long = REMOTE_LOCAL_DISABLED_BACKOFF_MS,
     private val nowMs: () -> Long = { System.currentTimeMillis() },
+    private val bootMonoMs: () -> Long = if (context != null) {
+        { SystemClock.elapsedRealtime() }
+    } else {
+        { System.nanoTime() / 1_000_000L }
+    },
+    private val tunnelWsConnector: EdgeTunnelWebSocketConnector = OkHttpEdgeTunnelWebSocketConnector(),
     private val networkProviderOverride: (() -> EdgeNetworkBinding?)? = null,
     private val deviceInfoOverride: (() -> EdgeDeviceInfo?)? = null,
 ) {
     private val network: AndroidEdgeNetwork? = context?.let {
         AndroidEdgeNetwork(it) {
-            // Switching or losing field network invalidates cached TLS fingerprints (#6738).
+            // Switching or losing field network invalidates cached TLS fingerprints (#6738) and active jump tunnels (§4.3).
             verifiedIdentities = emptyMap()
+            tunnelManager.onNetworkChanged()
             scope.launch { coordinator.onNetworkChanged() }
         }
     }
@@ -100,6 +115,8 @@ class AndroidEdgeController(
         }
 
     var snapshot: EdgeUiSnapshot by mutableStateOf(EdgeUiSnapshot())
+        private set
+    var tunnelSnapshot: EdgeTunnelSnapshot by mutableStateOf(EdgeTunnelSnapshot())
         private set
     var activeApproval: EdgePendingJob? by mutableStateOf(null)
     var verifiedIdentities: Map<String, String> by mutableStateOf(emptyMap())
@@ -147,6 +164,16 @@ class AndroidEdgeController(
     val isDeviceUnlocked: Boolean
         get() = credentials?.isDeviceUnlocked != false
 
+    /** Strictly in-memory reverse jump-host L4 TCP tunnel manager (`Edge-v1b-Contract-7846.md` Rev 5). */
+    val tunnelManager: EdgeTunnelManager = EdgeTunnelManager(
+        scope = scope,
+        networkProvider = { networkProviderOverride?.invoke() ?: network?.currentBinding() },
+        forbiddenPortsProvider = { EdgeSsrfGuard.DEFAULT_CONTROL_PORTS + pairedServerPorts },
+        bootMonoMs = bootMonoMs,
+        wsConnector = tunnelWsConnector,
+        onStateChanged = { next -> tunnelSnapshot = next },
+    )
+
     val coordinator: EdgeCoordinator = EdgeCoordinator(
         store = store,
         networkProvider = { networkProviderOverride?.invoke() ?: network?.currentBinding() },
@@ -159,6 +186,25 @@ class AndroidEdgeController(
         onPairingEpochObserved = { fp, did, serverEpoch -> handleObservedPairingEpoch(fp, did, serverEpoch) },
         autoApproveNonCredentialed = true,
         deviceInfoProvider = { deviceInfoOverride?.invoke() ?: context?.let { detectAndroidDeviceInfo(it) } },
+        onTunnelStreamEvent = { api, key, event ->
+            when (event) {
+                is EdgeStreamEvent.TunnelOpenRequested -> {
+                    tunnelManager.onTunnelOpenRequested(
+                        api = api,
+                        nodeFingerprint = key.nodeFingerprint,
+                        pairingEpoch = key.pairingEpoch,
+                        request = event.request,
+                    )
+                }
+                is EdgeStreamEvent.TunnelClosed -> {
+                    tunnelManager.onTunnelClosedFromServer(event.tunnelId, event.reason)
+                }
+                else -> Unit
+            }
+        },
+        onTunnelSessionInvalidated = { reason ->
+            tunnelManager.closeAll(reason, notifyServer = false)
+        },
         onStateChanged = { next ->
             snapshot = next
             if (next.pairingEpoch != null && disabledByMac) {
@@ -210,6 +256,7 @@ class AndroidEdgeController(
             unsupportedMobileApi = null
             revokedMobileApi = null
             if (!on) {
+                tunnelManager.closeAll("edge_disabled", notifyServer = true)
                 stopStream()
                 network?.stopMonitoring()
                 activeApproval = null
@@ -230,6 +277,7 @@ class AndroidEdgeController(
             writeSetting(KEY_NODE_ALLOW_LIST, EdgeNodeAllowList.encode(next))
         }
         // Increment node purge epoch synchronously BEFORE deleting files so late in-flight callbacks cannot write back (#7239).
+        tunnelManager.closeForNode(norm, reason = "node_forgotten")
         val purgeGen = coordinator.purgeNodeNow(norm)
         if (activeNodeFingerprint?.let(EdgeNodeAllowList::normalizeFingerprint) == norm ||
             currentMacFp?.let(EdgeNodeAllowList::normalizeFingerprint) == norm
@@ -277,6 +325,7 @@ class AndroidEdgeController(
         val switchedNode = (prevNormFp != null && nextNormFp != prevNormFp) ||
             (activeNodeDeviceId != null && nextDeviceId != activeNodeDeviceId)
         if (switchedNode) {
+            tunnelManager.closeAll("node_switched", notifyServer = true)
             disabledByMac = false
             unsupportedMobileApi = null
             revokedMobileApi = null
@@ -298,6 +347,11 @@ class AndroidEdgeController(
             isDeviceUnlocked = deviceUnlocked,
             isAppUnlocked = isAppUnlocked,
         )
+        // Synchronously gate jump tunnels BEFORE async coordinator updates so lock/background/OFF closes sockets immediately (§4.3).
+        tunnelManager.onGateChanged(gate)
+        if (!connected || api == null) {
+            tunnelManager.closeAll("disconnected", notifyServer = false)
+        }
         scope.launch { coordinator.updateGate(gate) }
 
         // 1) Isolated remote Mac local-approvals polling (independent of whether outgoing mobile.* is enabled!).
@@ -436,6 +490,20 @@ class AndroidEdgeController(
         activeApproval = null
         actionError = null
     }
+
+    /** Synchronous wake expiry check ahead of periodic timers (`ON_RESUME`, screen-on, unlock; §4.2). */
+    fun onWake() {
+        tunnelManager.onWake()
+    }
+
+    /** Explicit foreground user approval (`Allow` button) for a pending jump tunnel (§1.1). */
+    fun approveTunnel(tunnelId: String): Boolean = tunnelManager.approveTunnel(tunnelId)
+
+    /** Explicit foreground user denial (`Deny` button) for a pending jump tunnel (§1.1). */
+    fun denyTunnel(tunnelId: String) = tunnelManager.denyTunnel(tunnelId)
+
+    /** Explicit user `Stop` action on an active jump tunnel — closes immediately and never auto-reopens (§1.1). */
+    fun stopTunnel(tunnelId: String) = tunnelManager.closeTunnel(tunnelId, reason = "user_stopped", notifyServer = true)
 
     // -------------------------------------------------------------------------
     // Remote Mac Local Approvals (`/edge/local-approvals/*`, isolated from mobile runtime)
@@ -702,6 +770,7 @@ class AndroidEdgeController(
                 true
             }
             is EdgeNodeAllowList.PairingEpochOutcome.RotatedReset -> {
+                tunnelManager.closeAll("pairing_epoch_rotated", notifyServer = false)
                 disabledByMac = false
                 streamJob?.cancel()
                 streamJob = null
@@ -760,6 +829,11 @@ class AndroidEdgeController(
         remoteLocalApprovals = listOf(sampleLocal)
         activeApproval = if (screen == "edgeapproval") sampleJob else null
         activeRemoteLocalApproval = if (screen == "edgelocalapproval") sampleLocal else null
+        tunnelSnapshot = when (screen) {
+            "edgetunnelapproval" -> EdgeTunnelSnapshot(pendingApproval = DemoEdge.pendingTunnel)
+            "edgetunnelactive" -> EdgeTunnelSnapshot(activeTunnels = listOf(DemoEdge.activeTunnel))
+            else -> EdgeTunnelSnapshot()
+        }
     }
 
     private fun startStream(api: AgentSwitchAPI, nodeFingerprint: String, deviceId: String) {
@@ -807,6 +881,7 @@ class AndroidEdgeController(
     }
 
     private fun stopStream() {
+        tunnelManager.closeAll("stream_stopped", notifyServer = false)
         streamJob?.cancel()
         streamJob = null
         currentApi = null
@@ -891,5 +966,30 @@ object DemoEdge {
         deadlineAt = System.currentTimeMillis() + 52_000L,
         allowApprovedPrivate = false,
         readOnlyUnverified = false,
+    )
+
+    val pendingTunnel: EdgeTunnelUiItem = EdgeTunnelUiItem(
+        tunnelId = "etun_demo_7a91c3",
+        state = EdgeTunnelState.PENDING_APPROVAL,
+        requesterName = "Mac mini",
+        requesterLabel = "Terminal · ssh-lan",
+        allowedSubnet = "192.168.31.0/24",
+        networkEpoch = "net:wifi:7c4b9e12a0f183d2",
+        ttlSec = 300,
+        idleTimeoutSec = 180,
+        dnsServer = "192.168.31.1",
+        activeStreams = 0,
+        bytesIn = 0L,
+        bytesOut = 0L,
+        approvalRemainingMs = 24_000L,
+        expiresAt = System.currentTimeMillis() + 300_000L,
+    )
+
+    val activeTunnel: EdgeTunnelUiItem = pendingTunnel.copy(
+        state = EdgeTunnelState.ACTIVE,
+        activeStreams = 2,
+        bytesIn = 48_120L,
+        bytesOut = 192_400L,
+        approvalRemainingMs = 0L,
     )
 }

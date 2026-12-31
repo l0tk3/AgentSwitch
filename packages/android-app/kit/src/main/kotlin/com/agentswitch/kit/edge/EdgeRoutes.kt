@@ -173,6 +173,29 @@ suspend fun AgentSwitchAPI.edgeLocalApprovalDecide(
         EdgeLocalApprovalDecisionReply.serializer(),
     )
 
+/** Phone-only jump-host tunnel control routes (`Edge-v1b-Contract-7846.md` §3.2). */
+suspend fun AgentSwitchAPI.edgeTunnelAccept(
+    tunnelId: String,
+    request: EdgeTunnelAcceptRequest,
+): EdgeTunnelAcceptReply =
+    post(
+        listOf("edge", "tunnels", tunnelId, "accept"),
+        request,
+        EdgeTunnelAcceptRequest.serializer(),
+        EdgeTunnelAcceptReply.serializer(),
+    )
+
+suspend fun AgentSwitchAPI.edgeTunnelClose(
+    tunnelId: String,
+    request: EdgeTunnelCloseRequest = EdgeTunnelCloseRequest(),
+): EdgeTunnelCloseReply =
+    post(
+        listOf("edge", "tunnels", tunnelId, "close"),
+        request,
+        EdgeTunnelCloseRequest.serializer(),
+        EdgeTunnelCloseReply.serializer(),
+    )
+
 /**
  * Authenticated reverse-SSE stream (`GET /edge/stream?after=S`).
  *
@@ -293,6 +316,34 @@ object EdgeStreamParser {
                     pairingEpoch = envelopePairingEpoch,
                 )
             }
+            "tunnel_open_requested" -> {
+                val req = decodeTunnelOpenRequest(
+                    payload = payload,
+                    envelope = obj,
+                    fallbackPairingEpoch = envelopePairingEpoch,
+                ) ?: return EdgeStreamEvent.Ignored(eventType, rawElement)
+                EdgeStreamEvent.TunnelOpenRequested(
+                    seq = seq,
+                    request = req,
+                    deviceId = envelopeDeviceId,
+                    pairingEpoch = envelopePairingEpoch,
+                )
+            }
+            "tunnel_closed", "tunnel_canceled", "tunnel_expired" -> {
+                val tunnelId = payload["tunnelId"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                    ?: obj["tunnelId"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                    ?: return EdgeStreamEvent.Ignored(eventType, rawElement)
+                val reason = payload["reason"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                    ?: payload["closeReason"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                    ?: eventType
+                EdgeStreamEvent.TunnelClosed(
+                    seq = seq,
+                    tunnelId = tunnelId,
+                    reason = reason,
+                    deviceId = envelopeDeviceId,
+                    pairingEpoch = envelopePairingEpoch,
+                )
+            }
             else -> {
                 EdgeStreamEvent.JobUpdated(
                     seq = seq,
@@ -335,5 +386,41 @@ object EdgeStreamParser {
         return runCatching {
             KitJson.decodeFromJsonElement(EdgePendingJob.serializer(), JsonObject(merged))
         }.getOrNull()
+    }
+
+    /**
+     * Strictly parses non-secret `tunnel_open_requested` metadata (`Edge-v1b-Contract-7846.md` §1.2, §3.2).
+     * Never reads or forwards any `attachToken` field from SSE.
+     */
+    private fun decodeTunnelOpenRequest(
+        payload: JsonObject,
+        envelope: JsonObject,
+        fallbackPairingEpoch: String?,
+    ): EdgeTunnelOpenRequest? {
+        val tunnelId = payload["tunnelId"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+            ?: envelope["tunnelId"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+            ?: return null
+        val pairingEpoch = payload["pairingEpoch"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+            ?: fallbackPairingEpoch.orEmpty()
+        val networkEpoch = payload["networkEpoch"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+            ?: envelope["networkEpoch"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+            ?: ""
+        val requesterName = payload["requesterName"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        val requesterLabel = payload["requesterLabel"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        val ttlSec = payload["ttlSec"]?.jsonPrimitive?.intOrNull ?: 300
+        val idleTimeoutSec = payload["idleTimeoutSec"]?.jsonPrimitive?.intOrNull ?: 180
+        val expiresAt = payload["expiresAt"]?.jsonPrimitive?.longOrNull ?: 0L
+        val dnsServer = payload["dnsServer"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+        return EdgeTunnelOpenRequest(
+            tunnelId = tunnelId,
+            pairingEpoch = pairingEpoch,
+            networkEpoch = networkEpoch,
+            requesterName = requesterName,
+            requesterLabel = requesterLabel,
+            ttlSec = ttlSec,
+            idleTimeoutSec = idleTimeoutSec,
+            expiresAt = expiresAt,
+            dnsServer = dnsServer,
+        )
     }
 }

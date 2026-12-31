@@ -463,6 +463,19 @@ sealed interface EdgeStreamEvent {
         override val deviceId: String? = null,
         override val pairingEpoch: String? = null,
     ) : EdgeStreamEvent
+    data class TunnelOpenRequested(
+        val seq: Long,
+        val request: EdgeTunnelOpenRequest,
+        override val deviceId: String? = null,
+        override val pairingEpoch: String? = null,
+    ) : EdgeStreamEvent
+    data class TunnelClosed(
+        val seq: Long,
+        val tunnelId: String,
+        val reason: String? = null,
+        override val deviceId: String? = null,
+        override val pairingEpoch: String? = null,
+    ) : EdgeStreamEvent
     data class Ignored(val eventType: String, val raw: JsonElement?) : EdgeStreamEvent
 }
 

@@ -5,7 +5,11 @@ import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
@@ -13,12 +17,16 @@ import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -39,6 +47,7 @@ import androidx.core.app.ActivityCompat
 import kotlinx.coroutines.delay
 import com.agentswitch.android.LocalAppModel
 import com.agentswitch.android.design.BarWord
+import com.agentswitch.android.design.DitherShadow
 import com.agentswitch.android.design.FormRow
 import com.agentswitch.android.design.FormSection
 import com.agentswitch.android.design.HairRule
@@ -48,6 +57,7 @@ import com.agentswitch.android.design.NavBar
 import com.agentswitch.android.design.SquareButton
 import com.agentswitch.android.design.Theme
 import com.agentswitch.android.design.code
+import com.agentswitch.android.design.floatingShadow
 import com.agentswitch.android.design.mono
 import com.agentswitch.android.design.plain
 import com.agentswitch.android.settings.NavRow
@@ -61,6 +71,8 @@ import com.agentswitch.kit.edge.EdgeNodeAllowList
 import com.agentswitch.kit.edge.EdgePendingJob
 import com.agentswitch.kit.edge.EdgeRiskLevel
 import com.agentswitch.kit.edge.EdgeRuntimeStatus
+import com.agentswitch.kit.edge.EdgeTunnelState
+import com.agentswitch.kit.edge.EdgeTunnelUiItem
 import com.agentswitch.kit.edge.EdgeUiSnapshot
 import java.time.Instant
 import java.time.ZoneId
@@ -266,6 +278,40 @@ internal fun EdgeSettingsPage(
                     FormRow(first = idx == 0) {
                         Text(id, Modifier.weight(1f), color = Theme.ink, style = code(13), maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Text("Running", color = Theme.busy, style = mono(12))
+                    }
+                }
+            }
+        }
+
+        val activeTunnels = edge.tunnelSnapshot.activeTunnels
+        if (activeTunnels.isNotEmpty()) {
+            FormSection(
+                "Active Jump Tunnels (${activeTunnels.size})",
+                footer = "Stopping a jump tunnel closes all proxied LAN connections immediately and never auto-reopens.",
+            ) {
+                activeTunnels.forEachIndexed { idx, tunnel ->
+                    FormRow(first = idx == 0) {
+                        Column(Modifier.weight(1f).padding(end = 10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                "${tunnel.requesterName} · ${tunnel.allowedSubnet}",
+                                color = Theme.ink,
+                                style = code(13, FontWeight.SemiBold),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                "${tunnel.requesterLabel} · ${tunnel.activeStreams} stream${if (tunnel.activeStreams == 1) "" else "s"}",
+                                color = Theme.secondaryInk,
+                                style = mono(12),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        SquareButton(
+                            word = "Stop",
+                            onClick = { edge.stopTunnel(tunnel.tunnelId) },
+                            destructive = true,
+                        )
                     }
                 }
             }
@@ -645,4 +691,199 @@ fun RemoteMacApprovalSheet(
             }
         }
     }
+}
+
+/**
+ * Foreground Jump Tunnel Approval Sheet (`Edge-v1b-Contract-7846.md` §1.1, Classic + Pixel dual-theme).
+ *
+ * Jump tunnels are default OFF / never auto-accepted. Displays requesting Mac name & terminal/session label,
+ * exact allowed private Wi-Fi subnet, requested duration (`ttlSec`) & idle timeout (`idleTimeoutSec`), optional
+ * DNS server, live approval countdown, and explicit **Allow** / **Deny** buttons.
+ */
+@Composable
+fun EdgeTunnelApprovalSheet(
+    tunnel: EdgeTunnelUiItem,
+    onAllow: () -> Unit,
+    onDeny: () -> Unit,
+) {
+    val classic = LocalLook.current.isClassic
+    var remainingMs by remember(tunnel.tunnelId) { mutableLongStateOf(tunnel.approvalRemainingMs.coerceAtLeast(0L)) }
+    LaunchedEffect(tunnel.tunnelId) {
+        while (remainingMs > 0L) {
+            delay(1_000L)
+            remainingMs = (remainingMs - 1_000L).coerceAtLeast(0L)
+        }
+    }
+    val expired = remainingMs <= 0L
+    val remainingSec = (remainingMs + 999L) / 1_000L
+
+    Column(Modifier.fillMaxSize().background(Theme.base)) {
+        NavBar(
+            title = "Jump Tunnel Approval",
+            leading = { BarWord("Deny", onDeny) },
+        )
+        Column(
+            Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
+                .padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 16.dp),
+        ) {
+            FormSection(
+                footer = "Jump tunnels are off by default. Nothing opens until you tap Allow, and locking or leaving AgentSwitch stops the tunnel immediately.",
+            ) {
+                FormRow(first = true) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            if (classic) "Temporary Wi-Fi Jump Tunnel" else "[JUMP TUNNEL REQUEST]",
+                            color = Theme.waiting,
+                            style = mono(12, FontWeight.SemiBold),
+                        )
+                        Text(
+                            "${tunnel.requesterName} requests TCP access to ${tunnel.allowedSubnet} over this phone's Wi-Fi.",
+                            color = Theme.ink,
+                            style = plain(15, FontWeight.Medium),
+                        )
+                    }
+                }
+            }
+
+            FormSection("Tunnel Scope") {
+                DetailField("Requesting Mac", tunnel.requesterName, first = true)
+                DetailField("Terminal / Session", tunnel.requesterLabel, monospace = true)
+                DetailField("Allowed Wi-Fi Subnet", tunnel.allowedSubnet, valueColor = Theme.ink, monospace = true)
+                tunnel.dnsServer?.let { dns ->
+                    DetailField("Wi-Fi DNS Server", dns, monospace = true)
+                }
+                DetailField("Duration Limit", formatSeconds(tunnel.ttlSec), monospace = true)
+                DetailField("Idle Timeout", formatSeconds(tunnel.idleTimeoutSec), monospace = true)
+                DetailField(
+                    "Approval Expires",
+                    if (expired) "Expired" else "${remainingSec}s remaining",
+                    valueColor = if (expired) Theme.failed else Theme.waiting,
+                    monospace = true,
+                )
+            }
+
+            if (expired) {
+                FormSection {
+                    NoteRow("This jump tunnel request has expired and will not activate.", first = true, color = Theme.failed)
+                }
+            }
+        }
+
+        HairRule()
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .background(Theme.base)
+                .navigationBarsPadding()
+                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+        ) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                SquareButton(
+                    word = "Deny",
+                    onClick = onDeny,
+                    modifier = Modifier.weight(1f),
+                    destructive = true,
+                )
+                SquareButton(
+                    word = if (expired) "Expired" else "Allow",
+                    onClick = onAllow,
+                    modifier = Modifier.weight(1f),
+                    prominent = true,
+                    enabled = !expired,
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Persistent top banner shown while a jump tunnel is active (`Edge-v1b-Contract-7846.md` §1.1, Classic + Pixel).
+ * Tapping **Stop** tears down the tunnel immediately and never auto-reopens.
+ */
+@Composable
+fun EdgeActiveTunnelBanner(
+    tunnel: EdgeTunnelUiItem,
+    onStop: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val classic = LocalLook.current.isClassic
+    val shape = RoundedCornerShape(if (classic) 14.dp else 0.dp)
+    val stateLabel = when (tunnel.state) {
+        EdgeTunnelState.ACTIVE -> "${tunnel.activeStreams} stream${if (tunnel.activeStreams == 1) "" else "s"}"
+        else -> "Connecting…"
+    }
+
+    Box(
+        modifier
+            .fillMaxWidth()
+            .statusBarsPadding()
+            .padding(start = 16.dp, end = 16.dp, top = 6.dp),
+        contentAlignment = Alignment.TopCenter,
+    ) {
+        Box(Modifier.widthIn(max = 480.dp)) {
+            if (!classic) DitherShadow(Modifier.matchParentSize().offset(4.dp, 4.dp))
+            Row(
+                (if (classic) {
+                    Modifier
+                        .floatingShadow(shape)
+                        .background(Theme.panel, shape)
+                        .border(1.dp, Theme.waiting.copy(alpha = 0.45f), shape)
+                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                } else {
+                    Modifier
+                        .background(Theme.base)
+                        .border(1.dp, Theme.ink)
+                        .padding(horizontal = 10.dp, vertical = 7.dp)
+                }),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        if (classic) "Jump Tunnel · ${tunnel.requesterName}" else "[TUNNEL · ${tunnel.requesterName}]",
+                        color = Theme.waiting,
+                        style = mono(11, FontWeight.SemiBold),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        "${tunnel.allowedSubnet} · $stateLabel",
+                        color = Theme.ink,
+                        style = code(12),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Box(
+                    Modifier
+                        .background(Theme.failed, RoundedCornerShape(if (classic) 8.dp else 0.dp))
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            role = Role.Button,
+                            onClick = onStop,
+                        )
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        if (classic) "Stop" else "STOP",
+                        color = Theme.base,
+                        style = mono(12, FontWeight.SemiBold),
+                    )
+                }
+            }
+        }
+    }
+}
+
+private fun formatSeconds(sec: Int): String = when {
+    sec >= 60 && sec % 60 == 0 -> "${sec / 60}m (${sec}s)"
+    sec >= 60 -> "${sec / 60}m ${sec % 60}s (${sec}s)"
+    else -> "${sec}s"
 }

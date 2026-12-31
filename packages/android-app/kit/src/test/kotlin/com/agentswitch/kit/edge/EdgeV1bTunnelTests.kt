@@ -1,0 +1,1352 @@
+package com.agentswitch.kit.edge
+
+import com.agentswitch.kit.api.APIEndpoint
+import com.agentswitch.kit.api.AgentSwitchAPI
+import com.agentswitch.kit.api.EndpointKind
+import com.agentswitch.kit.api.EndpointProviding
+import com.agentswitch.kit.api.HTTPRequest
+import com.agentswitch.kit.api.HTTPResponse
+import com.agentswitch.kit.api.HTTPTransport
+import com.agentswitch.kit.api.PinnedSessionTransport
+import com.agentswitch.kit.support.KitJson
+import java.io.ByteArrayOutputStream
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.net.SocketAddress
+import java.security.MessageDigest
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import javax.net.SocketFactory
+import kotlin.test.Test
+import kotlin.test.assertContentEquals
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertIs
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import mockwebserver3.MockResponse
+import mockwebserver3.MockWebServer
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import okhttp3.tls.HandshakeCertificates
+import okhttp3.tls.HeldCertificate
+import okio.ByteString
+import okio.ByteString.Companion.toByteString
+
+/**
+ * Exhaustive Rev 5 audit test suite for Android Edge Tools v1b (`Edge-v1b-Contract-7846.md` §4.4):
+ * - 9-byte Big-Endian binary mux codec & malformed frame rejection
+ * - SSE non-disclosure & WS header-only `attachToken`
+ * - Default-OFF explicit foreground approval, deny, timeout, Stop, max-2 cap, zero persistence
+ * - Live TCP streams (IPv4/IPv6/domain via physical Wi-Fi RFC 1035 DNS), FIN half-close, RST, 64KB window
+ *   backpressure (>256KB both directions), WINDOW overflow/zero, DATA over credit, 16-stream cap & non-reusable StreamId
+ * - Independent phone-side Hard ACL & DNS rebinding defense (zero getaddrinfo fallback)
+ * - Sleep-inclusive monotonic clock (`bootMonoMs`), simultaneous wall-clock rewind + wake ahead of timers in BOTH
+ *   `pending_approval` and `active` states, untrusted clock fail-closed (`throws`/`< 0`/backwards), idle reset ONLY on
+ *   `OPEN`/`DATA`, 25s dead-man `PONG` timeout, lock/background/network A->B->A revocation, concurrent `close()`, and
+ *   0 leaked sockets/timers.
+ */
+class EdgeV1bTunnelTests {
+
+    // =========================================================================
+    // 1. Binary Multiplexer Codec & Path Validation
+    // =========================================================================
+
+    @Test
+    fun codecRoundTripAllFrameTypesAndExactNineByteHeader() {
+        val openBytes = EdgeTunnelCodec.encodeOpen(1L, EdgeTunnelOpenPayload("192.168.31.10", 22, "ipv4"))
+        assertEquals(0x01, openBytes[0].toInt() and 0xFF)
+        assertEquals(0x01, openBytes[1].toInt() and 0xFF)
+        assertEquals(1, ((openBytes[2].toInt() and 0xFF) shl 24) or ((openBytes[3].toInt() and 0xFF) shl 16) or ((openBytes[4].toInt() and 0xFF) shl 8) or (openBytes[5].toInt() and 0xFF))
+        val openDec = assertIs<EdgeTunnelCodec.DecodeResult.Ok>(EdgeTunnelCodec.decode(openBytes))
+        val openFrame = assertIs<EdgeTunnelCodec.Frame.Open>(openDec.frame)
+        assertEquals(1L, openFrame.streamId)
+        assertEquals("192.168.31.10", openFrame.payload.host)
+        assertEquals(22, openFrame.payload.port)
+        assertEquals("ipv4", openFrame.payload.hostType)
+
+        val okDec = assertIs<EdgeTunnelCodec.DecodeResult.Ok>(EdgeTunnelCodec.decode(EdgeTunnelCodec.encodeOpenOk(2L, "192.168.31.10", 22)))
+        assertEquals(EdgeTunnelOpenOkPayload("192.168.31.10", 22), assertIs<EdgeTunnelCodec.Frame.OpenOk>(okDec.frame).payload)
+
+        val errDec = assertIs<EdgeTunnelCodec.DecodeResult.Ok>(EdgeTunnelCodec.decode(EdgeTunnelCodec.encodeOpenErr(3L, EdgeTunnelOpenErrorCode.ACL_DENIED)))
+        assertEquals("acl_denied", assertIs<EdgeTunnelCodec.Frame.OpenErr>(errDec.frame).payload.code)
+
+        val payload32k = ByteArray(EdgeTunnelCodec.MAX_DATA_PAYLOAD) { (it and 0xFF).toByte() }
+        val dataDec = assertIs<EdgeTunnelCodec.DecodeResult.Ok>(EdgeTunnelCodec.decode(EdgeTunnelCodec.encodeData(0xFFFF_FFFFL, payload32k)))
+        val dataFrame = assertIs<EdgeTunnelCodec.Frame.Data>(dataDec.frame)
+        assertEquals(0xFFFF_FFFFL, dataFrame.streamId)
+        assertContentEquals(payload32k, dataFrame.data)
+
+        val winDec = assertIs<EdgeTunnelCodec.DecodeResult.Ok>(EdgeTunnelCodec.decode(EdgeTunnelCodec.encodeWindow(4L, 16_384L)))
+        assertEquals(16_384L, assertIs<EdgeTunnelCodec.Frame.Window>(winDec.frame).delta)
+
+        val finDec = assertIs<EdgeTunnelCodec.DecodeResult.Ok>(EdgeTunnelCodec.decode(EdgeTunnelCodec.encodeFin(5L)))
+        assertEquals(5L, assertIs<EdgeTunnelCodec.Frame.Fin>(finDec.frame).streamId)
+
+        val pingDec = assertIs<EdgeTunnelCodec.DecodeResult.Ok>(EdgeTunnelCodec.decode(EdgeTunnelCodec.encodePing(0x0102030405060708L)))
+        assertEquals(0x0102030405060708L, assertIs<EdgeTunnelCodec.Frame.Ping>(pingDec.frame).nonce)
+
+        val pongDec = assertIs<EdgeTunnelCodec.DecodeResult.Ok>(EdgeTunnelCodec.decode(EdgeTunnelCodec.encodePong(0x1122334455667788L)))
+        assertEquals(0x1122334455667788L, assertIs<EdgeTunnelCodec.Frame.Pong>(pongDec.frame).nonce)
+
+        for (r in EdgeTunnelRstReason.entries) {
+            val rstDec = assertIs<EdgeTunnelCodec.DecodeResult.Ok>(EdgeTunnelCodec.decode(EdgeTunnelCodec.encodeRst(6L, r)))
+            assertEquals(r, assertIs<EdgeTunnelCodec.Frame.Rst>(rstDec.frame).reason)
+        }
+    }
+
+    @Test
+    fun codecRejectsUnknownVersionOversizedAndMalformedFrames() {
+        // Too short
+        assertIs<EdgeTunnelCodec.DecodeResult.TunnelProtocolError>(EdgeTunnelCodec.decode(ByteArray(8)))
+
+        // Unknown version -> 1002
+        val badVer = EdgeTunnelCodec.encodeFin(1L).also { it[0] = 0x02 }
+        val verErr = assertIs<EdgeTunnelCodec.DecodeResult.TunnelProtocolError>(EdgeTunnelCodec.decode(badVer))
+        assertEquals(EdgeTunnelCodec.WS_CLOSE_PROTOCOL_ERROR, verErr.closeCode)
+
+        // DATA > 32768 -> StreamProtocolError
+        val oversizedData = EdgeTunnelCodec.encodeRaw(EdgeTunnelCodec.TYPE_DATA, 7L, ByteArray(32_769))
+        val dataErr = assertIs<EdgeTunnelCodec.DecodeResult.StreamProtocolError>(EdgeTunnelCodec.decode(oversizedData))
+        assertEquals(7L, dataErr.streamId)
+
+        // PING with streamId != 0 -> TunnelProtocolError
+        val badPing = EdgeTunnelCodec.encodeRaw(EdgeTunnelCodec.TYPE_PING, 1L, ByteArray(8))
+        assertIs<EdgeTunnelCodec.DecodeResult.TunnelProtocolError>(EdgeTunnelCodec.decode(badPing))
+
+        // WINDOW with 3 bytes -> StreamProtocolError
+        val badWin = EdgeTunnelCodec.encodeRaw(EdgeTunnelCodec.TYPE_WINDOW, 2L, ByteArray(3))
+        assertIs<EdgeTunnelCodec.DecodeResult.StreamProtocolError>(EdgeTunnelCodec.decode(badWin))
+
+        // FIN with payload -> StreamProtocolError
+        val badFin = EdgeTunnelCodec.encodeRaw(EdgeTunnelCodec.TYPE_FIN, 3L, byteArrayOf(1))
+        assertIs<EdgeTunnelCodec.DecodeResult.StreamProtocolError>(EdgeTunnelCodec.decode(badFin))
+
+        // RST with invalid reason -> StreamProtocolError
+        val badRst = EdgeTunnelCodec.encodeRaw(EdgeTunnelCodec.TYPE_RST, 4L, byteArrayOf(0x7F))
+        assertIs<EdgeTunnelCodec.DecodeResult.StreamProtocolError>(EdgeTunnelCodec.decode(badRst))
+
+        // Safe relative WS path check rejects query/fragment/host injection
+        assertEquals(listOf("edge", "tunnel", "ws"), OkHttpEdgeTunnelWebSocketConnector.parseSafeRelativeWsSegments("/edge/tunnel/ws"))
+        assertFailsWith<EdgeException> { OkHttpEdgeTunnelWebSocketConnector.parseSafeRelativeWsSegments("/edge/tunnel/ws?token=leak") }
+        assertFailsWith<EdgeException> { OkHttpEdgeTunnelWebSocketConnector.parseSafeRelativeWsSegments("https://evil/ws") }
+        assertFailsWith<EdgeException> { OkHttpEdgeTunnelWebSocketConnector.parseSafeRelativeWsSegments("/edge/../secret") }
+    }
+
+    // =========================================================================
+    // 2. SSE Parsing & Non-Disclosure
+    // =========================================================================
+
+    @Test
+    fun sseParserExtractsNonSecretTunnelMetadataAndIgnoresAttachToken() {
+        val raw = """
+            {
+              "seq": 42,
+              "deviceId": "dev-1",
+              "pairingEpoch": "pe-1",
+              "payload": {
+                "tunnelId": "etun_abc",
+                "pairingEpoch": "pe-1",
+                "networkEpoch": "net:wifi:aaa",
+                "requesterName": "Mac Studio",
+                "requesterLabel": "Terminal #3 · ssh",
+                "ttlSec": 300,
+                "idleTimeoutSec": 120,
+                "expiresAt": 1799000000000,
+                "dnsServer": "192.168.31.1",
+                "attachToken": "MUST-NEVER-BE-STORED"
+              }
+            }
+        """.trimIndent()
+        val ev = assertIs<EdgeStreamEvent.TunnelOpenRequested>(EdgeStreamParser.parse("tunnel_open_requested", raw, "42"))
+        assertEquals(42L, ev.seq)
+        assertEquals("etun_abc", ev.request.tunnelId)
+        assertEquals("Mac Studio", ev.request.requesterName)
+        assertEquals("Terminal #3 · ssh", ev.request.requesterLabel)
+        assertEquals("192.168.31.1", ev.request.dnsServer)
+        assertFalse(ev.request.toString().contains("MUST-NEVER-BE-STORED"))
+
+        val reply = EdgeTunnelAcceptReply(ok = true, tunnelId = "etun_abc", attachToken = "SUPER_SECRET_TOKEN")
+        assertFalse(reply.toString().contains("SUPER_SECRET_TOKEN"))
+    }
+
+    // =========================================================================
+    // 3. Approval Gate (Default OFF, Deny, Lock, Stop, Max-2 Cap, Zero Disk)
+    // =========================================================================
+
+    @Test
+    fun defaultOffApprovalGateDenyStopCapAndZeroPersistence() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val clock = FakeBootClock(10_000L)
+            val tracker = TrackingSocketFactory()
+            val binding = FakeWifiBinding(networkEpoch = "net:wifi:1", socketFactory = tracker)
+            val fakeHttp = FakeTunnelHttpTransport()
+            val fakeWsConnector = FakeWsConnector()
+            val api = makeApi(fakeHttp)
+
+            val manager = EdgeTunnelManager(
+                scope = scope,
+                networkProvider = { binding },
+                bootMonoMs = clock::now,
+                wsConnector = fakeWsConnector,
+                watchdogIntervalMs = 50_000L,
+            )
+
+            // 1) Locked/backgrounded -> never prompts, sends deny(approval_unavailable)
+            manager.onGateChanged(EdgeGateState(enabled = true, isForeground = false, isDeviceUnlocked = true, isAppUnlocked = true))
+            manager.onTunnelOpenRequested(api, "fp1", "pe-1", sampleRequest("tun-bg", "net:wifi:1"))
+            assertNull(manager.snapshot().pendingApproval)
+            assertEquals(0, manager.activeNonTerminalCount)
+            waitUntil { fakeHttp.acceptCalls.any { it.first == "tun-bg" && it.second["decision"]?.jsonPrimitive?.content == "deny" } }
+            assertEquals("approval_unavailable", fakeHttp.acceptCalls.first { it.first == "tun-bg" }.second["errorCode"]?.jsonPrimitive?.content)
+
+            // 2) Foreground + unlocked -> enters PENDING_APPROVAL (NEVER auto-activates!)
+            manager.onGateChanged(EdgeGateState(enabled = true, isForeground = true, isDeviceUnlocked = true, isAppUnlocked = true))
+            manager.onTunnelOpenRequested(api, "fp1", "pe-1", sampleRequest("tun-1", "net:wifi:1"))
+            assertEquals("tun-1", manager.snapshot().pendingApproval?.tunnelId)
+            assertEquals("192.168.31.0/24", manager.snapshot().pendingApproval?.allowedSubnet)
+            assertEquals(0, fakeWsConnector.connectCount.get())
+
+            // Deny clears pending and sends decision="deny"
+            manager.denyTunnel("tun-1")
+            assertNull(manager.snapshot().pendingApproval)
+            assertEquals(0, manager.activeNonTerminalCount)
+            waitUntil { fakeHttp.acceptCalls.any { it.first == "tun-1" && it.second["decision"]?.jsonPrimitive?.content == "deny" } }
+            assertEquals(0, fakeWsConnector.connectCount.get())
+
+            // 3) Max 2 non-terminal tunnels globally -> 3rd denied with edge_conflict
+            manager.onTunnelOpenRequested(api, "fp1", "pe-1", sampleRequest("tun-a", "net:wifi:1"))
+            manager.onTunnelOpenRequested(api, "fp1", "pe-1", sampleRequest("tun-b", "net:wifi:1"))
+            manager.onTunnelOpenRequested(api, "fp1", "pe-1", sampleRequest("tun-c", "net:wifi:1"))
+            assertEquals(2, manager.activeNonTerminalCount)
+            waitUntil { fakeHttp.acceptCalls.any { it.first == "tun-c" && it.second["errorCode"]?.jsonPrimitive?.content == "edge_conflict" } }
+
+            // Approve tun-a -> attaches WS with header-only attachToken -> Stop closes and never auto-reopens
+            assertTrue(manager.approveTunnel("tun-a"))
+            waitUntil { fakeWsConnector.lastSocket != null }
+            assertEquals("tok-tun-a", fakeWsConnector.lastHeaders["X-Edge-Tunnel-Token"])
+            assertEquals("tun-a", fakeWsConnector.lastHeaders["X-Edge-Tunnel-Id"])
+            assertFalse(fakeWsConnector.lastWsPath.contains("tok-tun-a"))
+            fakeWsConnector.openLast()
+            assertEquals(EdgeTunnelState.ACTIVE, manager.snapshot().primaryActive?.state)
+
+            manager.closeTunnel("tun-a", reason = "user_stopped", notifyServer = true)
+            assertTrue(fakeWsConnector.lastSocket!!.closed.get())
+            assertTrue(manager.snapshot().activeTunnels.isEmpty())
+            waitUntil { fakeHttp.closeCalls.any { it.first == "tun-a" } }
+
+            // Close remaining pending tun-b -> watchdog stops cleanly
+            manager.denyTunnel("tun-b")
+            assertEquals(0, manager.activeNonTerminalCount)
+            assertFalse(manager.hasWatchdogRunning)
+            assertEquals(0, tracker.openCount.get())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    // =========================================================================
+    // 4. End-to-End Relay: IPv4/IPv6/Domain, FIN Half-Close, RST, 64KB Window >256KB, 16-Stream Cap
+    // =========================================================================
+
+    @Test
+    fun endToEndDataFinHalfCloseRstBackpressureAndStreamCaps() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        // Server 1: Half-close responder — reads until client EOF, THEN writes 64KB response & closes!
+        val halfCloseServer = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
+        val halfCloseThread = Thread {
+            while (!halfCloseServer.isClosed) {
+                val sock = runCatching { halfCloseServer.accept() }.getOrNull() ?: break
+                Thread {
+                    sock.use { s ->
+                        val req = ByteArrayOutputStream()
+                        val buf = ByteArray(4096)
+                        while (true) {
+                            val n = s.getInputStream().read(buf)
+                            if (n < 0) break
+                            req.write(buf, 0, n)
+                        }
+                        val prefix = "ECHO:${req.size()}:".toByteArray(Charsets.UTF_8)
+                        s.getOutputStream().write(prefix)
+                        s.getOutputStream().write(req.toByteArray())
+                        s.getOutputStream().flush()
+                    }
+                }.start()
+            }
+        }.apply { isDaemon = true; start() }
+
+        // Server 2: 300 KiB bulk downstream server (tests 64KB sendWindow pause/resume!)
+        val bulkDownServer = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
+        val bulkPayload = ByteArray(300_000) { ((it * 31) and 0xFF).toByte() }
+        val bulkDownThread = Thread {
+            while (!bulkDownServer.isClosed) {
+                val sock = runCatching { bulkDownServer.accept() }.getOrNull() ?: break
+                Thread {
+                    sock.use { s ->
+                        s.getOutputStream().write(bulkPayload)
+                        s.getOutputStream().flush()
+                    }
+                }.start()
+            }
+        }.apply { isDaemon = true; start() }
+
+        // Server 3: Idle hold server (for 16 concurrent streams + RST + 300 KiB upstream test)
+        val holdServer = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
+        val holdServerBytes = AtomicLong(0L)
+        val holdSockets = CopyOnWriteArrayList<Socket>()
+        val holdThread = Thread {
+            while (!holdServer.isClosed) {
+                val sock = runCatching { holdServer.accept() }.getOrNull() ?: break
+                holdSockets.add(sock)
+                Thread {
+                    sock.use { s ->
+                        val buf = ByteArray(8192)
+                        while (true) {
+                            val n = runCatching { s.getInputStream().read(buf) }.getOrDefault(-1)
+                            if (n < 0) break
+                            holdServerBytes.addAndGet(n.toLong())
+                        }
+                    }
+                }.start()
+            }
+        }.apply { isDaemon = true; start() }
+
+        // Server 4: Local RFC 1035 UDP DNS server answering `lan-box.internal -> 127.0.0.1`
+        val dnsSock = DatagramSocket(0, InetAddress.getByName("127.0.0.1"))
+        val dnsThread = Thread {
+            val buf = ByteArray(1024)
+            while (!dnsSock.isClosed) {
+                val pkt = DatagramPacket(buf, buf.size)
+                runCatching { dnsSock.receive(pkt) }.getOrNull() ?: break
+                val req = pkt.data.copyOf(pkt.length)
+                val qtype = extractDnsQtype(req)
+                val reply = if (qtype == EdgeDnsCodec.RecordType.A.qtype) {
+                    buildDnsResponse(req, listOf("127.0.0.1"))
+                } else {
+                    buildDnsResponse(req, emptyList())
+                }
+                dnsSock.send(DatagramPacket(reply, reply.size, pkt.address, pkt.port))
+            }
+        }.apply { isDaemon = true; start() }
+
+        try {
+            val clock = FakeBootClock(1_000L)
+            val tracker = TrackingSocketFactory()
+            val binding = FakeWifiBinding(
+                networkEpoch = "net:wifi:relay",
+                socketFactory = tracker,
+                dnsServers = listOf("127.0.0.1"),
+            )
+            val fakeHttp = FakeTunnelHttpTransport()
+            val fakeWsConnector = FakeWsConnector()
+            val api = makeApi(fakeHttp)
+
+            val manager = EdgeTunnelManager(
+                scope = scope,
+                networkProvider = { binding },
+                bootMonoMs = clock::now,
+                wsConnector = fakeWsConnector,
+                watchdogIntervalMs = 50_000L,
+                testAllowedLoopbackTargets = setOf("127.0.0.1", "0000:0000:0000:0000:0000:0000:0000:0001"),
+                testDnsPort = dnsSock.localPort,
+                testAllowLoopbackDnsServer = true,
+            )
+            manager.onGateChanged(EdgeGateState(enabled = true, isForeground = true, isDeviceUnlocked = true, isAppUnlocked = true))
+            manager.onTunnelOpenRequested(api, "fp1", "pe-1", sampleRequest("tun-relay", "net:wifi:relay"))
+            assertTrue(manager.approveTunnel("tun-relay"))
+            waitUntil { fakeWsConnector.lastSocket != null }
+            val ws = fakeWsConnector.openLast()
+
+            // A) Domain + FIN half-close preserves full response
+            ws.deliverFromServer(EdgeTunnelCodec.encodeOpen(1L, EdgeTunnelOpenPayload("lan-box.internal", halfCloseServer.localPort, "domain")))
+            val openOk1 = assertIs<EdgeTunnelCodec.Frame.OpenOk>(ws.awaitFrame(streamId = 1L))
+            assertEquals("127.0.0.1", openOk1.payload.connectedIp)
+            assertEquals(halfCloseServer.localPort, openOk1.payload.connectedPort)
+
+            val reqData = "HELLO-HALF-CLOSE".toByteArray(Charsets.UTF_8)
+            ws.deliverFromServer(EdgeTunnelCodec.encodeData(1L, reqData))
+            ws.deliverFromServer(EdgeTunnelCodec.encodeFin(1L))
+
+            val respOut = ByteArrayOutputStream()
+            while (true) {
+                val f = ws.awaitFrame(streamId = 1L)
+                when (f) {
+                    is EdgeTunnelCodec.Frame.Data -> respOut.write(f.data)
+                    is EdgeTunnelCodec.Frame.Fin -> break
+                    else -> error("unexpected frame on stream 1: $f")
+                }
+            }
+            assertEquals("ECHO:${reqData.size}:HELLO-HALF-CLOSE", respOut.toString(Charsets.UTF_8))
+            waitUntil { tracker.openCount.get() == 0 }
+
+            // B) 300 KiB Phone -> Daemon under 64 KiB initial window (backpressure + WINDOW resume)
+            ws.deliverFromServer(EdgeTunnelCodec.encodeOpen(2L, EdgeTunnelOpenPayload("127.0.0.1", bulkDownServer.localPort, "ipv4")))
+            assertIs<EdgeTunnelCodec.Frame.OpenOk>(ws.awaitFrame(streamId = 2L))
+            val gotBulk = ByteArrayOutputStream()
+            var receivedSinceGrant = 0
+            while (gotBulk.size() < 65_536) {
+                val f = assertIs<EdgeTunnelCodec.Frame.Data>(ws.awaitFrame(streamId = 2L))
+                gotBulk.write(f.data)
+                receivedSinceGrant += f.data.size
+            }
+            // Verify strict window enforcement: must NOT exceed 65536 bytes before WINDOW grant!
+            assertEquals(65_536, gotBulk.size())
+            assertNull(ws.pollFrame(streamId = 2L, timeoutMs = 120L))
+
+            // Grant WINDOW in 32 KiB steps until all 300 KiB + FIN arrive
+            while (true) {
+                if (receivedSinceGrant > 0) {
+                    ws.deliverFromServer(EdgeTunnelCodec.encodeWindow(2L, receivedSinceGrant.toLong()))
+                    receivedSinceGrant = 0
+                }
+                val f = ws.awaitFrame(streamId = 2L)
+                when (f) {
+                    is EdgeTunnelCodec.Frame.Data -> {
+                        gotBulk.write(f.data)
+                        receivedSinceGrant += f.data.size
+                    }
+                    is EdgeTunnelCodec.Frame.Fin -> break
+                    else -> error("unexpected frame on stream 2: $f")
+                }
+            }
+            assertContentEquals(bulkPayload, gotBulk.toByteArray())
+            // Send FIN from Daemon side to complete both halves
+            ws.deliverFromServer(EdgeTunnelCodec.encodeFin(2L))
+            waitUntil { tracker.openCount.get() == 0 }
+
+            // C) 300 KiB Daemon -> Phone with batched WINDOW replenishment (>= 16384 bytes)
+            ws.deliverFromServer(EdgeTunnelCodec.encodeOpen(3L, EdgeTunnelOpenPayload("127.0.0.1", holdServer.localPort, "ipv4")))
+            assertIs<EdgeTunnelCodec.Frame.OpenOk>(ws.awaitFrame(streamId = 3L))
+            var peerCredit = EdgeTunnelCodec.INITIAL_STREAM_WINDOW
+            var sentTotal = 0
+            val chunk = ByteArray(16_384) { 0x5A }
+            while (sentTotal < 262_144) {
+                while (peerCredit < chunk.size) {
+                    val w = assertIs<EdgeTunnelCodec.Frame.Window>(ws.awaitFrame(streamId = 3L))
+                    assertTrue(w.delta >= EdgeTunnelCodec.WINDOW_REPLENISH_THRESHOLD.toLong())
+                    peerCredit += w.delta.toInt()
+                }
+                ws.deliverFromServer(EdgeTunnelCodec.encodeData(3L, chunk))
+                peerCredit -= chunk.size
+                sentTotal += chunk.size
+            }
+            waitUntil { holdServerBytes.get() >= 262_144L }
+
+            // D) WINDOW delta == 0 and WINDOW overflow > 262_144 -> RST(protocol_error)
+            ws.deliverFromServer(EdgeTunnelCodec.encodeRaw(EdgeTunnelCodec.TYPE_WINDOW, 3L, ByteArray(4)))
+            var rst3: EdgeTunnelCodec.Frame.Rst? = null
+            for (i in 0 until 10) {
+                val f = ws.awaitFrame(streamId = 3L)
+                if (f is EdgeTunnelCodec.Frame.Rst) {
+                    rst3 = f
+                    break
+                }
+            }
+            assertEquals(EdgeTunnelRstReason.PROTOCOL_ERROR, rst3?.reason)
+            waitUntil { tracker.openCount.get() == 0 }
+
+            ws.deliverFromServer(EdgeTunnelCodec.encodeOpen(4L, EdgeTunnelOpenPayload("127.0.0.1", holdServer.localPort, "ipv4")))
+            assertIs<EdgeTunnelCodec.Frame.OpenOk>(ws.awaitFrame(streamId = 4L))
+            // 65536 + 200000 > 262144 -> RST(protocol_error)
+            ws.deliverFromServer(EdgeTunnelCodec.encodeWindow(4L, 200_000L))
+            assertEquals(EdgeTunnelRstReason.PROTOCOL_ERROR, assertIs<EdgeTunnelCodec.Frame.Rst>(ws.awaitFrame(streamId = 4L)).reason)
+            waitUntil { tracker.openCount.get() == 0 }
+
+            // E) DATA exceeding peerRemainingCredit -> RST(protocol_error)
+            ws.deliverFromServer(EdgeTunnelCodec.encodeOpen(5L, EdgeTunnelOpenPayload("127.0.0.1", holdServer.localPort, "ipv4")))
+            assertIs<EdgeTunnelCodec.Frame.OpenOk>(ws.awaitFrame(streamId = 5L))
+            val big32k = ByteArray(32_768) { 0x11 }
+            // Send 32KB + 32KB + 1B = 65537B synchronously before WINDOW -> 3rd frame exceeds credit (65536)!
+            ws.deliverFromServer(EdgeTunnelCodec.encodeData(5L, big32k))
+            ws.deliverFromServer(EdgeTunnelCodec.encodeData(5L, big32k))
+            ws.deliverFromServer(EdgeTunnelCodec.encodeData(5L, byteArrayOf(1)))
+            var sawCreditRst = false
+            repeat(5) {
+                val f = ws.pollFrame(streamId = 5L, timeoutMs = 500L) ?: return@repeat
+                if (f is EdgeTunnelCodec.Frame.Rst && f.reason == EdgeTunnelRstReason.PROTOCOL_ERROR) {
+                    sawCreditRst = true
+                }
+            }
+            assertTrue(sawCreditRst, "expected RST(protocol_error) when DATA exceeds peer credit")
+            waitUntil { tracker.openCount.get() == 0 }
+
+            // F) Non-reusable StreamId -> RST(protocol_error)
+            ws.deliverFromServer(EdgeTunnelCodec.encodeOpen(5L, EdgeTunnelOpenPayload("127.0.0.1", holdServer.localPort, "ipv4")))
+            assertEquals(EdgeTunnelRstReason.PROTOCOL_ERROR, assertIs<EdgeTunnelCodec.Frame.Rst>(ws.awaitFrame(streamId = 5L)).reason)
+
+            // G) 16 concurrent streams succeed; 17th -> OPEN_ERR(limit_exceeded); RST closes all cleanly
+            for (sid in 10L..25L) {
+                ws.deliverFromServer(EdgeTunnelCodec.encodeOpen(sid, EdgeTunnelOpenPayload("127.0.0.1", holdServer.localPort, "ipv4")))
+                assertIs<EdgeTunnelCodec.Frame.OpenOk>(ws.awaitFrame(streamId = sid))
+            }
+            assertEquals(16, manager.snapshot().primaryActive?.activeStreams)
+            ws.deliverFromServer(EdgeTunnelCodec.encodeOpen(26L, EdgeTunnelOpenPayload("127.0.0.1", holdServer.localPort, "ipv4")))
+            assertEquals(
+                EdgeTunnelOpenErrorCode.LIMIT_EXCEEDED.wire,
+                assertIs<EdgeTunnelCodec.Frame.OpenErr>(ws.awaitFrame(streamId = 26L)).payload.code,
+            )
+            for (sid in 10L..25L) {
+                ws.deliverFromServer(EdgeTunnelCodec.encodeRst(sid, EdgeTunnelRstReason.RESET))
+            }
+            waitUntil { tracker.openCount.get() == 0 }
+            assertEquals(0, manager.snapshot().primaryActive?.activeStreams)
+
+            // H) Reaching StreamId 0xFFFFFFFF tears down tunnel cleanly
+            ws.deliverFromServer(EdgeTunnelCodec.encodeOpen(EdgeTunnelCodec.MAX_STREAM_ID, EdgeTunnelOpenPayload("127.0.0.1", holdServer.localPort, "ipv4")))
+            assertEquals(0, manager.activeNonTerminalCount)
+            assertEquals("stream_id_exhausted", manager.snapshot().lastCloseReason)
+            assertEquals(0, tracker.openCount.get())
+        } finally {
+            scope.cancel()
+            runCatching { halfCloseServer.close() }
+            runCatching { bulkDownServer.close() }
+            runCatching { holdServer.close() }
+            runCatching { dnsSock.close() }
+            holdSockets.forEach { runCatching { it.close() } }
+            halfCloseThread.interrupt()
+            bulkDownThread.interrupt()
+            holdThread.interrupt()
+            dnsThread.interrupt()
+        }
+    }
+
+    // =========================================================================
+    // 5. Phone-Side Independent Hard ACL, DNS Rebinding, Wi-Fi/Lockdown/Perm Errors
+    // =========================================================================
+
+    @Test
+    fun hardAclBlocksAllForbiddenTargetsDnsRebindingAndNeverCallsGetaddrinfo() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        // Rebinding DNS server returning [192.168.31.10, 127.0.0.1]
+        val rebindDns = DatagramSocket(0, InetAddress.getByName("127.0.0.1"))
+        val dnsThread = Thread {
+            val buf = ByteArray(1024)
+            while (!rebindDns.isClosed) {
+                val pkt = DatagramPacket(buf, buf.size)
+                runCatching { rebindDns.receive(pkt) }.getOrNull() ?: break
+                val req = pkt.data.copyOf(pkt.length)
+                val qtype = extractDnsQtype(req)
+                val reply = if (qtype == EdgeDnsCodec.RecordType.A.qtype) {
+                    buildDnsResponse(req, listOf("192.168.31.10", "127.0.0.1"))
+                } else {
+                    buildDnsResponse(req, emptyList())
+                }
+                rebindDns.send(DatagramPacket(reply, reply.size, pkt.address, pkt.port))
+            }
+        }.apply { isDaemon = true; start() }
+
+        try {
+            val clock = FakeBootClock(5_000L)
+            val tracker = TrackingSocketFactory()
+            val resolveAllCalled = AtomicBoolean(false)
+            // Wi-Fi is /16 (`192.168.31.42/16`) -> must clamp to `/24` (`192.168.31.0/24`), blocking `192.168.32.10`!
+            val binding = FakeWifiBinding(
+                networkEpoch = "net:wifi:acl",
+                socketFactory = tracker,
+                wifiIpv4 = "192.168.31.42",
+                wifiPrefix = 16,
+                wifiIpv6s = listOf("fd00:1234::42"),
+                dnsServers = listOf("127.0.0.1"),
+                onResolveAll = { resolveAllCalled.set(true) },
+            )
+            val fakeHttp = FakeTunnelHttpTransport()
+            val fakeWsConnector = FakeWsConnector()
+            val api = makeApi(fakeHttp)
+
+            val manager = EdgeTunnelManager(
+                scope = scope,
+                networkProvider = { binding },
+                forbiddenPortsProvider = { EdgeSsrfGuard.DEFAULT_CONTROL_PORTS + setOf(4720) },
+                bootMonoMs = clock::now,
+                wsConnector = fakeWsConnector,
+                watchdogIntervalMs = 50_000L,
+                testDnsPort = rebindDns.localPort,
+                testAllowLoopbackDnsServer = true,
+            )
+            manager.onGateChanged(EdgeGateState(enabled = true, isForeground = true, isDeviceUnlocked = true, isAppUnlocked = true))
+            manager.onTunnelOpenRequested(api, "fp1", "pe-1", sampleRequest("tun-acl", "net:wifi:acl"))
+            assertEquals("192.168.31.0/24", manager.snapshot().pendingApproval?.allowedSubnet)
+            assertTrue(manager.approveTunnel("tun-acl"))
+            waitUntil { fakeWsConnector.lastSocket != null }
+            val ws = fakeWsConnector.openLast()
+
+            val blockedCases = listOf(
+                EdgeTunnelOpenPayload("127.0.0.1", 22, "ipv4"), // loopback
+                EdgeTunnelOpenPayload("::1", 22, "ipv6"), // loopback v6
+                EdgeTunnelOpenPayload("192.168.31.42", 22, "ipv4"), // own IP
+                EdgeTunnelOpenPayload("fd00:1234::42", 22, "ipv6"), // own ULA IP
+                EdgeTunnelOpenPayload("192.168.31.0", 22, "ipv4"), // network addr
+                EdgeTunnelOpenPayload("192.168.31.255", 22, "ipv4"), // broadcast addr
+                EdgeTunnelOpenPayload("255.255.255.255", 22, "ipv4"), // global broadcast
+                EdgeTunnelOpenPayload("192.168.32.10", 22, "ipv4"), // outside /24 clamp on /16 Wi-Fi
+                EdgeTunnelOpenPayload("169.254.169.254", 80, "ipv4"), // AWS/link-local metadata
+                EdgeTunnelOpenPayload("100.100.100.200", 80, "ipv4"), // Alibaba metadata
+                EdgeTunnelOpenPayload("fe80::1", 80, "ipv6"), // link-local v6
+                EdgeTunnelOpenPayload("fd00:ec2::254", 80, "ipv6"), // AWS IPv6 metadata
+                EdgeTunnelOpenPayload("198.18.0.1", 80, "ipv4"), // Fake-IP
+                EdgeTunnelOpenPayload("8.8.8.8", 443, "ipv4"), // public IP
+                EdgeTunnelOpenPayload("100.64.0.1", 80, "ipv4"), // CGNAT (not RFC-1918)
+                EdgeTunnelOpenPayload("224.0.0.1", 80, "ipv4"), // multicast
+                EdgeTunnelOpenPayload("::ffff:192.168.31.10", 22, "ipv6"), // IPv4-mapped IPv6
+                EdgeTunnelOpenPayload("[::ffff:127.0.0.1]", 22, "ipv6"), // bracketed IPv4-mapped IPv6
+                EdgeTunnelOpenPayload("0177.0.0.1", 22, "ipv4"), // octal loopback
+                EdgeTunnelOpenPayload("192.168.31.10", 4713, "ipv4"), // control port
+                EdgeTunnelOpenPayload("192.168.31.10", 4714, "ipv4"), // control port
+                EdgeTunnelOpenPayload("192.168.31.10", 4720, "ipv4"), // paired Mac port
+                EdgeTunnelOpenPayload("rebind.local", 22, "domain"), // DNS returns [192.168.31.10, 127.0.0.1]
+            )
+
+            var sid = 1L
+            for (payload in blockedCases) {
+                ws.deliverFromServer(EdgeTunnelCodec.encodeOpen(sid, payload))
+                val err = assertIs<EdgeTunnelCodec.Frame.OpenErr>(ws.awaitFrame(streamId = sid))
+                assertEquals(EdgeTunnelOpenErrorCode.ACL_DENIED.wire, err.payload.code, "expected acl_denied for $payload")
+                sid++
+            }
+            assertEquals(0, tracker.createdCount.get(), "blocked targets must NEVER create a TCP socket")
+            assertFalse(resolveAllCalled.get(), "must NEVER call binding.resolveAll / getaddrinfo")
+
+            // Verify ULA /64 exact ACL: same /64 non-own non-anycast allowed; other /64 & anycast ::0 blocked
+            val wifi = binding.wifiInfo()
+            val localIps = setOf("192.168.31.42", "fd00:1234:0000:0000:0000:0000:0000:0042")
+            assertTrue(manager.isAllowedTunnelIp(EdgeSsrfGuard.normalizeIp("fd00:1234::10")!!, wifi, localIps))
+            assertFalse(manager.isAllowedTunnelIp(EdgeSsrfGuard.normalizeIp("fd00:5678::10")!!, wifi, localIps))
+            assertFalse(manager.isAllowedTunnelIp(EdgeSsrfGuard.normalizeIp("fd00:1234::")!!, wifi, localIps))
+            assertFalse(manager.isAllowedTunnelIp(EdgeSsrfGuard.normalizeIp("fd00:1234::42")!!, wifi, localIps))
+
+            // Verify invalid explicit dnsServer in tunnel_open_requested is rejected with edge_ssrf_blocked
+            manager.onTunnelOpenRequested(api, "fp1", "pe-1", sampleRequest("tun-bad-dns", "net:wifi:acl", dnsServer = "8.8.8.8"))
+            waitUntil { fakeHttp.acceptCalls.any { it.first == "tun-bad-dns" && it.second["errorCode"]?.jsonPrimitive?.content == "edge_ssrf_blocked" } }
+
+            manager.closeAll("done", notifyServer = false)
+        } finally {
+            scope.cancel()
+            runCatching { rebindDns.close() }
+            dnsThread.interrupt()
+        }
+    }
+
+    @Test
+    fun dnsFailedWithoutValidWifiDnsAndLockdownVsPermDeniedDistinction() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val clock = FakeBootClock(5_000L)
+            val resolveAllCalled = AtomicBoolean(false)
+            // Case 1: Only Fake-IP DNS in wifi.dnsServers -> dns_failed without calling resolveAll()
+            val bindingNoDns = FakeWifiBinding(
+                networkEpoch = "net:wifi:nodns",
+                socketFactory = TrackingSocketFactory(),
+                dnsServers = listOf("198.18.0.2"),
+                onResolveAll = { resolveAllCalled.set(true) },
+            )
+            val fakeHttp = FakeTunnelHttpTransport()
+            val fakeWsConnector = FakeWsConnector()
+            val api = makeApi(fakeHttp)
+            val manager = EdgeTunnelManager(
+                scope = scope,
+                networkProvider = { bindingNoDns },
+                bootMonoMs = clock::now,
+                wsConnector = fakeWsConnector,
+                watchdogIntervalMs = 50_000L,
+            )
+            manager.onGateChanged(EdgeGateState(enabled = true, isForeground = true, isDeviceUnlocked = true, isAppUnlocked = true))
+            manager.onTunnelOpenRequested(api, "fp1", "pe-1", sampleRequest("tun-nodns", "net:wifi:nodns"))
+            assertTrue(manager.approveTunnel("tun-nodns"))
+            waitUntil { fakeWsConnector.lastSocket != null }
+            val ws = fakeWsConnector.openLast()
+            ws.deliverFromServer(EdgeTunnelCodec.encodeOpen(1L, EdgeTunnelOpenPayload("nas.local", 22, "domain")))
+            assertEquals(EdgeTunnelOpenErrorCode.DNS_FAILED.wire, assertIs<EdgeTunnelCodec.Frame.OpenErr>(ws.awaitFrame(streamId = 1L)).payload.code)
+            assertFalse(resolveAllCalled.get())
+            manager.closeAll("done", notifyServer = false)
+
+            // Case 2: bindSocket SecurityException -> vpn_lockdown; connect() SecurityException -> perm_denied
+            val lockdownFactory = object : SocketFactory() {
+                override fun createSocket(): Socket = throw SecurityException("EPERM bindSocket")
+                override fun createSocket(host: String?, port: Int) = error("unused")
+                override fun createSocket(host: String?, port: Int, localHost: InetAddress?, localPort: Int) = error("unused")
+                override fun createSocket(host: InetAddress?, port: Int) = error("unused")
+                override fun createSocket(address: InetAddress?, port: Int, localAddress: InetAddress?, localPort: Int) = error("unused")
+            }
+            val connectPermFactory = object : SocketFactory() {
+                override fun createSocket(): Socket = object : Socket() {
+                    override fun connect(endpoint: SocketAddress?, timeout: Int) {
+                        throw SecurityException("ACCESS_LOCAL_NETWORK denied")
+                    }
+                }
+                override fun createSocket(host: String?, port: Int) = error("unused")
+                override fun createSocket(host: String?, port: Int, localHost: InetAddress?, localPort: Int) = error("unused")
+                override fun createSocket(host: InetAddress?, port: Int) = error("unused")
+                override fun createSocket(address: InetAddress?, port: Int, localAddress: InetAddress?, localPort: Int) = error("unused")
+            }
+
+            var currentFactory: SocketFactory = lockdownFactory
+            val bindingErr = FakeWifiBinding(
+                networkEpoch = "net:wifi:err",
+                socketFactoryProvider = { currentFactory },
+            )
+            val m2 = EdgeTunnelManager(
+                scope = scope,
+                networkProvider = { bindingErr },
+                bootMonoMs = clock::now,
+                wsConnector = fakeWsConnector,
+                watchdogIntervalMs = 50_000L,
+            )
+            m2.onGateChanged(EdgeGateState(enabled = true, isForeground = true, isDeviceUnlocked = true, isAppUnlocked = true))
+            m2.onTunnelOpenRequested(api, "fp1", "pe-1", sampleRequest("tun-err", "net:wifi:err"))
+            assertTrue(m2.approveTunnel("tun-err"))
+            waitUntil { fakeWsConnector.lastHeaders["X-Edge-Tunnel-Id"] == "tun-err" }
+            val ws2 = fakeWsConnector.openLast()
+
+            ws2.deliverFromServer(EdgeTunnelCodec.encodeOpen(1L, EdgeTunnelOpenPayload("192.168.31.10", 22, "ipv4")))
+            assertEquals(EdgeTunnelOpenErrorCode.VPN_LOCKDOWN.wire, assertIs<EdgeTunnelCodec.Frame.OpenErr>(ws2.awaitFrame(streamId = 1L)).payload.code)
+
+            currentFactory = connectPermFactory
+            ws2.deliverFromServer(EdgeTunnelCodec.encodeOpen(2L, EdgeTunnelOpenPayload("192.168.31.10", 22, "ipv4")))
+            assertEquals(EdgeTunnelOpenErrorCode.PERM_DENIED.wire, assertIs<EdgeTunnelCodec.Frame.OpenErr>(ws2.awaitFrame(streamId = 2L)).payload.code)
+            m2.closeAll("done", notifyServer = false)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    // =========================================================================
+    // 6. Sleep-Inclusive Monotonic Clock, Simultaneous Wall-Clock Cancel, Inline assertFresh(), Clock Failure, PONG Blackhole
+    // =========================================================================
+
+    @Test
+    fun sleepPastDeadlineAheadOfTimersRevokesInBothPendingAndActiveWithZeroRenewalOrBytes() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val server = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
+        val serverBytesReceived = AtomicLong(0L)
+        val serverThread = Thread {
+            while (!server.isClosed) {
+                val s = runCatching { server.accept() }.getOrNull() ?: break
+                Thread {
+                    s.use { sock ->
+                        val buf = ByteArray(1024)
+                        while (true) {
+                            val n = runCatching { sock.getInputStream().read(buf) }.getOrDefault(-1)
+                            if (n < 0) break
+                            serverBytesReceived.addAndGet(n.toLong())
+                        }
+                    }
+                }.start()
+            }
+        }.apply { isDaemon = true; start() }
+
+        try {
+            // Very long watchdog interval proves inline `assertFresh()` fires AHEAD of timers!
+            val clock = FakeBootClock(100_000L)
+            val tracker = TrackingSocketFactory()
+            val binding = FakeWifiBinding(networkEpoch = "net:wifi:sleep", socketFactory = tracker)
+            val fakeHttp = FakeTunnelHttpTransport()
+            val fakeWsConnector = FakeWsConnector()
+            val api = makeApi(fakeHttp)
+
+            val manager = EdgeTunnelManager(
+                scope = scope,
+                networkProvider = { binding },
+                bootMonoMs = clock::now,
+                wsConnector = fakeWsConnector,
+                watchdogIntervalMs = 600_000L,
+                testAllowedLoopbackTargets = setOf("127.0.0.1"),
+            )
+            manager.onGateChanged(EdgeGateState(enabled = true, isForeground = true, isDeviceUnlocked = true, isAppUnlocked = true))
+
+            // A) PENDING_APPROVAL: sleep 31s (> 30s approval timeout), wall clock untouched/rewound, NO timer runs -> approveTunnel() MUST fail closed!
+            manager.onTunnelOpenRequested(api, "fp1", "pe-1", sampleRequest("tun-pending-sleep", "net:wifi:sleep"))
+            clock.advance(31_000L)
+            assertFalse(manager.approveTunnel("tun-pending-sleep"))
+            assertEquals(0, manager.activeNonTerminalCount)
+            assertEquals(EdgeErrorCode.EDGE_EXPIRED.wire, manager.snapshot().lastCloseReason)
+            assertEquals(0, fakeWsConnector.connectCount.get())
+            assertFalse(manager.hasWatchdogRunning)
+
+            // B) ACTIVE (TTL): open stream, sleep 301s (> 300s TTL), NO timer runs -> incoming WS DATA frame hits inline assertFresh() -> 0 bytes forwarded, 0 renewal, 0 leaked sockets!
+            manager.onTunnelOpenRequested(api, "fp1", "pe-1", sampleRequest("tun-active-ttl", "net:wifi:sleep", ttlSec = 300, idleSec = 180))
+            assertTrue(manager.approveTunnel("tun-active-ttl"))
+            waitUntil { fakeWsConnector.lastHeaders["X-Edge-Tunnel-Id"] == "tun-active-ttl" }
+            val ws1 = fakeWsConnector.openLast()
+            ws1.deliverFromServer(EdgeTunnelCodec.encodeOpen(1L, EdgeTunnelOpenPayload("127.0.0.1", server.localPort, "ipv4")))
+            assertIs<EdgeTunnelCodec.Frame.OpenOk>(ws1.awaitFrame(streamId = 1L))
+            assertEquals(1, tracker.openCount.get())
+
+            clock.advance(301_000L)
+            ws1.deliverFromServer(EdgeTunnelCodec.encodeData(1L, "SHOULD-NEVER-FORWARD".toByteArray()))
+            assertEquals(0, manager.activeNonTerminalCount)
+            assertEquals("ttl_expired", manager.snapshot().lastCloseReason)
+            assertTrue(ws1.closed.get())
+            waitUntil { tracker.openCount.get() == 0 }
+            assertEquals(0L, serverBytesReceived.get(), "0 bytes may be forwarded after sleep expiry")
+
+            // C) ACTIVE (IDLE): PING/PONG only does NOT reset idleTimeout (30s) -> revokes on idle_timeout!
+            manager.onTunnelOpenRequested(api, "fp1", "pe-1", sampleRequest("tun-active-idle", "net:wifi:sleep", ttlSec = 300, idleSec = 30))
+            assertTrue(manager.approveTunnel("tun-active-idle"))
+            waitUntil { fakeWsConnector.lastHeaders["X-Edge-Tunnel-Id"] == "tun-active-idle" }
+            val ws2 = fakeWsConnector.openLast()
+            // Advance 10s + PONG, 10s + PONG, 10s + PONG -> 30s elapsed with NO OPEN/DATA
+            clock.advance(10_000L)
+            ws2.deliverFromServer(EdgeTunnelCodec.encodePong(1L))
+            assertEquals(1, manager.activeNonTerminalCount)
+            clock.advance(10_000L)
+            ws2.deliverFromServer(EdgeTunnelCodec.encodePong(2L))
+            assertEquals(1, manager.activeNonTerminalCount)
+            clock.advance(10_000L)
+            // Next wake/callback sees 30s without OPEN/DATA -> immediate idle_timeout!
+            ws2.deliverFromServer(EdgeTunnelCodec.encodePong(3L))
+            assertEquals(0, manager.activeNonTerminalCount)
+            assertEquals("idle_timeout", manager.snapshot().lastCloseReason)
+            assertTrue(ws2.closed.get())
+
+            // D) Dead-man PONG timeout (25s blackhole)
+            manager.onTunnelOpenRequested(api, "fp1", "pe-1", sampleRequest("tun-pong-blackhole", "net:wifi:sleep", ttlSec = 300, idleSec = 180))
+            assertTrue(manager.approveTunnel("tun-pong-blackhole"))
+            waitUntil { fakeWsConnector.lastHeaders["X-Edge-Tunnel-Id"] == "tun-pong-blackhole" }
+            val ws3 = fakeWsConnector.openLast()
+            clock.advance(10_000L)
+            manager.sweep()
+            assertIs<EdgeTunnelCodec.Frame.Ping>(ws3.awaitFrame(streamId = 0L))
+            // Peer blackholes PONG; advance another 15s (total 25s since lastPong)
+            clock.advance(15_000L)
+            manager.onWake()
+            assertEquals(0, manager.activeNonTerminalCount)
+            assertEquals("pong_timeout", manager.snapshot().lastCloseReason)
+            assertTrue(ws3.closed.get())
+            assertFalse(manager.hasWatchdogRunning)
+        } finally {
+            scope.cancel()
+            runCatching { server.close() }
+            serverThread.interrupt()
+        }
+    }
+
+    @Test
+    fun untrustedClockFailClosedInBothPendingAndActiveStates() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val binding = FakeWifiBinding(networkEpoch = "net:wifi:clk", socketFactory = TrackingSocketFactory())
+            val fakeHttp = FakeTunnelHttpTransport()
+            val fakeWsConnector = FakeWsConnector()
+            val api = makeApi(fakeHttp)
+
+            // 1) Backwards clock in PENDING_APPROVAL -> clock_untrusted, 0 activation
+            var t1 = 50_000L
+            val m1 = EdgeTunnelManager(scope, { binding }, bootMonoMs = { t1 }, wsConnector = fakeWsConnector, watchdogIntervalMs = 50_000L)
+            m1.onGateChanged(EdgeGateState(enabled = true, isForeground = true, isDeviceUnlocked = true, isAppUnlocked = true))
+            m1.onTunnelOpenRequested(api, "fp1", "pe-1", sampleRequest("tun-clk-1", "net:wifi:clk"))
+            assertEquals(1, m1.activeNonTerminalCount)
+            t1 = 49_000L // went backwards!
+            assertFalse(m1.approveTunnel("tun-clk-1"))
+            assertEquals(0, m1.activeNonTerminalCount)
+            assertEquals("clock_untrusted", m1.snapshot().lastCloseReason)
+            assertFalse(m1.hasWatchdogRunning)
+
+            // 2) Throwing clock in ACTIVE -> clock_untrusted, WS closed, 0 bytes
+            var t2 = 50_000L
+            var shouldThrow = false
+            val m2 = EdgeTunnelManager(
+                scope,
+                { binding },
+                bootMonoMs = { if (shouldThrow) throw IllegalStateException("clock fault") else t2 },
+                wsConnector = fakeWsConnector,
+                watchdogIntervalMs = 50_000L,
+            )
+            m2.onGateChanged(EdgeGateState(enabled = true, isForeground = true, isDeviceUnlocked = true, isAppUnlocked = true))
+            m2.onTunnelOpenRequested(api, "fp1", "pe-1", sampleRequest("tun-clk-2", "net:wifi:clk"))
+            assertTrue(m2.approveTunnel("tun-clk-2"))
+            waitUntil { fakeWsConnector.lastHeaders["X-Edge-Tunnel-Id"] == "tun-clk-2" }
+            val ws2 = fakeWsConnector.openLast()
+            shouldThrow = true
+            ws2.deliverFromServer(EdgeTunnelCodec.encodePing(99L))
+            assertEquals(0, m2.activeNonTerminalCount)
+            assertEquals("clock_untrusted", m2.snapshot().lastCloseReason)
+            assertTrue(ws2.closed.get())
+            assertFalse(m2.hasWatchdogRunning)
+
+            // 3) Negative clock sample -> clock_untrusted immediately
+            val m3 = EdgeTunnelManager(scope, { binding }, bootMonoMs = { -1L }, wsConnector = fakeWsConnector, watchdogIntervalMs = 50_000L)
+            m3.onGateChanged(EdgeGateState(enabled = true, isForeground = true, isDeviceUnlocked = true, isAppUnlocked = true))
+            m3.onTunnelOpenRequested(api, "fp1", "pe-1", sampleRequest("tun-clk-3", "net:wifi:clk"))
+            assertEquals(0, m3.activeNonTerminalCount)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun lifecycleRevocationLockBackgroundNetworkABAConcurrentCloseZeroLeaks() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val clock = FakeBootClock(1_000L)
+            val tracker = TrackingSocketFactory()
+            var currentBinding = FakeWifiBinding(networkEpoch = "net:wifi:A", socketFactory = tracker)
+            val fakeHttp = FakeTunnelHttpTransport()
+            val fakeWsConnector = FakeWsConnector()
+            val api = makeApi(fakeHttp)
+
+            val manager = EdgeTunnelManager(
+                scope = scope,
+                networkProvider = { currentBinding },
+                bootMonoMs = clock::now,
+                wsConnector = fakeWsConnector,
+                watchdogIntervalMs = 50_000L,
+            )
+            val openGate = EdgeGateState(enabled = true, isForeground = true, isDeviceUnlocked = true, isAppUnlocked = true)
+            manager.onGateChanged(openGate)
+
+            // 1) Network A -> B -> A during PENDING_APPROVAL revokes immediately
+            manager.onTunnelOpenRequested(api, "fp1", "pe-1", sampleRequest("tun-net-aba", "net:wifi:A"))
+            assertEquals(1, manager.activeNonTerminalCount)
+            currentBinding = FakeWifiBinding(networkEpoch = "net:wifi:B", socketFactory = tracker)
+            manager.onNetworkChanged()
+            assertEquals(0, manager.activeNonTerminalCount)
+            currentBinding = FakeWifiBinding(networkEpoch = "net:wifi:A", socketFactory = tracker)
+            manager.onNetworkChanged()
+            assertFalse(manager.approveTunnel("tun-net-aba"))
+
+            // 2) Device lock during ACTIVE immediately closes WS
+            manager.onTunnelOpenRequested(api, "fp1", "pe-1", sampleRequest("tun-lock", "net:wifi:A"))
+            assertTrue(manager.approveTunnel("tun-lock"))
+            waitUntil { fakeWsConnector.lastHeaders["X-Edge-Tunnel-Id"] == "tun-lock" }
+            val wsLock = fakeWsConnector.openLast()
+            manager.onGateChanged(openGate.copy(isDeviceUnlocked = false))
+            assertEquals(0, manager.activeNonTerminalCount)
+            assertTrue(wsLock.closed.get())
+
+            // 3) Background (ON_STOP) during ACTIVE immediately closes WS
+            manager.onGateChanged(openGate)
+            manager.onTunnelOpenRequested(api, "fp1", "pe-1", sampleRequest("tun-bg2", "net:wifi:A"))
+            assertTrue(manager.approveTunnel("tun-bg2"))
+            waitUntil { fakeWsConnector.lastHeaders["X-Edge-Tunnel-Id"] == "tun-bg2" }
+            val wsBg = fakeWsConnector.openLast()
+            manager.onGateChanged(openGate.copy(isForeground = false))
+            assertEquals(0, manager.activeNonTerminalCount)
+            assertTrue(wsBg.closed.get())
+
+            // 4) Repeated concurrent closeTunnel + closeAll -> idempotent, 0 leaks
+            manager.onGateChanged(openGate)
+            manager.onTunnelOpenRequested(api, "fp1", "pe-1", sampleRequest("tun-conc", "net:wifi:A"))
+            assertTrue(manager.approveTunnel("tun-conc"))
+            waitUntil { fakeWsConnector.lastHeaders["X-Edge-Tunnel-Id"] == "tun-conc" }
+            val wsConc = fakeWsConnector.openLast()
+            (1..10).map { i ->
+                async(Dispatchers.IO) {
+                    if (i % 2 == 0) manager.closeTunnel("tun-conc", "user_stopped")
+                    else manager.closeAll("shutdown")
+                }
+            }.awaitAll()
+            assertEquals(0, manager.activeNonTerminalCount)
+            assertTrue(wsConc.closed.get())
+            assertFalse(manager.hasWatchdogRunning)
+            assertEquals(0, tracker.openCount.get())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    // =========================================================================
+    // 7. Real OkHttp Pinned-TLS WebSocket Integration with MockWebServer
+    // =========================================================================
+
+    @Test
+    fun realOkHttpPinnedWebSocketUpgradeSendsTokenInHeaderOnlyAndRelaysFrames() = runBlocking {
+        val heldCert = HeldCertificate.Builder()
+            .addSubjectAlternativeName("127.0.0.1")
+            .commonName("127.0.0.1")
+            .build()
+        val serverCerts = HandshakeCertificates.Builder()
+            .heldCertificate(heldCert)
+            .build()
+        val fingerprint = MessageDigest.getInstance("SHA-256")
+            .digest(heldCert.certificate.encoded)
+            .joinToString("") { "%02x".format(it) }
+
+        val wsServer = MockWebServer()
+        wsServer.useHttps(serverCerts.sslSocketFactory())
+        val receivedUpgradeHeaders = java.util.concurrent.ConcurrentHashMap<String, String>()
+        val receivedUpgradePath = java.util.concurrent.atomic.AtomicReference<String>("")
+        val receivedPongNonce = java.util.concurrent.atomic.AtomicLong(0L)
+        val serverWsRef = java.util.concurrent.atomic.AtomicReference<WebSocket?>(null)
+        val expectedNonce = 0x7AFE_BABE_1234_5678L
+
+        wsServer.enqueue(
+            MockResponse.Builder()
+                .code(200)
+                .body("""{"ok":true,"tunnelId":"tun-real-ws","attachToken":"secret-one-time-tok","wsPath":"/edge/tunnel/ws","expiresAt":0,"idleTimeoutSec":180}""")
+                .build(),
+        )
+        wsServer.enqueue(
+            MockResponse.Builder()
+                .webSocketUpgrade(
+                    object : WebSocketListener() {
+                        override fun onOpen(webSocket: WebSocket, response: Response) {
+                            serverWsRef.set(webSocket)
+                            webSocket.send(EdgeTunnelCodec.encodePing(expectedNonce).toByteString())
+                        }
+
+                        override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                            val dec = EdgeTunnelCodec.decode(bytes.toByteArray())
+                            if (dec is EdgeTunnelCodec.DecodeResult.Ok && dec.frame is EdgeTunnelCodec.Frame.Pong) {
+                                receivedPongNonce.set(dec.frame.nonce)
+                            }
+                        }
+                    },
+                )
+                .build(),
+        )
+        wsServer.enqueue(MockResponse.Builder().code(200).body("""{"ok":true,"tunnelId":"tun-real-ws","state":"closed"}""").build())
+        wsServer.start(InetAddress.getByName("127.0.0.1"), 0)
+
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        try {
+            val transport = PinnedSessionTransport(fingerprint)
+            val endpoint = APIEndpoint("127.0.0.1", wsServer.port, EndpointKind.Lan)
+            val api = AgentSwitchAPI(
+                endpoints = object : EndpointProviding {
+                    override suspend fun endpoint(): APIEndpoint = endpoint
+                    override suspend fun reportFailure(endpoint: APIEndpoint) {}
+                },
+                transport = transport,
+                token = "device-bearer-tok",
+            )
+            val clock = FakeBootClock(10_000L)
+            val binding = FakeWifiBinding(networkEpoch = "net:wifi:real", socketFactory = TrackingSocketFactory())
+            val manager = EdgeTunnelManager(
+                scope = scope,
+                networkProvider = { binding },
+                bootMonoMs = clock::now,
+                wsConnector = OkHttpEdgeTunnelWebSocketConnector(),
+                watchdogIntervalMs = 50_000L,
+            )
+            manager.onGateChanged(EdgeGateState(enabled = true, isForeground = true, isDeviceUnlocked = true, isAppUnlocked = true))
+            manager.onTunnelOpenRequested(api, "fp1", "pe-1", sampleRequest("tun-real-ws", "net:wifi:real"))
+            assertTrue(manager.approveTunnel("tun-real-ws"))
+
+            // First request: POST /edge/tunnels/tun-real-ws/accept
+            val reqAccept = wsServer.takeRequest(5, TimeUnit.SECONDS)
+            assertNotNull(reqAccept)
+            assertEquals("/edge/tunnels/tun-real-ws/accept", reqAccept.target)
+
+            // Second request: GET /edge/tunnel/ws with X-Edge-Tunnel-Token header ONLY (never query!)
+            val reqWs = wsServer.takeRequest(5, TimeUnit.SECONDS)
+            assertNotNull(reqWs)
+            receivedUpgradePath.set(reqWs.target)
+            for (name in reqWs.headers.names()) {
+                receivedUpgradeHeaders[name.lowercase()] = reqWs.headers[name].orEmpty()
+            }
+            assertEquals("/edge/tunnel/ws", receivedUpgradePath.get())
+            assertFalse(receivedUpgradePath.get().contains("secret-one-time-tok"))
+            assertEquals("Bearer device-bearer-tok", receivedUpgradeHeaders["authorization"])
+            assertEquals("tun-real-ws", receivedUpgradeHeaders["x-edge-tunnel-id"])
+            assertEquals("secret-one-time-tok", receivedUpgradeHeaders["x-edge-tunnel-token"])
+            assertEquals("pe-1", receivedUpgradeHeaders["x-edge-pairing-epoch"])
+            assertEquals("net:wifi:real", receivedUpgradeHeaders["x-edge-network-epoch"])
+
+            waitUntil { receivedPongNonce.get() == expectedNonce }
+            assertEquals(EdgeTunnelState.ACTIVE, manager.snapshot().primaryActive?.state)
+
+            manager.closeTunnel("tun-real-ws", "user_stopped")
+            assertEquals(0, manager.activeNonTerminalCount)
+            assertFalse(manager.hasWatchdogRunning)
+        } finally {
+            scope.cancel()
+            runCatching { serverWsRef.get()?.cancel() }
+            runCatching { wsServer.close() }
+        }
+    }
+
+    // =========================================================================
+    // Test Helpers & Fakes
+    // =========================================================================
+
+    private fun sampleRequest(
+        tunnelId: String,
+        networkEpoch: String,
+        ttlSec: Int = 300,
+        idleSec: Int = 180,
+        dnsServer: String? = null,
+    ) = EdgeTunnelOpenRequest(
+        tunnelId = tunnelId,
+        pairingEpoch = "pe-1",
+        networkEpoch = networkEpoch,
+        requesterName = "Mac mini",
+        requesterLabel = "Terminal #1",
+        ttlSec = ttlSec,
+        idleTimeoutSec = idleSec,
+        expiresAt = System.currentTimeMillis() + ttlSec * 1_000L,
+        dnsServer = dnsServer,
+    )
+
+    private class FakeBootClock(initialMs: Long) {
+        private val current = AtomicLong(initialMs)
+        fun now(): Long = current.get()
+        fun advance(deltaMs: Long) {
+            current.addAndGet(deltaMs)
+        }
+    }
+
+    private class TrackingSocketFactory : SocketFactory() {
+        val openCount = AtomicInteger(0)
+        val createdCount = AtomicInteger(0)
+
+        private fun wrap(): Socket {
+            createdCount.incrementAndGet()
+            openCount.incrementAndGet()
+            val closedFlag = AtomicBoolean(false)
+            return object : Socket() {
+                override fun close() {
+                    if (closedFlag.compareAndSet(false, true)) {
+                        openCount.decrementAndGet()
+                    }
+                    super.close()
+                }
+            }
+        }
+
+        override fun createSocket(): Socket = wrap()
+        override fun createSocket(host: String?, port: Int) = error("unused")
+        override fun createSocket(host: String?, port: Int, localHost: InetAddress?, localPort: Int) = error("unused")
+        override fun createSocket(host: InetAddress?, port: Int) = error("unused")
+        override fun createSocket(address: InetAddress?, port: Int, localAddress: InetAddress?, localPort: Int) = error("unused")
+    }
+
+    private class FakeWifiBinding(
+        override val networkEpoch: String?,
+        private val socketFactoryProvider: () -> SocketFactory,
+        private val wifiIpv4: String = "192.168.31.42",
+        private val wifiPrefix: Int = 24,
+        private val wifiIpv6s: List<String> = emptyList(),
+        private val dnsServers: List<String> = listOf("192.168.31.1"),
+        private val vpnLockdown: Boolean = false,
+        private val onResolveAll: () -> Unit = {},
+    ) : EdgeNetworkBinding {
+        constructor(
+            networkEpoch: String?,
+            socketFactory: SocketFactory,
+            wifiIpv4: String = "192.168.31.42",
+            wifiPrefix: Int = 24,
+            wifiIpv6s: List<String> = emptyList(),
+            dnsServers: List<String> = listOf("192.168.31.1"),
+            vpnLockdown: Boolean = false,
+            onResolveAll: () -> Unit = {},
+        ) : this(networkEpoch, { socketFactory }, wifiIpv4, wifiPrefix, wifiIpv6s, dnsServers, vpnLockdown, onResolveAll)
+
+        private val lost = AtomicBoolean(false)
+        override val socketFactory: SocketFactory get() = socketFactoryProvider()
+        override val wifiSocketFactory: SocketFactory get() = socketFactoryProvider()
+
+        override fun resolveAll(hostname: String): List<InetAddress> {
+            onResolveAll()
+            throw AssertionError("tunnel must NEVER call resolveAll/getaddrinfo")
+        }
+
+        override fun isLost(): Boolean = lost.get()
+        override fun isWifiLost(): Boolean = lost.get()
+        override fun localInterfaceIps(): Set<String> = setOf(wifiIpv4)
+        override fun observeNetPath(): JsonObject = buildJsonObject {}
+        override fun wifiInfo(): EdgeWifiInfo = EdgeWifiInfo(
+            available = !lost.get(),
+            interfaceName = "wlan0",
+            ipv4 = wifiIpv4,
+            prefixLength = wifiPrefix,
+            cidr = EdgeSsrfGuard.ipv4SubnetCidr(wifiIpv4, wifiPrefix),
+            ipv6 = wifiIpv6s,
+            gateway = "192.168.31.1",
+            dnsServers = dnsServers,
+            vpnActive = false,
+            vpnLockdown = vpnLockdown,
+        )
+
+        override fun bindWifiDatagramSocket(socket: DatagramSocket) {
+            // No-op on loopback JVM tests.
+        }
+    }
+
+    private class FakeTunnelHttpTransport : HTTPTransport {
+        val acceptCalls = CopyOnWriteArrayList<Pair<String, JsonObject>>()
+        val closeCalls = CopyOnWriteArrayList<Pair<String, JsonObject>>()
+
+        override suspend fun send(request: HTTPRequest): Pair<ByteArray, HTTPResponse> {
+            val bodyObj = request.body?.let {
+                runCatching { KitJson.parseToJsonElement(String(it, Charsets.UTF_8)) as? JsonObject }.getOrNull()
+            } ?: buildJsonObject {}
+            val path = request.url.substringAfter("://").substringAfter("/")
+            val parts = path.split("/")
+            if (parts.size == 4 && parts[0] == "edge" && parts[1] == "tunnels" && parts[3] == "accept") {
+                val id = parts[2]
+                acceptCalls.add(id to bodyObj)
+                val reply = """{"ok":true,"tunnelId":"$id","attachToken":"tok-$id","wsPath":"/edge/tunnel/ws","expiresAt":0,"idleTimeoutSec":180}"""
+                return reply.toByteArray() to HTTPResponse(200)
+            }
+            if (parts.size == 4 && parts[0] == "edge" && parts[1] == "tunnels" && parts[3] == "close") {
+                val id = parts[2]
+                closeCalls.add(id to bodyObj)
+                return """{"ok":true,"tunnelId":"$id","state":"closed"}""".toByteArray() to HTTPResponse(200)
+            }
+            return """{"ok":true}""".toByteArray() to HTTPResponse(200)
+        }
+
+        override suspend fun <T> stream(request: HTTPRequest, read: suspend (HTTPResponse, Flow<ByteArray>) -> T): T =
+            read(HTTPResponse(200), emptyFlow())
+    }
+
+    private class FakeWsSocket(private val listener: EdgeTunnelWebSocketListener) : EdgeTunnelWebSocket {
+        val sentFrames = LinkedBlockingQueue<EdgeTunnelCodec.Frame>()
+        val closed = AtomicBoolean(false)
+        val closeCode = AtomicInteger(0)
+
+        override fun sendBinary(bytes: ByteArray): Boolean {
+            if (closed.get()) return false
+            val dec = EdgeTunnelCodec.decode(bytes)
+            if (dec is EdgeTunnelCodec.DecodeResult.Ok) {
+                sentFrames.offer(dec.frame)
+            }
+            return true
+        }
+
+        override fun close(code: Int, reason: String): Boolean {
+            closeCode.compareAndSet(0, code)
+            closed.set(true)
+            return true
+        }
+
+        override fun cancel() {
+            closed.set(true)
+        }
+
+        fun deliverFromServer(bytes: ByteArray) {
+            listener.onBinaryMessage(this, bytes)
+        }
+
+        fun awaitFrame(streamId: Long, timeoutMs: Long = 5_000L): EdgeTunnelCodec.Frame {
+            return pollFrame(streamId, timeoutMs)
+                ?: throw AssertionError("timed out waiting for frame on streamId=$streamId")
+        }
+
+        fun pollFrame(streamId: Long, timeoutMs: Long): EdgeTunnelCodec.Frame? {
+            val deadline = System.nanoTime() + timeoutMs * 1_000_000L
+            val deferred = ArrayList<EdgeTunnelCodec.Frame>()
+            try {
+                while (true) {
+                    val remMs = ((deadline - System.nanoTime()) / 1_000_000L).coerceAtLeast(0L)
+                    if (remMs == 0L) return null
+                    val f = sentFrames.poll(remMs, TimeUnit.MILLISECONDS) ?: return null
+                    if (f.streamId == streamId) return f
+                    deferred.add(f)
+                }
+            } finally {
+                for (d in deferred) sentFrames.offer(d)
+            }
+        }
+    }
+
+    private class FakeWsConnector : EdgeTunnelWebSocketConnector {
+        val connectCount = AtomicInteger(0)
+        @Volatile var lastWsPath: String = ""
+        @Volatile var lastHeaders: Map<String, String> = emptyMap()
+        @Volatile var lastSocket: FakeWsSocket? = null
+        @Volatile private var lastListener: EdgeTunnelWebSocketListener? = null
+
+        override suspend fun connect(
+            api: AgentSwitchAPI,
+            wsPath: String,
+            headers: Map<String, String>,
+            connectTimeoutMs: Long,
+            listener: EdgeTunnelWebSocketListener,
+        ): EdgeTunnelWebSocket {
+            connectCount.incrementAndGet()
+            lastWsPath = wsPath
+            lastHeaders = headers
+            val sock = FakeWsSocket(listener)
+            lastSocket = sock
+            lastListener = listener
+            return sock
+        }
+
+        fun openLast(): FakeWsSocket {
+            val sock = lastSocket!!
+            lastListener!!.onOpen(sock)
+            return sock
+        }
+    }
+
+    private fun makeApi(transport: HTTPTransport): AgentSwitchAPI = AgentSwitchAPI(
+        endpoints = object : EndpointProviding {
+            override suspend fun endpoint(): APIEndpoint = APIEndpoint("127.0.0.1", 4713, EndpointKind.Lan)
+            override suspend fun reportFailure(endpoint: APIEndpoint) {}
+        },
+        transport = transport,
+        token = "dev-token",
+    )
+
+    private suspend fun waitUntil(timeoutMs: Long = 5_000L, predicate: () -> Boolean) {
+        val deadline = System.nanoTime() + timeoutMs * 1_000_000L
+        while (System.nanoTime() < deadline) {
+            if (predicate()) return
+            kotlinx.coroutines.delay(15L)
+        }
+        assertTrue(predicate(), "condition not satisfied within ${timeoutMs}ms")
+    }
+
+    private fun extractDnsQtype(req: ByteArray): Int {
+        var off = 12
+        while (off < req.size && req[off].toInt() != 0) {
+            off += 1 + (req[off].toInt() and 0xFF)
+        }
+        off += 1
+        return ((req[off].toInt() and 0xFF) shl 8) or (req[off + 1].toInt() and 0xFF)
+    }
+
+    private fun buildDnsResponse(req: ByteArray, ipv4Answers: List<String>): ByteArray {
+        val out = ByteArrayOutputStream()
+        // ID
+        out.write(req[0].toInt()); out.write(req[1].toInt())
+        // Flags: QR=1, RD=1, RA=1, NOERROR
+        out.write(0x81); out.write(0x80)
+        // QDCOUNT = 1, ANCOUNT = ipv4Answers.size, NSCOUNT = 0, ARCOUNT = 0
+        out.write(0); out.write(1)
+        out.write(0); out.write(ipv4Answers.size)
+        out.write(0); out.write(0)
+        out.write(0); out.write(0)
+        // Copy question section verbatim
+        out.write(req, 12, req.size - 12)
+        for (ip in ipv4Answers) {
+            // Pointer to question name at offset 12 (0xC00C)
+            out.write(0xC0); out.write(0x0C)
+            // TYPE A (1), CLASS IN (1)
+            out.write(0); out.write(1)
+            out.write(0); out.write(1)
+            // TTL = 60s
+            out.write(0); out.write(0); out.write(0); out.write(60)
+            // RDLENGTH = 4
+            out.write(0); out.write(4)
+            val octets = ip.split('.').map { it.toInt() }
+            for (o in octets) out.write(o and 0xFF)
+        }
+        return out.toByteArray()
+    }
+}

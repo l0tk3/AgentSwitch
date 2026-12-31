@@ -92,6 +92,8 @@ class EdgeCoordinator(
      */
     private val autoApproveNonCredentialed: Boolean = false,
     private val deviceInfoProvider: () -> EdgeDeviceInfo? = { null },
+    private val onTunnelStreamEvent: (suspend (AgentSwitchAPI, EdgePartitionKey, EdgeStreamEvent) -> Unit)? = null,
+    private val onTunnelSessionInvalidated: ((String) -> Unit)? = null,
     private val onStateChanged: (EdgeUiSnapshot) -> Unit = {},
 ) {
     private val mutex = Mutex()
@@ -347,6 +349,7 @@ class EdgeCoordinator(
         if (errorCode != null) {
             lastErrorCode = errorCode
         }
+        onTunnelSessionInvalidated?.invoke(errorCode ?: "session_invalidated")
     }
 
     /** Full session invalidation: rotates generations, clears active session/cards, cancels running/queued jobs (#6733). */
@@ -512,6 +515,7 @@ class EdgeCoordinator(
         }
         if (froze) {
             for (j in toCancel) j.cancel()
+            onTunnelSessionInvalidated?.invoke("pairing_epoch_changed")
             if (expectedKey != null) {
                 onPairingEpochObserved(expectedKey.nodeFingerprint, expectedKey.deviceId, observed)
             }
@@ -1501,8 +1505,60 @@ class EdgeCoordinator(
                 }
                 if (ignoredStale) return true
                 for (j in toCancel) j.cancel()
+                onTunnelSessionInvalidated?.invoke("session_revoked")
                 publish()
                 return false
+            }
+            is EdgeStreamEvent.TunnelOpenRequested -> {
+                if (event.request.pairingEpoch.isNotBlank() && event.request.pairingEpoch != key.pairingEpoch) {
+                    return true
+                }
+                val accepted = mutex.withLock {
+                    if (sessionRevoked || activeApi !== api || activePartition != key) return false
+                    if (store.load(key).corrupted) return@withLock false
+                    if (event.seq > 0L) {
+                        var advanced = false
+                        store.update(key) { prev ->
+                            if (prev.corrupted || event.seq <= prev.cursor) {
+                                prev
+                            } else {
+                                advanced = true
+                                prev.copy(cursor = maxOf(prev.cursor, event.seq))
+                            }
+                        }
+                        advanced
+                    } else {
+                        true
+                    }
+                }
+                if (accepted) {
+                    onTunnelStreamEvent?.invoke(api, key, event)
+                }
+                return !sessionRevoked && activeApi === api && activePartition == key
+            }
+            is EdgeStreamEvent.TunnelClosed -> {
+                val accepted = mutex.withLock {
+                    if (sessionRevoked || activeApi !== api || activePartition != key) return false
+                    if (store.load(key).corrupted) return@withLock false
+                    if (event.seq > 0L) {
+                        var advanced = false
+                        store.update(key) { prev ->
+                            if (prev.corrupted || event.seq <= prev.cursor) {
+                                prev
+                            } else {
+                                advanced = true
+                                prev.copy(cursor = maxOf(prev.cursor, event.seq))
+                            }
+                        }
+                        advanced
+                    } else {
+                        true
+                    }
+                }
+                if (accepted) {
+                    onTunnelStreamEvent?.invoke(api, key, event)
+                }
+                return !sessionRevoked && activeApi === api && activePartition == key
             }
             is EdgeStreamEvent.JobPendingApproval -> {
                 if (event.job.pairingEpoch.isNotBlank() && event.job.pairingEpoch != key.pairingEpoch) {

@@ -143,12 +143,18 @@ fun RootView(model: AppModel, settings: AppSettings) {
         AppSwitcherCover(lock.enabled)
         SideEffect { model.locked = lock.locked }
         if (!demo) {
-            LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { model.edge.syncGateAndStream(model) }
+            LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+                model.edge.onWake()
+                model.edge.syncGateAndStream(model)
+            }
             LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) { model.edge.syncGateAndStream(model) }
             LifecycleEventEffect(Lifecycle.Event.ON_STOP) { model.edge.syncGateAndStream(model) }
             DisposableEffect(context, model) {
                 val lockReceiver = object : BroadcastReceiver() {
                     override fun onReceive(ctx: Context?, intent: Intent?) {
+                        if (intent?.action == Intent.ACTION_SCREEN_ON || intent?.action == Intent.ACTION_USER_PRESENT) {
+                            model.edge.onWake()
+                        }
                         model.edge.syncGateAndStream(model)
                     }
                 }
@@ -183,6 +189,15 @@ fun RootView(model: AppModel, settings: AppSettings) {
                         Pages(nav)
                         // A tapped link's page, over where the link was (LinkOpener).
                         model.linkedPage?.let { tab -> key(tab.id) { LinkedPage(tab) } }
+                        // Active jump tunnel banner with explicit Stop action (Edge v1b §1.1).
+                        if (model.isPaired && !lock.locked) {
+                            model.edge.tunnelSnapshot.primaryActive?.let { activeTunnel ->
+                                com.agentswitch.android.edge.EdgeActiveTunnelBanner(
+                                    tunnel = activeTunnel,
+                                    onStop = { model.edge.stopTunnel(activeTunnel.tunnelId) },
+                                )
+                            }
+                        }
                         // What the app says in passing, over all of them; the pairing page shows it itself.
                         if (model.isPaired) model.banner?.let { BannerStrip(it) { model.banner = null } }
                     }
@@ -196,9 +211,19 @@ fun RootView(model: AppModel, settings: AppSettings) {
             LaunchedEffect(model.addingMac) {
                 if (model.addingMac) nav.present("addmac", stays = true) { AddMacSheet() }
             }
+            val pendingTunnel = model.edge.tunnelSnapshot.pendingApproval
             val pendingEdge = model.edge.activeApproval
             val pendingRemoteLocal = model.edge.activeRemoteLocalApproval
-            if (!lock.locked && pendingEdge != null && (demo || (model.edge.isDeviceUnlocked && model.edge.snapshot.canAcceptNewJob))) {
+            if (!lock.locked && pendingTunnel != null && (demo || (model.edge.isDeviceUnlocked && model.inFront && model.edge.enabled))) {
+                Box(Modifier.fillMaxSize().background(Theme.base).clickable(remember { MutableInteractionSource() }, null) { }) {
+                    com.agentswitch.android.edge.EdgeTunnelApprovalSheet(
+                        tunnel = pendingTunnel,
+                        onAllow = { model.edge.approveTunnel(pendingTunnel.tunnelId) },
+                        onDeny = { model.edge.denyTunnel(pendingTunnel.tunnelId) },
+                    )
+                }
+                BackHandler { model.edge.denyTunnel(pendingTunnel.tunnelId) }
+            } else if (!lock.locked && pendingEdge != null && (demo || (model.edge.isDeviceUnlocked && model.edge.snapshot.canAcceptNewJob))) {
                 Box(Modifier.fillMaxSize().background(Theme.base).clickable(remember { MutableInteractionSource() }, null) { }) {
                     com.agentswitch.android.edge.EdgeApprovalSheet(
                         job = pendingEdge,

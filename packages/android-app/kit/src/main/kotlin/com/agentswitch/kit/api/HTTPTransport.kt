@@ -256,6 +256,28 @@ class PinnedSessionTransport(val fingerprint: String, private val direct: Direct
     override suspend fun upload(request: HTTPRequest, file: File, progress: (Double) -> Unit): Pair<ByteArray, HTTPResponse> =
         exchange(request, FileBody(file, progress))
 
+    /**
+     * Open an authenticated, certificate-pinned RFC 6455 WebSocket reusing this paired Mac's exact TLS pin and
+     * direct-route selection (`Edge-v1b-Contract-7846.md` §2). Uses `pingInterval(0)` so application-level
+     * sleep-inclusive monotonic liveness owns keepalive timing without hidden background pings.
+     */
+    suspend fun openWebSocket(
+        request: HTTPRequest,
+        listener: okhttp3.WebSocketListener,
+    ): okhttp3.WebSocket {
+        freshen()
+        val ok = okRequest(request, body = null)
+        val via = withContext(Dispatchers.IO) { clientFor(ok) }
+        val wsClient = via.newBuilder()
+            .connectTimeout(request.timeout.inWholeMilliseconds.coerceAtLeast(1_000L), TimeUnit.MILLISECONDS)
+            .readTimeout(0, TimeUnit.MILLISECONDS)
+            .writeTimeout(15_000L, TimeUnit.MILLISECONDS)
+            .callTimeout(0, TimeUnit.MILLISECONDS)
+            .pingInterval(0, TimeUnit.MILLISECONDS)
+            .build()
+        return wsClient.newWebSocket(ok, listener)
+    }
+
     private val lastRequest = AtomicLong(System.currentTimeMillis())
 
     /**
