@@ -386,11 +386,17 @@ class AndroidEdgeTunnelControllerTest {
             )
             assertTrue(controller.approveTunnel("tun-ka-ok", keepAliveInBackground = true))
             repeat(50) { if (socketsById["tun-ka-ok"] != null) return@repeat; delay(20L) }
+            // While still OPENING (0 truly ACTIVE tunnels), lock-screen notification MUST NOT claim "LAN 跳板活跃" (#8035)!
+            assertEquals(EdgeTunnelState.OPENING, controller.tunnelSnapshot.primaryActive?.state)
+            assertNull(follower.edgeTunnel.value, "OPENING tunnel must not post active keep-alive notification")
+            assertEquals(0, startServiceCalls, "FollowService must start once tunnel becomes ACTIVE in foreground")
+
             listenersById["tun-ka-ok"]!!.onOpen(socketsById["tun-ka-ok"]!!)
             assertEquals(1, startServiceCalls)
             val notice1 = follower.edgeTunnel.value
             assertNotNull(notice1)
-            assertEquals(1, notice1.count)
+            assertEquals(1, notice1.activeCount)
+            assertEquals(1, notice1.stopCount)
             val copy1 = com.agentswitch.android.platform.Follower.tunnelNotificationCopy(notice1)
             assertEquals("LAN 跳板活跃", copy1.title)
             assertEquals("停止", copy1.actionLabel)
@@ -402,17 +408,26 @@ class AndroidEdgeTunnelControllerTest {
             assertTrue(follower.shouldKeepServiceRunning)
             assertFalse(follower.shouldPollTerminals, "must NOT poll terminals when shown == null")
 
-            // Open a 2nd FOREGROUND-ONLY tunnel alongside the 1st keep-alive tunnel (#8023 K3 ② / #8024 ①):
-            // Notification MUST report total active count = 2 and "全部停止" matching `stopAllTunnels()` scope!
+            // Open a 2nd FOREGROUND-ONLY tunnel alongside the 1st keep-alive tunnel (#8023 K3 ② / #8024 ① / #8035):
+            // 1) While 2nd is still OPENING: truly active = 1 ("LAN 跳板活跃"), stop scope = 2 ("全部停止")!
             controller.tunnelManager.onTunnelOpenRequested(
                 api, macA.fingerprint, "pe-a",
                 EdgeTunnelOpenRequest("tun-fg-mixed", "pe-a", "net:wifi:ka-app", canaryMac, "T2b", 300, 180, exp),
             )
             assertTrue(controller.approveTunnel("tun-fg-mixed", keepAliveInBackground = false))
             repeat(50) { if (socketsById["tun-fg-mixed"] != null) return@repeat; delay(20L) }
+            val noticeActiveAndOpening = follower.edgeTunnel.value!!
+            assertEquals(1, noticeActiveAndOpening.activeCount, "1 ACTIVE + 1 OPENING must report activeCount=1 (#8035)")
+            assertEquals(2, noticeActiveAndOpening.stopCount, "1 ACTIVE + 1 OPENING must report stopCount=2")
+            val copyActiveAndOpening = com.agentswitch.android.platform.Follower.tunnelNotificationCopy(noticeActiveAndOpening)
+            assertEquals("LAN 跳板活跃", copyActiveAndOpening.title)
+            assertEquals("全部停止", copyActiveAndOpening.actionLabel)
+
+            // 2) Once 2nd becomes ACTIVE: truly active = 2 ("LAN 跳板活跃 (2)"), stop scope = 2 ("全部停止")!
             listenersById["tun-fg-mixed"]!!.onOpen(socketsById["tun-fg-mixed"]!!)
             val notice2 = follower.edgeTunnel.value!!
-            assertEquals(2, notice2.count, "mixed 1 keep-alive + 1 fg-only must report count=2 to match Stop All scope")
+            assertEquals(2, notice2.activeCount, "mixed 1 keep-alive + 1 fg-only ACTIVE must report activeCount=2")
+            assertEquals(2, notice2.stopCount)
             val copy2 = com.agentswitch.android.platform.Follower.tunnelNotificationCopy(notice2)
             assertEquals("LAN 跳板活跃 (2)", copy2.title)
             assertEquals("全部停止", copy2.actionLabel)
@@ -425,11 +440,12 @@ class AndroidEdgeTunnelControllerTest {
             // Simulate FollowService.startForeground() succeeding + coexistence with terminal following (`shown != null`)
             val svcTok1 = follower.onServiceForegroundStarted()
             follower.shown.value = com.agentswitch.android.platform.Follower.Shown(state = null, mac = canaryMac)
-            // Backgrounding revokes foreground-only sibling immediately -> notification automatically narrows to count=1 ("停止") while opted-in survives!
+            // Backgrounding revokes foreground-only sibling immediately -> notification automatically narrows to activeCount=1 ("停止") while opted-in survives!
             controller.syncRuntime(api = api, profile = macA, connected = true, inFront = false, locked = false, pairedPorts = setOf(4713))
             assertTrue(wsClosedById["tun-fg-mixed"]!!.get())
             assertFalse(wsClosedById["tun-ka-ok"]!!.get(), "opted-in tunnel must stay alive in background while service is active")
-            assertEquals(1, follower.edgeTunnel.value?.count)
+            assertEquals(1, follower.edgeTunnel.value?.activeCount)
+            assertEquals(1, follower.edgeTunnel.value?.stopCount)
             assertEquals("停止", com.agentswitch.android.platform.Follower.tunnelNotificationCopy(follower.edgeTunnel.value!!).actionLabel)
 
             // Simulate tapping "停止" on persistent notification -> stops tunnel, leaves terminal following (`shown != null`) intact!

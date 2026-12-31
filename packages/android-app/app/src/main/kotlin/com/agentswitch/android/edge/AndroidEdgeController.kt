@@ -222,8 +222,10 @@ class AndroidEdgeController(
 
     private fun syncTunnelKeepAliveService(snap: EdgeTunnelSnapshot) {
         val follower = boundFollower ?: return
-        val optedIn = snap.activeTunnels.filter { it.keepAliveInBackground }
-        if (optedIn.isEmpty()) {
+        // Only start/show the active keep-alive notification once at least one opted-in tunnel is truly `ACTIVE`
+        // (ACCEPTED/OPENING are strictly foreground-only and never described as active; #8035).
+        val activeOptedIn = snap.activeTunnels.filter { it.state == EdgeTunnelState.ACTIVE && it.keepAliveInBackground }
+        if (activeOptedIn.isEmpty()) {
             follower.syncEdgeTunnel(null)
             return
         }
@@ -232,11 +234,13 @@ class AndroidEdgeController(
             tunnelManager.updateBackgroundService(false)
             return
         }
-        // Display total active tunnel count so the notification label ("停止" vs "全部停止") always matches `stopAllTunnels()` scope (#8023 K3).
-        val maxExpiry = optedIn.maxOf { it.expiresAt }
+        val trulyActiveCount = snap.activeTunnels.count { it.state == EdgeTunnelState.ACTIVE }
+        val stopScopeCount = snap.activeTunnels.size
+        val maxExpiry = activeOptedIn.maxOf { it.expiresAt }
         follower.syncEdgeTunnel(
             Follower.EdgeTunnelNotice(
-                count = snap.activeTunnels.size,
+                activeCount = trulyActiveCount,
+                stopCount = stopScopeCount,
                 expiresAtEpochMs = maxExpiry,
             ),
         )

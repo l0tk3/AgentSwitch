@@ -97,12 +97,16 @@ class Follower internal constructor(
     data class Shown(val state: LiveState?, val mac: String)
 
     /**
-     * Strictly privacy-minimized ongoing-notification summary for explicitly opted-in background Edge jump tunnels
-     * (`Edge-Tunnel-Keepalive-Spec-8010.md` Rev 2 §0.3, §1.3).
-     * NEVER carries tokens, epochs, credentials, `requesterName`, `allowedSubnet`, or target hosts.
+     * Strictly privacy-minimized ongoing-notification summary for explicitly opted-in ACTIVE background Edge jump
+     * tunnels (`Edge-Tunnel-Keepalive-Spec-8010.md` Rev 2 §0.3, §1.3, `#8035`).
+     * - [activeCount] counts strictly `ACTIVE` tunnels (NEVER `ACCEPTED`/`OPENING`).
+     * - [stopCount] counts all non-terminal tunnels that tapping Stop will terminate so action copy ("停止" vs "全部停止")
+     *   always matches actual scope even when 1 `ACTIVE` + 1 `OPENING` coexist.
+     * - NEVER carries tokens, epochs, credentials, `requesterName`, `allowedSubnet`, or target hosts.
      */
     data class EdgeTunnelNotice(
-        val count: Int,
+        val activeCount: Int,
+        val stopCount: Int = activeCount,
         val expiresAtEpochMs: Long,
     )
 
@@ -390,14 +394,15 @@ class Follower internal constructor(
         const val TUNNEL_WAKE_RENEW_MS = 20_000L
 
         /**
-         * Build strictly privacy-minimized lock-screen notification copy (`Edge-Tunnel-Keepalive-Spec-8010.md` Rev 2 §0.3, §1.3, `#8024 ③`):
-         * shows ONLY active tunnel count and exact stop scope (`停止` for 1, `全部停止` for >1) — NEVER `requesterName`,
-         * `allowedSubnet`, tokens, target hosts, or whether unrelated terminals are active.
+         * Build strictly privacy-minimized lock-screen notification copy (`Edge-Tunnel-Keepalive-Spec-8010.md` Rev 2 §0.3, §1.3, `#8024 ③`, `#8035`):
+         * shows ONLY truly `ACTIVE` tunnel count (`activeCount`) and exact stop scope (`停止` when `stopCount == 1`,
+         * `全部停止` when `stopCount > 1`) — NEVER `requesterName`, `allowedSubnet`, tokens, target hosts, or unrelated terminal activity.
          */
         internal fun tunnelNotificationCopy(tunnel: EdgeTunnelNotice): TunnelNotificationCopy {
-            val n = tunnel.count.coerceAtLeast(1)
-            val title = if (n > 1) "LAN 跳板活跃 ($n)" else "LAN 跳板活跃"
-            val actionLabel = if (n > 1) "全部停止" else "停止"
+            val active = tunnel.activeCount.coerceAtLeast(1)
+            val stopTotal = maxOf(active, tunnel.stopCount)
+            val title = if (active > 1) "LAN 跳板活跃 ($active)" else "LAN 跳板活跃"
+            val actionLabel = if (stopTotal > 1) "全部停止" else "停止"
             val text = "后台保活中 · 解锁应用查看详情或点击「$actionLabel」"
             return TunnelNotificationCopy(title = title, text = text, actionLabel = actionLabel)
         }

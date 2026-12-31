@@ -866,13 +866,23 @@ fun EdgeActiveTunnelBanner(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 if (multiple) {
+                    val activeCount = tunnels.count { it.state == EdgeTunnelState.ACTIVE }
+                    val connectingCount = tunnels.size - activeCount
+                    val headerText = when {
+                        connectingCount == 0 && classic -> "Jump Tunnels ($activeCount active)"
+                        connectingCount == 0 -> "[TUNNELS · $activeCount ACTIVE]"
+                        activeCount == 0 && classic -> "Jump Tunnels ($connectingCount connecting)"
+                        activeCount == 0 -> "[TUNNELS · $connectingCount CONNECTING]"
+                        classic -> "Jump Tunnels ($activeCount active · $connectingCount connecting)"
+                        else -> "[TUNNELS · $activeCount ACTIVE · $connectingCount CONNECTING]"
+                    }
                     Row(
                         Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         Text(
-                            if (classic) "Jump Tunnels (${tunnels.size} active)" else "[TUNNELS · ${tunnels.size} ACTIVE]",
+                            headerText,
                             Modifier.weight(1f),
                             color = Theme.waiting,
                             style = mono(11, FontWeight.SemiBold),
