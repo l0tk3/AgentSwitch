@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.8.7
+
+- **Antigravity (`agy`) Chat-Only Rewind for Subagent Conversations (Daemon)**:
+  - Chat Room recall and standalone terminal Rewind now support Antigravity (`agy`) conversations that have invoked subagents: continues using `agy acp` `session/fork` as primary, and automatically falls back to `agy`'s official inline `Esc Esc` chat-only rewind (`Workspace and artifact files are left untouched.`) when `session/fork` explicitly rejects a subagent conversation.
+  - Hardens the in-place chat-only rewind lifecycle end-to-end: zero-resend batched picker navigation (confirming every batch position before advancing or pressing Enter), post-exit SQLite `step_payload` SHA-256 prefix verification, exact 102,400-byte atomic resharding of `chunks/{transcript,transcript_full}/` (preserving UTF-8/JSON boundaries and unrelated files so subsequent turns never resurrect rewound history), shared `agy:<id>` session locking across terminal/room/session routes, and pre-resume cross-room redelivery sync.
+- **New Year's Day Fireworks Animation & Visibility Fix (macOS & iOS)**:
+  - Fixes a Core Animation bug where `CAAnimationGroup` child animations omitted explicit durations (defaulting to `0.25s` inside a multi-second group and dropping to opacity `0` for most of the cycle); all launch-trail and multi-ring willow burst animations now explicitly share a `4.8s` cycle using pure GPU `CALayer` + sRGB sprite caching (zero `TimelineView`, immediately pausing on window occlusion, app resign-active, Reduce Motion, or Low Power Mode).
+  - **macOS**: restores subtle aerial fireworks in the `RoomsPage`, `TerminalRecordPane`, and `SettingsWindow` top sky backdrops plus 4 flanking `MainBar` bursts (leaving raw PTY canvases untouched).
+  - **iOS**: aligns live and static fireworks cleanly to the left/right navigation corridors on overview/settings screens and hides top-bar fireworks on high-density detail bars (`RoomPage`, `RoomTopics`, `TerminalRecordView`, `TerminalsTab`).
+
 ## v1.8.6
 
 - **Edge Tools Mobile Auto-Approve Reliability & Fast-Fail (Daemon, iOS & Android)**:
