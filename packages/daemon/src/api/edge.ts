@@ -17,7 +17,7 @@ import { z } from "zod";
 import { remoteCaller, type RemoteCaller } from "../core/caller.js";
 import type { EdgeEngine } from "../edge/jobs.js";
 import type { EdgeTools } from "../edge/tools.js";
-import type { EdgeTunnelManager } from "../edge/tunnels.js";
+import { TUNNEL_EGRESS_MODES, type EdgeTunnelManager } from "../edge/tunnels.js";
 import {
   ALLOWED_PROGRESS_STEPS,
   EDGE_DEVICE_TYPES,
@@ -208,6 +208,7 @@ const TunnelAcceptSchema = z.object({
   pairingEpoch: z.string().min(1).max(128),
   networkEpoch: z.string().max(128).nullable().optional(),
   allowedSubnet: z.string().min(3).max(64).nullable().optional(),
+  egressMode: z.enum(TUNNEL_EGRESS_MODES).optional(),
 });
 
 const TunnelCloseSchema = z.object({
@@ -753,6 +754,7 @@ export function mountEdge(app: Hono, deps: EdgeApiDeps): void {
         pairingEpoch: parsed.data.pairingEpoch,
         networkEpoch: parsed.data.networkEpoch ?? null,
         ...(parsed.data.allowedSubnet !== undefined ? { allowedSubnet: parsed.data.allowedSubnet } : {}),
+        ...(parsed.data.egressMode !== undefined ? { egressMode: parsed.data.egressMode } : {}),
       });
       return c.json(out);
     } catch (err) {

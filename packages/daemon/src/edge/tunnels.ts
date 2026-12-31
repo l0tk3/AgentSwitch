@@ -108,10 +108,14 @@ export function createDefaultTunnelBootClock(opts?: {
   };
 }
 
+export const TUNNEL_EGRESS_MODES = ["lan_only", "public_only", "lan_and_public"] as const;
+export type TunnelEgressMode = (typeof TUNNEL_EGRESS_MODES)[number];
+
 export type TunnelPublicInfo = {
   readonly tunnelId: string;
   readonly providerId: string;
   readonly state: TunnelState;
+  readonly egressMode: TunnelEgressMode;
   readonly allowedSubnet: string | null;
   readonly networkEpoch: string | null;
   readonly expiresAt: number;
@@ -240,6 +244,7 @@ type TunnelRecord = {
   lastPongBootMs: number;
   expiresAtWall: number;
   state: TunnelState;
+  egressMode: TunnelEgressMode;
   networkEpoch: string | null;
   allowedSubnet: string | null;
   attachToken: string | null;
@@ -264,6 +269,7 @@ type ClosedSummary = {
   readonly ownerSessionEpoch: string;
   readonly enableEpoch: number;
   readonly deviceDisableEpoch: number;
+  readonly egressMode: TunnelEgressMode;
   readonly allowedSubnet: string | null;
   readonly networkEpoch: string | null;
   readonly expiresAt: number;
@@ -345,11 +351,21 @@ export function validatePrivateDnsServer(raw: unknown): string | null {
   return norm ? norm.ip : unbracketed;
 }
 
+/** Returns true for Carrier-Grade NAT (100.64.0.0/10), always forbidden for mobile jump tunnels (#8076). */
+function isCgnat4(ip: string): boolean {
+  const parts = ip.split(".");
+  if (parts.length !== 4) return false;
+  const a = Number(parts[0]);
+  const b = Number(parts[1]);
+  return a === 100 && b >= 64 && b <= 127;
+}
+
 /** Validate target `{ host, port, hostType }` on local stream upgrade (Phone still independently enforces full Hard ACL). */
 export function validateTunnelTarget(
   rawHost: string | undefined,
   rawPort: string | undefined,
   rawHostType: string | undefined,
+  egressMode: TunnelEgressMode = "lan_only",
 ): { readonly host: string; readonly port: number; readonly hostType: TunnelHostType } | { readonly error: string } {
   if (!rawHost || !rawPort || !rawHostType) return { error: "edge_bad_request" };
   const hostTrim = rawHost.trim();
@@ -367,7 +383,11 @@ export function validateTunnelTarget(
 
   if (hostType === "ipv4") {
     if (hasAmbiguousIpSpelling(hostTrim) || !net.isIPv4(hostTrim)) return { error: "edge_ssrf_blocked" };
-    if (classifyIp(hostTrim, new Set()) !== "private_lan") return { error: "acl_denied" };
+    if (isCgnat4(hostTrim)) return { error: "acl_denied" };
+    const cls = classifyIp(hostTrim, new Set());
+    if (egressMode === "lan_only" && cls !== "private_lan") return { error: "acl_denied" };
+    if (egressMode === "public_only" && cls !== "public") return { error: "acl_denied" };
+    if (egressMode === "lan_and_public" && cls !== "private_lan" && cls !== "public") return { error: "acl_denied" };
     return { host: hostTrim, port, hostType };
   }
 
@@ -376,7 +396,10 @@ export function validateTunnelTarget(
     if (!unbracketed || IPV4_MAPPED_V6_RE.test(unbracketed) || !net.isIPv6(unbracketed)) {
       return { error: "edge_ssrf_blocked" };
     }
-    if (classifyIp(unbracketed, new Set()) !== "private_lan") return { error: "acl_denied" };
+    const cls = classifyIp(unbracketed, new Set());
+    if (egressMode === "lan_only" && cls !== "private_lan") return { error: "acl_denied" };
+    if (egressMode === "public_only" && cls !== "public") return { error: "acl_denied" };
+    if (egressMode === "lan_and_public" && cls !== "private_lan" && cls !== "public") return { error: "acl_denied" };
     return { host: unbracketed.toLowerCase(), port, hostType };
   }
 
@@ -408,7 +431,8 @@ function validateAllowedSubnet(raw: unknown): string | null {
   if (ver === 4 && (prefix < 8 || prefix > 32)) return null;
   if (ver === 6 && (prefix < 8 || prefix > 128)) return null;
   if (ver === 0) return null;
-  // Require private LAN CIDR only (blocks loopback, metadata, Fake-IP, multicast, public CIDRs; #7946 D3)
+  if (ver === 4 && isCgnat4(ipPart)) return null;
+  // Require private LAN CIDR only (blocks loopback, metadata, Fake-IP, CGNAT, multicast, public CIDRs; #7946 D3, #8076)
   if (classifyIp(ipPart, new Set()) !== "private_lan") return null;
   return `${ipPart.toLowerCase()}/${prefix}`;
 }
@@ -743,6 +767,7 @@ export class EdgeTunnelManager {
       lastPongBootMs: nowBoot,
       expiresAtWall: nowWall + this.approvalTimeoutMs,
       state: "pending_approval",
+      egressMode: "lan_only",
       networkEpoch: prov.networkEpoch,
       allowedSubnet: null,
       attachToken: null,
@@ -857,6 +882,7 @@ export class EdgeTunnelManager {
         tunnelId: closed.tunnelId,
         providerId: closed.providerId,
         state: "closed",
+        egressMode: closed.egressMode,
         allowedSubnet: closed.allowedSubnet,
         networkEpoch: closed.networkEpoch,
         expiresAt: closed.expiresAt,
@@ -907,6 +933,7 @@ export class EdgeTunnelManager {
         tunnelId: closed.tunnelId,
         providerId: closed.providerId,
         state: "closed",
+        egressMode: closed.egressMode,
         allowedSubnet: closed.allowedSubnet,
         networkEpoch: closed.networkEpoch,
         expiresAt: closed.expiresAt,
@@ -960,11 +987,13 @@ export class EdgeTunnelManager {
       readonly pairingEpoch: string;
       readonly networkEpoch?: string | null;
       readonly allowedSubnet?: string | null;
+      readonly egressMode?: TunnelEgressMode;
     },
   ): {
     readonly ok: true;
     readonly tunnelId: string;
     readonly state: TunnelState;
+    readonly egressMode?: TunnelEgressMode;
     readonly attachToken?: string;
     readonly wsPath?: "/edge/tunnel/ws";
     readonly expiresAt?: number;
@@ -1003,9 +1032,20 @@ export class EdgeTunnelManager {
       throw new EdgeError(409, "edge_stale_epoch");
     }
 
-    const subnet = validateAllowedSubnet(input.allowedSubnet);
-    if (!subnet) {
-      throw new EdgeError(400, "edge_bad_request", "valid private LAN allowedSubnet CIDR is required on approve");
+    const egressMode: TunnelEgressMode = input.egressMode ?? "lan_only";
+    let subnet: string | null = null;
+    if (egressMode === "public_only") {
+      if (input.allowedSubnet !== undefined && input.allowedSubnet !== null && input.allowedSubnet !== "") {
+        throw new EdgeError(400, "edge_bad_request", "public_only tunnel must not declare an allowedSubnet");
+      }
+      if (t.dnsServer !== null) {
+        throw new EdgeError(400, "edge_bad_request", "public_only tunnel cannot use a private LAN dnsServer");
+      }
+    } else {
+      subnet = validateAllowedSubnet(input.allowedSubnet);
+      if (!subnet) {
+        throw new EdgeError(400, "edge_bad_request", "valid private LAN allowedSubnet CIDR is required on approve");
+      }
     }
 
     const nowBoot = this.readBootMonoSafe();
@@ -1017,6 +1057,7 @@ export class EdgeTunnelManager {
     const attachToken = randomBytes(24).toString("base64url");
 
     t.state = "accepted";
+    t.egressMode = egressMode;
     t.stateChangedBootMs = nowBoot;
     t.lastBootObservedMs = nowBoot;
     t.networkEpoch = netEpoch;
@@ -1030,6 +1071,7 @@ export class EdgeTunnelManager {
       ok: true,
       tunnelId: t.id,
       state: "accepted",
+      egressMode: t.egressMode,
       attachToken,
       wsPath: "/edge/tunnel/ws",
       expiresAt: t.expiresAtWall,
@@ -1294,11 +1336,12 @@ export class EdgeTunnelManager {
       return;
     }
 
-    // 8. Validate target headers
+    // 8. Validate target headers against tunnel's approved egressMode
     const target = validateTunnelTarget(
       headerStr(req, "x-edge-target-host"),
       headerStr(req, "x-edge-target-port"),
       headerStr(req, "x-edge-target-host-type"),
+      t.egressMode,
     );
     if ("error" in target) {
       const [status, reason] = target.error === "acl_denied" ? [403, "Forbidden"] : [400, "Bad Request"];
@@ -1846,6 +1889,7 @@ export class EdgeTunnelManager {
       ownerSessionEpoch: t.ownerSessionEpoch,
       enableEpoch: t.enableEpoch,
       deviceDisableEpoch: t.deviceDisableEpoch,
+      egressMode: t.egressMode,
       allowedSubnet: t.allowedSubnet,
       networkEpoch: t.networkEpoch,
       expiresAt: t.expiresAtWall,
@@ -1958,6 +2002,7 @@ export class EdgeTunnelManager {
       tunnelId: t.id,
       providerId: t.providerId,
       state: t.state,
+      egressMode: t.egressMode,
       allowedSubnet: t.allowedSubnet,
       networkEpoch: t.networkEpoch,
       expiresAt: t.expiresAtWall,

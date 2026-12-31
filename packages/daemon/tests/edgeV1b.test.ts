@@ -1476,4 +1476,223 @@ describe("Edge v1b reverse jump-host tunnel audit suite (Rev 5 §4.4)", () => {
     expect(auditThrowingMgr.activeWaiterCount()).toBe(0);
     expect(auditThrowingMgr.activeTimerCount()).toBe(0);
   });
+
+  it("#8 opt-in egressMode (lan_only backward compat, public_only cellular, lan_and_public Wi-Fi + hard ACLs, #8076)", async () => {
+    // 1. Pure target validation matrix across all three egress modes
+    expect(validateTunnelTarget("192.168.31.10", "80", "ipv4", "lan_only")).toEqual({ host: "192.168.31.10", port: 80, hostType: "ipv4" });
+    expect(validateTunnelTarget("1.1.1.1", "443", "ipv4", "lan_only")).toEqual({ error: "acl_denied" });
+    expect(validateTunnelTarget("2606:4700:4700::1111", "443", "ipv6", "lan_only")).toEqual({ error: "acl_denied" });
+    expect(validateTunnelTarget("100.64.0.1", "80", "ipv4", "lan_only")).toEqual({ error: "acl_denied" });
+
+    expect(validateTunnelTarget("1.1.1.1", "443", "ipv4", "public_only")).toEqual({ host: "1.1.1.1", port: 443, hostType: "ipv4" });
+    expect(validateTunnelTarget("2606:4700:4700::1111", "443", "ipv6", "public_only")).toEqual({ host: "2606:4700:4700::1111", port: 443, hostType: "ipv6" });
+    expect(validateTunnelTarget("192.168.31.10", "80", "ipv4", "public_only")).toEqual({ error: "acl_denied" });
+    expect(validateTunnelTarget("fd00::10", "80", "ipv6", "public_only")).toEqual({ error: "acl_denied" });
+
+    expect(validateTunnelTarget("192.168.31.10", "80", "ipv4", "lan_and_public")).toEqual({ host: "192.168.31.10", port: 80, hostType: "ipv4" });
+    expect(validateTunnelTarget("1.1.1.1", "443", "ipv4", "lan_and_public")).toEqual({ host: "1.1.1.1", port: 443, hostType: "ipv4" });
+    expect(validateTunnelTarget("fd00::10", "80", "ipv6", "lan_and_public")).toEqual({ host: "fd00::10", port: 80, hostType: "ipv6" });
+    expect(validateTunnelTarget("2606:4700:4700::1111", "443", "ipv6", "lan_and_public")).toEqual({ host: "2606:4700:4700::1111", port: 443, hostType: "ipv6" });
+
+    for (const mode of ["lan_only", "public_only", "lan_and_public"] as const) {
+      for (const [host, port, kind] of [
+        ["127.0.0.1", "80", "ipv4"],
+        ["169.254.169.254", "80", "ipv4"],
+        ["100.64.0.1", "80", "ipv4"],
+        ["198.18.0.1", "80", "ipv4"],
+        ["224.0.0.1", "80", "ipv4"],
+        ["0.0.0.1", "80", "ipv4"],
+        ["::1", "80", "ipv6"],
+        ["fe80::1", "80", "ipv6"],
+        ["fd00:ec2::254", "80", "ipv6"],
+        ["ff02::1", "80", "ipv6"],
+        ["localhost", "80", "domain"],
+      ] as const) {
+        expect(validateTunnelTarget(host, port, kind, mode), `${mode} ${host}`).toEqual({ error: "acl_denied" });
+      }
+    }
+
+    const h = await makeHarness();
+    const callEdge = (args: Record<string, unknown>) =>
+      localReq(h.localPort, "POST", "/terminals/edge", {
+        authorization: `Bearer ${h.termA.token}`,
+        "x-agentswitch-terminal": h.termA.id,
+      }, { tool: "edge_tunnel", args });
+
+    // 2. public_only (cellular): rejects non-null allowedSubnet (400), rejects private dnsServer (400), accepts null allowedSubnet, allows public targets, blocks private/loopback/CGNAT/Fake-IP
+    const openDns = await callEdge({ action: "open", providerId: `device:${h.phoneId}`, dnsServer: "192.168.31.1", waitSec: 0 });
+    const dnsTid = (JSON.parse(openDns.body.text as string) as { tunnelId: string }).tunnelId;
+    const pubWithDns = await remotePost(h.remotePort, `/edge/tunnels/${dnsTid}/accept`, h.phoneToken, {
+      decision: "approve",
+      pairingEpoch: h.pairingEpoch,
+      networkEpoch: "net-epoch-1",
+      egressMode: "public_only",
+      allowedSubnet: null,
+    });
+    expect(pubWithDns.status).toBe(400);
+    await callEdge({ action: "close", tunnelId: dnsTid });
+
+    const openPub = await callEdge({ action: "open", providerId: `device:${h.phoneId}`, waitSec: 0 });
+    const pubTid = (JSON.parse(openPub.body.text as string) as { tunnelId: string }).tunnelId;
+
+    // public_only with a non-null allowedSubnet MUST fail closed (400)
+    const pubBadSubnet = await remotePost(h.remotePort, `/edge/tunnels/${pubTid}/accept`, h.phoneToken, {
+      decision: "approve",
+      pairingEpoch: h.pairingEpoch,
+      networkEpoch: "net-epoch-1",
+      egressMode: "public_only",
+      allowedSubnet: "192.168.31.0/24",
+    });
+    expect(pubBadSubnet.status).toBe(400);
+
+    // public_only with allowedSubnet: null succeeds
+    const pubOk = await remotePost(h.remotePort, `/edge/tunnels/${pubTid}/accept`, h.phoneToken, {
+      decision: "approve",
+      pairingEpoch: h.pairingEpoch,
+      networkEpoch: "net-epoch-1",
+      egressMode: "public_only",
+      allowedSubnet: null,
+    });
+    expect(pubOk.status).toBe(200);
+    expect(pubOk.body.egressMode).toBe("public_only");
+    const wsPubUp = await connectRemoteWs(h.remotePort, "/edge/tunnel/ws", {
+      authorization: `Bearer ${h.phoneToken}`,
+      "x-edge-tunnel-id": pubTid,
+      "x-edge-tunnel-token": pubOk.body.attachToken as string,
+      "x-edge-pairing-epoch": h.pairingEpoch,
+      "x-edge-network-epoch": "net-epoch-1",
+    });
+    expect(wsPubUp.status).toBe(101);
+    const wsPub = wsPubUp.ws!;
+
+    const stPub = await callEdge({ action: "status", tunnelId: pubTid });
+    const stPubInfo = JSON.parse(stPub.body.text as string) as { state: string; egressMode: string; allowedSubnet: string | null };
+    expect(stPubInfo.state).toBe("active");
+    expect(stPubInfo.egressMode).toBe("public_only");
+    expect(stPubInfo.allowedSubnet).toBeNull();
+
+    // Private LAN, loopback, metadata, CGNAT, Fake-IP are ALL rejected (403 acl_denied) on public_only
+    for (const [host, kind] of [
+      ["192.168.31.1", "ipv4"],
+      ["127.0.0.1", "ipv4"],
+      ["169.254.169.254", "ipv4"],
+      ["100.64.0.1", "ipv4"],
+      ["198.18.0.1", "ipv4"],
+      ["fd00::10", "ipv6"],
+    ] as const) {
+      const denied = await connectLocalStream(h.localPort, {
+        "x-agentswitch-terminal-id": h.termA.id,
+        "x-agentswitch-hook-token": h.termA.token,
+        "x-edge-tunnel-id": pubTid,
+        "x-edge-target-host": host,
+        "x-edge-target-port": "443",
+        "x-edge-target-host-type": kind,
+      });
+      expect(denied.status, `public_only should block ${host}`).toBe(403);
+      expect(denied.body).toContain("acl_denied");
+    }
+
+    // Public IPv4 target upgrades & relays OPEN frame cleanly
+    const pubStreamP = connectLocalStream(h.localPort, {
+      "x-agentswitch-terminal-id": h.termA.id,
+      "x-agentswitch-hook-token": h.termA.token,
+      "x-edge-tunnel-id": pubTid,
+      "x-edge-target-host": "1.1.1.1",
+      "x-edge-target-port": "443",
+      "x-edge-target-host-type": "ipv4",
+    });
+    const pubOpenFrame = await wsPub.waitForFrame((f) => f.type === MUX_TYPE.OPEN);
+    expect(JSON.parse(pubOpenFrame.payload.toString("utf8"))).toEqual({ host: "1.1.1.1", port: 443, hostType: "ipv4" });
+    wsPub.sendJson(MUX_TYPE.OPEN_OK, pubOpenFrame.streamId, { connectedIp: "1.1.1.1", connectedPort: 443 });
+    const pubStream = await pubStreamP;
+    expect(pubStream.status).toBe(101);
+    pubStream.socket?.destroy();
+    await callEdge({ action: "close", tunnelId: pubTid });
+    wsPub.socket.destroy();
+
+    // 3. lan_and_public (Wi-Fi + opt-in public): rejects null/CGNAT allowedSubnet, allows BOTH LAN and public, blocks loopback/CGNAT/Fake-IP
+    const openBoth = await callEdge({ action: "open", providerId: `device:${h.phoneId}`, waitSec: 0 });
+    const bothTid = (JSON.parse(openBoth.body.text as string) as { tunnelId: string }).tunnelId;
+    for (const bad of [null, "100.64.0.0/10", "8.8.8.0/24"]) {
+      const rej = await remotePost(h.remotePort, `/edge/tunnels/${bothTid}/accept`, h.phoneToken, {
+        decision: "approve",
+        pairingEpoch: h.pairingEpoch,
+        networkEpoch: "net-epoch-1",
+        egressMode: "lan_and_public",
+        allowedSubnet: bad,
+      });
+      expect(rej.status).toBe(400);
+    }
+    const bothOk = await remotePost(h.remotePort, `/edge/tunnels/${bothTid}/accept`, h.phoneToken, {
+      decision: "approve",
+      pairingEpoch: h.pairingEpoch,
+      networkEpoch: "net-epoch-1",
+      egressMode: "lan_and_public",
+      allowedSubnet: "192.168.31.0/24",
+    });
+    expect(bothOk.status).toBe(200);
+    expect(bothOk.body.egressMode).toBe("lan_and_public");
+    const wsBothUp = await connectRemoteWs(h.remotePort, "/edge/tunnel/ws", {
+      authorization: `Bearer ${h.phoneToken}`,
+      "x-edge-tunnel-id": bothTid,
+      "x-edge-tunnel-token": bothOk.body.attachToken as string,
+      "x-edge-pairing-epoch": h.pairingEpoch,
+      "x-edge-network-epoch": "net-epoch-1",
+    });
+    expect(wsBothUp.status).toBe(101);
+    const wsBoth = wsBothUp.ws!;
+
+    // Allows LAN target AND public target
+    for (const host of ["192.168.31.10", "1.1.1.1"]) {
+      const sp = connectLocalStream(h.localPort, {
+        "x-agentswitch-terminal-id": h.termA.id,
+        "x-agentswitch-hook-token": h.termA.token,
+        "x-edge-tunnel-id": bothTid,
+        "x-edge-target-host": host,
+        "x-edge-target-port": "443",
+        "x-edge-target-host-type": "ipv4",
+      });
+      const frame = await wsBoth.waitForFrame(
+        (f) => f.type === MUX_TYPE.OPEN && (JSON.parse(f.payload.toString("utf8")) as { host: string }).host === host,
+      );
+      expect(JSON.parse(frame.payload.toString("utf8")).host).toBe(host);
+      wsBoth.sendJson(MUX_TYPE.OPEN_OK, frame.streamId, { connectedIp: host, connectedPort: 443 });
+      const res = await sp;
+      expect(res.status).toBe(101);
+      res.socket?.destroy();
+    }
+    // Still rejects loopback / metadata / CGNAT / Fake-IP
+    for (const bad of ["127.0.0.1", "169.254.169.254", "100.64.0.1", "198.18.0.1"]) {
+      const denied = await connectLocalStream(h.localPort, {
+        "x-agentswitch-terminal-id": h.termA.id,
+        "x-agentswitch-hook-token": h.termA.token,
+        "x-edge-tunnel-id": bothTid,
+        "x-edge-target-host": bad,
+        "x-edge-target-port": "443",
+        "x-edge-target-host-type": "ipv4",
+      });
+      expect(denied.status, `lan_and_public should block ${bad}`).toBe(403);
+      expect(denied.body).toContain("acl_denied");
+    }
+    const closeBoth = await callEdge({ action: "close", tunnelId: bothTid });
+    expect((JSON.parse(closeBoth.body.text as string) as { egressMode: string }).egressMode).toBe("lan_and_public");
+    wsBoth.socket.destroy();
+
+    // 4. Backward compatibility: omitting egressMode defaults strictly to lan_only & rejects public targets
+    const { tunnelId: legacyTid, ws: wsLegacy } = await openAndActivateTunnel(h, h.termA);
+    const legacyStatus = await callEdge({ action: "status", tunnelId: legacyTid });
+    expect((JSON.parse(legacyStatus.body.text as string) as { egressMode: string }).egressMode).toBe("lan_only");
+    const legacyPubDenied = await connectLocalStream(h.localPort, {
+      "x-agentswitch-terminal-id": h.termA.id,
+      "x-agentswitch-hook-token": h.termA.token,
+      "x-edge-tunnel-id": legacyTid,
+      "x-edge-target-host": "1.1.1.1",
+      "x-edge-target-port": "443",
+      "x-edge-target-host-type": "ipv4",
+    });
+    expect(legacyPubDenied.status).toBe(403);
+    expect(legacyPubDenied.body).toContain("acl_denied");
+    await callEdge({ action: "close", tunnelId: legacyTid });
+    wsLegacy.socket.destroy();
+  });
 });
