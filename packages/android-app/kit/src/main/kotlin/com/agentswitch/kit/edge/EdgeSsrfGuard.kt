@@ -28,6 +28,14 @@ object EdgeSsrfGuard {
         val relativePath: String,
     )
 
+    data class ParsedHostPort(
+        val hostname: String,
+        val port: Int,
+        val canonical: String,
+        val isIpLiteral: Boolean,
+        val normalizedIp: NormalizedIp?,
+    )
+
     data class NormalizedIp(
         val ip: String,
         val family: Int,
@@ -53,6 +61,8 @@ object EdgeSsrfGuard {
     private val ENCODED_TRAVERSAL = Regex("%2e|%5c|%00", RegexOption.IGNORE_CASE)
     private val IPV4_DOTTED = Regex("^(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})$")
     private val IPV4_MAPPED_V6 = Regex("^::ffff:(\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3})$", RegexOption.IGNORE_CASE)
+    private val STRICT_PORT = Regex("^[1-9][0-9]{0,4}$")
+    private val DNS_LABEL = Regex("^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 
     /** Detect ambiguous IPv4 spellings like `0177.0.0.1`, `0x7f.0.0.1`, `127.1`, `2130706433`. */
     fun hasAmbiguousIpSpelling(rawHost: String): Boolean {
@@ -152,6 +162,281 @@ object EdgeSsrfGuard {
             relativePath = safePath,
         )
     }
+
+    /**
+     * Parse and strictly validate canonical `host_port` targets (`Edge-v1a-Contract-7846.md` §1.2):
+     * - IPv4: `192.168.31.10:22` (rejects ambiguous spellings `0177.0.0.1`, `127.1`, `0x7f000001`, decimal integers)
+     * - IPv6: `[fd00::10]:22` (brackets required; zone ID `%en0` rejected)
+     * - Hostname: `printer.local:9100` (ASCII DNS hostname 1..253 chars, no scheme/path/query/fragment/userinfo/whitespace/control)
+     * - Port: required integer `1..65535` (no leading `+` or leading zeroes)
+     */
+    fun parseHostPortTarget(raw: String): ParsedHostPort {
+        if (raw.isEmpty() || raw != raw.trim() || raw.any { it.isWhitespace() || it.isISOControl() }) {
+            throw EdgeException(EdgeErrorCode.EDGE_SSRF_BLOCKED, "invalid host_port target")
+        }
+        if ("://" in raw || '/' in raw || '?' in raw || '#' in raw || '@' in raw || '\\' in raw || '%' in raw) {
+            throw EdgeException(EdgeErrorCode.EDGE_SSRF_BLOCKED, "host_port must not contain scheme, path, query, fragment, userinfo, or zone id")
+        }
+        if (raw.startsWith("[")) {
+            val close = raw.indexOf(']')
+            if (close < 2 || close + 2 >= raw.length || raw[close + 1] != ':') {
+                throw EdgeException(EdgeErrorCode.EDGE_SSRF_BLOCKED, "malformed bracketed IPv6 host_port")
+            }
+            val rawHost = raw.substring(1, close).lowercase()
+            val portStr = raw.substring(close + 2)
+            val port = parseStrictPort(portStr)
+            if (':' !in rawHost || '%' in rawHost) {
+                throw EdgeException(EdgeErrorCode.EDGE_SSRF_BLOCKED, "bracketed host_port must contain an IPv6 literal without zone id")
+            }
+            val groups = expandIpv6(rawHost)
+                ?: throw EdgeException(EdgeErrorCode.EDGE_SSRF_BLOCKED, "invalid IPv6 literal in host_port")
+            val norm = normalizeIp(rawHost)
+                ?: throw EdgeException(EdgeErrorCode.EDGE_SSRF_BLOCKED, "invalid IPv6 literal in host_port")
+            val canonicalHost = if (norm.family == 4) "::ffff:${norm.ip}" else formatCanonicalIpv6(groups)
+            return ParsedHostPort(
+                hostname = canonicalHost,
+                port = port,
+                canonical = "[$canonicalHost]:$port",
+                isIpLiteral = true,
+                normalizedIp = norm,
+            )
+        }
+
+        val firstColon = raw.indexOf(':')
+        val lastColon = raw.lastIndexOf(':')
+        if (firstColon <= 0 || firstColon != lastColon || firstColon == raw.length - 1) {
+            throw EdgeException(EdgeErrorCode.EDGE_SSRF_BLOCKED, "host_port must be <host>:<port> (IPv6 requires brackets)")
+        }
+        val rawHost = raw.substring(0, firstColon).lowercase()
+        val portStr = raw.substring(firstColon + 1)
+        val port = parseStrictPort(portStr)
+
+        if (hasAmbiguousIpSpelling(rawHost)) {
+            throw EdgeException(EdgeErrorCode.EDGE_SSRF_BLOCKED, "ambiguous IP spelling is forbidden")
+        }
+        val ipv4 = parseValidIpv4(rawHost)
+        if (ipv4 != null) {
+            return ParsedHostPort(
+                hostname = ipv4,
+                port = port,
+                canonical = "$ipv4:$port",
+                isIpLiteral = true,
+                normalizedIp = NormalizedIp(ipv4, 4),
+            )
+        }
+        if (!isValidAsciiHostname(rawHost)) {
+            throw EdgeException(EdgeErrorCode.EDGE_SSRF_BLOCKED, "invalid ASCII DNS hostname in host_port")
+        }
+        return ParsedHostPort(
+            hostname = rawHost,
+            port = port,
+            canonical = "$rawHost:$port",
+            isIpLiteral = false,
+            normalizedIp = null,
+        )
+    }
+
+    fun isValidAsciiHostname(host: String): Boolean {
+        val h = host.lowercase()
+        if (h.isEmpty() || h.length > 253 || h.startsWith(".") || h.endsWith(".")) return false
+        val labels = h.split('.')
+        if (labels.any { it.isEmpty() || !DNS_LABEL.matches(it) }) return false
+        // Reject all-numeric last label to prevent numeric TLD / decimal IP ambiguity.
+        if (labels.last().all { it in '0'..'9' }) return false
+        return true
+    }
+
+    fun isFakeIp(rawIp: String): Boolean {
+        val norm = normalizeIp(rawIp) ?: return false
+        if (norm.family != 4) return false
+        return inCidr4(ipv4ToLong(norm.ip), "198.18.0.0", 15)
+    }
+
+    /** True for RFC-1918 IPv4 (`10/8`, `172.16/12`, `192.168/16`) or IPv6 ULA (`fc00::/7`, excluding AWS IMDS). */
+    fun isPrivateRfc1918OrUla(rawIp: String): Boolean {
+        val norm = normalizeIp(rawIp) ?: return false
+        if (norm.family == 4) {
+            val n = ipv4ToLong(norm.ip)
+            return inCidr4(n, "10.0.0.0", 8) ||
+                inCidr4(n, "172.16.0.0", 12) ||
+                inCidr4(n, "192.168.0.0", 16)
+        }
+        val g = norm.ip.split(':').map { it.toInt(16) }
+        val isAwsImds6 = g[0] == 0xfd00 && g[1] == 0x0ec2 && g[2] == 0 && g[3] == 0 && g[4] == 0 && g[5] == 0 && g[6] == 0 && g[7] == 0x0254
+        return !isAwsImds6 && (g[0] and 0xfe00) == 0xfc00
+    }
+
+    /** Compute canonical IPv4 subnet CIDR (e.g. `192.168.31.42`, `24` -> `192.168.31.0/24`). */
+    fun ipv4SubnetCidr(ipv4: String, prefixLength: Int): String? {
+        if (prefixLength !in 0..32) return null
+        val norm = normalizeIp(ipv4)?.takeIf { it.family == 4 } ?: return null
+        val n = ipv4ToLong(norm.ip)
+        val mask = if (prefixLength == 0) 0L else (0xffffffffL shl (32 - prefixLength)) and 0xffffffffL
+        val net = n and mask
+        return "${longToIpv4(net)}/$prefixLength"
+    }
+
+    /** Compute canonical IPv6 /64 prefix CIDR (e.g. `fd00::42` -> `fd00::/64`). */
+    fun ipv6Prefix64Cidr(ipv6: String): String? {
+        val norm = normalizeIp(ipv6)?.takeIf { it.family == 6 } ?: return null
+        val groups = norm.ip.split(':').map { it.toInt(16) }.toIntArray()
+        for (i in 4..7) groups[i] = 0
+        return "${formatCanonicalIpv6(groups)}/64"
+    }
+
+    /** True if [targetIp] equals the directed broadcast address of `(wifiIpv4, wifiPrefixLength)` or `255.255.255.255`. */
+    fun isDirectedBroadcast(targetIp: String, wifiIpv4: String?, wifiPrefixLength: Int?): Boolean {
+        val norm = normalizeIp(targetIp) ?: return true
+        if (norm.family != 4) return false
+        if (norm.ip == "255.255.255.255") return true
+        if (wifiIpv4 == null || wifiPrefixLength == null || wifiPrefixLength !in 1..30) return false
+        val wifiNorm = normalizeIp(wifiIpv4)?.takeIf { it.family == 4 } ?: return false
+        val mask = (0xffffffffL shl (32 - wifiPrefixLength)) and 0xffffffffL
+        val net = ipv4ToLong(wifiNorm.ip) and mask
+        val bcast = net or (mask.inv() and 0xffffffffL)
+        return ipv4ToLong(norm.ip) == bcast
+    }
+
+    /**
+     * Hard ACL for `mobile.net.tcp_batch` (§2.2):
+     * - Target must be strictly inside the phone's active Wi-Fi private RFC-1918 subnet (clamped to `/24` around the
+     *   phone's IPv4 when Wi-Fi prefix < 24) OR inside the `/64` prefix of one of the phone's Wi-Fi IPv6 ULA addresses.
+     * - Rejects IPv4 network address and directed broadcast address (both actual Wi-Fi prefix and effective `/24`),
+     *   as well as phone's own interface IP.
+     */
+    fun isInEffectiveScanSubnet(
+        targetIp: String,
+        wifiIpv4: String?,
+        wifiPrefixLength: Int?,
+        wifiIpv6s: List<String>,
+    ): Boolean {
+        val target = normalizeIp(targetIp) ?: return false
+        if (target.family == 4) {
+            if (wifiIpv4 == null || wifiPrefixLength == null || wifiPrefixLength !in 1..30) return false
+            val wifiNorm = normalizeIp(wifiIpv4)?.takeIf { it.family == 4 } ?: return false
+            if (!isPrivateRfc1918OrUla(wifiNorm.ip) || isFakeIp(wifiNorm.ip)) return false
+            if (!isPrivateRfc1918OrUla(target.ip) || isFakeIp(target.ip)) return false
+            val wifiLong = ipv4ToLong(wifiNorm.ip)
+            val targetLong = ipv4ToLong(target.ip)
+            if (targetLong == wifiLong) return false
+            // Actual Wi-Fi network & broadcast rejection
+            val actualMask = (0xffffffffL shl (32 - wifiPrefixLength)) and 0xffffffffL
+            val actualNet = wifiLong and actualMask
+            val actualBcast = actualNet or (actualMask.inv() and 0xffffffffL)
+            if (targetLong == actualNet || targetLong == actualBcast) return false
+            // Effective scan prefix clamped to >= /24
+            val effPrefix = maxOf(wifiPrefixLength, 24)
+            val effMask = (0xffffffffL shl (32 - effPrefix)) and 0xffffffffL
+            val effNet = wifiLong and effMask
+            val effBcast = effNet or (effMask.inv() and 0xffffffffL)
+            if ((targetLong and effMask) != effNet) return false
+            if (targetLong == effNet || targetLong == effBcast) return false
+            return true
+        }
+
+        // IPv6 ULA /64 scan scope
+        if (!isPrivateRfc1918OrUla(target.ip)) return false
+        val targetGroups = target.ip.split(':').map { it.toInt(16) }
+        // Reject subnet-router anycast (::0 suffix)
+        if (targetGroups[4] == 0 && targetGroups[5] == 0 && targetGroups[6] == 0 && targetGroups[7] == 0) return false
+        for (rawV6 in wifiIpv6s) {
+            val w = normalizeIp(rawV6)?.takeIf { it.family == 6 } ?: continue
+            if (!isPrivateRfc1918OrUla(w.ip)) continue
+            if (w.ip == target.ip) return false
+            val wGroups = w.ip.split(':').map { it.toInt(16) }
+            if (wGroups[0] == targetGroups[0] &&
+                wGroups[1] == targetGroups[1] &&
+                wGroups[2] == targetGroups[2] &&
+                wGroups[3] == targetGroups[3]
+            ) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /** Validate ALL resolved addresses for a `host_port` target (`mobile.net.tcp` / `mobile.net.udp`). */
+    fun validateHostPortResolvedAddresses(
+        target: ParsedHostPort,
+        addresses: List<InetAddress>,
+        policy: Policy,
+    ): List<InetAddress> {
+        if (target.port in policy.forbiddenPorts) {
+            throw EdgeException(EdgeErrorCode.EDGE_SSRF_BLOCKED, "target port is a protected control port")
+        }
+        if (addresses.isEmpty()) {
+            throw EdgeException(EdgeErrorCode.EDGE_SSRF_BLOCKED, "DNS resolution returned no addresses")
+        }
+        for (addr in addresses) {
+            val norm = normalizeIp(addr)
+                ?: throw EdgeException(EdgeErrorCode.EDGE_SSRF_BLOCKED, "unparseable resolved IP")
+            if (norm.ip in policy.testAllowLoopbackHosts && (norm.ip == "127.0.0.1" || norm.ip == "0000:0000:0000:0000:0000:0000:0000:0001")) {
+                continue
+            }
+            when (classifyIp(norm.ip, policy.localInterfaceIps)) {
+                IpClass.FORBIDDEN -> throw EdgeException(EdgeErrorCode.EDGE_SSRF_BLOCKED, "resolved address is forbidden")
+                IpClass.PRIVATE_LAN -> {
+                    if (!policy.allowApprovedPrivate) {
+                        throw EdgeException(EdgeErrorCode.EDGE_SSRF_BLOCKED, "private LAN destination requires explicit approval")
+                    }
+                }
+                IpClass.PUBLIC -> Unit
+            }
+        }
+        return addresses
+    }
+
+    /** RFC 5952 compressed lowercase IPv6 formatter. */
+    fun formatCanonicalIpv6(groups: IntArray): String {
+        var bestStart = -1
+        var bestLen = 0
+        var curStart = -1
+        var curLen = 0
+        for (i in 0 until 8) {
+            if (groups[i] == 0) {
+                if (curStart < 0) curStart = i
+                curLen++
+                if (curLen > bestLen) {
+                    bestStart = curStart
+                    bestLen = curLen
+                }
+            } else {
+                curStart = -1
+                curLen = 0
+            }
+        }
+        if (bestLen < 2) {
+            return groups.joinToString(":") { it.toString(16) }
+        }
+        val sb = StringBuilder()
+        var i = 0
+        while (i < 8) {
+            if (i == bestStart) {
+                sb.append("::")
+                i += bestLen
+            } else {
+                if (sb.isNotEmpty() && !sb.endsWith(":")) sb.append(':')
+                sb.append(groups[i].toString(16))
+                i++
+            }
+        }
+        return sb.toString()
+    }
+
+    private fun parseStrictPort(portStr: String): Int {
+        if (!STRICT_PORT.matches(portStr)) {
+            throw EdgeException(EdgeErrorCode.EDGE_SSRF_BLOCKED, "invalid port")
+        }
+        val port = portStr.toIntOrNull()
+            ?: throw EdgeException(EdgeErrorCode.EDGE_SSRF_BLOCKED, "invalid port")
+        if (port !in 1..65535) {
+            throw EdgeException(EdgeErrorCode.EDGE_SSRF_BLOCKED, "port out of range")
+        }
+        return port
+    }
+
+    private fun longToIpv4(v: Long): String =
+        "${(v ushr 24) and 0xff}.${(v ushr 16) and 0xff}.${(v ushr 8) and 0xff}.${v and 0xff}"
 
     /** Expand IPv4-mapped IPv6 (`::ffff:127.0.0.1` / `::ffff:7f00:1`) to IPv4, or canonical 8-group IPv6. */
     fun normalizeIp(raw: String): NormalizedIp? {

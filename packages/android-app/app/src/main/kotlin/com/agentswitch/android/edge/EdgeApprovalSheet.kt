@@ -475,11 +475,12 @@ private fun DetailField(
     }
 }
 
-/** Persistent grants are disallowed for unpinned / plaintext HTTP targets (§2.2) and queued single-use confirmations (#6911). */
+/** Persistent grants are disallowed for non-HTTPS raw L4 / host_port / plaintext HTTP targets (§1.3, §2.2) and queued single-use confirmations (#6911). */
 internal fun canOfferGrant(job: EdgePendingJob): Boolean {
     if (job.state == EdgeExecutionState.QUEUED) return false
+    if (job.capabilityId in com.agentswitch.kit.edge.EdgeCapabilities.NON_GRANTABLE_CAPABILITIES) return false
     val origin = job.targetOrigin ?: return true
-    if (origin.startsWith("http://")) return false
+    if (!origin.startsWith("https://")) return false
     return job.targetIdentity?.startsWith("tls_sha256:") == true
 }
 

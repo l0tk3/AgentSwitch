@@ -24,6 +24,9 @@ enum class EdgeErrorCode(val wire: String) {
     EDGE_CAPABILITY_UNAVAILABLE("edge_capability_unavailable"),
     EDGE_STALE_EPOCH("edge_stale_epoch"),
     EDGE_INTERNAL_ERROR("edge_internal_error"),
+    EDGE_WIFI_UNAVAILABLE("edge_wifi_unavailable"),
+    EDGE_VPN_LOCKDOWN("edge_vpn_lockdown"),
+    EDGE_PERMISSION_DENIED("edge_permission_denied"),
     ;
 
     companion object {

@@ -2,6 +2,7 @@ package com.agentswitch.kit.edge
 
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Proxy
@@ -34,6 +35,33 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 
+/** Non-PII physical Wi-Fi metadata for `mobile.net.path` and Wi-Fi-bound LAN ACLs (`Edge-v1a-Contract-7846.md` §2.1). */
+data class EdgeWifiInfo(
+    val available: Boolean,
+    val interfaceName: String?,
+    val ipv4: String?,
+    val prefixLength: Int?,
+    val cidr: String?,
+    val ipv6: List<String>,
+    val gateway: String?,
+    val dnsServers: List<String>,
+    val vpnActive: Boolean,
+    val vpnLockdown: Boolean,
+) {
+    fun toJson(): JsonObject = buildJsonObject {
+        put("available", JsonPrimitive(available))
+        put("interfaceName", interfaceName?.let { JsonPrimitive(it) } ?: JsonNull)
+        put("ipv4", ipv4?.let { JsonPrimitive(it) } ?: JsonNull)
+        put("prefixLength", prefixLength?.let { JsonPrimitive(it) } ?: JsonNull)
+        put("cidr", cidr?.let { JsonPrimitive(it) } ?: JsonNull)
+        put("ipv6", JsonArray(ipv6.map { JsonPrimitive(it) }))
+        put("gateway", gateway?.let { JsonPrimitive(it) } ?: JsonNull)
+        put("dnsServers", JsonArray(dnsServers.map { JsonPrimitive(it) }))
+        put("vpnActive", JsonPrimitive(vpnActive))
+        put("vpnLockdown", JsonPrimitive(vpnLockdown))
+    }
+}
+
 /**
  * Isolated single-network binding for on-site Android Edge execution (`docs/edge-tools-v0.md §2.3`).
  *
@@ -51,6 +79,20 @@ interface EdgeNetworkBinding {
     fun registerCancelable(cancel: () -> Unit): () -> Unit = {}
     /** Read-only snapshot of existing network observations for `mobile.net.path` (ZERO implicit probing). */
     fun observeNetPath(): JsonObject
+    /** Non-PII physical `TRANSPORT_WIFI` snapshot (`null` when no active Wi-Fi interface). */
+    fun wifiInfo(): EdgeWifiInfo? = null
+    /** OS local-network permission state: `"granted" | "undetermined" | "denied"`. */
+    fun localNetworkPermission(): String = "granted"
+    /** Physical `TRANSPORT_WIFI` socket factory bypassing VPN/Fake-IP (`null` if Wi-Fi unavailable). */
+    val wifiSocketFactory: SocketFactory? get() = null
+    /** Bind a `DatagramSocket` to the active physical `TRANSPORT_WIFI` network (throws `EDGE_WIFI_UNAVAILABLE` / `EDGE_VPN_LOCKDOWN`). */
+    fun bindWifiDatagramSocket(socket: DatagramSocket) {
+        throw EdgeException(EdgeErrorCode.EDGE_WIFI_UNAVAILABLE, "physical Wi-Fi interface unavailable")
+    }
+    /** Bind a `DatagramSocket` to this bound network (for public unicast DNS/UDP). */
+    fun bindDatagramSocket(socket: DatagramSocket) {}
+    /** Whether the physical Wi-Fi network has dropped. */
+    fun isWifiLost(): Boolean = isLost()
 }
 
 /**
@@ -220,7 +262,12 @@ object EdgeFieldTransport {
         val remainingTcp = remainingTimeoutMs(timeoutMs, deadlineMs, nowMs)
 
         val tcpStart = System.nanoTime()
-        val rawSocket = createDirectSocket(binding.socketFactory)
+        val chosenFactory = if (EdgeSsrfGuard.isPrivateRfc1918OrUla(pinnedNorm) && binding.wifiSocketFactory != null) {
+            binding.wifiSocketFactory!!
+        } else {
+            binding.socketFactory
+        }
+        val rawSocket = createDirectSocket(chosenFactory)
         var sslSocket: SSLSocket? = null
         val unregisterSocket = binding.registerCancelable {
             runCatching { sslSocket?.close() }
@@ -385,29 +432,34 @@ object EdgeFieldTransport {
             listOf(pinnedAddr)
         }
 
+        val chosenSocketFactory = if (EdgeSsrfGuard.isPrivateRfc1918OrUla(pinnedNorm) && binding.wifiSocketFactory != null) {
+            binding.wifiSocketFactory!!
+        } else {
+            binding.socketFactory
+        }
         val guardedSocketFactory = object : SocketFactory() {
             private fun checkAlive() {
                 if (binding.isLost()) throw EdgeException(EdgeErrorCode.EDGE_INTERNAL_ERROR, "bound network lost")
             }
             override fun createSocket(): Socket {
                 checkAlive()
-                return createDirectSocket(binding.socketFactory)
+                return createDirectSocket(chosenSocketFactory)
             }
             override fun createSocket(host: String?, port: Int): Socket {
                 checkAlive()
-                return createDirectConnectedSocket(binding.socketFactory, pinnedAddr, port)
+                return createDirectConnectedSocket(chosenSocketFactory, pinnedAddr, port)
             }
             override fun createSocket(host: String?, port: Int, localHost: InetAddress?, localPort: Int): Socket {
                 checkAlive()
-                return createDirectConnectedSocket(binding.socketFactory, pinnedAddr, port, localHost, localPort)
+                return createDirectConnectedSocket(chosenSocketFactory, pinnedAddr, port, localHost, localPort)
             }
             override fun createSocket(host: InetAddress?, port: Int): Socket {
                 checkAlive()
-                return createDirectConnectedSocket(binding.socketFactory, pinnedAddr, port)
+                return createDirectConnectedSocket(chosenSocketFactory, pinnedAddr, port)
             }
             override fun createSocket(address: InetAddress?, port: Int, localAddress: InetAddress?, localPort: Int): Socket {
                 checkAlive()
-                return createDirectConnectedSocket(binding.socketFactory, pinnedAddr, port, localAddress, localPort)
+                return createDirectConnectedSocket(chosenSocketFactory, pinnedAddr, port, localAddress, localPort)
             }
         }
 

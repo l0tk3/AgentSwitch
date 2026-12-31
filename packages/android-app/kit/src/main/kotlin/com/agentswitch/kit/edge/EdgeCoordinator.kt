@@ -162,6 +162,21 @@ class EdgeCoordinator(
     private fun isAutoApproveEligibleCredential(job: EdgePendingJob): Boolean =
         (job.credentialRef.isBlank() || job.credentialRef == "none") && job.credentialVersion != "pending_device"
 
+    /** All capabilities except pure-observation `mobile.net.path` perform field I/O and require a pinned network binding. */
+    private fun capabilityRequiresNetwork(capabilityId: String, targetOrigin: String?): Boolean =
+        targetOrigin != null || capabilityId != EdgeCapabilities.MOBILE_NET_PATH
+
+    /** Hard-reject any non-`none` credential on capabilities whose contract strictly declares `authModes = ["none"]` (§1.3). */
+    private fun assertCredentialAllowedForCapability(capabilityId: String, credentialRef: String?, credentialVersion: String? = null) {
+        if (capabilityId in EdgeCapabilities.NO_CREDENTIAL_CAPABILITIES) {
+            val ref = credentialRef?.trim().orEmpty()
+            val ver = credentialVersion?.trim().orEmpty()
+            if ((ref.isNotEmpty() && ref != "none") || ver == "pending_device") {
+                throw EdgeException(EdgeErrorCode.EDGE_DENIED, "credentials are forbidden for $capabilityId")
+            }
+        }
+    }
+
     private fun autoAttemptKey(key: EdgePartitionKey, job: EdgePendingJob): Pair<EdgePartitionKey, String> =
         key to "${job.jobId}|${job.dispatchEpoch}"
 
@@ -1665,7 +1680,7 @@ class EdgeCoordinator(
         if (job.providerId.isNotBlank() && job.providerId != expectedProviderId && job.providerId != "device:${key.deviceId}") {
             return false
         }
-        val requireNetwork = job.targetOrigin != null
+        val requireNetwork = capabilityRequiresNetwork(job.capabilityId, job.targetOrigin)
         val hasSaved = state.savedApprovals[job.jobId]?.let {
             savedApprovalMatchesJob(it, key, job, currentNetEpoch, requireNetwork, now)
         } == true
@@ -1723,7 +1738,12 @@ class EdgeCoordinator(
         }
         val (_, localAvail) = availabilityProvider()
         if (localAvail.status != EdgeRuntimeStatus.AVAILABLE.wire) {
-            throw EdgeException(EdgeErrorCode.EDGE_CAPABILITY_UNAVAILABLE, "local network unavailable: ${localAvail.status}")
+            val code = if (localAvail.reason == "permission_denied") {
+                EdgeErrorCode.EDGE_PERMISSION_DENIED
+            } else {
+                EdgeErrorCode.EDGE_CAPABILITY_UNAVAILABLE
+            }
+            throw EdgeException(code, "local network unavailable: ${localAvail.status}")
         }
         val binding = networkProvider()
             ?: throw EdgeException(EdgeErrorCode.EDGE_STALE_EPOCH, "no bound network")
@@ -1851,9 +1871,10 @@ class EdgeCoordinator(
         if (job.paramsDigest.isBlank()) {
             throw EdgeException(EdgeErrorCode.EDGE_CONFLICT, "pending job missing paramsDigest")
         }
+        assertCredentialAllowedForCapability(job.capabilityId, job.credentialRef, job.credentialVersion)
 
         // Pin partition, connectionEpoch, and single-network binding BEFORE any probe or approval request (#6699/#6700).
-        val requireNetwork = job.targetOrigin != null
+        val requireNetwork = capabilityRequiresNetwork(job.capabilityId, job.targetOrigin)
         val pinnedBinding = networkProvider()
         val pinnedNetworkEpoch = pinnedBinding?.networkEpoch
         if (requireNetwork && (pinnedBinding == null || pinnedBinding.isLost() || pinnedNetworkEpoch.isNullOrBlank())) {
@@ -2174,8 +2195,9 @@ class EdgeCoordinator(
         val requestedGrantTtl = if (isQueuedConfirmation) null else grantTtlSec?.takeIf { it > 0 }
         val serverGrantId = reply.grantId?.takeIf { it.isNotBlank() }
         val serverGrantExpiresAt = reply.grantExpiresAt?.takeIf { it > now }
-        val grantAllowedForTarget = snapshot.targetOrigin?.startsWith("http://") != true &&
-            (snapshot.targetOrigin == null || (!snapshot.networkEpoch.isNullOrBlank() && snapshot.targetIdentity?.startsWith("tls_sha256:") == true)) &&
+        val grantAllowedForTarget = job.capabilityId !in EdgeCapabilities.NON_GRANTABLE_CAPABILITIES &&
+            snapshot.targetOrigin?.startsWith("http://") != true &&
+            (snapshot.targetOrigin == null || (snapshot.targetOrigin.startsWith("https://") && !snapshot.networkEpoch.isNullOrBlank() && snapshot.targetIdentity?.startsWith("tls_sha256:") == true)) &&
             (snapshot.credentialRef == "none" || snapshot.targetIdentity?.startsWith("tls_sha256:") == true)
         val newLocalGrant = if (grantAllowedForTarget && requestedGrantTtl != null && serverGrantId != null && serverGrantExpiresAt != null) {
             val maxTtlSec = if (job.risk == EdgeRiskLevel.MUTATING) EdgeConstants.MAX_MUTATING_GRANT_TTL_SEC else 24 * 3600
@@ -2263,7 +2285,7 @@ class EdgeCoordinator(
         if (preState.corrupted) return
         if (job.jobId in preState.completedJobIds || job.jobId in preState.activeLeases || job.jobId in preState.canceledJobIds || job.jobId in preState.pendingLeaseRequests) return
         if (isClaimBlocked(key, preState, job)) return
-        val requireNetwork = job.targetOrigin != null
+        val requireNetwork = capabilityRequiresNetwork(job.capabilityId, job.targetOrigin)
         val pinnedBinding = networkProvider()
         val pinnedNetworkEpoch = pinnedBinding?.networkEpoch
         if (requireNetwork && (pinnedBinding == null || pinnedBinding.isLost() || pinnedNetworkEpoch.isNullOrBlank())) {
@@ -2530,7 +2552,8 @@ class EdgeCoordinator(
             return g.credentialRef == "none" && g.targetOrigin == null
         }
 
-        // Plaintext http:// targets NEVER qualify for persistent grant reuse.
+        // Non-HTTPS raw L4 / host_port primitives and plaintext http:// targets NEVER qualify for persistent grant reuse (§1.3).
+        if (job.capabilityId in EdgeCapabilities.NON_GRANTABLE_CAPABILITIES) return false
         if (job.targetOrigin?.startsWith("http://") == true) return false
         if (jobCredRef != "none" && (g.targetIdentity.isNullOrBlank() || !g.targetIdentity.startsWith("tls_sha256:"))) {
             return false
@@ -2787,15 +2810,36 @@ class EdgeCoordinator(
         }
         publish()
 
-        val execJob = scope.launch {
+        val execJob = scope.launch(start = CoroutineStart.LAZY) {
             executeJobWithLease(pinned, job, saved.snapshot, lease, canonicalParams)
         }
-        mutex.withLock {
-            runningJobs[key to job.jobId] = execJob
-            if (pinned.autoApproved) {
-                autoApprovedRunningKeys.add(key to job.jobId)
+        val cancelImmediately = mutex.withLock {
+            val staleAuto = pinned.autoApproved && (!gate.canAcceptNewJob || gateGeneration.get() != pinned.gateGeneration)
+            val staleSession = sessionRevoked ||
+                sessionGeneration.get() != pinned.sessionGeneration ||
+                nodePurgeCount(key.nodeFingerprint) != pinned.nodePurgeGen
+            if (staleAuto || staleSession) {
+                true
+            } else {
+                runningJobs[key to job.jobId] = execJob
+                if (pinned.autoApproved) {
+                    autoApprovedRunningKeys.add(key to job.jobId)
+                }
+                false
             }
         }
+        if (cancelImmediately) {
+            execJob.cancel()
+            val req = EdgeResultRequest(
+                dispatchEpoch = lease.dispatchEpoch,
+                state = "failed",
+                errorCode = EdgeErrorCode.EDGE_DENIED.wire,
+            )
+            submitAndPersistResult(api, key, job.jobId, req, expectedPurgeGen = pinned.nodePurgeGen)
+            publish()
+            return
+        }
+        execJob.start()
         publish()
     }
 
@@ -2826,7 +2870,12 @@ class EdgeCoordinator(
         val (pathAvail, localAvail) = availabilityProvider()
         val capAvail = if (capabilityId == EdgeCapabilities.MOBILE_NET_PATH) pathAvail else localAvail
         if (capAvail.status != EdgeRuntimeStatus.AVAILABLE.wire) {
-            throw EdgeException(EdgeErrorCode.EDGE_CAPABILITY_UNAVAILABLE, "capability runtime availability is ${capAvail.status}")
+            val code = if (capAvail.reason == "permission_denied") {
+                EdgeErrorCode.EDGE_PERMISSION_DENIED
+            } else {
+                EdgeErrorCode.EDGE_CAPABILITY_UNAVAILABLE
+            }
+            throw EdgeException(code, "capability runtime availability is ${capAvail.status}")
         }
         if (sessionRevoked || sessionGeneration.get() != pinned.sessionGeneration) {
             throw EdgeException(EdgeErrorCode.EDGE_STALE_EPOCH, "session revoked or invalidated")
@@ -2867,9 +2916,9 @@ class EdgeCoordinator(
     private fun allowPrivateForTarget(targetOrigin: String?, explicitlyApproved: Boolean): Boolean {
         if (explicitlyApproved) return true
         if (targetOrigin.isNullOrBlank()) return false
-        val parsed = runCatching { EdgeSsrfGuard.parseStructuredTarget(targetOrigin, "/", allowHttp = true) }.getOrNull()
+        val host = runCatching { EdgeSsrfGuard.parseStructuredTarget(targetOrigin, "/", allowHttp = true).hostname }.getOrNull()
+            ?: runCatching { EdgeSsrfGuard.parseHostPortTarget(targetOrigin).hostname }.getOrNull()
             ?: return false
-        val host = parsed.hostname
         if (host.endsWith(".local")) return true
         val norm = EdgeSsrfGuard.normalizeIp(host) ?: return false
         return EdgeSsrfGuard.classifyIp(norm.ip, emptySet()) == EdgeSsrfGuard.IpClass.PRIVATE_LAN
@@ -2949,6 +2998,8 @@ class EdgeCoordinator(
         var fieldIoEntered = false
 
         try {
+            assertCredentialAllowedForCapability(job.capabilityId, job.credentialRef, job.credentialVersion)
+            assertCredentialAllowedForCapability(job.capabilityId, snapshot.credentialRef, snapshot.credentialVersion)
             verifyPinnedPreconditions(pinned, job.jobId, job.capabilityId, effectiveDeadlineMs, requireForeground = false)
             step(EdgeProgressStep.STARTED)
             verifyPinnedPreconditions(pinned, job.jobId, job.capabilityId, effectiveDeadlineMs, requireForeground = false)
@@ -3038,6 +3089,78 @@ class EdgeCoordinator(
                             customTls = customTls,
                         )
                         httpRes.toJson() to EdgeTargetReachableReport(origin = origin, status = "reachable", networkEpoch = pinned.networkEpoch)
+                    }
+                    EdgeCapabilities.MOBILE_NET_TCP_BATCH -> {
+                        val batchRes = EdgeNetPrimitives.executeTcpBatch(
+                            params = params,
+                            binding = binding,
+                            policy = EdgeSsrfGuard.Policy(
+                                forbiddenPorts = forbiddenPortsProvider(),
+                                allowApprovedPrivate = true,
+                                localInterfaceIps = binding.localInterfaceIps(),
+                                testAllowLoopbackHosts = testAllowLoopbackHosts,
+                            ),
+                            deadlineMs = effectiveDeadlineMs,
+                            nowMs = nowMs,
+                            ioDispatcher = ioDispatcher,
+                            customTls = customTls,
+                        )
+                        batchRes to null
+                    }
+                    EdgeCapabilities.MOBILE_NET_TCP -> {
+                        val hostPort = snapshot.targetOrigin
+                            ?: throw EdgeException(EdgeErrorCode.EDGE_BAD_REQUEST, "mobile.net.tcp requires host_port targetOrigin")
+                        val tcpRes = EdgeNetPrimitives.executeNetTcp(
+                            targetHostPort = hostPort,
+                            params = params,
+                            binding = binding,
+                            policy = EdgeSsrfGuard.Policy(
+                                forbiddenPorts = forbiddenPortsProvider(),
+                                allowApprovedPrivate = allowPrivate,
+                                localInterfaceIps = binding.localInterfaceIps(),
+                                testAllowLoopbackHosts = testAllowLoopbackHosts,
+                            ),
+                            deadlineMs = effectiveDeadlineMs,
+                            nowMs = nowMs,
+                            ioDispatcher = ioDispatcher,
+                            customTls = customTls,
+                        )
+                        tcpRes to null
+                    }
+                    EdgeCapabilities.MOBILE_NET_DNS -> {
+                        val dnsRes = EdgeNetPrimitives.executeNetDns(
+                            params = params,
+                            binding = binding,
+                            policy = EdgeSsrfGuard.Policy(
+                                forbiddenPorts = forbiddenPortsProvider(),
+                                allowApprovedPrivate = allowPrivate || snapshot.allowApprovedPrivate != false,
+                                localInterfaceIps = binding.localInterfaceIps(),
+                                testAllowLoopbackHosts = testAllowLoopbackHosts,
+                            ),
+                            deadlineMs = effectiveDeadlineMs,
+                            nowMs = nowMs,
+                            ioDispatcher = ioDispatcher,
+                        )
+                        dnsRes to null
+                    }
+                    EdgeCapabilities.MOBILE_NET_UDP -> {
+                        val hostPort = snapshot.targetOrigin
+                            ?: throw EdgeException(EdgeErrorCode.EDGE_BAD_REQUEST, "mobile.net.udp requires host_port targetOrigin")
+                        val udpRes = EdgeNetPrimitives.executeNetUdp(
+                            targetHostPort = hostPort,
+                            params = params,
+                            binding = binding,
+                            policy = EdgeSsrfGuard.Policy(
+                                forbiddenPorts = forbiddenPortsProvider(),
+                                allowApprovedPrivate = allowPrivate,
+                                localInterfaceIps = binding.localInterfaceIps(),
+                                testAllowLoopbackHosts = testAllowLoopbackHosts,
+                            ),
+                            deadlineMs = effectiveDeadlineMs,
+                            nowMs = nowMs,
+                            ioDispatcher = ioDispatcher,
+                        )
+                        udpRes to null
                     }
                     else -> throw EdgeException(EdgeErrorCode.EDGE_CAPABILITY_UNAVAILABLE, "unsupported mobile capability")
                 }
@@ -3426,7 +3549,7 @@ class EdgeCoordinator(
                 if (job.paramsDigest.isBlank()) continue
                 // HARD RULE: credentialed jobs MUST NEVER auto-approve (#7393).
                 if (!isAutoApproveEligibleCredential(job)) continue
-                if (job.targetOrigin != null) {
+                if (capabilityRequiresNetwork(job.capabilityId, job.targetOrigin)) {
                     if (!netAvailable || localAvail.status != EdgeRuntimeStatus.AVAILABLE.wire) continue
                 } else {
                     if (pathAvail.status != EdgeRuntimeStatus.AVAILABLE.wire) continue
@@ -3480,7 +3603,7 @@ class EdgeCoordinator(
                             activeApi !== api ||
                             activePartition != key
                     fun networkStillPinned(): Boolean {
-                        if (job.targetOrigin == null) return true
+                        if (!capabilityRequiresNetwork(job.capabilityId, job.targetOrigin)) return true
                         val cur = networkProvider()
                         return cur != null &&
                             !cur.isLost() &&
