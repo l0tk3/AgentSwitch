@@ -159,12 +159,15 @@ export class EdgeTools {
       return { text: JSON.stringify({ error: "edge_disabled" }), isError: true };
     }
     try {
+      const startEnableEpoch = this.o.engine.currentEnableEpoch();
       const termInfo = this.o.scopeOf(terminal);
       const expectedSessionEpoch = termInfo.sessionEpoch;
       const assertAlive = this.o.isAlive ? () => this.o.isAlive!(terminal, expectedSessionEpoch) : undefined;
-      if (assertAlive && !assertAlive()) {
-        return { text: JSON.stringify({ error: "edge_forbidden" }), isError: true };
-      }
+      const lifecycle = {
+        ...(opts?.signal ? { signal: opts.signal } : {}),
+        ...(assertAlive ? { assertAlive } : {}),
+      };
+      this.o.engine.assertCallActive(startEnableEpoch, lifecycle);
       const askedRoom = typeof args.room === "string" ? args.room : undefined;
 
       switch (name) {
@@ -173,14 +176,15 @@ export class EdgeTools {
           const platform = typeof args.platform === "string" ? (args.platform as ProviderPlatform) : undefined;
           const namespace = typeof args.namespace === "string" ? args.namespace : undefined;
           const peerProviders = (!kind || kind === "node")
-            ? await this.o.engine.listPeerProviders({
-                ...(platform ? { platform } : {}),
-                ...(namespace ? { namespace } : {}),
-              })
+            ? await this.o.engine.listPeerProviders(
+                {
+                  ...(platform ? { platform } : {}),
+                  ...(namespace ? { namespace } : {}),
+                },
+                lifecycle,
+              )
             : [];
-          if (assertAlive && !assertAlive()) {
-            return { text: JSON.stringify({ error: "edge_forbidden" }), isError: true };
-          }
+          this.o.engine.assertCallActive(startEnableEpoch, lifecycle);
           // Read synchronous local/mobile providers and sessionClient in the same turn AFTER awaiting peers (#7654).
           const localProviders = this.o.engine.listProviders({
             ...(kind ? { kind } : {}),
@@ -215,11 +219,9 @@ export class EdgeTools {
           const providerId = typeof args.providerId === "string" ? args.providerId : "";
           const capabilityId = typeof args.capabilityId === "string" ? args.capabilityId : "";
           const { provider, capability } = providerId.startsWith("node:")
-            ? await this.o.engine.describePeerCapability(providerId, capabilityId)
+            ? await this.o.engine.describePeerCapability(providerId, capabilityId, lifecycle)
             : this.o.engine.describeCapability(providerId, capabilityId);
-          if (assertAlive && !assertAlive()) {
-            return { text: JSON.stringify({ error: "edge_forbidden" }), isError: true };
-          }
+          this.o.engine.assertCallActive(startEnableEpoch, lifecycle);
           return {
             text: JSON.stringify({
               providerId: provider.providerId,
@@ -263,9 +265,7 @@ export class EdgeTools {
               ...(opts?.cancelOnAbort !== undefined ? { cancelOnAbort: opts.cancelOnAbort } : {}),
               ...(assertAlive ? { assertAlive } : {}),
             });
-            if (assertAlive && !assertAlive()) {
-              return { text: JSON.stringify({ error: "edge_forbidden" }), isError: true };
-            }
+            this.o.engine.assertCallActive(startEnableEpoch, lifecycle);
             return {
               text: JSON.stringify(peerOut, null, 2),
               ...(peerOut.executionState === "failed" || peerOut.executionState === "denied" ? { isError: true as const } : {}),
@@ -291,9 +291,7 @@ export class EdgeTools {
             ...(opts?.cancelOnAbort !== undefined ? { cancelOnAbort: opts.cancelOnAbort } : {}),
             ...(assertAlive ? { assertAlive } : {}),
           });
-          if (assertAlive && !assertAlive()) {
-            return { text: JSON.stringify({ error: "edge_forbidden" }), isError: true };
-          }
+          this.o.engine.assertCallActive(startEnableEpoch, lifecycle);
 
           return {
             text: JSON.stringify({
@@ -331,10 +329,9 @@ export class EdgeTools {
               cursor,
               ...(maxBytes !== undefined ? { maxBytes } : {}),
               redactionRooms: scoped.redactionRoomIds,
+              ...lifecycle,
             });
-            if (assertAlive && !assertAlive()) {
-              return { text: JSON.stringify({ error: "edge_forbidden" }), isError: true };
-            }
+            this.o.engine.assertCallActive(startEnableEpoch, lifecycle);
             return { text: JSON.stringify(peerRes, null, 2) };
           }
 

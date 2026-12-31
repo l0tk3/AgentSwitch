@@ -524,6 +524,8 @@ export type TerminalHostOptions = {
   /** The model traffic gateway (vault/modelGate.ts): a terminal about to start gets its way through it, or null. */
   readonly modelGate?: { open(scope: { terminal: string; /** The agent: a profile is one agent's. */ harness?: string; profile: string; upstream: string | null; baseUrl?: string }): Promise<{ proxy: string; ca: string; bundle: string } | null>; close(terminal: string): void };
   readonly onSession?: (harness: TerminalHarness, sessionId: string, profile: string | null) => void;
+  /** Fired immediately when a live terminal switches from one non-null session ID to a different one (#7856). */
+  readonly onSessionSwitch?: (terminalId: string, previousSessionId: string, nextSessionId: string) => void;
   /** The agent of a terminal gave the session it writes a title worth showing (sessions/titles.ts). */
   readonly onTitle?: (harness: TerminalHarness, sessionId: string, title: string) => void;
   /** An agent that names its model as its picker shows it (Antigravity's status line: `Gemini 4 Hydrogen (High)`):
@@ -1352,7 +1354,7 @@ export class TerminalHost {
   private readonly workListeners = new Set<(cwd: string) => void>();
   /** Each program's own commands, by its kind and path, as read off a terminal running it. */
   private readonly learned = new Map<string, readonly ListedCommand[]>();
-  private readonly o: Required<Omit<TerminalHostOptions, "launcher" | "now" | "floor" | "mail" | "turnOver" | "turnSaid" | "confirmHandoff" | "isStaleHandoffEnd" | "finishHandoff" | "droppedHandoffs" | "turnByRoom" | "mailNow" | "prompted" | "onExit" | "onRemove" | "onLeft" | "onSession" | "onTitle" | "modelNamed" | "onRename" | "customTitle" | "saidTitle" | "deviceOf" | "hold" | "failed" | "fellBack" | "agyError" | "modelGate" | "relayProbe" | "currentProgram" | "programPrint" | "holdForDraft" | "allowAsked" | "activeSubagents">> & { now: () => number };
+  private readonly o: Required<Omit<TerminalHostOptions, "launcher" | "now" | "floor" | "mail" | "turnOver" | "turnSaid" | "confirmHandoff" | "isStaleHandoffEnd" | "finishHandoff" | "droppedHandoffs" | "turnByRoom" | "mailNow" | "prompted" | "onExit" | "onRemove" | "onLeft" | "onSession" | "onSessionSwitch" | "onTitle" | "modelNamed" | "onRename" | "customTitle" | "saidTitle" | "deviceOf" | "hold" | "failed" | "fellBack" | "agyError" | "modelGate" | "relayProbe" | "currentProgram" | "programPrint" | "holdForDraft" | "allowAsked" | "activeSubagents">> & { now: () => number };
   private helperChecked = false;
   /** Which build a program's path stands for, asked again at most every few seconds. */
   private readonly print: { get(file: string): string | null; fresh(file: string): string | null };
@@ -2613,6 +2615,7 @@ export class TerminalHost {
   private reported(s: Session, sessionId: string): void {
     // A profile that had never run had no device of its own when the terminal started; it has one by now.
     s.device ??= this.device(s);
+    let switchedFrom: string | null = null;
     if (s.agentSessionId !== sessionId) {
       if (!s.agentSessionId && s.customName) this.opts.onRename?.(s.harness, sessionId, s.customName);
       else s.customName = this.opts.customTitle?.(s.harness, sessionId) ?? null;
@@ -2620,6 +2623,7 @@ export class TerminalHost {
       s.recordFile = null;
       // What its screen said to commands belongs with the record it was said beside, not a new one (`/clear`).
       if (s.agentSessionId) {
+        switchedFrom = s.agentSessionId;
         s.sessionSwitch += 1;
         // Codex's hooks name the new one's model, never its level: the one before's is not it (review #4600).
         if (s.harness === "codex") s.effort = null;
@@ -2629,6 +2633,9 @@ export class TerminalHost {
       }
     }
     s.agentSessionId = sessionId;
+    if (switchedFrom) {
+      this.opts.onSessionSwitch?.(s.id, switchedFrom, sessionId);
+    }
     if (!s.ownSessionId && (!s.resumedFrom || s.forked) && sessionId !== s.resumedFrom) s.ownSessionId = sessionId;
     this.persist(s);
   }

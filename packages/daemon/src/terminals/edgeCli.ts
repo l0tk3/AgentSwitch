@@ -23,7 +23,6 @@ const terminalId = (process.env.AGENTSWITCH_TERMINAL_ID ?? "").trim();
 const hookToken = (process.env.AGENTSWITCH_TERMINAL_HOOK_TOKEN ?? "").trim();
 
 const CALL_WAIT_MS = 60_000;
-const CANCEL_WAIT_MS = 2_000;
 
 class CliError extends Error {
   readonly code: string;
@@ -58,8 +57,6 @@ function validateLoopbackBase(urlStr: string): string {
 }
 
 let activeReq: ClientRequest | null = null;
-let activeJobId: string | null = null;
-let activeRoom: string | undefined;
 let shuttingDown = false;
 
 function postEdge(
@@ -141,7 +138,7 @@ function parseNumberFlag(raw: string, flag: string): number {
   return n;
 }
 
-function installSignalHandlers(baseUrl: string): () => void {
+function installSignalHandlers(): () => void {
   const onSigInt = () => onSignal("SIGINT");
   const onSigTerm = () => onSignal("SIGTERM");
   const onSignal = (sig: NodeJS.Signals) => {
@@ -152,18 +149,9 @@ function installSignalHandlers(baseUrl: string): () => void {
       try { activeReq.destroy(); } catch { /* ignore */ }
       activeReq = null;
     }
-    const jobToCancel = activeJobId;
-    if (!jobToCancel) {
-      process.exit(code);
-    }
-    const cancelArgs: Record<string, unknown> = {
-      jobId: jobToCancel,
-      action: "cancel",
-      ...(activeRoom ? { room: activeRoom } : {}),
-    };
-    void postEdge(baseUrl, { tool: "edge_job", args: cancelArgs }, CANCEL_WAIT_MS, false)
-      .catch(() => undefined)
-      .finally(() => process.exit(code));
+    // For `invoke` (cancelOnAbort: true), closing the socket triggers Daemon-side cancellation immediately;
+    // read-only `job status` / `job result` MUST NEVER cancel the inspected job on Ctrl-C (#7861 R3).
+    process.exit(code);
   };
   process.once("SIGINT", onSigInt);
   process.once("SIGTERM", onSigTerm);
@@ -183,7 +171,7 @@ async function run(): Promise<number> {
     throw new CliError("edge_unauthorized", "Edge CLI must run inside an AgentSwitch managed terminal");
   }
   const baseUrl = validateLoopbackBase(rawUrl);
-  const detachSignals = installSignalHandlers(baseUrl);
+  const detachSignals = installSignalHandlers();
 
   try {
     const sub = argv[0];
@@ -249,7 +237,6 @@ async function run(): Promise<number> {
         }
         params = parsed as Record<string, unknown>;
       }
-      activeRoom = room;
       args = {
         providerId,
         capabilityId,
@@ -277,8 +264,6 @@ async function run(): Promise<number> {
         else if (f === "--room") { room = requireFlagValue(argv, i, f); i++; }
         else throw new CliError("edge_bad_request", `unknown flag: ${f}`);
       }
-      activeJobId = action === "cancel" ? null : jobId;
-      activeRoom = room;
       args = {
         jobId,
         action,

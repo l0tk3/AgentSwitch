@@ -770,6 +770,7 @@ export function mountEdge(app: Hono, deps: EdgeApiDeps): void {
     }
     const parsed = MeshInvokeSchema.safeParse(raw);
     if (!parsed.success) return c.json({ error: "edge_bad_request" }, 400);
+    const originDisableEpochBefore = engine.deviceDisableEpochOf(auth.caller.deviceId);
     try {
       // Force trusted origin fingerprint + pairingEpoch prefix into requesterScope (§1.4, §2.1, #6611, #6621)
       const requesterScope = `${auth.scopePrefix}:terminal:${parsed.data.requesterTerminalId}:${parsed.data.requesterSessionEpoch}`;
@@ -788,11 +789,14 @@ export function mountEdge(app: Hono, deps: EdgeApiDeps): void {
         idempotencyKey: parsed.data.idempotencyKey,
         ...(parsed.data.waitSec !== undefined ? { waitSec: parsed.data.waitSec } : {}),
       });
-      // Re-verify after awaiting waitSec so revoked/disabled peers never receive execution output (#7199 ③)
+      // Re-verify after awaiting waitSec so revoked/disabled (or disabled-then-reenabled) peers never receive execution output (#7199 ③, #7861 R2)
       const authFinal = requireNodeCaller(c, deps);
       if (authFinal instanceof Response) return authFinal;
       if (authFinal.pairingEpoch !== auth.pairingEpoch || authFinal.fingerprint !== auth.fingerprint) {
         return c.json({ error: "edge_stale_epoch" }, 409);
+      }
+      if (engine.deviceDisableEpochOf(auth.caller.deviceId) !== originDisableEpochBefore) {
+        return c.json({ error: "edge_disabled" }, 403);
       }
       return c.json({
         jobId: out.job.id,

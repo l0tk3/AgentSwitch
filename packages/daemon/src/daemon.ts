@@ -562,9 +562,10 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
   });
   // Startup recovery CAS runs BEFORE any HTTP/remote listener accepts traffic (#6621).
   edge.start();
-  // Stable per-terminal session epoch tracker (A5 #4): does NOT drift when a new terminal backfills its first
-  // `agentSessionId`, and rotates ONLY when `agentSessionId` genuinely switches to a different session.
-  const edgeTerminalEpochs = new Map<string, { epoch: string; lastAgentSessionId: string | null }>();
+  // Stable per-terminal session epoch tracker (A5 #4, #7856): does NOT drift when a new terminal backfills its first
+  // `agentSessionId`, and rotates monotonically (never reusing prior epochs even on A -> B -> A switch-back)
+  // immediately upon `onSessionSwitch` so prior jobs and grants are revoked without waiting for another Edge call.
+  const edgeTerminalEpochs = new Map<string, { epoch: string; lastAgentSessionId: string | null; switchSeq: number }>();
   // Latest client device (local Mac vs paired phone vs peer node) that interacted with each terminal (#7596).
   const terminalClients = new Map<string, { readonly caller: RemoteCaller | null; readonly at: number }>();
   const noteTerminalClientActivity = (terminalId: string, caller: RemoteCaller | null): void => {
@@ -645,22 +646,28 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
       lastActiveAt: rec.at,
     };
   };
+  const rotateTerminalSessionEpoch = (terminalId: string, nextSessionId: string): string => {
+    const prev = edgeTerminalEpochs.get(terminalId);
+    const nextSeq = (prev?.switchSeq ?? 0) + 1;
+    const nextEpoch = `${nextSessionId}#sw${nextSeq}`;
+    edgeTerminalEpochs.set(terminalId, { epoch: nextEpoch, lastAgentSessionId: nextSessionId, switchSeq: nextSeq });
+    edge.cancelJobsForTerminal(terminalId, { exceptSessionEpoch: nextEpoch });
+    return nextEpoch;
+  };
   const resolveTerminalSessionEpoch = (terminalId: string): string => {
     const info = edgeTerminalsRef?.get(terminalId);
     const curSid = info?.agentSessionId ?? null;
     let tracked = edgeTerminalEpochs.get(terminalId);
     if (!tracked) {
-      tracked = { epoch: curSid ?? `term:${terminalId}:${info?.createdAt ?? 0}`, lastAgentSessionId: curSid };
+      tracked = { epoch: curSid ?? `term:${terminalId}:${info?.createdAt ?? 0}`, lastAgentSessionId: curSid, switchSeq: 0 };
       edgeTerminalEpochs.set(terminalId, tracked);
     } else if (curSid !== null) {
       if (tracked.lastAgentSessionId === null) {
         // First backfill of agentSessionId on the same live terminal: record without drifting epoch
         tracked.lastAgentSessionId = curSid;
       } else if (tracked.lastAgentSessionId !== curSid) {
-        // Genuine session switch / reset: rotate epoch & immediately cancel prior session's active Edge jobs (#7848)
-        tracked = { epoch: curSid, lastAgentSessionId: curSid };
-        edgeTerminalEpochs.set(terminalId, tracked);
-        edge.cancelJobsForTerminal(terminalId, { exceptSessionEpoch: curSid });
+        // Fallback rotation if agentSessionId changed outside onSessionSwitch
+        return rotateTerminalSessionEpoch(terminalId, curSid);
       }
     }
     return tracked.epoch;
@@ -726,6 +733,7 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
       // Which profile each conversation runs under is kept, so it goes on under the same one (docs/profiles-v0.md §3.3).
       deviceOf: (harness, profile) => { const agent = PROFILE_AGENTS.find((a) => a === harness); return agent ? profiles.deviceOf(agent, profile ?? DEFAULT_PROFILE) : null; },
       onSession: (harness, sessionId, profile) => { sessionTitles.seen(harness, sessionId); const agent = PROFILE_AGENTS.find((a) => a === harness); if (agent) profiles.noteSession(agent, sessionId, profile); },
+      onSessionSwitch: (terminalId, _previousSessionId, nextSessionId) => { rotateTerminalSessionEpoch(terminalId, nextSessionId); },
       onTitle: (harness, sessionId, title) => sessionTitles.note(harness, sessionId, title),
       // Antigravity names its model as its picker shows it: the menus' entry for it, and its level.
       modelNamed: (harness, name) => (harness === "agy" ? overrides.modelOffers?.agyNamed(name) ?? null : null),

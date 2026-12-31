@@ -1145,4 +1145,356 @@ describe("Edge v1a: host_port primitives, error codes, /terminals/edge boundary,
     expect(engine2.activeContextCount()).toBe(0);
     expect(engine2.activeWaiterCount()).toBe(0);
   });
+
+  // -------------------------------------------------------------------------
+  // 6. #7856 Regressions: Eager session switch + monotonic epoch + async read lifecycle
+  // -------------------------------------------------------------------------
+  it("#7856 ①: eager onSessionSwitch immediately revokes grants & cancels jobs (incl. A->B->A switch-back) while preserving first-fill", async () => {
+    const home = mkHome();
+    let hookToken = "";
+    const daemon = buildDaemon(
+      { ...defaultConfig({ HOME: home, AGENTSWITCH_HOME: home }), terminals: true, watchSessions: false, browserHost: false, taskFolders: false, leftovers: false, forgetLogins: false, modelOffers: false },
+      {
+        remote: null,
+        terminalLauncher: (req) => {
+          hookToken = req.hookToken;
+          return { file: process.execPath, args: ["-e", "setInterval(() => {}, 1000)"], env: { PATH: process.env.PATH ?? "" }, hooks: false };
+        },
+      },
+    );
+    cleanups.push(() => daemon.close());
+
+    const created = await daemon.app.request("/terminals", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ harness: "claude-code", cwd: home, mode: "manual" }),
+    });
+    expect(created.status).toBe(201);
+    const tid = ((await created.json()) as { terminal?: { id: string }; id?: string }).terminal?.id ?? "";
+    expect(tid).toBeTruthy();
+
+    const bind = async (sid: string) => {
+      await daemon.terminals!.hook(tid, hookToken, { event: "SessionStart", payload: { session_id: sid } });
+      expect(daemon.terminals!.get(tid)?.agentSessionId).toBe(sid);
+    };
+
+    daemon.edge.registerMobileProvider({
+      deviceId: "ph-sw",
+      deviceName: "Switch Phone",
+      platform: "ios",
+      capabilities: [makeRawCapability("mobile.net.tcp_batch")],
+      canAcceptNewJob: false,
+      networkEpoch: "wifi-sw",
+    });
+
+    const invokeOne = async (key: string) => {
+      const r = await daemon.app.request("/terminals/edge", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-agentswitch-terminal": tid, authorization: `Bearer ${hookToken}` },
+        body: JSON.stringify({
+          tool: "edge_invoke",
+          args: {
+            providerId: "device:ph-sw",
+            capabilityId: "mobile.net.tcp_batch",
+            params: { targets: [{ ip: "192.168.1.1", port: 80 }] },
+            idempotencyKey: key,
+            waitSec: 0,
+          },
+        }),
+      });
+      const b = (await r.json()) as { text: string };
+      return JSON.parse(b.text) as { jobId: string };
+    };
+
+    // First backfill (null -> session-a) MUST keep pending job alive
+    const firstJob = await invokeOne("first-fill-k");
+    await bind("session-a");
+    expect(daemon.edge.store.getJob(firstJob.jobId)?.executionState).toBe("pending_approval");
+    // Same session re-bind MUST keep pending job alive
+    await bind("session-a");
+    expect(daemon.edge.store.getJob(firstJob.jobId)?.executionState).toBe("pending_approval");
+
+    // Seed a persistent grant under the pre-switch scope to confirm switch revokes it too
+    const origScope = daemon.edge.store.getJob(firstJob.jobId)!.requesterScope;
+    const grant = daemon.edge.store.createGrant({
+      requesterScope: origScope,
+      providerId: "local",
+      pairingEpoch: "local-1",
+      networkEpoch: null,
+      capabilityId: "pc.system.info",
+      manifestHash: "mh",
+      effectiveRisk: "observe",
+      targetOrigin: null,
+      targetIdentity: null,
+      allowedMethods: null,
+      actionPathScope: "pc.system.info",
+      paramsScopeDigest: "pd",
+      credentialRef: "none",
+      credentialVersion: "none",
+      expiresAt: Date.now() + 60_000,
+    });
+
+    // Switch session-a -> session-b MUST immediately cancel firstJob and revoke grant with ZERO subsequent Edge request
+    await bind("session-b");
+    expect(daemon.edge.store.getJob(firstJob.jobId)?.executionState).toBe("canceled");
+    expect(daemon.edge.store.getGrant(grant.id)?.revokedAt).not.toBeNull();
+
+    // Switch back session-b -> session-a MUST assign a brand-new non-reusable epoch (cannot collide with earlier session-a scope)
+    const jobB = await invokeOne("job-b");
+    await bind("session-a");
+    expect(daemon.edge.store.getJob(jobB.jobId)?.executionState).toBe("canceled");
+    const jobA2 = await invokeOne("first-fill-k"); // same idempotencyKey succeeds as a fresh job under new epoch!
+    expect(jobA2.jobId).not.toBe(firstJob.jobId);
+    expect(daemon.edge.store.getJob(jobA2.jobId)?.requesterScope).not.toBe(origScope);
+  });
+
+  it("#7856 ②: async read paths (edge_list, edge_describe, edge_job) abort before sending and fail closed on exit, disable-restore, abort, and stop", async () => {
+    for (const mode of ["normal", "exit", "disable-restore", "abort", "stop"] as const) {
+      let resume!: () => void;
+      let reached!: () => void;
+      const gate = new Promise<void>((r) => { resume = r; });
+      const waiting = new Promise<void>((r) => { reached = r; });
+      const peer = { id: "p", name: "fake", fingerprint: "fp", port: 1, last: "fake", lan: [], tailnet: [], deviceId: "d", token: "t", pairedAt: 1 };
+      let calls = 0;
+      let live = true;
+      const engine = new EdgeEngine({
+        home: mkHome(),
+        peerMesh: () => ({
+          book: { list: () => [peer], getById: (id) => (id === "p" ? peer : undefined) },
+          dialer: {
+            reach: async () => { reached(); await gate; return "stub.invalid"; },
+            json: async () => { calls++; return { status: 200, body: { providers: [] } }; },
+          },
+        }),
+      });
+      engine.start();
+      cleanups.push(() => engine.stop());
+      const tools = new EdgeTools({
+        engine,
+        scopeOf: () => ({ sessionEpoch: "A", rooms: [] }),
+        isAlive: () => live,
+      });
+      const ac = new AbortController();
+      const callPromise = tools.call("T", "edge_list", {}, { signal: ac.signal, cancelOnAbort: true });
+      await waiting;
+      if (mode === "exit") live = false;
+      if (mode === "disable-restore") { engine.setEnabled(false); engine.setEnabled(true); }
+      if (mode === "abort") ac.abort();
+      if (mode === "stop") engine.stop();
+      resume();
+      const ans = await callPromise;
+      expect({ mode, sent: calls, ok: !ans.isError }).toEqual({
+        mode,
+        sent: mode === "normal" ? 1 : 0,
+        ok: mode === "normal",
+      });
+    }
+  });
+
+  it("#7858 ①–③: idempotent repeat cancel for leased jobs, peer tracking local expiry reclaim, and setEnabled(false) cancel without waiters", async () => {
+    let clock = 1_700_000_000_000;
+    let peerCancels = 0;
+    const peer = { id: "p", name: "peer", fingerprint: "fp", port: 1, last: "127.0.0.1", lan: [], tailnet: [], deviceId: "d", token: "t", pairedAt: 1 };
+    const engine = new EdgeEngine({
+      home: mkHome(),
+      now: () => clock,
+      peerMesh: () => ({
+        book: { list: () => [peer], getById: (id) => (id === "p" ? peer : undefined) },
+        dialer: {
+          reach: async () => "127.0.0.1",
+          json: async (_ep, _m, path) => {
+            if (path.endsWith("/cancel")) peerCancels++;
+            return { status: 200, body: { jobId: "pj1", executionState: path.endsWith("/cancel") ? "canceled" : "pending_approval", deadlineAt: clock + 60_000 } };
+          },
+        },
+      }),
+    });
+    engine.start();
+    cleanups.push(() => engine.stop());
+
+    const reg = engine.registerMobileProvider({
+      deviceId: "ph-idemp",
+      deviceName: "Idemp Phone",
+      platform: "ios",
+      capabilities: [makeRawCapability("mobile.net.tcp_batch")],
+      canAcceptNewJob: true,
+      networkEpoch: "wifi-i",
+    });
+
+    // 1) Repeat cancel on leased job only counts & emits job_cancel_requested ONCE
+    const j1 = await engine.invoke({
+      requesterScope: "local:terminal:A:s1",
+      requesterTerminalId: "A",
+      requesterSessionEpoch: "s1",
+      providerId: "device:ph-idemp",
+      capabilityId: "mobile.net.tcp_batch",
+      params: { targets: [{ ip: "192.168.1.1", port: 80 }] },
+      idempotencyKey: "idemp-leased",
+      waitSec: 0,
+    });
+    const meta1 = engine.getPendingForDevice("ph-idemp").jobs.find((j) => j.jobId === j1.job.id)! as { paramsDigest: string };
+    engine.mobileApproval("ph-idemp", j1.job.id, {
+      decision: "approve",
+      snapshot: {
+        requesterScope: "local:terminal:A:s1",
+        pairingEpoch: reg.pairingEpoch,
+        networkEpoch: "wifi-i",
+        providerId: "device:ph-idemp",
+        capabilityId: "mobile.net.tcp_batch",
+        manifestHash: reg.manifestHash,
+        paramsDigest: meta1.paramsDigest,
+        credentialRef: "none",
+        credentialVersion: "none",
+      },
+    });
+    const cancelEvCount = () => engine.store.listEventsAfter("ph-idemp", reg.pairingEpoch, 0).events.filter((e) => e.eventType === "job_cancel_requested").length;
+    expect(engine.cancelJobsForTerminal("A")).toBe(1);
+    expect(cancelEvCount()).toBe(1);
+    expect(engine.cancelJobsForTerminal("A")).toBe(0);
+    expect(cancelEvCount()).toBe(1);
+
+    // 2) setEnabled(false -> true) with zero waiters cancels active pending & leased jobs
+    const jPending = await engine.invoke({
+      requesterScope: "local:terminal:B:s1",
+      requesterTerminalId: "B",
+      requesterSessionEpoch: "s1",
+      providerId: "device:ph-idemp",
+      capabilityId: "mobile.net.tcp_batch",
+      params: { targets: [{ ip: "192.168.1.2", port: 80 }] },
+      idempotencyKey: "dis-pending",
+      waitSec: 0,
+    });
+    expect(engine.activeWaiterCount()).toBe(0);
+    engine.setEnabled(false);
+    engine.setEnabled(true);
+    expect(engine.store.getJob(jPending.job.id)?.executionState).toBe("canceled");
+    expect(engine.store.getJob(jPending.job.id)?.cancelRequestedAt).not.toBeNull();
+
+    // 3) Peer job tracking expires on local deadline via tick() without dialing stale peer cancel
+    await engine.invokePeerJob({
+      providerId: "node:p",
+      capabilityId: "pc.system.info",
+      target: null,
+      params: {},
+      idempotencyKey: "peer-exp",
+      requesterScope: "local:terminal:C:s1",
+      requesterTerminalId: "C",
+      requesterSessionEpoch: "s1",
+    });
+    clock += 24 * 3600_000;
+    engine.tick(clock);
+    expect(engine.cancelJobsForTerminal("C")).toBe(0);
+    await new Promise<void>((r) => setImmediate(r));
+    expect(peerCancels).toBe(0);
+  });
+
+  it("#7861 R2 & R3: originDeviceId disable->re-enable mid-wait rejects /edge/mesh/jobs, and SIGINT on edgeCli job status does NOT cancel the inspected job", async () => {
+    // R2: originDeviceId disabled and immediately re-enabled while POST /edge/mesh/jobs is awaiting local execution
+    let releaseDns!: () => void;
+    const dnsGate = new Promise<void>((r) => { releaseDns = r; });
+    const engine = new EdgeEngine({
+      home: mkHome(),
+      ssrf: {
+        lookupAll: async () => {
+          await dnsGate;
+          return [{ address: "127.0.0.1", family: 4 }];
+        },
+      },
+    });
+    engine.start();
+    cleanups.push(() => engine.stop());
+    engine.setDeviceEnabled("node-origin-1", true);
+
+    const meshApp = new Hono();
+    mountEdge(meshApp, {
+      engine,
+      devices: {
+        getDevice: (id) => (id === "node-origin-1" ? { id, name: "Peer", platform: "macos", role: "node", revokedAt: null } : undefined),
+        listDevices: () => [],
+      },
+      nodeBook: {
+        byInbound: (id) => (id === "node-origin-1" ? ({ fingerprint: "fp-origin-1" } as never) : undefined),
+      },
+    });
+
+    const meshReq = meshApp.request("/edge/mesh/jobs", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        capabilityId: "pc.net.diag",
+        target: "https://example.invalid:443",
+        params: {},
+        idempotencyKey: "origin-toggle-1",
+        requesterTerminalId: "T1",
+        requesterSessionEpoch: "S1",
+        waitSec: 10,
+      }),
+    }, markRemote({}, { deviceId: "node-origin-1", platform: "macos", role: "node" }));
+
+    for (let i = 0; i < 40 && engine.activeWaiterCount() === 0; i++) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(engine.activeWaiterCount()).toBe(1);
+    engine.setDeviceEnabled("node-origin-1", false);
+    engine.setDeviceEnabled("node-origin-1", true);
+    releaseDns();
+
+    const meshRes = await meshReq;
+    expect(meshRes.status).toBe(403);
+    expect(await meshRes.json()).toEqual({ error: "edge_disabled" });
+
+    // R3: SIGINT during read-only `edgeCli job status <jobId>` MUST NOT cancel the job
+    engine.registerMobileProvider({
+      deviceId: "ph-ro",
+      deviceName: "ReadOnly Phone",
+      platform: "ios",
+      capabilities: [makeRawCapability("mobile.net.tcp_batch")],
+      canAcceptNewJob: true,
+      networkEpoch: "wifi-ro",
+    });
+    const inv = await engine.invoke({
+      requesterScope: "local:terminal:term-ro:S1",
+      requesterTerminalId: "term-ro",
+      requesterSessionEpoch: "S1",
+      providerId: "device:ph-ro",
+      capabilityId: "mobile.net.tcp_batch",
+      params: { targets: [{ ip: "192.168.1.1", port: 80 }] },
+      idempotencyKey: "keep-alive-on-status-sigint",
+      waitSec: 0,
+    });
+
+    let releaseStatus!: () => void;
+    const statusGate = new Promise<void>((r) => { releaseStatus = r; });
+    cleanups.push(() => releaseStatus());
+    const roTools = new EdgeTools({ engine, scopeOf: () => ({ sessionEpoch: "S1", rooms: [] }) });
+    const roApp = new Hono();
+    let holdFirst = true;
+    roApp.post("/terminals/edge", async (c) => {
+      const body = (await c.req.json()) as { tool: string; args: Record<string, unknown> };
+      if (holdFirst && body.tool === "edge_job" && body.args.action === "status") {
+        holdFirst = false;
+        await statusGate;
+      }
+      return c.json(await roTools.call("term-ro", body.tool, body.args));
+    });
+    const roServer = listen({ fetch: roApp.fetch, hostname: "127.0.0.1", port: 0 });
+    await new Promise<void>((r) => roServer.once("listening", () => r()));
+    cleanups.push(() => new Promise<void>((r) => roServer.close(() => r())));
+    const roPort = (roServer.address() as AddressInfo).port;
+
+    const child = spawn(process.execPath, [DIST_EDGE_CLI, "job", "status", inv.job.id], {
+      env: {
+        PATH: process.env.PATH ?? "",
+        AGENTSWITCH_TERMINAL_URL: `http://127.0.0.1:${roPort}`,
+        AGENTSWITCH_TERMINAL_ID: "term-ro",
+        AGENTSWITCH_TERMINAL_HOOK_TOKEN: "tok-ro",
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    await new Promise((r) => setTimeout(r, 150));
+    child.kill("SIGINT");
+    const exitCode = await new Promise<number | null>((r) => child.once("exit", (code) => r(code)));
+    expect(exitCode).toBe(130);
+    expect(engine.store.getJob(inv.job.id)?.executionState).toBe("pending_approval");
+  });
 });

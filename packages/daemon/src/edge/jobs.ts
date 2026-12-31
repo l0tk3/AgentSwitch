@@ -94,6 +94,11 @@ type StreamListener = {
   readonly close: () => void;
 };
 
+export type EdgeCallLifecycle = {
+  readonly signal?: AbortSignal;
+  readonly assertAlive?: () => boolean;
+};
+
 export type EdgeInvokeRequest = {
   readonly requesterScope: string;
   readonly requesterTerminalId: string;
@@ -262,7 +267,18 @@ export class EdgeEngine {
   private leaseIssueSeq = 0;
   private readonly waiters = new Map<string, Set<() => void>>();
   private readonly runningAborts = new Map<string, AbortController>();
-  private readonly activePeerJobsByTerminal = new Map<string, Map<string, { readonly requesterScope: string; readonly requesterTerminalId: string; readonly requesterSessionEpoch: string }>>();
+  private readonly activePeerJobsByTerminal = new Map<
+    string,
+    Map<
+      string,
+      {
+        readonly requesterScope: string;
+        readonly requesterTerminalId: string;
+        readonly requesterSessionEpoch: string;
+        readonly deadlineAt: number;
+      }
+    >
+  >();
   private readonly deviceDisableEpoch = new Map<string, number>();
   private readonly streams = new Set<StreamListener>();
   private sweepTimer: ReturnType<typeof setInterval> | null = null;
@@ -298,11 +314,61 @@ export class EdgeEngine {
     return this._enabled;
   }
 
+  /** Monotonic disable/revocation epoch for a paired phone or peer node (#7861 R2). */
+  deviceDisableEpochOf(deviceId: string): number {
+    return this.deviceDisableEpoch.get(deviceId) ?? 0;
+  }
+
+  /** Monotonic enablement epoch bumped whenever Edge is disabled or stopped (#7848, #7856). */
+  currentEnableEpoch(): number {
+    return this.enableEpoch;
+  }
+
+  /** Verify Edge is still enabled at the same authorization epoch, not stopped, not aborted, and caller session is alive. */
+  assertCallActive(startEnableEpoch: number, opts?: EdgeCallLifecycle): void {
+    if (this.stopped || !this._enabled || this.enableEpoch !== startEnableEpoch) {
+      throw new EdgeError(503, "edge_disabled", "Edge subsystem was disabled or stopped");
+    }
+    if (opts?.signal?.aborted) {
+      throw new EdgeError(409, "edge_canceled", "request aborted");
+    }
+    if (opts?.assertAlive && !opts.assertAlive()) {
+      throw new EdgeError(403, "edge_forbidden", "caller session is no longer active");
+    }
+  }
+
+  private makeCallGuard(opts?: EdgeCallLifecycle): () => void {
+    const startEnableEpoch = this.enableEpoch;
+    return () => this.assertCallActive(startEnableEpoch, opts);
+  }
+
   setEnabled(on: boolean): void {
     if (this._enabled === on) return;
     this._enabled = on;
-    if (!on) {
+    if (!on && !this.stopped) {
       this.enableEpoch++;
+      const now = this.now();
+      const active = this.store.listJobs({
+        states: ["pending_approval", "queued", "accepted", "running", "reconciling"],
+        limit: 500,
+      });
+      const affectedDevices = new Map<string, { readonly deviceId: string; readonly pairingEpoch: string }>();
+      for (const job of active) {
+        if (job.cancelRequestedAt !== null) continue;
+        const updated = this.store.requestCancel(job.id, { actor: "local-admin", now });
+        this.runningAborts.get(job.id)?.abort();
+        const deviceId = deviceIdFromProvider(job.providerId);
+        if (deviceId) {
+          affectedDevices.set(`${deviceId}:${job.pairingEpoch}`, { deviceId, pairingEpoch: job.pairingEpoch });
+        }
+        if (!updated || TERMINAL_STATES.has(updated.executionState)) {
+          this.pendingContexts.delete(job.id);
+        }
+        this.notifyJob(job.id);
+      }
+      for (const dev of affectedDevices.values()) {
+        this.pushDeviceEvents(dev.deviceId, dev.pairingEpoch);
+      }
       for (const ac of this.runningAborts.values()) ac.abort();
       for (const jobId of [...this.waiters.keys()]) this.notifyJob(jobId);
     }
@@ -375,12 +441,16 @@ export class EdgeEngine {
     return this.pendingContexts.size;
   }
 
-  /** Cancel all non-terminal local-origin jobs owned by a terminal that exited, was removed, or rotated session (#7846, #7848). */
+  /** Cancel all non-terminal local-origin jobs AND revoke old persistent grants for a terminal that exited, was removed, or rotated session (#7846, #7848, #7856). */
   cancelJobsForTerminal(terminalId: string, opts?: { readonly exceptSessionEpoch?: string }): number {
     if (this.stopped || !terminalId) return 0;
+    const now = this.now();
+    this.store.revokeGrantsForTerminal(terminalId, {
+      ...(opts?.exceptSessionEpoch !== undefined ? { exceptSessionEpoch: opts.exceptSessionEpoch } : {}),
+      now,
+    });
     const active = this.store.listActiveLocalJobsForTerminal(terminalId, opts);
     const affectedDevices = new Map<string, { readonly deviceId: string; readonly pairingEpoch: string }>();
-    const now = this.now();
     let count = 0;
     for (const job of active) {
       const updated = this.store.requestCancel(job.id, { actor: `terminal-exit:${terminalId}`, now });
@@ -402,6 +472,10 @@ export class EdgeEngine {
     const peerJobs = this.activePeerJobsByTerminal.get(terminalId);
     if (peerJobs) {
       for (const [fullJobId, meta] of [...peerJobs.entries()]) {
+        if (meta.deadlineAt <= now) {
+          peerJobs.delete(fullJobId);
+          continue;
+        }
         if (opts?.exceptSessionEpoch !== undefined && meta.requesterSessionEpoch === opts.exceptSessionEpoch) {
           continue;
         }
@@ -421,7 +495,7 @@ export class EdgeEngine {
   }
 
   /** Periodic maintenance: expire timed-out unleased jobs, push `job_expired` to connected streams (#6638 ②),
-   *  reclaim stale in-memory contexts for vanished phones (#7848), and sweep expired results (#6637 ①). */
+   *  reclaim stale in-memory contexts & expired peer tracking entries (#7848, #7858), and sweep expired results (#6637 ①). */
   tick(now = this.now()): void {
     if (this.stopped) return;
     const { count, affectedDevices } = this.store.expireTimedOut(now);
@@ -446,6 +520,12 @@ export class EdgeEngine {
       if (!j || TERMINAL_STATES.has(j.executionState) || now > j.deadlineAt + LEASE_ORPHAN_GRACE_MS) {
         this.leaseEvidence.delete(jobId);
       }
+    }
+    for (const [tid, peerMap] of [...this.activePeerJobsByTerminal.entries()]) {
+      for (const [fullJobId, meta] of [...peerMap.entries()]) {
+        if (meta.deadlineAt <= now) peerMap.delete(fullJobId);
+      }
+      if (peerMap.size === 0) this.activePeerJobsByTerminal.delete(tid);
     }
     const stalePaths = this.store.takeExpiredResultPaths(now);
     for (const rel of stalePaths) {
@@ -633,6 +713,8 @@ export class EdgeEngine {
     const { provider, capability } = this.describeCapability(req.providerId, req.capabilityId);
     const targetDeviceId = deviceIdFromProvider(provider.providerId);
     const startDeviceDisableEpoch = targetDeviceId ? (this.deviceDisableEpoch.get(targetDeviceId) ?? 0) : 0;
+    const originDeviceId = req.originDeviceId ?? null;
+    const startOriginDisableEpoch = originDeviceId ? (this.deviceDisableEpoch.get(originDeviceId) ?? 0) : 0;
     if (capability.runtimeAvailability.status === "unavailable") {
       throw new EdgeError(409, "edge_capability_unavailable", capability.runtimeAvailability.reason ?? "capability unavailable");
     }
@@ -932,17 +1014,25 @@ export class EdgeEngine {
       throw new EdgeError(503, "edge_disabled", "Edge engine stopped while waiting for job");
     }
     // Re-check caller liveness & subsystem enableEpoch AFTER async wait (even if disabled & re-enabled mid-wait; #7848)
-    const callerRevoked = !this._enabled || this.enableEpoch !== startEnableEpoch || (req.assertAlive !== undefined && !req.assertAlive());
+    const originRevoked = originDeviceId !== null && (this.deviceDisableEpoch.get(originDeviceId) ?? 0) !== startOriginDisableEpoch;
+    const subsystemRevoked = !this._enabled || this.enableEpoch !== startEnableEpoch;
+    const callerRevoked = subsystemRevoked || (req.assertAlive !== undefined && !req.assertAlive());
     if (callerRevoked) {
       const beforeCancel = this.store.getJob(job.id);
       if (beforeCancel && !TERMINAL_STATES.has(beforeCancel.executionState)) {
         try { this.cancelJobForScope(job.id, req.requesterScope, req.requesterScope); } catch { /* ignore */ }
       }
       throw new EdgeError(
-        !this._enabled || this.enableEpoch !== startEnableEpoch ? 503 : 403,
-        !this._enabled || this.enableEpoch !== startEnableEpoch ? "edge_disabled" : "edge_forbidden",
+        subsystemRevoked ? 503 : 403,
+        subsystemRevoked ? "edge_disabled" : "edge_forbidden",
         "edge authorization or caller session was revoked during wait",
       );
+    }
+    if (originRevoked) {
+      const beforeCancel = this.store.getJob(job.id);
+      if (beforeCancel && !TERMINAL_STATES.has(beforeCancel.executionState)) {
+        try { this.cancelJobForScope(job.id, req.requesterScope, req.requesterScope); } catch { /* ignore */ }
+      }
     }
     if (req.signal?.aborted && req.cancelOnAbort) {
       const beforeCancel = this.store.getJob(job.id);
@@ -952,16 +1042,16 @@ export class EdgeEngine {
     }
 
     const latest = this.store.getJob(job.id) ?? job;
-    // If target mobile device was disabled/revoked during wait (even if re-enabled afterwards), never hand back results (#7848)
+    // If target mobile device or peer origin was disabled/revoked during wait (even if re-enabled afterwards), never hand back results (#7848, #7861 R2)
     const targetDeviceRevoked = targetDeviceId !== null && (this.deviceDisableEpoch.get(targetDeviceId) ?? 0) !== startDeviceDisableEpoch;
     // Enforce resultExpiresAt TTL on idempotent invoke replay too (#6637 ①)
-    const resultValid = !targetDeviceRevoked && (latest.resultExpiresAt === null || latest.resultExpiresAt > this.now());
+    const resultValid = !targetDeviceRevoked && !originRevoked && (latest.resultExpiresAt === null || latest.resultExpiresAt > this.now());
     if (latest.executionState === "succeeded" && latest.resultPath && resultValid) {
       const data = this.loadResultJson(latest.resultPath);
       if (data) return { job: latest, result: data };
     }
-    if (targetDeviceRevoked && latest.executionState === "succeeded") {
-      throw new EdgeError(409, "edge_stale_epoch", "target device was disabled or revoked during wait");
+    if ((targetDeviceRevoked || originRevoked) && latest.executionState === "succeeded") {
+      throw new EdgeError(403, "edge_disabled", "device authorization was disabled or revoked during wait");
     }
     const hint = latest.executionState === "pending_approval"
       ? (provider.kind === "local"
@@ -2007,7 +2097,7 @@ export class EdgeEngine {
     peer: EdgePeerRecord,
     method: string,
     path: string,
-    opts: { readonly json?: unknown; readonly timeoutMs?: number; readonly beforeSend?: () => void } = {},
+    opts: { readonly json?: unknown; readonly timeoutMs?: number; readonly beforeSend?: () => void; readonly afterReply?: () => void } = {},
   ): Promise<{ readonly status: number; readonly body: Record<string, unknown> }> {
     const expectedPairingKey = peerPairingKeyOf(peer);
     this.assertPeerStillPaired(mesh, peer.id, expectedPairingKey);
@@ -2018,7 +2108,7 @@ export class EdgeEngine {
       lan: peer.lan,
       tailnet: peer.tailnet,
     });
-    // Re-verify !stopped & pairing identity AFTER async reach() and BEFORE sending any request (#7445 ①).
+    // Re-verify !stopped, pairing identity, and caller authorization AFTER async reach() and BEFORE sending any request (#7445 ①, #7856 ②).
     this.assertPeerStillPaired(mesh, peer.id, expectedPairingKey);
     opts.beforeSend?.();
     if (!host) {
@@ -2038,10 +2128,12 @@ export class EdgeEngine {
       );
     } catch {
       this.assertPeerStillPaired(mesh, peer.id, expectedPairingKey);
+      opts.afterReply?.();
       throw new EdgeError(503, "edge_capability_unavailable", `peer node ${peer.id} request failed`);
     }
-    // Re-verify !stopped & pairing identity AFTER async response so stale/removed peer replies are never exposed or stored (#7445 ①).
+    // Re-verify !stopped, pairing identity, and caller authorization AFTER async response so stale/revoked calls never expose or store output (#7445 ①, #7856 ②).
     this.assertPeerStillPaired(mesh, peer.id, expectedPairingKey);
+    opts.afterReply?.();
     return res;
   }
 
@@ -2106,21 +2198,33 @@ export class EdgeEngine {
     };
   }
 
-  async listPeerProviders(filter?: {
-    readonly platform?: ProviderPlatform;
-    readonly namespace?: string;
-  }): Promise<EdgeProvider[]> {
+  async listPeerProviders(
+    filter?: {
+      readonly platform?: ProviderPlatform;
+      readonly namespace?: string;
+    },
+    lifecycle?: EdgeCallLifecycle,
+  ): Promise<EdgeProvider[]> {
+    const guard = this.makeCallGuard(lifecycle);
+    guard();
     const mesh = this.deps.peerMesh?.();
     if (!mesh) return [];
     const peers = mesh.book.list();
     if (peers.length === 0) return [];
     const settled = await Promise.allSettled(
       peers.map(async (peer): Promise<EdgeProvider | null> => {
-        const res = await this.dialPeerJson(mesh, peer, "GET", "/edge/mesh/providers", { timeoutMs: 3_000 });
+        guard();
+        const res = await this.dialPeerJson(mesh, peer, "GET", "/edge/mesh/providers", {
+          timeoutMs: 3_000,
+          beforeSend: guard,
+          afterReply: guard,
+        });
         if (res.status !== 200) return null;
         return this.parsePeerLocalProvider(peer, res.body);
       }),
     );
+    // Re-verify caller authorization/liveness/enableEpoch/stop/abort AFTER allSettled so failures are never swallowed (#7856 ②)
+    guard();
     const out: EdgeProvider[] = [];
     for (const s of settled) {
       if (s.status !== "fulfilled" || !s.value) continue;
@@ -2137,15 +2241,26 @@ export class EdgeEngine {
     return out;
   }
 
-  async describePeerCapability(providerId: string, capabilityId: string): Promise<{
+  async describePeerCapability(
+    providerId: string,
+    capabilityId: string,
+    lifecycle?: EdgeCallLifecycle,
+  ): Promise<{
     readonly provider: EdgeProvider;
     readonly capability: CapabilityManifest;
   }> {
+    const guard = this.makeCallGuard(lifecycle);
+    guard();
     if (!providerId.startsWith("node:")) {
       throw new EdgeError(404, "edge_not_found", `unknown provider: ${providerId}`);
     }
     const { mesh, peer } = this.requirePeer(providerId.slice("node:".length));
-    const res = await this.dialPeerJson(mesh, peer, "GET", "/edge/mesh/providers", { timeoutMs: 5_000 });
+    const res = await this.dialPeerJson(mesh, peer, "GET", "/edge/mesh/providers", {
+      timeoutMs: 5_000,
+      beforeSend: guard,
+      afterReply: guard,
+    });
+    guard();
     if (res.status !== 200) this.throwPeerHttpError(res.status, res.body);
     const provider = this.parsePeerLocalProvider(peer, res.body);
     if (!provider) throw new EdgeError(404, "edge_not_found", `peer provider unavailable: ${providerId}`);
@@ -2321,12 +2436,19 @@ export class EdgeEngine {
           requesterSessionEpoch: req.requesterSessionEpoch,
         }).catch(() => {});
       } else {
+        const now = this.now();
+        const defaultPeerTtlMs = Math.max((req.timeoutSec ?? 30) * 1000, 60_000);
+        const peerDeadlineAt =
+          typeof res.body.deadlineAt === "number" && Number.isFinite(res.body.deadlineAt) && res.body.deadlineAt > now
+            ? Math.min(res.body.deadlineAt, now + 10 * 60_000)
+            : now + defaultPeerTtlMs;
         let tracked = this.activePeerJobsByTerminal.get(req.requesterTerminalId);
         if (!tracked) { tracked = new Map(); this.activePeerJobsByTerminal.set(req.requesterTerminalId, tracked); }
         tracked.set(fullJobId, {
           requesterScope: req.requesterScope,
           requesterTerminalId: req.requesterTerminalId,
           requesterSessionEpoch: req.requesterSessionEpoch,
+          deadlineAt: peerDeadlineAt,
         });
       }
     }
@@ -2350,6 +2472,7 @@ export class EdgeEngine {
     requesterTerminalId: string,
     peerSessionEpoch: string,
     resolveRedactionRooms: () => readonly string[] | null,
+    guard?: () => void,
   ): Promise<{ readonly executionState: unknown; readonly errorCode: string | null; readonly redactedJson: string | null; readonly withheld: boolean }> {
     const chunks: Buffer[] = [];
     let collectedBytes = 0;
@@ -2357,6 +2480,7 @@ export class EdgeEngine {
     let executionState: unknown = "unknown";
     let errorCode: string | null = null;
     for (let page = 0; page < 32; page++) {
+      guard?.();
       const qs = new URLSearchParams({
         requesterTerminalId,
         requesterSessionEpoch: peerSessionEpoch,
@@ -2366,6 +2490,7 @@ export class EdgeEngine {
       });
       const res = await this.dialPeerJson(mesh, peer, "GET", `/edge/mesh/jobs/${encodeURIComponent(remoteJobId)}?${qs.toString()}`, {
         timeoutMs: 10_000,
+        ...(guard ? { beforeSend: guard, afterReply: guard } : {}),
       });
       if (res.status !== 200) this.throwPeerHttpError(res.status, res.body);
       executionState = res.body.executionState;
@@ -2422,8 +2547,11 @@ export class EdgeEngine {
     readonly cursor?: number;
     readonly maxBytes?: number;
     readonly redactionRooms?: readonly string[];
+    readonly signal?: AbortSignal;
+    readonly assertAlive?: () => boolean;
   }): Promise<Record<string, unknown>> {
-    if (this.stopped) throw new EdgeError(503, "edge_disabled", "Edge engine is stopped");
+    const guard = this.makeCallGuard(req);
+    guard();
     if (!req.jobId.startsWith("node:")) {
       throw new EdgeError(400, "edge_bad_request", "not a peer node jobId");
     }
@@ -2468,7 +2596,10 @@ export class EdgeEngine {
       const res = await this.dialPeerJson(mesh, peer, "POST", `/edge/mesh/jobs/${encodeURIComponent(remoteJobId)}/cancel`, {
         json: { requesterTerminalId: req.requesterTerminalId, requesterSessionEpoch: peerSessionEpoch },
         timeoutMs: 10_000,
+        beforeSend: guard,
+        afterReply: guard,
       });
+      guard();
       if (res.status !== 200) this.throwPeerHttpError(res.status, res.body);
       const tracked = this.activePeerJobsByTerminal.get(req.requesterTerminalId);
       if (tracked) {
@@ -2491,7 +2622,9 @@ export class EdgeEngine {
         req.requesterTerminalId,
         peerSessionEpoch,
         resolveLatestActionRooms,
+        guard,
       );
+      guard();
       if (fetched.withheld || fetched.redactedJson === null) {
         return {
           jobId: req.jobId,
@@ -2533,7 +2666,10 @@ export class EdgeEngine {
     });
     const res = await this.dialPeerJson(mesh, peer, "GET", `/edge/mesh/jobs/${encodeURIComponent(remoteJobId)}?${qs.toString()}`, {
       timeoutMs: 10_000,
+      beforeSend: guard,
+      afterReply: guard,
     });
+    guard();
     if (res.status !== 200) this.throwPeerHttpError(res.status, res.body);
 
     const hasResult = Boolean(res.body.hasResult);
@@ -2547,7 +2683,9 @@ export class EdgeEngine {
         req.requesterTerminalId,
         peerSessionEpoch,
         resolveLatestActionRooms,
+        guard,
       );
+      guard();
       resultSummary = !fetched.withheld && fetched.redactedJson !== null ? fetched.redactedJson.slice(0, 240) : null;
     }
     if (TERMINAL_STATES.has(res.body.executionState as import("./types.js").EdgeExecutionState)) {

@@ -668,6 +668,27 @@ export class EdgeStore {
     return Number(res.changes);
   }
 
+  /** Revoke all active local-terminal grants when that terminal exits or switches session (#7848, #7856). */
+  revokeGrantsForTerminal(terminalId: string, opts?: { readonly exceptSessionEpoch?: string; readonly now?: number }): number {
+    const now = opts?.now ?? this.now();
+    const prefix = `local:terminal:${terminalId}:`;
+    const rows = this.db.prepare(`
+      SELECT id, requester_scope FROM edge_grants
+      WHERE revoked_at IS NULL
+    `).all() as RawRow[];
+    let count = 0;
+    const keepExact = opts?.exceptSessionEpoch !== undefined ? `${prefix}${opts.exceptSessionEpoch}` : null;
+    const keepRoomPrefix = keepExact !== null ? `${keepExact}+room:` : null;
+    for (const r of rows) {
+      const scope = String(r.requester_scope);
+      if (!scope.startsWith(prefix)) continue;
+      if (keepExact !== null && (scope === keepExact || scope.startsWith(keepRoomPrefix!))) continue;
+      const res = this.db.prepare("UPDATE edge_grants SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL").run(now, String(r.id));
+      count += Number(res.changes);
+    }
+    return count;
+  }
+
   // ---------------------------------------------------------------------------
   // Jobs (`edge_jobs`) & Split CAS State Machine
   // ---------------------------------------------------------------------------
@@ -794,7 +815,7 @@ export class EdgeStore {
     return (this.db.prepare(`SELECT * FROM edge_jobs ${where} ORDER BY created_at DESC LIMIT ?`).all(...args, limit) as RawRow[]).map(toJob);
   }
 
-  /** List all non-terminal jobs initiated by a local terminal on this daemon (never matches peer-node jobs; #7846, #7848). */
+  /** List all non-terminal, not-yet-cancel-requested jobs initiated by a local terminal on this daemon (never matches peer-node jobs; #7846, #7848, #7858). */
   listActiveLocalJobsForTerminal(terminalId: string, opts?: { readonly exceptSessionEpoch?: string }): EdgeJobRow[] {
     if (opts?.exceptSessionEpoch !== undefined) {
       return (this.db.prepare(`
@@ -802,6 +823,7 @@ export class EdgeStore {
         WHERE origin_device_id IS NULL
           AND requester_terminal_id = ?
           AND requester_session_epoch != ?
+          AND cancel_requested_at IS NULL
           AND execution_state NOT IN ('succeeded','failed','denied','canceled','expired','interrupted','unknown')
         ORDER BY created_at ASC
       `).all(terminalId, opts.exceptSessionEpoch) as RawRow[]).map(toJob);
@@ -810,6 +832,7 @@ export class EdgeStore {
       SELECT * FROM edge_jobs
       WHERE origin_device_id IS NULL
         AND requester_terminal_id = ?
+        AND cancel_requested_at IS NULL
         AND execution_state NOT IN ('succeeded','failed','denied','canceled','expired','interrupted','unknown')
       ORDER BY created_at ASC
     `).all(terminalId) as RawRow[]).map(toJob);
@@ -1228,6 +1251,7 @@ export class EdgeStore {
       const existing = this.getJob(jobId);
       if (!existing) return null;
       if (TERMINAL_STATES.has(existing.executionState)) return existing;
+      if (existing.cancelRequestedAt !== null) return existing;
       const now = opts.now ?? this.now();
       this.db.prepare(`
         UPDATE edge_jobs
