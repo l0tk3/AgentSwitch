@@ -8,8 +8,10 @@ import {
   EDGE_ERROR_CODE_SET,
   EdgeError,
   TERMINAL_STATES,
+  sanitizeEdgeDeviceInfo,
   type EdgeAuditRow,
   type EdgeDeliveryState,
+  type EdgeDeviceInfo,
   type EdgeDeviceSettingRow,
   type EdgeErrorCode,
   type EdgeEventRow,
@@ -30,6 +32,7 @@ CREATE TABLE IF NOT EXISTS edge_device_settings (
   event_seq INTEGER NOT NULL DEFAULT 0,
   last_acked_event_seq INTEGER NOT NULL DEFAULT 0,
   trimmed_through_seq INTEGER NOT NULL DEFAULT 0,
+  device_info_json TEXT,
   updated_at INTEGER NOT NULL
 );
 
@@ -157,6 +160,14 @@ function newEpoch(): string {
 }
 
 function toDeviceSetting(r: RawRow): EdgeDeviceSettingRow {
+  let deviceInfo: EdgeDeviceInfo | null = null;
+  if (typeof r.device_info_json === "string" && r.device_info_json) {
+    try {
+      deviceInfo = sanitizeEdgeDeviceInfo(JSON.parse(r.device_info_json));
+    } catch {
+      deviceInfo = null;
+    }
+  }
   return {
     deviceId: String(r.device_id),
     edgeEnabled: Number(r.edge_enabled) === 1,
@@ -165,6 +176,7 @@ function toDeviceSetting(r: RawRow): EdgeDeviceSettingRow {
     eventSeq: Number(r.event_seq),
     lastAckedEventSeq: Number(r.last_acked_event_seq),
     trimmedThroughSeq: Number(r.trimmed_through_seq ?? 0),
+    deviceInfo,
     updatedAt: Number(r.updated_at),
   };
 }
@@ -320,6 +332,9 @@ export class EdgeStore {
            )
       `);
     }
+    if (!devCols.has("device_info_json")) {
+      this.db.exec("ALTER TABLE edge_device_settings ADD COLUMN device_info_json TEXT");
+    }
     const jobCols = new Set((this.db.prepare("PRAGMA table_info(edge_jobs)").all() as RawRow[]).map((r) => String(r.name)));
     if (!jobCols.has("origin_device_id")) this.db.exec("ALTER TABLE edge_jobs ADD COLUMN origin_device_id TEXT");
     if (!jobCols.has("origin_pairing_epoch")) this.db.exec("ALTER TABLE edge_jobs ADD COLUMN origin_pairing_epoch TEXT");
@@ -446,6 +461,22 @@ export class EdgeStore {
     return (this.db.prepare("SELECT * FROM edge_device_settings ORDER BY device_id").all() as RawRow[]).map(toDeviceSetting);
   }
 
+  /** Persist validated non-PII hardware/OS metadata for a paired device (#7603). */
+  setDeviceInfo(deviceId: string, rawInfo: EdgeDeviceInfo | null): EdgeDeviceSettingRow | null {
+    const sanitized = rawInfo === null ? null : sanitizeEdgeDeviceInfo(rawInfo);
+    if (rawInfo !== null && !sanitized) {
+      throw new EdgeError(400, "edge_bad_request", "invalid deviceInfo");
+    }
+    return this.tx(() => {
+      const cur = this.getDeviceSetting(deviceId);
+      if (!cur) return null;
+      const now = this.now();
+      this.db.prepare("UPDATE edge_device_settings SET device_info_json = ?, updated_at = ? WHERE device_id = ?")
+        .run(sanitized ? JSON.stringify(sanitized) : null, now, deviceId);
+      return this.getDeviceSetting(deviceId);
+    });
+  }
+
   setDeviceEnabled(deviceId: string, enabled: boolean): EdgeDeviceSettingRow {
     return this.tx(() => {
       const cur = this.ensureDeviceSetting(deviceId);
@@ -475,7 +506,7 @@ export class EdgeStore {
       const providerId = `device:${deviceId}`;
       const keepEnabled = opts.disable === false;
       if (prev) {
-        this.db.prepare("UPDATE edge_device_settings SET edge_enabled = ?, explicit = ?, pairing_epoch = ?, event_seq = 0, trimmed_through_seq = 0, updated_at = ? WHERE device_id = ?")
+        this.db.prepare("UPDATE edge_device_settings SET edge_enabled = ?, explicit = ?, pairing_epoch = ?, event_seq = 0, trimmed_through_seq = 0, device_info_json = NULL, updated_at = ? WHERE device_id = ?")
           .run(keepEnabled ? (prev.edgeEnabled ? 1 : 0) : 0, keepEnabled ? (prev.explicit ? 1 : 0) : 1, nextEpoch, now, deviceId);
       } else {
         this.db.prepare(`

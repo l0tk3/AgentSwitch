@@ -66,6 +66,71 @@ export type ProviderTransport = "inproc" | "mesh_https" | "reverse_sse" | "local
 export type RiskLevel = "observe" | "scoped_read" | "mutating";
 export type RuntimeAvailabilityStatus = "available" | "needs_user_action" | "unavailable";
 
+export const EDGE_DEVICE_TYPES = [
+  "mac",
+  "linux_pc",
+  "iphone",
+  "ipad",
+  "android_phone",
+  "android_tablet",
+] as const;
+
+export type EdgeDeviceType = (typeof EDGE_DEVICE_TYPES)[number];
+export const EDGE_DEVICE_TYPE_SET: ReadonlySet<string> = new Set(EDGE_DEVICE_TYPES);
+
+/** Non-PII hardware & OS metadata reported by Edge providers (#7603). */
+export type EdgeDeviceInfo = {
+  readonly deviceType: EdgeDeviceType;
+  readonly model?: string | null;
+  readonly osVersion?: string | null;
+};
+
+/** Active client device that most recently interacted with this terminal session (#7596). */
+export type EdgeSessionClient = {
+  readonly providerId: string;
+  readonly kind: "local" | "mobile" | "node";
+  readonly platform: ProviderPlatform;
+  readonly name: string;
+  readonly deviceInfo?: EdgeDeviceInfo | null;
+  readonly edgeEnabled: boolean;
+  readonly lastActiveAt: number;
+};
+
+const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]+/g;
+
+function cleanMetaString(raw: unknown, maxLen: number): string | null | undefined {
+  if (raw === undefined) return undefined;
+  if (raw === null) return null;
+  if (typeof raw !== "string") return undefined;
+  const cleaned = raw.replace(CONTROL_CHARS_RE, " ").replace(/\s+/g, " ").trim();
+  if (!cleaned) return null;
+  return cleaned.length > maxLen ? cleaned.slice(0, maxLen) : cleaned;
+}
+
+/** Validate and sanitize untrusted `deviceInfo` (strict enum, control-char strip, length clamp). */
+export function sanitizeEdgeDeviceInfo(raw: unknown): EdgeDeviceInfo | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+  if (typeof rec.deviceType !== "string" || !EDGE_DEVICE_TYPE_SET.has(rec.deviceType)) return null;
+  const model = cleanMetaString(rec.model, 80);
+  const osVersion = cleanMetaString(rec.osVersion, 64);
+  return {
+    deviceType: rec.deviceType as EdgeDeviceType,
+    ...(model !== undefined ? { model } : {}),
+    ...(osVersion !== undefined ? { osVersion } : {}),
+  };
+}
+
+export function defaultDeviceInfoForPlatform(platform: ProviderPlatform): EdgeDeviceInfo | null {
+  switch (platform) {
+    case "macos": return { deviceType: "mac" };
+    case "linux": return { deviceType: "linux_pc" };
+    case "ios": return { deviceType: "iphone" };
+    case "android": return { deviceType: "android_phone" };
+    default: return null;
+  }
+}
+
 export const RISK_RANK: Readonly<Record<RiskLevel, number>> = {
   observe: 0,
   scoped_read: 1,
@@ -142,6 +207,7 @@ export type EdgeProvider = {
   readonly kind: ProviderKind;
   readonly platform: ProviderPlatform;
   readonly name: string;
+  readonly deviceInfo?: EdgeDeviceInfo | null;
   readonly transport: ProviderTransport;
   readonly pairingEpoch: string;
   readonly availability: ProviderHealth;
@@ -218,6 +284,7 @@ export type EdgeDeviceSettingRow = {
   readonly eventSeq: number;
   readonly lastAckedEventSeq: number;
   readonly trimmedThroughSeq: number;
+  readonly deviceInfo?: EdgeDeviceInfo | null;
   readonly updatedAt: number;
 };
 

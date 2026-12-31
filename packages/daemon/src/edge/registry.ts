@@ -4,6 +4,7 @@ import {
   computeManifestHash,
   type ActiveJobSummary,
   type CapabilityManifest,
+  type EdgeDeviceInfo,
   type EdgeProvider,
   type ProviderHealth,
   type ProviderKind,
@@ -20,6 +21,7 @@ type RegisteredEntry = {
   kind: ProviderKind;
   platform: ProviderPlatform;
   name: string;
+  deviceInfo: EdgeDeviceInfo | null;
   transport: ProviderTransport;
   pairingEpoch: string;
   capabilities: readonly CapabilityManifest[];
@@ -56,6 +58,7 @@ export class EdgeRegistry {
     readonly kind: ProviderKind;
     readonly platform: ProviderPlatform;
     readonly name: string;
+    readonly deviceInfo?: EdgeDeviceInfo | null;
     readonly transport: ProviderTransport;
     readonly pairingEpoch: string;
     readonly capabilities: readonly CapabilityManifest[];
@@ -71,6 +74,7 @@ export class EdgeRegistry {
     const nextConn = input.connectionEpoch !== undefined ? input.connectionEpoch : (samePairing ? prev?.connectionEpoch ?? null : null);
     const connChanged = nextConn !== prev?.connectionEpoch;
     const nextNet = input.networkEpoch !== undefined ? input.networkEpoch : (samePairing ? prev?.networkEpoch ?? null : null);
+    const nextDeviceInfo = input.deviceInfo !== undefined ? input.deviceInfo : (samePairing ? prev?.deviceInfo ?? null : null);
     const prevReach = samePairing ? { ...(prev?.targetReachable ?? {}) } : {};
     const prevOrder = samePairing ? { ...(prev?.targetReachableOrder ?? {}) } : {};
     const entry: RegisteredEntry = {
@@ -78,6 +82,7 @@ export class EdgeRegistry {
       kind: input.kind,
       platform: input.platform,
       name: input.name,
+      deviceInfo: nextDeviceInfo,
       transport: input.transport,
       pairingEpoch: input.pairingEpoch,
       capabilities: input.capabilities,
@@ -197,6 +202,12 @@ export class EdgeRegistry {
     this.providers.delete(providerId);
   }
 
+  /** Update a registered provider's display name in place without disturbing pairing/connection state (#7603). */
+  updateName(providerId: string, name: string): void {
+    const entry = this.providers.get(providerId);
+    if (entry && name.trim()) entry.name = name.trim();
+  }
+
   get(providerId: string): EdgeProvider | null {
     const entry = this.providers.get(providerId);
     return entry ? this.snapshot(entry) : null;
@@ -257,6 +268,7 @@ export class EdgeRegistry {
       kind: entry.kind,
       platform: entry.platform,
       name: entry.name,
+      ...(entry.deviceInfo ? { deviceInfo: entry.deviceInfo } : {}),
       transport: entry.transport,
       pairingEpoch: entry.pairingEpoch,
       capabilities: [...entry.capabilities],

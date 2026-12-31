@@ -1,7 +1,9 @@
 /** EdgeEngine: unified job orchestrator, local PC executor, protected result store, and mobile SSE event hub (§1–§5, #6635–#6639). */
 
+import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { arch, release } from "node:os";
 import { basename, join, resolve } from "node:path";
 import type { PasswordBook } from "../vault/passwords.js";
 import type { RedactionStore } from "../vault/words.js";
@@ -24,13 +26,16 @@ import {
   computeRequestDigest,
   DEFAULT_EDGE_WAIT_SEC,
   DEFAULT_RESULT_TTL_MS,
+  defaultDeviceInfoForPlatform,
   EDGE_ERROR_CODE_SET,
   EdgeError,
   MAX_EDGE_RESULT_BYTES,
   MAX_EDGE_WAIT_SEC,
+  sanitizeEdgeDeviceInfo,
   sha256Hex,
   TERMINAL_STATES,
   type CapabilityManifest,
+  type EdgeDeviceInfo,
   type EdgeErrorCode,
   type EdgeGrantRow,
   type EdgeJobRow,
@@ -143,10 +148,20 @@ export type EdgePeerMesh = {
   };
 };
 
+export type EdgePairedPhoneRecord = {
+  readonly id: string;
+  readonly name: string;
+  readonly platform: string;
+  readonly role?: string;
+  readonly revokedAt: number | null;
+};
+
 export type EdgeEngineDeps = {
   readonly home: string;
   readonly dbPath?: string;
   readonly nodeName?: () => string;
+  readonly localDeviceInfo?: () => EdgeDeviceInfo;
+  readonly pairedPhones?: () => readonly EdgePairedPhoneRecord[];
   readonly peerMesh?: () => EdgePeerMesh | null;
   readonly ssrf?: SsrfPolicyOptions;
   readonly passwords?: PasswordBook | null;
@@ -178,6 +193,51 @@ function utf8SafeEnd(buf: Buffer, start: number, maxBytes: number): number {
 /** Stable pairing identity for a peer node (full cert fingerprint + outbound deviceId + pairedAt + token; never mutable display `name`; #7445). */
 function peerPairingKeyOf(peer: EdgePeerRecord): string {
   return sha256Hex(`${peer.fingerprint}\0${peer.deviceId}\0${peer.pairedAt}\0${peer.token}`);
+}
+
+let cachedLocalDeviceInfo: EdgeDeviceInfo | null = null;
+
+/** Detect non-PII hardware model & OS version for this PC once per process (#7603). */
+export function detectLocalDeviceInfo(): EdgeDeviceInfo {
+  if (cachedLocalDeviceInfo) return cachedLocalDeviceInfo;
+  if (process.platform === "darwin") {
+    let model: string | null = null;
+    let osVersion: string | null = null;
+    try {
+      const m = execFileSync("/usr/sbin/sysctl", ["-n", "hw.model"], {
+        encoding: "utf8",
+        timeout: 1500,
+        stdio: ["ignore", "pipe", "ignore"],
+      }).trim();
+      if (m) model = m;
+    } catch { /* fallback below */ }
+    try {
+      const v = execFileSync("/usr/bin/sw_vers", ["-productVersion"], {
+        encoding: "utf8",
+        timeout: 1500,
+        stdio: ["ignore", "pipe", "ignore"],
+      }).trim();
+      if (v) osVersion = `macOS ${v}`;
+    } catch { /* fallback below */ }
+    cachedLocalDeviceInfo = sanitizeEdgeDeviceInfo({
+      deviceType: "mac",
+      model: model ?? arch(),
+      osVersion: osVersion ?? `Darwin ${release()}`,
+    }) ?? { deviceType: "mac" };
+    return cachedLocalDeviceInfo;
+  }
+  cachedLocalDeviceInfo = sanitizeEdgeDeviceInfo({
+    deviceType: "linux_pc",
+    model: arch(),
+    osVersion: `Linux ${release()}`,
+  }) ?? { deviceType: "linux_pc" };
+  return cachedLocalDeviceInfo;
+}
+
+function deviceTypeMatchesPlatform(platform: "ios" | "android", deviceType: EdgeDeviceInfo["deviceType"]): boolean {
+  return platform === "ios"
+    ? (deviceType === "iphone" || deviceType === "ipad")
+    : (deviceType === "android_phone" || deviceType === "android_tablet");
 }
 
 export class EdgeEngine {
@@ -232,6 +292,17 @@ export class EdgeEngine {
     this.deps.onEnabledChanged?.();
   }
 
+  localDeviceInfo(): EdgeDeviceInfo {
+    const raw = this.deps.localDeviceInfo?.();
+    return (raw ? sanitizeEdgeDeviceInfo(raw) : null) ?? detectLocalDeviceInfo();
+  }
+
+  /** Sync local provider display name after deferred `nodes` initialization or rename (#7603). */
+  refreshLocalIdentity(): void {
+    const name = this.deps.nodeName?.()?.trim();
+    if (name) this.registry.updateName("local", name);
+  }
+
   start(): { readonly expiredCount: number; readonly reconcilingCount: number } {
     this.stopped = false;
     const recovered = this.store.startupRecover(this.now());
@@ -240,6 +311,7 @@ export class EdgeEngine {
       kind: "local",
       platform: pcPlatform(),
       name: this.deps.nodeName?.() ?? "This PC",
+      deviceInfo: this.localDeviceInfo(),
       transport: "inproc",
       pairingEpoch: this.localPairingEpoch,
       capabilities: PC_CAPABILITIES,
@@ -389,10 +461,54 @@ export class EdgeEngine {
   // ---------------------------------------------------------------------------
 
   listProviders(filter?: { readonly kind?: ProviderKind; readonly platform?: ProviderPlatform; readonly namespace?: string }): EdgeProvider[] {
-    return this.registry.list(filter);
+    this.refreshLocalIdentity();
+    const live = this.registry.list(filter);
+    const phones = this.deps.pairedPhones?.();
+    if (!phones || phones.length === 0) return live;
+    if (filter?.kind && filter.kind !== "mobile") return live;
+    if (filter?.namespace) return live;
+
+    const seen = new Set(live.map((p) => p.providerId));
+    const merged = [...live];
+    for (const phone of phones) {
+      if (phone.revokedAt !== null || phone.role !== "phone") continue;
+      const providerId = `device:${phone.id}`;
+      if (seen.has(providerId)) continue;
+      const setting = this.store.getDeviceSetting(phone.id);
+      const edgeEnabled = setting ? (setting.edgeEnabled || !setting.explicit) : true;
+      if (!edgeEnabled) continue;
+      const platform: "ios" | "android" = phone.platform === "android" ? "android" : "ios";
+      if (filter?.platform && filter.platform !== platform) continue;
+      const storedInfo = setting?.deviceInfo && deviceTypeMatchesPlatform(platform, setting.deviceInfo.deviceType)
+        ? setting.deviceInfo
+        : defaultDeviceInfoForPlatform(platform);
+      merged.push({
+        providerId,
+        kind: "mobile",
+        platform,
+        name: phone.name,
+        ...(storedInfo ? { deviceInfo: storedInfo } : {}),
+        transport: "reverse_sse",
+        pairingEpoch: setting?.pairingEpoch ?? "",
+        capabilities: [],
+        manifestHash: "",
+        availability: {
+          backhaulReady: "offline",
+          canAcceptNewJob: false,
+          activeJobs: [],
+          targetReachable: {},
+          networkEpoch: null,
+          lastHeartbeatAt: null,
+          connectionEpoch: null,
+        },
+      });
+      seen.add(providerId);
+    }
+    return merged.sort((a, b) => (a.providerId < b.providerId ? -1 : a.providerId > b.providerId ? 1 : 0));
   }
 
   describeCapability(providerId: string, capabilityId: string): { readonly provider: EdgeProvider; readonly capability: CapabilityManifest } {
+    if (providerId === "local") this.refreshLocalIdentity();
     const provider = this.registry.get(providerId);
     if (!provider) throw new EdgeError(404, "edge_not_found", `unknown provider: ${providerId}`);
     const capability = provider.capabilities.find((c) => c.id === capabilityId);
@@ -1037,6 +1153,7 @@ export class EdgeEngine {
     readonly deviceId: string;
     readonly deviceName: string;
     readonly platform: "ios" | "android";
+    readonly deviceInfo?: EdgeDeviceInfo | null;
     readonly capabilities: readonly CapabilityManifest[];
     readonly canAcceptNewJob: boolean;
     readonly activeJobs?: readonly { readonly jobId: string; readonly resumable: boolean }[];
@@ -1047,6 +1164,17 @@ export class EdgeEngine {
       if (!c.id.startsWith("mobile.")) {
         throw new EdgeError(400, "edge_bad_request", `mobile provider may only declare mobile.* capabilities (got ${c.id})`);
       }
+    }
+    let resolvedDeviceInfo: EdgeDeviceInfo | null = setting.deviceInfo && deviceTypeMatchesPlatform(input.platform, setting.deviceInfo.deviceType)
+      ? setting.deviceInfo
+      : defaultDeviceInfoForPlatform(input.platform);
+    if (input.deviceInfo !== undefined && input.deviceInfo !== null) {
+      const sanitized = sanitizeEdgeDeviceInfo(input.deviceInfo);
+      if (!sanitized || !deviceTypeMatchesPlatform(input.platform, sanitized.deviceType)) {
+        throw new EdgeError(400, "edge_bad_request", "invalid or platform-mismatched deviceInfo");
+      }
+      this.store.setDeviceInfo(input.deviceId, sanitized);
+      resolvedDeviceInfo = sanitized;
     }
     if (input.networkEpoch) {
       this.store.revokeGrantsByNetworkChange(`device:${input.deviceId}`, input.networkEpoch);
@@ -1059,6 +1187,7 @@ export class EdgeEngine {
       kind: "mobile",
       platform: input.platform,
       name: input.deviceName,
+      deviceInfo: resolvedDeviceInfo,
       transport: "reverse_sse",
       pairingEpoch: setting.pairingEpoch,
       capabilities: input.capabilities,
@@ -1782,11 +1911,18 @@ export class EdgeEngine {
           lastHeartbeatAt: this.now(),
           connectionEpoch: null,
         };
+    const rawDeviceInfo = sanitizeEdgeDeviceInfo(raw.deviceInfo);
+    const peerDeviceTypeOk = rawDeviceInfo !== null && (
+      (platform === "macos" && rawDeviceInfo.deviceType === "mac") ||
+      (platform === "linux" && rawDeviceInfo.deviceType === "linux_pc")
+    );
+    const parsedDeviceInfo = (peerDeviceTypeOk ? rawDeviceInfo : null) ?? defaultDeviceInfoForPlatform(platform);
     return {
       providerId: `node:${peer.id}`,
       kind: "node",
       platform,
       name: peer.name,
+      ...(parsedDeviceInfo ? { deviceInfo: parsedDeviceInfo } : {}),
       transport: "mesh_https",
       pairingEpoch: typeof raw.pairingEpoch === "string" ? raw.pairingEpoch : "",
       manifestHash: typeof raw.manifestHash === "string" ? raw.manifestHash : "",

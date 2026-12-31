@@ -6,6 +6,7 @@ import {
   DEFAULT_EDGE_WAIT_SEC,
   EdgeError,
   MAX_EDGE_WAIT_SEC,
+  type EdgeSessionClient,
   type ProviderKind,
   type ProviderPlatform,
 } from "./types.js";
@@ -24,12 +25,13 @@ export type EdgeKitAnswer = {
 export const EDGE_TOOLS: readonly EdgeKitTool[] = [
   {
     name: "edge_list",
-    description: "List available Edge Capability Providers (this PC, 1-hop paired nodes, enabled mobile devices, and plugins) with four-dimensional health and capability summaries.",
+    description:
+      "List Edge Capability Providers (this PC, 1-hop enabled peer PCs, and enabled paired mobile devices — including offline paired phones) with deviceInfo (deviceType/model/osVersion), health, available capabilities, and active sessionClient (which device most recently sent input to this session). Capabilities are strictly limited to network diagnostics, scoped HTTP(S) probes, and PC system overview — NOT SIM/eSIM/USB/Bluetooth/hardware inspection.",
     inputSchema: {
       type: "object",
       properties: {
-        kind: { type: "string", enum: ["local", "node", "mobile", "plugin"] },
-        platform: { type: "string", enum: ["macos", "linux", "ios", "android", "plugin"] },
+        kind: { type: "string", enum: ["local", "node", "mobile"] },
+        platform: { type: "string", enum: ["macos", "linux", "ios", "android"] },
         namespace: { type: "string", description: "Optional capability namespace prefix such as 'pc' or 'mobile'." },
       },
       additionalProperties: false,
@@ -134,6 +136,7 @@ export class EdgeTools {
   constructor(private readonly o: {
     readonly engine: EdgeEngine;
     readonly scopeOf: (terminalId: string) => TerminalScopeInfo;
+    readonly sessionClientOf?: (terminalId: string) => EdgeSessionClient | null;
   }) {}
 
   tools(): readonly EdgeKitTool[] {
@@ -173,6 +176,7 @@ export class EdgeTools {
             kind: p.kind,
             platform: p.platform,
             name: p.name,
+            ...(p.deviceInfo ? { deviceInfo: p.deviceInfo } : {}),
             transport: p.transport,
             availability: p.availability,
             capabilities: p.capabilities.map((c) => ({
@@ -182,7 +186,13 @@ export class EdgeTools {
               runtimeAvailability: c.runtimeAvailability,
             })),
           }));
-          return { text: JSON.stringify({ providers }, null, 2) };
+          const sessionClient = this.o.sessionClientOf?.(terminal) ?? null;
+          return {
+            text: JSON.stringify({
+              ...(sessionClient ? { sessionClient } : {}),
+              providers,
+            }, null, 2),
+          };
         }
 
         case "edge_describe": {
@@ -196,6 +206,7 @@ export class EdgeTools {
               providerId: provider.providerId,
               kind: provider.kind,
               platform: provider.platform,
+              ...(provider.deviceInfo ? { deviceInfo: provider.deviceInfo } : {}),
               manifestHash: provider.manifestHash,
               availability: provider.availability,
               capability,

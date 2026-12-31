@@ -9,7 +9,7 @@ import { serve as listen, type ServerType } from "@hono/node-server";
 import { Hono } from "hono";
 import { existsSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
-import { homedir, hostname, tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createApp } from "./api/app.js";
@@ -60,7 +60,7 @@ import { Nodes } from "./nodes/nodes.js";
 import { loadMesh, scopeOf, setScope } from "./nodes/settings.js";
 import { FileAudit, viewerFor, type FileAccess } from "./api/browse.js";
 import { DEFAULT_SCOPE, readable } from "./files/browse.js";
-import { markRemote } from "./core/caller.js";
+import { markRemote, type RemoteCaller } from "./core/caller.js";
 import { dialerTransport, FederationHost, FederationPeer, TerminalDeliveryArbiter } from "./rooms/federation.js";
 import { Thumbnails } from "./files/thumbnails.js";
 import { vergeDir } from "./clash/verge.js";
@@ -117,7 +117,9 @@ import { PasswordTools } from "./vault/passwordTools.js";
 import { ModelGate } from "./vault/modelGate.js";
 import { PasswordBook } from "./vault/passwords.js";
 import { EdgeEngine } from "./edge/jobs.js";
+import { pcPlatform } from "./edge/pcProvider.js";
 import { EdgeTools } from "./edge/tools.js";
+import { defaultDeviceInfoForPlatform, type EdgeSessionClient, type ProviderPlatform } from "./edge/types.js";
 import { exitLookup } from "./browser/exit.js";
 import { ExitPool } from "./browser/exits.js";
 import { claudeSignedIn, codexSignedIn } from "./terminals/signIn.js";
@@ -536,7 +538,8 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
   let edgeTerminalsRef: TerminalHost | null = null;
   const edge = new EdgeEngine({
     home: cfg.home,
-    nodeName: () => edgeNodesRef?.self().name ?? hostname(),
+    nodeName: () => edgeNodesRef?.self().name ?? macName(),
+    pairedPhones: () => devices.listDevices(),
     peerMesh: () => edgeNodesRef,
     passwords: passwords ?? null,
     redactionStore: vault ?? null,
@@ -555,8 +558,79 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
   // Stable per-terminal session epoch tracker (A5 #4): does NOT drift when a new terminal backfills its first
   // `agentSessionId`, and rotates ONLY when `agentSessionId` genuinely switches to a different session.
   const edgeTerminalEpochs = new Map<string, { epoch: string; lastAgentSessionId: string | null }>();
+  // Latest client device (local Mac vs paired phone vs peer node) that interacted with each terminal (#7596).
+  const terminalClients = new Map<string, { readonly caller: RemoteCaller | null; readonly at: number }>();
+  const noteTerminalClientActivity = (terminalId: string, caller: RemoteCaller | null): void => {
+    terminalClients.set(terminalId, {
+      caller: caller
+        ? {
+            deviceId: caller.deviceId,
+            ...(caller.platform !== undefined ? { platform: caller.platform } : {}),
+            ...(caller.role ? { role: caller.role } : {}),
+          }
+        : null,
+      at: Date.now(),
+    });
+    if (terminalClients.size > 512 && edgeTerminalsRef) {
+      for (const id of terminalClients.keys()) {
+        if (!edgeTerminalsRef.get(id)) terminalClients.delete(id);
+      }
+    }
+  };
+  const sessionClientOf = (terminalId: string): EdgeSessionClient | null => {
+    const rec = terminalClients.get(terminalId);
+    if (!rec) return null;
+    if (!rec.caller) {
+      return {
+        providerId: "local",
+        kind: "local",
+        platform: pcPlatform(),
+        name: edgeNodesRef?.self().name ?? macName(),
+        deviceInfo: edge.localDeviceInfo(),
+        edgeEnabled: true,
+        lastActiveAt: rec.at,
+      };
+    }
+    const dev = devices.getDevice(rec.caller.deviceId);
+    if (!dev || dev.revokedAt !== null) return null;
+    if (dev.role === "node" || rec.caller.role === "node") {
+      const peer = edgeNodesRef?.book.byInbound(dev.id);
+      if (!peer) return null;
+      const setting = edge.store.getDeviceSetting(dev.id);
+      const peerPlatform: ProviderPlatform = dev.platform === "linux" ? "linux" : "macos";
+      return {
+        providerId: `node:${peer.id}`,
+        kind: "node",
+        platform: peerPlatform,
+        name: peer.name,
+        deviceInfo: defaultDeviceInfoForPlatform(peerPlatform),
+        edgeEnabled: setting?.edgeEnabled === true,
+        lastActiveAt: rec.at,
+      };
+    }
+    const phonePlatform: "ios" | "android" = dev.platform === "android" ? "android" : "ios";
+    const liveProvider = edge.registry.get(`device:${dev.id}`);
+    const setting = edge.store.getDeviceSetting(dev.id);
+    const edgeEnabled = setting ? (setting.edgeEnabled || !setting.explicit) : true;
+    const storedValid = setting?.deviceInfo && (
+      phonePlatform === "ios"
+        ? (setting.deviceInfo.deviceType === "iphone" || setting.deviceInfo.deviceType === "ipad")
+        : (setting.deviceInfo.deviceType === "android_phone" || setting.deviceInfo.deviceType === "android_tablet")
+    ) ? setting.deviceInfo : null;
+    const deviceInfo = liveProvider?.deviceInfo ?? storedValid ?? defaultDeviceInfoForPlatform(phonePlatform);
+    return {
+      providerId: `device:${dev.id}`,
+      kind: "mobile",
+      platform: phonePlatform,
+      name: dev.name,
+      ...(deviceInfo ? { deviceInfo } : {}),
+      edgeEnabled,
+      lastActiveAt: rec.at,
+    };
+  };
   const edgeTools = new EdgeTools({
     engine: edge,
+    sessionClientOf,
     scopeOf: (terminalId) => {
       const info = edgeTerminalsRef?.get(terminalId);
       const curSid = info?.agentSessionId ?? null;
@@ -898,6 +972,7 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
   });
   nodesMade = nodes;
   edgeNodesRef = nodes;
+  edge.refreshLocalIdentity();
   // Backfill explicit roles for legacy pre-v1.8 paired phones & peer nodes so users never need to re-pair (#7397).
   backfillLegacyDeviceRoles(devices, (id) => Boolean(nodes.book.byInbound(id)));
   const fedTransport = dialerTransport(nodes.dialer);
@@ -972,7 +1047,7 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
     if (fedPeer.hasActiveBindings() || fedTicks % 6 === 1) void fedPeer.reconcileAllHosts();
   }, 5_000);
   roomFedTick.unref();
-  const apiDeps: ApiDeps = { terminalsTaken, acp: acpAgents, seatRewind, rooms, roomKit, dispatchDesk, roomDelivery, roomPolicy, roomSettings, terminalSettings, roomFederation: { host: fedHost, peer: fedPeer, nodes }, edge: { engine: edge, devices, nodeBook: nodes.book, ...(overrides.sseHeartbeatMs ? { sseHeartbeatMs: overrides.sseHeartbeatMs } : {}) }, roomsChanged: () => { roomDelivery.look(); modelGate?.changed(); }, ...(vault && modelGate ? { redaction: { store: vault, gate: modelGate } } : {}), ...(passwords ? { passwords } : {}), push: { settings: pushSettings, targets: pushTargets, deviceName: (id: string) => { const d = devices.getDevice(id); return d && d.revokedAt === null ? d.name : null; } }, ...(vaultKeys ? { seal: (value: string, use?: string) => sealValue(vaultKeys[0]!, value, use), unseal: (token: string, use: string) => openValue(vaultKeys, token, use) } : {}), callLocal: (method, path, body) => roomAsk ? roomAsk(method, path, body) : Promise.resolve({ status: 503, body: { error: "the service is not ready" } }), ...(cfg.forgetLogins ? { forgetClaudeLogin: (dir: string | null) => forgetClaudeLogin(dir, join(process.env.HOME ?? homedir(), ".claude")) } : {}), addons: new Addons({ binaries: agentBinaries }), profileHealth, sessionFolders, liveElsewhere: () => nodesMade?.lives() ?? [], nodeName: () => nodesMade?.self().name ?? hostname(), remoteKeyboard: () => loadMesh(cfg.home).keyboard, fileAccess, exits, profiles, sessionKeys, apiKeys, ...(profileBrowsers ? { profileBrowsers } : {}), clash, ...(browser ? { browser } : {}), ...(engineKit ? { engineKit } : {}), ...(sessions ? { sessions } : {}), ...(terminals ? { terminals } : {}), ...(agentBinaries.codex ? { codexHandoff: (req: { readonly threadId: string; readonly cwd: string; readonly codexHome: string }) => prepareCodexChatGPTHandoff({ binary: agentBinaries.codex!, threadId: req.threadId, cwd: req.cwd, codexHome: req.codexHome || dirname(sessionSources.codexSessions) }) } : {}), targets, cwdRules: defaultCwdRules(process.env, cfg.home), home: cfg.home, ...(cfg.appBundle ? { appBundle: cfg.appBundle } : {}), uploads, version: VERSION, ...(overrides.sseHeartbeatMs ? { sseHeartbeatMs: overrides.sseHeartbeatMs } : {}) };
+  const apiDeps: ApiDeps = { terminalsTaken, acp: acpAgents, seatRewind, rooms, roomKit, dispatchDesk, roomDelivery, roomPolicy, roomSettings, terminalSettings, roomFederation: { host: fedHost, peer: fedPeer, nodes }, edge: { engine: edge, devices, nodeBook: nodes.book, ...(overrides.sseHeartbeatMs ? { sseHeartbeatMs: overrides.sseHeartbeatMs } : {}) }, onTerminalClientActivity: noteTerminalClientActivity, onTerminalRemoved: (id) => { terminalClients.delete(id); }, roomsChanged: () => { roomDelivery.look(); modelGate?.changed(); }, ...(vault && modelGate ? { redaction: { store: vault, gate: modelGate } } : {}), ...(passwords ? { passwords } : {}), push: { settings: pushSettings, targets: pushTargets, deviceName: (id: string) => { const d = devices.getDevice(id); return d && d.revokedAt === null ? d.name : null; } }, ...(vaultKeys ? { seal: (value: string, use?: string) => sealValue(vaultKeys[0]!, value, use), unseal: (token: string, use: string) => openValue(vaultKeys, token, use) } : {}), callLocal: (method, path, body) => roomAsk ? roomAsk(method, path, body) : Promise.resolve({ status: 503, body: { error: "the service is not ready" } }), ...(cfg.forgetLogins ? { forgetClaudeLogin: (dir: string | null) => forgetClaudeLogin(dir, join(process.env.HOME ?? homedir(), ".claude")) } : {}), addons: new Addons({ binaries: agentBinaries }), profileHealth, sessionFolders, liveElsewhere: () => nodesMade?.lives() ?? [], nodeName: () => nodesMade?.self().name ?? macName(), remoteKeyboard: () => loadMesh(cfg.home).keyboard, fileAccess, exits, profiles, sessionKeys, apiKeys, ...(profileBrowsers ? { profileBrowsers } : {}), clash, ...(browser ? { browser } : {}), ...(engineKit ? { engineKit } : {}), ...(sessions ? { sessions } : {}), ...(terminals ? { terminals } : {}), ...(agentBinaries.codex ? { codexHandoff: (req: { readonly threadId: string; readonly cwd: string; readonly codexHome: string }) => prepareCodexChatGPTHandoff({ binary: agentBinaries.codex!, threadId: req.threadId, cwd: req.cwd, codexHome: req.codexHome || dirname(sessionSources.codexSessions) }) } : {}), targets, cwdRules: defaultCwdRules(process.env, cfg.home), home: cfg.home, ...(cfg.appBundle ? { appBundle: cfg.appBundle } : {}), uploads, version: VERSION, ...(overrides.sseHeartbeatMs ? { sseHeartbeatMs: overrides.sseHeartbeatMs } : {}) };
   apiDepsRef = apiDeps;
   const api = createApp(apiDeps);
   // What is pushed: this node's own card and notifications, as a paired phone's GET /live has them.

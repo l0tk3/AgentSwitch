@@ -721,6 +721,7 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
       // What a new terminal was started under is what the next one is offered first.
       if (!resume && body.data.profile) { try { deps.profiles?.setCurrent(body.data.harness, body.data.profile); } catch { /* it started all the same */ } }
       audit.record({ terminal: info.id, action: resume ? "resume" : "create", via: via(c), detail: { harness: info.harness, cwd, model: info.model, effort: info.effort, mode: info.mode, ...(resume ? { fork: forks } : {}), ...(movedFrom ? { movedFrom } : {}) } });
+      deps.onTerminalClientActivity?.(info.id, remoteCaller(c.env));
       // A batch's: the old terminal goes only once the new one has really started; one that exits or never gets
       // ready is ended and taken away, the old (stopped) one stays to be continued again (review #3711 ①).
       if (inBatch) {
@@ -1344,6 +1345,7 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
     } catch (err) { return failed(c, err); }
     // What was typed and entered shows on the record's screens until the record itself holds it.
     if (body.data.submit) host.replied(id, text, files.length);
+    deps.onTerminalClientActivity?.(id, remoteCaller(c.env));
     audit.record({ terminal: id, action: "input", via: via(c), detail: { length: body.data.text.length, files: files.length, bytes: files.reduce((n, f) => n + f.size, 0) } });
     // `sealed`: always none now; older screens read the field. `files`: placed/reused uploads for client cache (#5378).
     return c.json({ ok: true, sealed: 0, attached: files.length, ...(placed.length ? { files: placed } : {}) });
@@ -1362,6 +1364,7 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
     if (not?.code === "unknown") audit.record({ terminal: id, action: "input", via: via(c), detail: { retry: "unknown" } });
     if (not) return c.json({ error: not.why, code: not.code }, not.code === "unknown" ? 504 : 409);
     host.replied(id, RETRY_TEXT);
+    deps.onTerminalClientActivity?.(id, remoteCaller(c.env));
     audit.record({ terminal: id, action: "input", via: via(c), detail: { retry: true } });
     return c.json({ ok: true });
   });
@@ -1448,6 +1451,7 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
     const body = await parseBody(c, z.object({ pick: z.number().int().min(0).max(60), label: z.string().min(1).max(200) }));
     if (!body.ok) return c.json({ error: body.error }, 400);
     try { host.byPerson(id, { took: true }); host.choose(id, body.data.pick, body.data.label); } catch (err) { return failed(c, err); }
+    deps.onTerminalClientActivity?.(id, remoteCaller(c.env));
     audit.record({ terminal: id, action: "keys", via: via(c), detail: { choice: body.data.pick } });
     return c.json({ ok: true });
   });
@@ -1468,7 +1472,10 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
       if (bytes) host.write(id, bytes);
     } catch (err) { return failed(c, err); }
     // Scrolling is not an action worth a line each notch.
-    if (!body.data.keys.every((k) => k.startsWith("wheel-"))) audit.record({ terminal: id, action: "keys", via: via(c), detail: { keys: body.data.keys } });
+    if (!body.data.keys.every((k) => k.startsWith("wheel-"))) {
+      deps.onTerminalClientActivity?.(id, remoteCaller(c.env));
+      audit.record({ terminal: id, action: "keys", via: via(c), detail: { keys: body.data.keys } });
+    }
     return c.json({ ok: true });
   });
 
@@ -1486,6 +1493,7 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
       host.byPerson(id, { data: body.data.data });
       host.write(id, body.data.data);
     } catch (err) { return failed(c, err); }
+    deps.onTerminalClientActivity?.(id, remote);
     if (remote) {
       const key = `${id} ${remote.deviceId}`;
       const now = Date.now();
@@ -1530,6 +1538,7 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
         if (wrong) return c.json({ error: wrong }, 400);
       }
       if (!host.decide(id, pid, body.data.decision, picks)) return c.json({ error: "no such request (answered already?)" }, 404);
+      deps.onTerminalClientActivity?.(id, remoteCaller(c.env));
       audit.record({ terminal: id, action: "permission", via: via(c), detail: { decision: body.data.decision, tool: request?.tool ?? null } });
       return c.json(picks ? { ok: true, sealed: 0 } : { ok: true });
     } catch (err) { return failed(c, err); }
@@ -1574,6 +1583,7 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
       const mayGo = ours() && (info.harness !== "codex" || attachmentsMayGo(folder, sessions ? (f) => sessions.keepPicturesIn(f) : undefined));
       if (mayGo && ours()) rmSync(folder, { recursive: true, force: true });   // asked again: copying took a while (review #4371)
       const removed = own ? deleteTranscript(info.harness, own) : [];
+      deps.onTerminalRemoved?.(id);
       audit.record({ terminal: id, action: "delete", via: via(c), detail: { transcript: removed.length } });
       return c.json({ ok: true, transcriptFiles: removed.length });
     } catch (err) { return failed(c, err); }

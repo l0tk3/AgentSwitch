@@ -18,6 +18,7 @@ export function sessionLocks(deps: object): Set<string> {
   }
   return set;
 }
+import type { RemoteCaller } from "../core/caller.js";
 import type { Uploads } from "../files/uploads.js";
 import type { Targets } from "../models/targets.js";
 import { zodIssues } from "../util/zod.js";
@@ -104,6 +105,10 @@ export type ApiDeps = {
   readonly sessionFolders?: ShownFoldersStore;
   /** AgentSwitch's own terminals, the manual entry (docs/terminal-v0.md); absent = off. */
   readonly terminals?: Terminals;
+  /** Record which client device (local Mac or paired remote caller) most recently interacted with a terminal (#7596). */
+  readonly onTerminalClientActivity?: (terminalId: string, caller: RemoteCaller | null) => void;
+  /** Clear tracked client activity when a terminal is deleted (#7596). */
+  readonly onTerminalRemoved?: (terminalId: string) => void;
   /** Local-only per-session Codex -> ChatGPT read-only handoff helper (#7204, #7228); absent = unavailable. */
   readonly codexHandoff?: (req: { readonly threadId: string; readonly cwd: string; readonly codexHome: string }) => Promise<import("../terminals/codexHandoff.js").CodexHandoffResult>;
   /** The shared browser (docs/browser-v0.md); absent = off. */

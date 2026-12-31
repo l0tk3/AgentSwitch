@@ -17,6 +17,7 @@ import { remoteCaller, type RemoteCaller } from "../core/caller.js";
 import type { EdgeEngine } from "../edge/jobs.js";
 import {
   ALLOWED_PROGRESS_STEPS,
+  EDGE_DEVICE_TYPES,
   EDGE_ERROR_CODES,
   EdgeError,
   type CapabilityManifest,
@@ -80,8 +81,15 @@ const CapabilitySchema = z.object({
   }),
 });
 
+const DeviceInfoSchema = z.object({
+  deviceType: z.enum(EDGE_DEVICE_TYPES),
+  model: z.string().max(80).nullable().optional(),
+  osVersion: z.string().max(64).nullable().optional(),
+});
+
 const RegisterSchema = z.object({
   platform: z.enum(["ios", "android"]),
+  deviceInfo: DeviceInfoSchema.nullable().optional(),
   capabilities: z.array(CapabilitySchema).max(64),
   canAcceptNewJob: z.boolean(),
   activeJobs: z.array(z.object({ jobId: z.string().min(1).max(64), resumable: z.boolean() })).max(32).optional(),
@@ -381,10 +389,20 @@ export function mountEdge(app: Hono, deps: EdgeApiDeps): void {
     if (!parsed.success) return c.json({ error: "edge_bad_request" }, 400);
     const dev = deps.devices.getDevice(callerAfter.deviceId)!;
     try {
+      const normalizedDeviceInfo = parsed.data.deviceInfo === undefined
+        ? undefined
+        : parsed.data.deviceInfo === null
+          ? null
+          : {
+              deviceType: parsed.data.deviceInfo.deviceType,
+              ...(parsed.data.deviceInfo.model !== undefined ? { model: parsed.data.deviceInfo.model } : {}),
+              ...(parsed.data.deviceInfo.osVersion !== undefined ? { osVersion: parsed.data.deviceInfo.osVersion } : {}),
+            };
       const provider = engine.registerMobileProvider({
         deviceId: callerAfter.deviceId,
         deviceName: dev.name,
         platform: parsed.data.platform,
+        ...(normalizedDeviceInfo !== undefined ? { deviceInfo: normalizedDeviceInfo } : {}),
         capabilities: parsed.data.capabilities as CapabilityManifest[],
         canAcceptNewJob: parsed.data.canAcceptNewJob,
         ...(parsed.data.activeJobs ? { activeJobs: parsed.data.activeJobs } : {}),
