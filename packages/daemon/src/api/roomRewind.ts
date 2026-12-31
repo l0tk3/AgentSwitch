@@ -178,11 +178,18 @@ export class SeatRewind {
     expectedTerminal: string | undefined,
     expectedSessionId: string,
     expectedMember: string | undefined,
+    resumedTerminal?: string,
   ): boolean {
     try {
       const cur = this.d.rooms.get(roomId).seats.find((s) => s.handle === handle);
       if (!cur || cur.kind !== "session" || cur.left !== undefined) return false;
-      if (cur.terminal !== expectedTerminal) return false;
+      // During a same-ID in-place resume, the daemon's periodic `follow()` may have already moved this exact local
+      // member onto `resumedTerminal`; allow ONLY that exact live resumed terminal without relaxing real replacements.
+      if (cur.terminal !== expectedTerminal) {
+        if (!resumedTerminal || !expectedMember || cur.remote || cur.terminal !== resumedTerminal || cur.session?.id !== expectedSessionId) return false;
+        const resumed = this.d.host()?.get(resumedTerminal);
+        if (!resumed || resumed.status === "exited" || resumed.harness !== "agy" || this.d.sessionOf(resumed)?.id !== expectedSessionId) return false;
+      }
       if (expectedMember !== undefined && cur.member !== expectedMember) return false;
       if (cur.session && cur.session.id !== expectedSessionId) return false;
       const curInfo = cur.terminal ? this.d.host()?.get(cur.terminal) ?? null : null;
@@ -358,7 +365,7 @@ export class SeatRewind {
         if ((seat.terminal && !acquireLock(`terminal:${seat.terminal}`)) || !acquireLock(`session:agy:${session.id}`)) {
           return { handle, ok: false, error: "正在退回" };
         }
-        const lines = readRecord(path);
+        let lines = readRecord(path);
         const cut = pick((p) =>
           p.kind === "handed" ? agyCutBeforeHanded(lines, room.name, p.seq) ?? agyCutBeforeRead(lines, room.name, p.seq, room.id)
           : p.kind === "read" ? agyCutBeforeRead(lines, room.name, p.seq, room.id)
@@ -457,7 +464,35 @@ export class SeatRewind {
         }
 
         if (useInPlaceRevert) {
+          // Collect any local seat that joined the same stopped terminal or session while `fork`/`stop` awaited (#7705),
+          // without replacing any already-tracked `(room, handle)` entry (preserving original `member` checks from #6870).
+          const seenElsewhere = new Set(elsewhere.map((o) => `${o.room}:${o.handle}`));
+          seenElsewhere.add(`${roomId}:${handle}`);
+          for (const r of this.d.rooms.list()) {
+            for (const s of r.seats) {
+              if (s.kind !== "session" || s.left !== undefined || s.remote) continue;
+              const k = `${r.id}:${s.handle}`;
+              if (seenElsewhere.has(k)) continue;
+              const matchesTerminal = Boolean(seat.terminal && s.terminal === seat.terminal);
+              const matchesSession = s.session?.id === session.id && (!s.terminal || s.terminal === seat.terminal);
+              if (!matchesTerminal && !matchesSession) continue;
+              if (matchesTerminal && s.session && s.session.id !== session.id) continue;
+              seenElsewhere.add(k);
+              const tracked = { room: r.id, roomName: r.name, handle: s.handle, member: s.member, terminal: s.terminal, session: s.session ?? session };
+              elsewhere.push(tracked);
+              try {
+                this.ensureSeatNoted(tracked.room, tracked.handle, tracked.terminal, tracked.session, tracked.member);
+              } catch { /* best effort */ }
+            }
+          }
           try {
+            // Re-read the drained transcript after `org.stop(..., true)` settles so any delivery arriving during
+            // `fork`/`stop` is verified against the target step and included in redelivery (#7692).
+            lines = readRecord(path);
+            const drained = agyCutAtPoint(lines, cut.beforeStep, room.name);
+            if (!drained || drained.prevTurnStep !== cut.prevTurnStep || drained.promptText !== cut.promptText) {
+              throw new RoomError(409, "退回点已变更，已取消退回");
+            }
             made = await this.d.revertAgy!({
               sessionId: session.id,
               cwd: session.cwd,
@@ -478,7 +513,7 @@ export class SeatRewind {
             ) {
               try {
                 const recovered = await org.resume(resumeOpts(session.id));
-                if (!this.seatStillMatches(roomId, handle, seat.terminal, session.id, seat.member)) {
+                if (!this.seatStillMatches(roomId, handle, seat.terminal, session.id, seat.member, recovered.id)) {
                   try { await org.stop(recovered.id); } catch { /* best effort */ }
                 } else {
                   const recNow = this.d.host()?.get(recovered.id);
@@ -486,7 +521,7 @@ export class SeatRewind {
                   this.d.rooms.rebind(roomId, handle, recovered.id, recWas);
                   this.d.rooms.note(roomId, handle, session);
                   for (const o of elsewhere) {
-                    if (!this.seatStillMatches(o.room, o.handle, o.terminal, session.id, o.member)) continue;
+                    if (!this.seatStillMatches(o.room, o.handle, o.terminal, session.id, o.member, recovered.id)) continue;
                     try {
                       this.d.rooms.rebind(o.room, o.handle, recovered.id, recWas);
                       this.d.rooms.note(o.room, o.handle, o.session);
@@ -511,9 +546,39 @@ export class SeatRewind {
         const inPlace = targetId === session.id;
         this.d.noteProfile(targetId, session.profile ?? null, "agy");
 
-        const started = await org.resume(resumeOpts(targetId));
+        // For in-place revert, the DB and transcripts are ALREADY truncated before `org.resume` runs. Sync primary
+        // and sibling redelivery receipts NOW so a subsequent `resume` failure (e.g. 503) still preserves redelivery
+        // when the user manually resumes `SID` later (#7705).
+        let allRebound = true;
+        let inPlaceDone: (Rewound & { readonly cut: Cut; readonly missed: readonly number[] }) | null = null;
+        if (inPlace) {
+          const drainedHanded = agyCutAtPoint(lines, cut.beforeStep, room.name)!.handed;
+          inPlaceDone = finish({ ...cut, handed: drainedHanded }, "", path, cut.line);
+          for (const o of elsewhere) {
+            if (!this.seatStillMatches(o.room, o.handle, o.terminal, session.id, o.member)) continue;
+            try {
+              const siblingHanded = agyCutAtPoint(lines, cut.beforeStep, o.roomName)?.handed ?? [];
+              if (siblingHanded.length) {
+                this.d.rooms.redeliver(o.room, o.handle, siblingHanded, []);
+                this.d.changed?.(o.room);
+              }
+            } catch {
+              allRebound = false;
+            }
+          }
+        }
+
+        let started: { readonly id: string };
+        try {
+          started = await org.resume(resumeOpts(targetId));
+        } catch (err) {
+          if (inPlace) {
+            return { handle, ok: false, error: `对话已退回，但重开终端失败：${err instanceof Error ? err.message : String(err)}` };
+          }
+          throw err;
+        }
         // Re-verify primary seat after async resume so a concurrent `fresh` or `unseat`+`seat` replacement cannot be overwritten.
-        if (!this.seatStillMatches(roomId, handle, seat.terminal, session.id, seat.member)) {
+        if (!this.seatStillMatches(roomId, handle, seat.terminal, session.id, seat.member, inPlace ? started.id : undefined)) {
           try { await org.stop(started.id); } catch { /* best effort */ }
           await cleanupFork();
           return { handle, ok: false, error: "成员会话已变更，已取消退回" };
@@ -522,20 +587,21 @@ export class SeatRewind {
         const resumedWas = (now ? this.d.wasOf(now) : null) ?? seat.was!;
         this.d.rooms.rebind(roomId, handle, started.id, resumedWas);
         this.d.rooms.note(roomId, handle, { ...session, id: targetId });
-        let allRebound = true;
         for (const o of elsewhere) {
-          if (!this.seatStillMatches(o.room, o.handle, o.terminal, session.id, o.member)) continue;
+          if (!this.seatStillMatches(o.room, o.handle, o.terminal, session.id, o.member, inPlace ? started.id : undefined)) continue;
           try {
             this.d.rooms.rebind(o.room, o.handle, started.id, resumedWas);
             this.d.rooms.note(o.room, o.handle, { ...o.session, id: targetId });
-            const siblingHanded = agyCutAtPoint(lines, cut.beforeStep, o.roomName)?.handed ?? [];
-            if (siblingHanded.length) this.d.rooms.redeliver(o.room, o.handle, siblingHanded, []);
+            if (!inPlace) {
+              const siblingHanded = agyCutAtPoint(lines, cut.beforeStep, o.roomName)?.handed ?? [];
+              if (siblingHanded.length) this.d.rooms.redeliver(o.room, o.handle, siblingHanded, []);
+            }
             this.d.changed?.(o.room);
           } catch {
             allRebound = false;
           }
         }
-        const done = finish(cut, started.id, path, cut.line);
+        const done = inPlace ? { ...inPlaceDone!, terminal: started.id } : finish(cut, started.id, path, cut.line);
         if (was) this.dropKept(was);
         const canDropSource = !inPlace && allRebound && !this.sourceStillReferenced(session.id, seat.terminal);
         if (canDropSource) {
@@ -800,7 +866,7 @@ export class SeatRewind {
         const sep = point.lastIndexOf(":");
         if (sep <= 0 || point.slice(0, sep) !== session.id) throw new RoomError(404, "这个回退点已经不在了。");
         const step = Number(point.slice(sep + 1));
-        const lines = readRecord(path);
+        let lines = readRecord(path);
         const cut = Number.isInteger(step) && step > 0 ? agyCutAtPoint(lines, step, "") : null;
         if (!cut || cut.prevTurnStep === null) throw new RoomError(404, "这个回退点已经不在了。");
 
@@ -881,7 +947,33 @@ export class SeatRewind {
         }
 
         if (useInPlaceRevert) {
+          // Collect any local seat that joined the same stopped terminal or session while `fork`/`stop` awaited (#7705),
+          // without replacing any already-tracked `(room, handle)` entry (preserving original `member` checks from #6870).
+          const seenSits = new Set(sits.map(({ room, seat }) => `${room.id}:${seat.handle}`));
+          for (const r of this.d.rooms.list()) {
+            for (const s of r.seats) {
+              if (s.kind !== "session" || s.left !== undefined || s.remote) continue;
+              const k = `${r.id}:${s.handle}`;
+              if (seenSits.has(k)) continue;
+              const matchesTerminal = s.terminal === terminal;
+              const matchesSession = s.session?.id === session.id && (!s.terminal || s.terminal === terminal);
+              if (!matchesTerminal && !matchesSession) continue;
+              if (matchesTerminal && s.session && s.session.id !== session.id) continue;
+              seenSits.add(k);
+              sits.push({ room: r, seat: s });
+              try {
+                this.ensureSeatNoted(r.id, s.handle, s.terminal, s.session ?? session, s.member);
+              } catch { /* best effort */ }
+            }
+          }
           try {
+            // Re-read the drained transcript after `org.stop(..., true)` settles so any delivery arriving during
+            // `fork`/`stop` is verified against the target step and included in redelivery (#7692).
+            lines = readRecord(path);
+            const drained = agyCutAtPoint(lines, cut.beforeStep, "");
+            if (!drained || drained.prevTurnStep !== cut.prevTurnStep || drained.promptText !== cut.promptText) {
+              throw new RoomError(409, "退回点已变更，已取消退回");
+            }
             made = await this.d.revertAgy!({
               sessionId: session.id,
               cwd: session.cwd,
@@ -902,7 +994,7 @@ export class SeatRewind {
                 const recNow = this.d.host()?.get(recovered.id);
                 let anyRebound = sits.length === 0;
                 for (const { room, seat } of sits) {
-                  if (!this.seatStillMatches(room.id, seat.handle, terminal, session.id, seat.member)) continue;
+                  if (!this.seatStillMatches(room.id, seat.handle, terminal, session.id, seat.member, recovered.id)) continue;
                   try {
                     this.d.rooms.rebind(room.id, seat.handle, recovered.id, recNow ? this.d.wasOf(recNow) : seat.was!);
                     this.d.rooms.note(room.id, seat.handle, { ...(seat.session ?? session), id: session.id });
@@ -927,17 +1019,43 @@ export class SeatRewind {
         const inPlace = targetId === session.id;
         this.d.noteProfile(targetId, session.profile ?? null, "agy");
 
-        const started = await org.resume(resumeOpts(targetId));
-        const now = this.d.host()?.get(started.id);
         let allRebound = true;
+        if (inPlace) {
+          // Sync redelivery receipts BEFORE `org.resume` so a resume failure (e.g. 503) still preserves redelivery
+          // once the user manually resumes `SID` later (#7705).
+          for (const { room, seat } of sits) {
+            if (!this.seatStillMatches(room.id, seat.handle, terminal, session.id, seat.member)) continue;
+            try {
+              const left = at.kind === "room" && at.room === room.name ? at.seqs ?? [] : [];
+              const handed = agyCutAtPoint(lines, step, room.name)?.handed ?? [];
+              this.d.rooms.redeliver(room.id, seat.handle, handed.filter((n) => !left.includes(n)), left);
+              this.d.changed?.(room.id);
+            } catch {
+              allRebound = false;
+            }
+          }
+        }
+
+        let started: { readonly id: string };
+        try {
+          started = await org.resume(resumeOpts(targetId));
+        } catch (err) {
+          if (inPlace) {
+            throw new RoomError(503, `对话已退回，但重开终端失败：${err instanceof Error ? err.message : String(err)}`);
+          }
+          throw err;
+        }
+        const now = this.d.host()?.get(started.id);
         for (const { room, seat } of sits) {
-          if (!this.seatStillMatches(room.id, seat.handle, terminal, session.id, seat.member)) continue;
+          if (!this.seatStillMatches(room.id, seat.handle, terminal, session.id, seat.member, inPlace ? started.id : undefined)) continue;
           try {
             this.d.rooms.rebind(room.id, seat.handle, started.id, now ? this.d.wasOf(now) : seat.was!);
             this.d.rooms.note(room.id, seat.handle, { ...(seat.session ?? session), id: targetId });
-            const left = at.kind === "room" && at.room === room.name ? at.seqs ?? [] : [];
-            const handed = agyCutAtPoint(lines, step, room.name)?.handed ?? [];
-            this.d.rooms.redeliver(room.id, seat.handle, handed.filter((n) => !left.includes(n)), left);
+            if (!inPlace) {
+              const left = at.kind === "room" && at.room === room.name ? at.seqs ?? [] : [];
+              const handed = agyCutAtPoint(lines, step, room.name)?.handed ?? [];
+              this.d.rooms.redeliver(room.id, seat.handle, handed.filter((n) => !left.includes(n)), left);
+            }
             this.d.changed?.(room.id);
           } catch {
             allRebound = false;

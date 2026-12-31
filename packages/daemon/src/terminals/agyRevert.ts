@@ -14,8 +14,10 @@
 
 import headless from "@xterm/headless";
 import * as pty from "node-pty";
+import { createHash } from "node:crypto";
 import { existsSync, lstatSync, realpathSync, renameSync, rmSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { agyFullTranscript, agyGeminiDir, agyTranscript } from "../sessions/agy.js";
 import { readAgyStepPrefix, stageTruncatedAgyTranscript, type AgyStepSignature } from "../sessions/agyFork.js";
 import { sleep } from "../util/sleep.js";
@@ -208,6 +210,11 @@ export function pickerPreviewMatches(selectedText: string, expectedPromptText?: 
   if (!exp) return sel === "" || /^\(attached media\)$/i.test(sel);
   if (!sel) return false;
 
+  if (selHasEllipsis && expWasCompactTruncated) {
+    const overlap = Math.min(sel.length, exp.length);
+    const minOverlap = Math.min(8, exp.length);
+    return overlap >= minOverlap && (exp.startsWith(sel) || sel.startsWith(exp));
+  }
   if (selHasEllipsis) {
     const minOverlap = Math.min(8, exp.length);
     return sel.length >= minOverlap && exp.startsWith(sel);
@@ -217,6 +224,48 @@ export function pickerPreviewMatches(selectedText: string, expectedPromptText?: 
     return exp.length >= minOverlap && sel.startsWith(exp);
   }
   return sel === exp;
+}
+
+type AgyDbState = {
+  readonly steps: readonly AgyStepSignature[];
+  readonly payloadDigest: string;
+};
+
+/** Reads all `(idx, step_type)` rows plus a SHA-256 digest of `step_payload` (when present) from an `agy` SQLite DB so
+ *  we can both verify exact truncation and confirm whether a failed rewind left the DB genuinely untouched. */
+function readAgyDbState(dbPath: string): AgyDbState | null {
+  if (!existsSync(dbPath)) return null;
+  let db: DatabaseSync | null = null;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    db.exec("PRAGMA busy_timeout=1500");
+    const cols = db.prepare("PRAGMA table_info(steps)").all() as { name?: unknown }[];
+    const hasPayload = cols.some((c) => c.name === "step_payload");
+    const rows = (hasPayload
+      ? db.prepare("SELECT idx, step_type, step_payload FROM steps ORDER BY idx ASC").all()
+      : db.prepare("SELECT idx, step_type FROM steps ORDER BY idx ASC").all()
+    ) as { idx?: unknown; step_type?: unknown; step_payload?: unknown }[];
+    const steps: AgyStepSignature[] = [];
+    const hash = createHash("sha256");
+    for (const r of rows) {
+      const idx = Number(r.idx), stepType = Number(r.step_type);
+      if (!Number.isInteger(idx) || !Number.isInteger(stepType)) return null;
+      steps.push({ idx, stepType });
+      hash.update(`${idx}:${stepType}:`);
+      if (hasPayload) {
+        const p = r.step_payload;
+        if (p instanceof Uint8Array) hash.update(`b${p.byteLength}:`).update(p);
+        else if (typeof p === "string") hash.update(`s${p.length}:${p}`);
+        else hash.update("null");
+      }
+      hash.update("\n");
+    }
+    return { steps, payloadDigest: hash.digest("hex") };
+  } catch {
+    return null;
+  } finally {
+    try { db?.close(); } catch { /* ignore */ }
+  }
 }
 
 function stepsEqual(actual: readonly AgyStepSignature[] | null, expected: readonly AgyStepSignature[]): boolean {
@@ -258,9 +307,10 @@ export async function revertAgySession(opts: AgyRevertOptions): Promise<AgyRever
   const srcDb = join(home, "conversations", `${opts.sessionId}.db`);
   if (!existsSync(srcDb)) throw new Error("找不到该 Antigravity 会话的数据库文件");
 
-  const allSteps = readAgyStepPrefix(srcDb);
-  const expectedPrefix = readAgyStepPrefix(srcDb, opts.beforeStepIndex);
-  if (!allSteps || !expectedPrefix || expectedPrefix.length === 0) {
+  const initialState = readAgyDbState(srcDb);
+  const allSteps = initialState?.steps ?? null;
+  const expectedPrefix = allSteps ? allSteps.filter((s) => s.idx < opts.beforeStepIndex) : null;
+  if (!initialState || !allSteps || !expectedPrefix || expectedPrefix.length === 0) {
     throw new Error("源 Antigravity 会话数据库缺少回退点前序步骤，已取消退回");
   }
   const targetStep = allSteps.find((s) => s.idx === opts.beforeStepIndex);
@@ -401,7 +451,8 @@ export async function revertAgySession(opts: AgyRevertOptions): Promise<AgyRever
     try { xterm.dispose(); } catch { /* ignore */ }
   };
 
-  let verified = false;
+  let enterSent = false;
+  let preExitError: Error | null = null;
   try {
     // Phase 1: Wait until `agy` finishes loading the conversation and responds to Esc with `"press esc again to rewind"`.
     let picker: ParsedRewindPicker | null = null;
@@ -446,7 +497,7 @@ export async function revertAgySession(opts: AgyRevertOptions): Promise<AgyRever
           if (picker) break;
         }
         if (picker) break;
-      } else if (hasReady && hasPromptBox && Date.now() - lastEscProbe >= 350) {
+      } else if (hasReady && hasPromptBox && Date.now() - lastEscProbe >= 500) {
         lastEscProbe = Date.now();
         proc.write("\x1b");
       }
@@ -462,54 +513,51 @@ export async function revertAgySession(opts: AgyRevertOptions): Promise<AgyRever
       throw new Error(`agy 退回列表与会话记录轮次不一致（面板 ${picker.totalItems} 项，预期 ${expectedTotalItems} 项），已取消退回`);
     }
 
-    // Phase 3: Closed-loop navigation to exact 1-based `wantIndex`. Wait until the cursor settles after each burst
-    // so queued arrow keys are never double-sent while `agy` is still draining the PTY buffer.
-    let stalledRounds = 0;
-    for (let round = 0; round < 16 && remaining() > 0; round++) {
-      const delta = picker.selectedIndex - wantIndex;
-      if (delta === 0) break;
-      const key = delta > 0 ? "\x1b[A" : "\x1b[B";
-      const count = Math.abs(delta);
-      const prevIdx = picker.selectedIndex;
-      for (let sent = 0; sent < count && remaining() > 0; sent += 10) {
-        const batch = Math.min(10, count - sent);
-        proc.write(key.repeat(batch));
-        await sleep(20);
-      }
-      const settleDeadline = Math.min(deadline, Date.now() + Math.max(1_200, count * 20));
-      let updated: ParsedRewindPicker | null = null;
-      let lastSeenIdx = prevIdx;
-      let stablePolls = 0;
-      while (Date.now() < settleDeadline && !exited) {
-        await sleep(90);
+    // Phase 3: Strictly monotonic, zero-resend batched navigation to exact 1-based `wantIndex` (#7701).
+    // Send at most 10 Up keys per batch ONCE and wait until the rendered picker reaches the EXACT expected index
+    // for that batch before sending the next batch or pressing Enter. Never re-send unconfirmed keys (which could
+    // remain queued ahead of Enter on a slow PTY and confirm an earlier turn).
+    const MAX_NAV_BATCH = 10;
+    while (picker.selectedIndex > wantIndex && remaining() > 0) {
+      const startIndex = picker.selectedIndex;
+      const batch = Math.min(MAX_NAV_BATCH, startIndex - wantIndex);
+      const expectedNext = startIndex - batch;
+      proc.write("\x1b[A".repeat(batch));
+
+      let confirmed: ParsedRewindPicker | null = null;
+      while (remaining() > 0 && !exited) {
+        await sleep(50);
         const cur = parseChatOnlyRewindPicker((await flushScreen()).slice(-TERM_ROWS));
         if (!cur) continue;
-        updated = cur;
-        if (cur.selectedIndex === wantIndex) break;
-        if (cur.selectedIndex !== prevIdx && cur.selectedIndex === lastSeenIdx) {
-          stablePolls++;
-          if (stablePolls >= 2) break;
-        } else {
-          lastSeenIdx = cur.selectedIndex;
-          stablePolls = 0;
+        if (cur.totalItems !== expectedTotalItems) {
+          try { proc.write("\x1b"); } catch { /* ignore */ }
+          await sleep(120);
+          throw new Error(`agy 退回列表轮次在定位期间发生变化（面板 ${cur.totalItems} 项，预期 ${expectedTotalItems} 项），已取消退回`);
+        }
+        if (cur.selectedIndex < expectedNext || cur.selectedIndex > startIndex) {
+          try { proc.write("\x1b"); } catch { /* ignore */ }
+          await sleep(120);
+          throw new Error(`agy 退回定位越界（当前第 ${cur.selectedIndex} 项，预期区间 ${expectedNext}..${startIndex}），已取消退回`);
+        }
+        if (cur.selectedIndex === expectedNext) {
+          confirmed = cur;
+          break;
         }
       }
-      if (!updated) {
-        try { proc.write("\x1b"); } catch { /* ignore */ }
-        throw new Error("agy 退回面板在定位期间意外关闭，已取消退回");
-      }
-      if (updated.totalItems !== expectedTotalItems) {
+      if (!confirmed) {
+        if (exited) {
+          throw new Error(`agy 退回进程在定位期间提前退出 (code=${exitCode ?? "null"})`);
+        }
         try { proc.write("\x1b"); } catch { /* ignore */ }
         await sleep(120);
-        throw new Error(`agy 退回列表轮次在定位期间发生变化（面板 ${updated.totalItems} 项，预期 ${expectedTotalItems} 项），已取消退回`);
+        throw new Error("等待 agy 退回定位完成超时，已取消退回");
       }
-      if (updated.selectedIndex === prevIdx) {
-        stalledRounds++;
-        if (stalledRounds >= 3) break;
-      } else {
-        stalledRounds = 0;
-      }
-      picker = updated;
+      picker = confirmed;
+    }
+    if (picker.selectedIndex !== wantIndex) {
+      try { proc.write("\x1b"); } catch { /* ignore */ }
+      await sleep(120);
+      throw new Error("等待 agy 退回定位完成超时，已取消退回");
     }
 
     // Phase 4: Final pre-commit gate on the latest rendered screen — chat-only picker, total item count, exact
@@ -529,48 +577,67 @@ export async function revertAgySession(opts: AgyRevertOptions): Promise<AgyRever
     // Phase 5: Confirm chat-only rewind and poll SQLite until exact step prefix matches `expectedPrefix`.
     const preCommitLines = await flushScreen();
     const preCommitErrorCount = preCommitLines.filter((l) => REVERT_ERROR_RE.test(l)).length;
+    enterSent = true;
     proc.write("\r");
     const commitDeadline = timeoutMs >= 10_000 ? Math.max(deadline, Date.now() + 10_000) : deadline;
     while (Date.now() < commitDeadline) {
-      if (stepsEqual(readAgyStepPrefix(srcDb), expectedPrefix)) {
-        verified = true;
-        break;
-      }
+      if (stepsEqual(readAgyStepPrefix(srcDb), expectedPrefix)) break;
       const lines = await flushScreen();
       const errLines = lines.filter((l) => REVERT_ERROR_RE.test(l));
       if (errLines.length > preCommitErrorCount) {
         const m = REVERT_ERROR_RE.exec(errLines[errLines.length - 1]!);
-        if (m) throw new Error(`agy 退回对话失败：${m[0].trim()}`);
+        if (m) {
+          preExitError = new Error(`agy 退回对话失败：${m[0].trim()}`);
+          break;
+        }
       }
       if (exited) break;
       await sleep(120);
     }
-
-    if (!verified && stepsEqual(readAgyStepPrefix(srcDb), expectedPrefix)) verified = true;
-    if (!verified) throw new Error("agy 未按指定回退点完成对话截断，请重试");
   } catch (err) {
-    cleanupStaged();
-    throw err;
+    preExitError = err instanceof Error ? err : new Error(String(err));
   } finally {
     await stopHelper();
   }
 
-  // Final post-exit DB prefix verification before atomically committing the staged transcripts (ensures clean WAL
-  // flush after helper exit).
-  if (!stepsEqual(readAgyStepPrefix(srcDb), expectedPrefix)) {
+  // Never publish transcripts or let callers auto-resume if the helper failed to confirm exit after SIGTERM+SIGKILL.
+  if (!exited) {
     cleanupStaged();
-    throw new AgyRevertPostCommitError("agy 退出后数据库回退校验失败，请检查会话状态");
+    throw new AgyRevertPostCommitError("agy 退回进程未确认退出，已中止同步并取消自动恢复，请检查会话状态");
   }
 
-  try {
-    for (const s of stagedTranscripts) {
-      renameSync(s.tmp, s.path);
-      s.committed = true;
+  if (!enterSent) {
+    cleanupStaged();
+    throw preExitError ?? new Error("agy 退回未执行");
+  }
+
+  // Helper has confirmed exit and flushed SQLite WAL; inspect the final DB state once before committing staged
+  // transcripts or classifying errors (#7697, #7698). Only a confirmed unchanged DB permits caller recovery.
+  const postState = readAgyDbState(srcDb);
+  if (preExitError === null && postState !== null && stepsEqual(postState.steps, expectedPrefix)) {
+    try {
+      for (const s of stagedTranscripts) {
+        renameSync(s.tmp, s.path);
+        s.committed = true;
+      }
+    } catch (err) {
+      cleanupStaged();
+      throw new AgyRevertPostCommitError(`agy 对话数据库已退回，但同步 transcript 失败：${err instanceof Error ? err.message : String(err)}`);
     }
-  } catch (err) {
-    cleanupStaged();
-    throw new AgyRevertPostCommitError(`agy 对话数据库已退回，但同步 transcript 失败：${err instanceof Error ? err.message : String(err)}`);
+    return { id: opts.sessionId, dbPath: srcDb, transcriptPath: compactPath };
   }
 
-  return { id: opts.sessionId, dbPath: srcDb, transcriptPath: compactPath };
+  cleanupStaged();
+  if (
+    postState !== null &&
+    stepsEqual(postState.steps, initialState.steps) &&
+    postState.payloadDigest === initialState.payloadDigest
+  ) {
+    throw preExitError ?? new Error("agy 未按指定回退点完成对话截断，请重试");
+  }
+  throw new AgyRevertPostCommitError(
+    preExitError
+      ? `agy 退出后数据库状态已变更且报错：${preExitError.message}`
+      : "agy 退出后数据库状态与预期回退点不符或不可读，已取消自动恢复，请检查会话状态",
+  );
 }
