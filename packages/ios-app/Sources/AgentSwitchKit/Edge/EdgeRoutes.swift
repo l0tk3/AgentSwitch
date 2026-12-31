@@ -102,11 +102,18 @@ public struct EdgeApprovalBody: Encodable, Sendable {
     public let decision: String // "approve" | "deny"
     public let grantTtlSec: Int?
     public let snapshot: EdgeApprovalSnapshot?
+    public let errorCode: String?
 
-    public init(decision: String, grantTtlSec: Int? = nil, snapshot: EdgeApprovalSnapshot? = nil) {
+    public init(
+        decision: String,
+        grantTtlSec: Int? = nil,
+        snapshot: EdgeApprovalSnapshot? = nil,
+        errorCode: String? = nil
+    ) {
         self.decision = decision
         self.grantTtlSec = grantTtlSec
         self.snapshot = snapshot
+        self.errorCode = errorCode
     }
 }
 

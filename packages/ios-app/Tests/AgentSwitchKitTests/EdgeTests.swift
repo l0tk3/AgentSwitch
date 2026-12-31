@@ -1703,6 +1703,30 @@ final class EdgeTests: XCTestCase {
             paramsDigest: paramsDigest
         )
     }
+
+    // MARK: - 12. v1.8.6 Direct Field NWParameters Proxy Bypass & Approval ErrorCode Wire Encoding (#7589)
+
+    func testFieldNWParametersBypassProxiesAndDisablePeerToPeerAndApprovalBodyEncoding() throws {
+        let tcpParams = EdgeFieldClient.makeFieldTCPParameters()
+        XCTAssertTrue(tcpParams.preferNoProxies, "Field TCP NWParameters must bypass system HTTP/SOCKS proxies")
+        XCTAssertFalse(tcpParams.includePeerToPeer, "Field TCP NWParameters must disable peer-to-peer")
+
+        let tlsParams = EdgeFieldClient.makeFieldTLSParameters(tlsOptions: NWProtocolTLS.Options())
+        XCTAssertTrue(tlsParams.preferNoProxies, "Field TLS NWParameters must bypass system HTTP/SOCKS proxies")
+        XCTAssertFalse(tlsParams.includePeerToPeer, "Field TLS NWParameters must disable peer-to-peer")
+
+        let plainDenyData = try JSONEncoder().encode(EdgeApprovalBody(decision: "deny"))
+        let plainDenyObj = try XCTUnwrap(JSONSerialization.jsonObject(with: plainDenyData) as? [String: Any])
+        XCTAssertEqual(plainDenyObj["decision"] as? String, "deny")
+        XCTAssertNil(plainDenyObj["errorCode"], "errorCode must be omitted from JSON when nil")
+
+        let structuredDenyData = try JSONEncoder().encode(
+            EdgeApprovalBody(decision: "deny", errorCode: EdgeErrorCode.edgeSSRFBlocked.rawValue)
+        )
+        let structuredDenyObj = try XCTUnwrap(JSONSerialization.jsonObject(with: structuredDenyData) as? [String: Any])
+        XCTAssertEqual(structuredDenyObj["decision"] as? String, "deny")
+        XCTAssertEqual(structuredDenyObj["errorCode"] as? String, "edge_ssrf_blocked")
+    }
 }
 
 // MARK: - Local Loopback HTTP/1.1 Stub Server & Test Doubles

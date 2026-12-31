@@ -1078,10 +1078,11 @@ public actor EdgeRuntime {
                     }
                     return false
                 } catch {
-                    // If preempted during probe (e.g. non-cancellable stub after network switch/lock), release owned reservation;
-                    // otherwise commit failure to prevent retry storms on SSRF/unreachable/TLS errors (#7436).
+                    // If preempted during probe (e.g. non-cancellable stub after network switch/lock/reconcile/cancel), release owned reservation
+                    // and NEVER auto-deny. Otherwise commit and immediately fast-fail the pending job on Daemon with its fixed wire errorCode (#7436, #7589).
                     if Task.isCancelled || !canAcceptNow || gateEpoch != expectedGateEpoch
                         || autoApproveTokens[job.jobId] != token || networkEpoch != expectedNetworkEpoch
+                        || partitionKey != expectedKey || isCanceled(job.jobId)
                         || !isReconcileSynced || reconcileGen != expectedReconcileGen {
                         let needsResweep = !Task.isCancelled && canAcceptNow && isReconcileSynced
                             && reconcileGen != expectedReconcileGen
@@ -1092,9 +1093,23 @@ public actor EdgeRuntime {
                             && !isCanceled(job.jobId)
                         recycleOwnedPreemption()
                         return needsResweep
-                    } else {
-                        commitOwnedAttempt()
                     }
+                    commitOwnedAttempt()
+                    let wireCode: String
+                    if let edgeErr = error as? EdgeFailure {
+                        wireCode = edgeErr.code.rawValue
+                    } else {
+                        wireCode = EdgeErrorCode.edgeDenied.rawValue
+                    }
+                    await reportPermanentAutoPreProbeFailure(
+                        job: job,
+                        expectedKey: expectedKey,
+                        expectedNetworkEpoch: expectedNetworkEpoch,
+                        expectedGateEpoch: expectedGateEpoch,
+                        expectedReconcileGen: expectedReconcileGen,
+                        token: token,
+                        wireErrorCode: wireCode
+                    )
                     return false
                 }
 
@@ -1150,6 +1165,15 @@ public actor EdgeRuntime {
             }
             guard let id = resolvedIdentity, id.lowercased().hasPrefix("tls_sha256:") else {
                 commitOwnedAttempt()
+                await reportPermanentAutoPreProbeFailure(
+                    job: liveJob,
+                    expectedKey: expectedKey,
+                    expectedNetworkEpoch: expectedNetworkEpoch,
+                    expectedGateEpoch: expectedGateEpoch,
+                    expectedReconcileGen: expectedReconcileGen,
+                    token: token,
+                    wireErrorCode: EdgeErrorCode.edgeDenied.rawValue
+                )
                 return false
             }
         }
@@ -1201,6 +1225,87 @@ public actor EdgeRuntime {
             recycleOwnedPreemption()
         }
         return false
+    }
+
+    /// Best-effort immediate termination of a no-credential `https://` job whose pre-probe permanently failed (#7589).
+    /// Sends `POST /edge/jobs/:id/approval` with `decision: "deny"` and a fixed wire `errorCode` so `edge_invoke` fails fast
+    /// instead of waiting for lease/job timeout. Never retries on error and strictly guards against preemption/partition switches.
+    private func reportPermanentAutoPreProbeFailure(
+        job: EdgePendingJob,
+        expectedKey: EdgePartitionKey,
+        expectedNetworkEpoch: String?,
+        expectedGateEpoch: Int,
+        expectedReconcileGen: Int,
+        token: UUID,
+        wireErrorCode: String
+    ) async {
+        guard !Task.isCancelled,
+              canAcceptNow,
+              isReconcileSynced,
+              reconcileGen == expectedReconcileGen,
+              gateEpoch == expectedGateEpoch,
+              autoApproveTokens[job.jobId] == token,
+              partitionKey == expectedKey,
+              networkEpoch == expectedNetworkEpoch,
+              localNetwork != .denied,
+              !isCanceled(job.jobId),
+              !state.completedJobIds.contains(job.jobId),
+              state.activeJobs[job.jobId] == nil,
+              state.pendingResults[job.jobId] == nil,
+              state.inflightLeaseRequests[job.jobId] == nil,
+              !inFlightSubmitJobIds.contains(job.jobId),
+              runningTasks[job.jobId] == nil,
+              let liveJob = state.pendingJobs[job.jobId],
+              liveJob.executionState == .pendingApproval,
+              liveJob.pairingEpoch == expectedKey.pairingEpoch,
+              liveJob.dispatchEpoch == job.dispatchEpoch,
+              liveJob.cancelRequestedAt == nil,
+              liveJob.resolvedCredentialRef == "none",
+              liveJob.resolvedCredentialVersion != "pending_device" else {
+            return
+        }
+
+        inFlightSubmitJobIds.insert(job.jobId)
+        defer { inFlightSubmitJobIds.remove(job.jobId) }
+
+        var shouldClearLocal = false
+        do {
+            _ = try await api.edgeSubmitApproval(
+                jobId: job.jobId,
+                body: EdgeApprovalBody(decision: "deny", errorCode: wireErrorCode)
+            )
+            shouldClearLocal = true
+        } catch {
+            guard !invalidated, partitionKey == expectedKey else { return }
+            if Self.isExplicitDisabledError(error) {
+                handleExplicitDisabled(expectedKey: expectedKey)
+                return
+            }
+            if case APIError.http(let status, _) = error, status == 409 {
+                shouldClearLocal = true
+            }
+        }
+
+        guard shouldClearLocal, !invalidated, partitionKey == expectedKey else { return }
+        var nextState = state
+        // Late 200/409 deny cleanup MUST verify partition, pendingApproval state, pairingEpoch, dispatchEpoch,
+        // and no active/in-flight lease so a delayed response never clears a newer card (#7594).
+        guard let current = nextState.pendingJobs[job.jobId],
+              current.executionState == .pendingApproval,
+              current.pairingEpoch == expectedKey.pairingEpoch,
+              current.dispatchEpoch == job.dispatchEpoch,
+              nextState.activeJobs[job.jobId] == nil,
+              nextState.inflightLeaseRequests[job.jobId] == nil,
+              runningTasks[job.jobId] == nil else {
+            return
+        }
+        nextState.pendingJobs.removeValue(forKey: job.jobId)
+        nextState.approvedSnapshots.removeValue(forKey: job.jobId)
+        if (try? commit(nextState)) == nil {
+            state = nextState
+            dirtyStateNeedsPersist = true
+        }
+        emitSnapshot()
     }
 
     private func claimEligibleQueuedJobs() async {

@@ -645,11 +645,10 @@ public final class EdgeFieldClient: Sendable {
                 trustFailure: trustFailure,
                 verifyQueue: queue
             )
-            params = NWParameters(tls: tlsOptions, tcp: NWProtocolTCP.Options())
+            params = Self.makeFieldTLSParameters(tlsOptions: tlsOptions)
         } else {
-            params = NWParameters.tcp
+            params = Self.makeFieldTCPParameters()
         }
-        params.includePeerToPeer = false
 
         // Dial strictly the verified pinned IP (ZERO second DNS lookup!)
         let conn = NWConnection(host: NWEndpoint.Host(plan.pinnedIp), port: nwPort, using: params)
@@ -794,8 +793,7 @@ public final class EdgeFieldClient: Sendable {
         let host = NWEndpoint.Host(ip)
 
         // Phase 1: TCP connect to pinned IP + verify peer endpoint
-        let tcpParams = NWParameters.tcp
-        tcpParams.includePeerToPeer = false
+        let tcpParams = Self.makeFieldTCPParameters()
         let tcpQueue = DispatchQueue(label: "com.agentswitch.edge.diag.tcp")
         let tcpConn = NWConnection(host: host, port: nwPort, using: tcpParams)
         let tcpTrustErr = LockedBox<EdgeFailure?>(nil)
@@ -822,8 +820,7 @@ public final class EdgeFieldClient: Sendable {
             trustFailure: tlsTrustErr,
             verifyQueue: tlsQueue
         )
-        let tlsParams = NWParameters(tls: tlsOptions, tcp: NWProtocolTCP.Options())
-        tlsParams.includePeerToPeer = false
+        let tlsParams = Self.makeFieldTLSParameters(tlsOptions: tlsOptions)
         let tlsConn = NWConnection(host: host, port: nwPort, using: tlsParams)
         defer { tlsConn.cancel() }
 
@@ -838,7 +835,23 @@ public final class EdgeFieldClient: Sendable {
         return (verifiedTlsIp, tcpMs, tlsMs, fp)
     }
 
-    // MARK: - TLS Verification & Raw HTTP/1.1 Framing
+    // MARK: - Field Connection Parameters & TLS Verification / Raw HTTP/1.1 Framing
+
+    /// Direct field-network TCP parameters: bypass system HTTP/SOCKS proxies and disable peer-to-peer (#7589).
+    internal static func makeFieldTCPParameters() -> NWParameters {
+        let params = NWParameters.tcp
+        params.includePeerToPeer = false
+        params.preferNoProxies = true
+        return params
+    }
+
+    /// Direct field-network TLS parameters: bypass system HTTP/SOCKS proxies and disable peer-to-peer (#7589).
+    internal static func makeFieldTLSParameters(tlsOptions: NWProtocolTLS.Options) -> NWParameters {
+        let params = NWParameters(tls: tlsOptions, tcp: NWProtocolTCP.Options())
+        params.includePeerToPeer = false
+        params.preferNoProxies = true
+        return params
+    }
 
     private static func makeTLSOptions(
         sniHost: String,

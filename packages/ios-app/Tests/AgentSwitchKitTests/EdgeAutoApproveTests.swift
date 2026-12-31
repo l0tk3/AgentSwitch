@@ -481,7 +481,12 @@ final class EdgeAutoApproveTests: XCTestCase {
             _ = try await rt.registerAndReconcile()
             await rt.waitForAllRunningJobs()
 
-            XCTAssertEqual(api.approvals.count, 0, "SSRF hard-blocked loopback/metadata targets must never be approved")
+            let approves = api.approvals.filter { $0.body.decision == "approve" }
+            let denies = api.approvals.filter { $0.body.decision == "deny" }
+            XCTAssertEqual(approves.count, 0, "SSRF hard-blocked loopback/metadata targets must never be approved")
+            XCTAssertEqual(denies.count, 2, "SSRF hard-blocked targets must immediately fast-fail once per job without retry storms (#7589)")
+            XCTAssertEqual(Set(denies.map(\.jobId)), Set(["ssrf-loopback", "ssrf-meta"]))
+            XCTAssertTrue(denies.allSatisfy { $0.body.errorCode == EdgeErrorCode.edgeSSRFBlocked.rawValue })
             XCTAssertEqual(exec.records.count, 0)
             let snap = await rt.currentSnapshot
             XCTAssertTrue(snap.pendingApprovals.isEmpty, "SSRF-blocked auto-job must not fall back to popping manual sheet")
@@ -937,6 +942,303 @@ final class EdgeAutoApproveTests: XCTestCase {
             XCTAssertEqual(api.approvals.map(\.jobId), ["gap-p1", "gap-p2"])
         }
     }
+
+    // MARK: - 8. v1.8.6 Fast-Fail Permanent Pre-Probe Errors (#7589)
+
+    func testAutoApprovePermanentPreProbeFailuresFastFailWithDenyAndNeverDenyOnPreemptionOrLocalNet() async throws {
+        let open = EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true)
+        let locked = EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: false, edgeEnabled: true)
+
+        // 1) Permanent EdgeFailure codes, non-EdgeFailure, and nil/invalid targetIdentity map to exact wire errorCode,
+        //    send decision:"deny" ONCE, clear local pendingJobs on disk, and never retry on subsequent reconcile.
+        enum ProbeOutcome: Sendable {
+            case fail(Error)
+            case identity(String?)
+        }
+        let cases: [(id: String, outcome: ProbeOutcome, expectedCode: String)] = [
+            ("fail-expired", .fail(EdgeFailure(.edgeExpired, localDetail: "connect timeout")), "edge_expired"),
+            ("fail-denied", .fail(EdgeFailure(.edgeDenied, localDetail: "tls untrusted")), "edge_denied"),
+            ("fail-internal", .fail(EdgeFailure(.edgeInternalError, localDetail: "refused")), "edge_internal_error"),
+            ("fail-generic", .fail(NSError(domain: "Probe", code: -1)), "edge_denied"),
+            ("fail-nil-id", .identity(nil), "edge_denied"),
+            ("fail-bad-id", .identity("sha1:1234"), "edge_denied"),
+        ]
+        for c in cases {
+            let store = MemoryEdgePartitionStore()
+            let job = makeHttpsDiagJob(jobId: c.id)
+            let api = AutoApproveMockAPI(epoch: "pe-1", pendingJobs: [job], canonicalParams: canonDiag, networkEpoch: "net-A")
+            let exec = AutoApproveMockExecutor()
+            let rt = EdgeRuntime(
+                nodeFingerprint: fp,
+                deviceId: "dev-1",
+                api: api,
+                store: store,
+                executor: exec,
+                gate: open,
+                localNetwork: .granted,
+                networkEpoch: "net-A",
+                targetIdentityProber: { _, _, _ in
+                    switch c.outcome {
+                    case .fail(let err): throw err
+                    case .identity(let id): return id
+                    }
+                },
+                nowMs: { 2_000 }
+            )
+            _ = try await rt.registerAndReconcile()
+            await rt.waitForAllRunningJobs()
+
+            // Dead job must be cleared from disk immediately after successful fast-fail deny
+            let persisted = try store.load(for: EdgePartitionKey(nodeFingerprint: fp, deviceId: "dev-1", pairingEpoch: "pe-1"))
+            XCTAssertNil(persisted.pendingJobs[c.id], "\(c.id): dead job must clear immediately from disk")
+
+            // Re-reconcile with stale mock pending list -> .committed prevents retry storm!
+            _ = try await rt.registerAndReconcile()
+            await rt.waitForAllRunningJobs()
+
+            XCTAssertEqual(api.approvals.count, 1, "\(c.id): expected exactly 1 deny call")
+            XCTAssertEqual(api.approvals.first?.body.decision, "deny", c.id)
+            XCTAssertEqual(api.approvals.first?.body.errorCode, c.expectedCode, c.id)
+            XCTAssertEqual(exec.records.count, 0, c.id)
+        }
+
+        // 2) Deny HTTP 409 clears local pendingJobs cleanly; HTTP 403 disables runtime; HTTP 503 swallows without retry storm.
+        do {
+            let store = MemoryEdgePartitionStore()
+            let job = makeHttpsDiagJob(jobId: "deny-409")
+            let api = AutoApproveMockAPI(epoch: "pe-1", pendingJobs: [job], canonicalParams: canonDiag, networkEpoch: "net-A")
+            api.setApprovalError(APIError.http(status: 409, message: "already terminal"))
+            let rt = EdgeRuntime(
+                nodeFingerprint: fp,
+                deviceId: "dev-1",
+                api: api,
+                store: store,
+                executor: AutoApproveMockExecutor(),
+                gate: open,
+                localNetwork: .granted,
+                networkEpoch: "net-A",
+                targetIdentityProber: { _, _, _ in throw EdgeFailure(.edgeExpired) },
+                nowMs: { 2_000 }
+            )
+            _ = try await rt.registerAndReconcile()
+            await rt.waitForAllRunningJobs()
+            XCTAssertEqual(api.approvals.count, 1)
+            XCTAssertEqual(api.approvals.first?.body.decision, "deny")
+            let persisted = try store.load(for: EdgePartitionKey(nodeFingerprint: fp, deviceId: "dev-1", pairingEpoch: "pe-1"))
+            XCTAssertNil(persisted.pendingJobs["deny-409"], "HTTP 409 on deny must clear local pending job")
+
+            // 403 edge_disabled on deny -> triggers disabledByMac
+            let job403 = makeHttpsDiagJob(jobId: "deny-403")
+            let api403 = AutoApproveMockAPI(epoch: "pe-1", pendingJobs: [job403], canonicalParams: canonDiag, networkEpoch: "net-A")
+            api403.setApprovalError(APIError.http(status: 403, message: "edge_disabled"))
+            let rt403 = EdgeRuntime(
+                nodeFingerprint: fp,
+                deviceId: "dev-1",
+                api: api403,
+                store: MemoryEdgePartitionStore(),
+                executor: AutoApproveMockExecutor(),
+                gate: open,
+                localNetwork: .granted,
+                networkEpoch: "net-A",
+                targetIdentityProber: { _, _, _ in throw EdgeFailure(.edgeDenied) },
+                nowMs: { 2_000 }
+            )
+            _ = try await rt403.registerAndReconcile()
+            await rt403.waitForAllRunningJobs()
+            let snap403 = await rt403.currentSnapshot
+            XCTAssertTrue(snap403.disabledByMac, "403 edge_disabled on fast-fail deny must disable runtime")
+
+            // 503 on deny -> swallowed cleanly without retry storm
+            let job503 = makeHttpsDiagJob(jobId: "deny-503")
+            let api503 = AutoApproveMockAPI(epoch: "pe-1", pendingJobs: [job503], canonicalParams: canonDiag, networkEpoch: "net-A")
+            api503.setApprovalError(APIError.http(status: 503, message: "unavailable"))
+            let rt503 = EdgeRuntime(
+                nodeFingerprint: fp,
+                deviceId: "dev-1",
+                api: api503,
+                store: MemoryEdgePartitionStore(),
+                executor: AutoApproveMockExecutor(),
+                gate: open,
+                localNetwork: .granted,
+                networkEpoch: "net-A",
+                targetIdentityProber: { _, _, _ in throw EdgeFailure(.edgeInternalError) },
+                nowMs: { 2_000 }
+            )
+            _ = try await rt503.registerAndReconcile()
+            await rt503.waitForAllRunningJobs()
+            _ = try await rt503.registerAndReconcile()
+            await rt503.waitForAllRunningJobs()
+            XCTAssertEqual(api503.approvals.count, 1, "503 on fast-fail deny must not retry-storm")
+        }
+
+        // 3) Preemption (lock, network switch, partition rotation, CancellationError, localNetworkPolicyDenied,
+        //    and SSE job_expired mid-probe) MUST NEVER send decision:"deny"!
+        do {
+            // 3a) CancellationError & localNetworkPolicyDenied -> 0 denials
+            let cancelJob = makeHttpsDiagJob(jobId: "cancel-err")
+            let apiCancel = AutoApproveMockAPI(epoch: "pe-1", pendingJobs: [cancelJob], canonicalParams: canonDiag, networkEpoch: "net-A")
+            let rtCancel = EdgeRuntime(
+                nodeFingerprint: fp,
+                deviceId: "dev-1",
+                api: apiCancel,
+                store: MemoryEdgePartitionStore(),
+                executor: AutoApproveMockExecutor(),
+                gate: open,
+                localNetwork: .granted,
+                networkEpoch: "net-A",
+                targetIdentityProber: { _, _, _ in throw CancellationError() },
+                nowMs: { 2_000 }
+            )
+            _ = try await rtCancel.registerAndReconcile()
+            await rtCancel.waitForAllRunningJobs()
+            XCTAssertEqual(apiCancel.approvals.count, 0, "CancellationError must never auto-deny")
+
+            // 3b) Lock mid-probe with non-cancellable stub throwing error after lock -> 0 denials
+            let lockGate = ProbeSuspendGate()
+            let lockJob = makeHttpsDiagJob(jobId: "lock-preempt")
+            let apiLock = AutoApproveMockAPI(epoch: "pe-1", pendingJobs: [lockJob], canonicalParams: canonDiag, networkEpoch: "net-A")
+            let rtLock = EdgeRuntime(
+                nodeFingerprint: fp,
+                deviceId: "dev-1",
+                api: apiLock,
+                store: MemoryEdgePartitionStore(),
+                executor: AutoApproveMockExecutor(),
+                gate: open,
+                localNetwork: .granted,
+                networkEpoch: "net-A",
+                targetIdentityProber: { _, _, _ in
+                    try? await lockGate.suspend()
+                    throw EdgeFailure(.edgeInternalError, localDetail: "socket aborted on lock")
+                },
+                nowMs: { 2_000 }
+            )
+            _ = try await rtLock.registerAndReconcile()
+            await lockGate.waitUntilEntered()
+            await rtLock.updateGate(locked)
+            lockGate.resume()
+            await rtLock.waitForAllRunningJobs()
+            XCTAssertEqual(apiLock.approvals.count, 0, "Preempted probe after lock must never auto-deny")
+
+            // 3c) Network switch net-A -> net-B mid-probe: net-A error is discarded (0 denies), net-B approves!
+            let netGate = ProbeSuspendGate()
+            let netAttempt = OSAllocatedUnfairLock<Int>(initialState: 0)
+            let netJob = makeHttpsDiagJob(jobId: "net-preempt")
+            let apiNet = AutoApproveMockAPI(epoch: "pe-1", pendingJobs: [netJob], canonicalParams: canonDiag, networkEpoch: "net-B")
+            let execNet = AutoApproveMockExecutor()
+            let rtNet = EdgeRuntime(
+                nodeFingerprint: fp,
+                deviceId: "dev-1",
+                api: apiNet,
+                store: MemoryEdgePartitionStore(),
+                executor: execNet,
+                gate: open,
+                localNetwork: .granted,
+                networkEpoch: "net-A",
+                targetIdentityProber: { _, _, _ in
+                    let n = netAttempt.withLock { c -> Int in c += 1; return c }
+                    if n == 1 {
+                        try? await netGate.suspend()
+                        throw EdgeFailure(.edgeInternalError, localDetail: "old wifi dropped")
+                    }
+                    return "tls_sha256:abababababababababababababababababababababababababababababababab"
+                },
+                nowMs: { 2_000 }
+            )
+            _ = try await rtNet.registerAndReconcile()
+            await netGate.waitUntilEntered()
+            await rtNet.updateNetwork(localNetwork: .granted, networkEpoch: "net-B")
+            netGate.resume()
+            await rtNet.waitForAllRunningJobs()
+            XCTAssertEqual(apiNet.approvals.filter { $0.body.decision == "deny" }.count, 0, "Old net-A error must never auto-deny")
+            XCTAssertEqual(apiNet.approvals.filter { $0.body.decision == "approve" }.count, 1)
+            XCTAssertEqual(execNet.records.count, 1)
+
+            // 3d) SSE job_expired removes pendingJob before probe throws -> 0 denials!
+            let expGate = ProbeSuspendGate()
+            let expJob = makeHttpsDiagJob(jobId: "sse-expired")
+            let apiExp = AutoApproveMockAPI(epoch: "pe-1", pendingJobs: [expJob], canonicalParams: canonDiag, networkEpoch: "net-A")
+            let rtExp = EdgeRuntime(
+                nodeFingerprint: fp,
+                deviceId: "dev-1",
+                api: apiExp,
+                store: MemoryEdgePartitionStore(),
+                executor: AutoApproveMockExecutor(),
+                gate: open,
+                localNetwork: .granted,
+                networkEpoch: "net-A",
+                targetIdentityProber: { _, _, _ in
+                    try? await expGate.suspend()
+                    throw EdgeFailure(.edgeInternalError)
+                },
+                nowMs: { 2_000 }
+            )
+            _ = try await rtExp.registerAndReconcile()
+            await expGate.waitUntilEntered()
+            await rtExp.handleSSEMessage(SSEMessage(
+                id: "11",
+                event: "job_expired",
+                data: #"{"seq":11,"deviceId":"dev-1","pairingEpoch":"pe-1","eventType":"job_expired","jobId":"sse-expired","payload":{},"createdAt":2500}"#
+            ))
+            expGate.resume()
+            await rtExp.waitForAllRunningJobs()
+            XCTAssertEqual(apiExp.approvals.count, 0, "Job already expired via SSE must never receive auto-deny")
+
+            // 4) Pre-probe succeeds, then POST /approval(approve) fails with 503 or transport drop -> 0 decision:"deny" (#7594)
+            for (suffix, err) in [("503", APIError.http(status: 503, message: "temp") as Error), ("drop", APIError.transport("connection reset"))] {
+                let job = makeHttpsDiagJob(jobId: "approve-err-\(suffix)")
+                let api = AutoApproveMockAPI(epoch: "pe-1", pendingJobs: [job], canonicalParams: canonDiag, networkEpoch: "net-A")
+                api.setApprovalError(err)
+                let rt = EdgeRuntime(
+                    nodeFingerprint: fp,
+                    deviceId: "dev-1",
+                    api: api,
+                    store: MemoryEdgePartitionStore(),
+                    executor: AutoApproveMockExecutor(),
+                    gate: open,
+                    localNetwork: .granted,
+                    networkEpoch: "net-A",
+                    targetIdentityProber: { _, _, _ in
+                        "tls_sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+                    },
+                    nowMs: { 2_000 }
+                )
+                _ = try await rt.registerAndReconcile()
+                await rt.waitForAllRunningJobs()
+                XCTAssertEqual(api.approvals.filter { $0.body.decision == "approve" }.count, 1, suffix)
+                XCTAssertEqual(api.approvals.filter { $0.body.decision == "deny" }.count, 0, "Failed approve (\(suffix)) must NEVER trigger auto-deny")
+            }
+
+            // 5) Delayed deny 200 returning after newer dispatchEpoch card arrived -> preserves newer card (#7594)
+            let denyPause = ProbeSuspendGate()
+            let oldCard = makeHttpsDiagJob(jobId: "late-deny-card", dispatchEpoch: 0)
+            let newCard = makeHttpsDiagJob(jobId: "late-deny-card", dispatchEpoch: 1, credentialRef: "cred:local-1", credentialVersion: "v1")
+            let lateStore = MemoryEdgePartitionStore()
+            let apiLate = AutoApproveMockAPI(epoch: "pe-1", pendingJobs: [oldCard], canonicalParams: canonDiag, networkEpoch: "net-A")
+            apiLate.setApprovalPause(denyPause)
+            let rtLate = EdgeRuntime(
+                nodeFingerprint: fp,
+                deviceId: "dev-1",
+                api: apiLate,
+                store: lateStore,
+                executor: AutoApproveMockExecutor(),
+                gate: open,
+                localNetwork: .granted,
+                networkEpoch: "net-A",
+                targetIdentityProber: { _, _, _ in throw EdgeFailure(.edgeExpired) },
+                nowMs: { 2_000 }
+            )
+            _ = try await rtLate.registerAndReconcile()
+            await denyPause.waitUntilEntered()
+            // While old deny is in flight, newer dispatchEpoch=1 card replaces pendingJobs via reconcile
+            apiLate.setPendingCursor(12)
+            apiLate.setPendingJobs([newCard])
+            _ = try await rtLate.registerAndReconcile()
+            denyPause.resume()
+            await rtLate.waitForAllRunningJobs()
+            let persistedLate = try lateStore.load(for: EdgePartitionKey(nodeFingerprint: fp, deviceId: "dev-1", pairingEpoch: "pe-1"))
+            XCTAssertEqual(persistedLate.pendingJobs["late-deny-card"]?.dispatchEpoch, 1, "Late deny 200 must never wipe a newer dispatchEpoch card")
+        }
+    }
 }
 
 private final class IntentSaveFaultStore: EdgePartitionStoring, @unchecked Sendable {
@@ -1125,6 +1427,10 @@ private final class AutoApproveMockAPI: EdgeBackhaulAPI, @unchecked Sendable {
         }
         if let pause { try? await pause.suspend() }
         if let err { throw err }
+        if body.decision == "deny" {
+            let state: EdgeExecutionState = (body.errorCode != nil && body.errorCode != EdgeErrorCode.edgeDenied.rawValue) ? .failed : .denied
+            return EdgeApprovalReply(ok: true, jobId: jobId, executionState: state, dispatchEpoch: 0, lease: nil)
+        }
         let lease = EdgeExecLease(
             jobId: jobId,
             approvalDigest: "ad-\(jobId)",
