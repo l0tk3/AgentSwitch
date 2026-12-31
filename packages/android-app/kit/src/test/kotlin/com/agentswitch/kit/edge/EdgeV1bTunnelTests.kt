@@ -1395,7 +1395,8 @@ class EdgeV1bTunnelTests {
             suspend fun startBackgroundOptedIn(id: String, ttlSec: Int = 300, idleSec: Int = 180): FakeWsSocket {
                 manager.onGateChanged(openGate)
                 manager.updateBackgroundService(true)
-                manager.onTunnelOpenRequested(api, "fp1", "pe-1", sampleRequest(id, currentBinding.networkEpoch!!, ttlSec = ttlSec, idleSec = idleSec))
+                val netEpoch = checkNotNull(currentBinding.networkEpoch)
+                manager.onTunnelOpenRequested(api, "fp1", "pe-1", sampleRequest(id, netEpoch, ttlSec = ttlSec, idleSec = idleSec))
                 assertTrue(manager.approveTunnel(id, keepAliveInBackground = true))
                 waitUntil { fakeWsConnector.lastHeaders["X-Edge-Tunnel-Id"] == id }
                 val ws = fakeWsConnector.openLast()
@@ -1452,7 +1453,8 @@ class EdgeV1bTunnelTests {
             val mClk = EdgeTunnelManager(scope, { currentBinding }, bootMonoMs = { rawClock }, wsConnector = fakeWsConnector, watchdogIntervalMs = 50_000L)
             mClk.onGateChanged(openGate)
             mClk.updateBackgroundService(true)
-            mClk.onTunnelOpenRequested(api, "fp1", "pe-1", sampleRequest("tun-clk-bg", currentBinding.networkEpoch!!))
+            val netEpochNow = checkNotNull(currentBinding.networkEpoch)
+            mClk.onTunnelOpenRequested(api, "fp1", "pe-1", sampleRequest("tun-clk-bg", netEpochNow))
             assertTrue(mClk.approveTunnel("tun-clk-bg", keepAliveInBackground = true))
             waitUntil { fakeWsConnector.lastHeaders["X-Edge-Tunnel-Id"] == "tun-clk-bg" }
             val wsClk = fakeWsConnector.openLast()
@@ -1465,6 +1467,36 @@ class EdgeV1bTunnelTests {
             assertEquals("clock_untrusted", mClk.snapshot().lastCloseReason)
             assertFalse(mClk.hasWatchdogRunning)
 
+            // 7b) Active tunnel `expiresAt` MUST reflect remaining TTL (300s), NOT the 30s approval-window `request.expiresAt` (#8023 K3 / #8024 ②)
+            val wallTtl = AtomicLong(2_000_000_000_000L)
+            val monoTtl = FakeBootClock(20_000L)
+            val mTtl = EdgeTunnelManager(
+                scope = scope,
+                networkProvider = { currentBinding },
+                bootMonoMs = monoTtl::now,
+                wallNowMs = wallTtl::get,
+                wsConnector = fakeWsConnector,
+                watchdogIntervalMs = 50_000L,
+            )
+            mTtl.onGateChanged(openGate)
+            val approvalWindowExp = wallTtl.get() + 30_000L // Daemon sends 30s approval deadline in tunnel_open_requested
+            mTtl.onTunnelOpenRequested(
+                api, "fp1", "pe-1",
+                EdgeTunnelOpenRequest("tun-ttl-exp", "pe-1", netEpochNow, "Mac", "Term", ttlSec = 300, idleTimeoutSec = 180, expiresAt = approvalWindowExp),
+            )
+            assertEquals(approvalWindowExp, mTtl.snapshot().pendingApproval?.expiresAt)
+            // Approve at +5s -> active tunnel expiresAt MUST be ~+300s from approval (not +25s left of approval window!)
+            monoTtl.advance(5_000L)
+            wallTtl.addAndGet(5_000L)
+            assertTrue(mTtl.approveTunnel("tun-ttl-exp", keepAliveInBackground = true))
+            waitUntil { fakeWsConnector.lastHeaders["X-Edge-Tunnel-Id"] == "tun-ttl-exp" }
+            fakeWsConnector.openLast()
+            monoTtl.advance(10_000L)
+            wallTtl.addAndGet(10_000L)
+            val activeRemainingWallMs = (mTtl.snapshot().primaryActive!!.expiresAt - wallTtl.get())
+            assertEquals(290_000L, activeRemainingWallMs, "active expiresAt must track remaining TTL (290s), not 30s approval deadline")
+            mTtl.closeAll("done", notifyServer = false)
+
             // 8) App Lock (`isAppUnlocked = false`) IMMEDIATELY revokes opted-in background tunnel (`device_locked`; Rev 2 §1.2 / #8016 ①)
             val wsAppLock = startBackgroundOptedIn("tun-app-lock")
             manager.onGateChanged(openGate.copy(isForeground = false, isDeviceUnlocked = true, isAppUnlocked = false))
@@ -1476,7 +1508,7 @@ class EdgeV1bTunnelTests {
             // 9a) User taps Allow (keepAlive=true), WS handshake still in OPENING when app backgrounds -> aborts immediately; late onOpen MUST NOT activate!
             manager.onGateChanged(openGate)
             manager.updateBackgroundService(true)
-            manager.onTunnelOpenRequested(api, "fp1", "pe-1", sampleRequest("tun-inflight-ws", currentBinding.networkEpoch!!))
+            manager.onTunnelOpenRequested(api, "fp1", "pe-1", sampleRequest("tun-inflight-ws", netEpochNow))
             assertTrue(manager.approveTunnel("tun-inflight-ws", keepAliveInBackground = true))
             waitUntil { fakeWsConnector.lastHeaders["X-Edge-Tunnel-Id"] == "tun-inflight-ws" }
             assertEquals(EdgeTunnelState.OPENING, manager.snapshot().primaryActive?.state)
@@ -1503,7 +1535,7 @@ class EdgeV1bTunnelTests {
             val delayedApi = makeApi(delayedHttp)
             val beforeConnects = fakeWsConnector.connectCount.get()
             manager.onGateChanged(openGate)
-            manager.onTunnelOpenRequested(delayedApi, "fp1", "pe-1", sampleRequest("tun-inflight-http", currentBinding.networkEpoch!!))
+            manager.onTunnelOpenRequested(delayedApi, "fp1", "pe-1", sampleRequest("tun-inflight-http", netEpochNow))
             assertTrue(manager.approveTunnel("tun-inflight-http", keepAliveInBackground = true))
             assertEquals(EdgeTunnelState.ACCEPTED, manager.snapshot().primaryActive?.state)
             // Repeated Stop while /accept is in flight is idempotent

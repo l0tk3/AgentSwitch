@@ -132,9 +132,13 @@ class Follower internal constructor(
     /** Set as the service is asked for and cleared as it ends: it is asked for once. */
     internal var running = false
 
-    /** True ONLY while `FollowService.startForeground(...)` has succeeded and `onDestroy()` has not run. */
+    /** True ONLY while `FollowService.startForeground(...)` has succeeded and that instance has not started stopping/destroying. */
     @Volatile
     internal var foregroundActive = false
+
+    private val serviceLock = Any()
+    private var serviceTokenCounter = 0L
+    private var activeServiceToken = 0L
 
     private var last: Pair<LiveState?, String> = null to "Mac"
 
@@ -177,7 +181,8 @@ class Follower internal constructor(
         // An end still to come only keeps a following going, it starts none.
         val follows = enabled && notifierAllowed() && rule.follows(state, System.currentTimeMillis(), ending = ending && shown.value != null)
         shown.value = if (follows) Shown(state, mac) else null
-        if (shown.value != null && !running) start(forEdgeTunnel = false)
+        val shouldStart = synchronized(serviceLock) { shown.value != null && !running }
+        if (shouldStart) start(forEdgeTunnel = false)
     }
 
     /**
@@ -195,29 +200,85 @@ class Follower internal constructor(
             return
         }
         edgeTunnel.value = notice
-        if (foregroundActive) {
-            onEdgeTunnelServiceStateChanged?.invoke(true)
-        } else if (!running) {
-            start(forEdgeTunnel = true)
+        val action = synchronized(serviceLock) {
+            when {
+                foregroundActive -> 1
+                !running -> 2
+                else -> 0
+            }
+        }
+        when (action) {
+            1 -> onEdgeTunnelServiceStateChanged?.invoke(true)
+            2 -> start(forEdgeTunnel = true)
         }
     }
 
-    internal fun onServiceForegroundStarted() {
-        running = true
-        foregroundActive = true
+    internal fun onServiceForegroundStarted(): Long {
+        val token = synchronized(serviceLock) {
+            val next = ++serviceTokenCounter
+            activeServiceToken = next
+            running = true
+            foregroundActive = true
+            next
+        }
         onEdgeTunnelServiceStateChanged?.invoke(true)
+        return token
+    }
+
+    /**
+     * Synchronously mark this service instance as stopping BEFORE `stopForeground`/`stopSelf` so a newly approved
+     * keep-alive tunnel immediately spawns a fresh service instead of racing with async `onDestroy()` (#8023 K2).
+     */
+    internal fun onServiceStopping(token: Long) {
+        val owned = synchronized(serviceLock) {
+            if (activeServiceToken != token) {
+                false
+            } else {
+                activeServiceToken = 0L
+                running = false
+                foregroundActive = false
+                true
+            }
+        }
+        if (owned) {
+            onEdgeTunnelServiceStateChanged?.invoke(false)
+        }
     }
 
     internal fun onServiceForegroundFailed() {
-        running = false
-        foregroundActive = false
-        edgeTunnel.value = null
-        onEdgeTunnelServiceStateChanged?.invoke(false)
+        val shouldNotify = synchronized(serviceLock) {
+            if (activeServiceToken != 0L) {
+                false
+            } else {
+                running = false
+                foregroundActive = false
+                edgeTunnel.value = null
+                true
+            }
+        }
+        if (shouldNotify) {
+            onEdgeTunnelServiceStateChanged?.invoke(false)
+        }
     }
 
-    internal fun onServiceDestroyed() {
-        running = false
-        foregroundActive = false
+    internal fun onServiceDestroyed(token: Long = activeServiceToken) {
+        val owned = synchronized(serviceLock) {
+            if (token == 0L || activeServiceToken != token) {
+                false
+            } else {
+                activeServiceToken = 0L
+                running = false
+                foregroundActive = false
+                edgeTunnel.value = null
+                true
+            }
+        }
+        if (owned) {
+            onEdgeTunnelServiceStateChanged?.invoke(false)
+        }
+    }
+
+    internal fun onNotificationsRevoked() {
         edgeTunnel.value = null
         onEdgeTunnelServiceStateChanged?.invoke(false)
     }
@@ -232,14 +293,28 @@ class Follower internal constructor(
     }
 
     private fun start(forEdgeTunnel: Boolean) {
-        running = true
+        synchronized(serviceLock) {
+            if (running) return
+            running = true
+        }
         val started = startService()
         if (!started) {
             // Asked for from behind, later than Android allows, or blocked by OS: fail closed for tunnels!
-            running = false
-            foregroundActive = false
-            if (forEdgeTunnel || edgeTunnel.value != null) {
-                edgeTunnel.value = null
+            val notifyFail = synchronized(serviceLock) {
+                if (activeServiceToken != 0L) {
+                    false
+                } else {
+                    running = false
+                    foregroundActive = false
+                    if (forEdgeTunnel || edgeTunnel.value != null) {
+                        edgeTunnel.value = null
+                        true
+                    } else {
+                        false
+                    }
+                }
+            }
+            if (notifyFail) {
                 onEdgeTunnelServiceStateChanged?.invoke(false)
             }
         }
@@ -268,7 +343,7 @@ class Follower internal constructor(
         if (Build.VERSION.SDK_INT >= 31) builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
 
         if (tunnel != null) {
-            val copy = tunnelNotificationCopy(tunnel, hasActiveTerminals = state != null && lead != null)
+            val copy = tunnelNotificationCopy(tunnel)
             val stopIntent = Intent(ctx, FollowService::class.java).setAction(ACTION_STOP_EDGE_TUNNELS)
             val stopPending = PendingIntent.getService(
                 ctx,
@@ -315,22 +390,15 @@ class Follower internal constructor(
         const val TUNNEL_WAKE_RENEW_MS = 20_000L
 
         /**
-         * Build strictly privacy-minimized lock-screen notification copy (`Edge-Tunnel-Keepalive-Spec-8010.md` Rev 2 §0.3, §1.3):
+         * Build strictly privacy-minimized lock-screen notification copy (`Edge-Tunnel-Keepalive-Spec-8010.md` Rev 2 §0.3, §1.3, `#8024 ③`):
          * shows ONLY active tunnel count and exact stop scope (`停止` for 1, `全部停止` for >1) — NEVER `requesterName`,
-         * `allowedSubnet`, tokens, or target hosts.
+         * `allowedSubnet`, tokens, target hosts, or whether unrelated terminals are active.
          */
-        internal fun tunnelNotificationCopy(
-            tunnel: EdgeTunnelNotice,
-            hasActiveTerminals: Boolean = false,
-        ): TunnelNotificationCopy {
+        internal fun tunnelNotificationCopy(tunnel: EdgeTunnelNotice): TunnelNotificationCopy {
             val n = tunnel.count.coerceAtLeast(1)
             val title = if (n > 1) "LAN 跳板活跃 ($n)" else "LAN 跳板活跃"
             val actionLabel = if (n > 1) "全部停止" else "停止"
-            val text = if (hasActiveTerminals) {
-                "后台保活中 · 含活跃终端 · 点击「$actionLabel」立即断开"
-            } else {
-                "后台保活中 · 解锁应用查看详情或点击「$actionLabel」"
-            }
+            val text = "后台保活中 · 解锁应用查看详情或点击「$actionLabel」"
             return TunnelNotificationCopy(title = title, text = text, actionLabel = actionLabel)
         }
 
@@ -359,6 +427,7 @@ class FollowService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var wake: PowerManager.WakeLock? = null
     private var tunnelWake: PowerManager.WakeLock? = null
+    private var serviceToken: Long = 0L
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -384,7 +453,7 @@ class FollowService : Service() {
             stopSelf()
             return
         }
-        follower.onServiceForegroundStarted()
+        serviceToken = follower.onServiceForegroundStarted()
         val power = getSystemService(PowerManager::class.java)
         wake = power?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AgentSwitch:follow")?.apply { setReferenceCounted(false) }
         tunnelWake = power?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AgentSwitch:edgeTunnel")?.apply { setReferenceCounted(false) }
@@ -393,6 +462,8 @@ class FollowService : Service() {
             combine(follower.shown, follower.edgeTunnel) { shown, tunnel -> shown to tunnel }.collect { (shown, tunnel) ->
                 if (shown == null && tunnel == null) {
                     releaseTunnelWake()
+                    // Clear foregroundActive/running synchronously BEFORE stopSelf so a rapid new approval never races with async onDestroy (#8023 K2).
+                    follower.onServiceStopping(serviceToken)
                     stopForeground(STOP_FOREGROUND_REMOVE)
                     stopSelf()
                 } else {
@@ -401,12 +472,17 @@ class FollowService : Service() {
                 }
             }
         }
-        // Bounded PARTIAL_WAKE_LOCK strictly while an opted-in Edge tunnel is active (never held when idle).
+        // Bounded PARTIAL_WAKE_LOCK strictly while an opted-in Edge tunnel is active (re-checks notificationsAllowed on every renewal; #8023 K2).
         scope.launch {
             while (true) {
                 if (follower.edgeTunnel.value != null) {
-                    tunnelWake?.acquire(Follower.TUNNEL_WAKE_HOLD_MS)
-                    delay(Follower.TUNNEL_WAKE_RENEW_MS)
+                    if (!follower.notificationsAllowed) {
+                        releaseTunnelWake()
+                        follower.onNotificationsRevoked()
+                    } else {
+                        tunnelWake?.acquire(Follower.TUNNEL_WAKE_HOLD_MS)
+                        delay(Follower.TUNNEL_WAKE_RENEW_MS)
+                    }
                 } else {
                     releaseTunnelWake()
                     follower.edgeTunnel.first { it != null }
@@ -446,7 +522,7 @@ class FollowService : Service() {
         scope.cancel()
         wake?.let { if (it.isHeld) it.release() }
         releaseTunnelWake()
-        (application as AgentSwitchApp).follower.onServiceDestroyed()
+        (application as AgentSwitchApp).follower.onServiceDestroyed(serviceToken)
         super.onDestroy()
     }
 }

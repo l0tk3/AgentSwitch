@@ -391,58 +391,93 @@ class AndroidEdgeTunnelControllerTest {
             val notice1 = follower.edgeTunnel.value
             assertNotNull(notice1)
             assertEquals(1, notice1.count)
-            val copy1 = com.agentswitch.android.platform.Follower.tunnelNotificationCopy(notice1, hasActiveTerminals = false)
+            val copy1 = com.agentswitch.android.platform.Follower.tunnelNotificationCopy(notice1)
             assertEquals("LAN 跳板活跃", copy1.title)
             assertEquals("停止", copy1.actionLabel)
             val serialized1 = "${notice1}|${copy1.title}|${copy1.text}|${copy1.actionLabel}"
             assertFalse(serialized1.contains(canaryMac), "lock-screen notification must NEVER contain requesterName")
             assertFalse(serialized1.contains(canarySubnet), "lock-screen notification must NEVER contain allowedSubnet")
             assertFalse(serialized1.contains(canaryToken), "lock-screen notification must NEVER contain attachToken")
+            assertFalse(serialized1.contains("终端"), "lock-screen notification must NEVER mention unrelated terminal activity (#8024 ③)")
             assertTrue(follower.shouldKeepServiceRunning)
             assertFalse(follower.shouldPollTerminals, "must NOT poll terminals when shown == null")
 
-            // Open a 2nd opted-in tunnel -> action label MUST switch to "全部停止" and title shows "(2)", still zero canary leakage!
+            // Open a 2nd FOREGROUND-ONLY tunnel alongside the 1st keep-alive tunnel (#8023 K3 ② / #8024 ①):
+            // Notification MUST report total active count = 2 and "全部停止" matching `stopAllTunnels()` scope!
             controller.tunnelManager.onTunnelOpenRequested(
                 api, macA.fingerprint, "pe-a",
-                EdgeTunnelOpenRequest("tun-ka-ok2", "pe-a", "net:wifi:ka-app", canaryMac, "T2b", 300, 180, exp),
+                EdgeTunnelOpenRequest("tun-fg-mixed", "pe-a", "net:wifi:ka-app", canaryMac, "T2b", 300, 180, exp),
             )
-            assertTrue(controller.approveTunnel("tun-ka-ok2", keepAliveInBackground = true))
-            repeat(50) { if (socketsById["tun-ka-ok2"] != null) return@repeat; delay(20L) }
-            listenersById["tun-ka-ok2"]!!.onOpen(socketsById["tun-ka-ok2"]!!)
+            assertTrue(controller.approveTunnel("tun-fg-mixed", keepAliveInBackground = false))
+            repeat(50) { if (socketsById["tun-fg-mixed"] != null) return@repeat; delay(20L) }
+            listenersById["tun-fg-mixed"]!!.onOpen(socketsById["tun-fg-mixed"]!!)
             val notice2 = follower.edgeTunnel.value!!
-            assertEquals(2, notice2.count)
-            val copy2 = com.agentswitch.android.platform.Follower.tunnelNotificationCopy(notice2, hasActiveTerminals = true)
+            assertEquals(2, notice2.count, "mixed 1 keep-alive + 1 fg-only must report count=2 to match Stop All scope")
+            val copy2 = com.agentswitch.android.platform.Follower.tunnelNotificationCopy(notice2)
             assertEquals("LAN 跳板活跃 (2)", copy2.title)
             assertEquals("全部停止", copy2.actionLabel)
             val serialized2 = "${notice2}|${copy2.title}|${copy2.text}|${copy2.actionLabel}"
             assertFalse(serialized2.contains(canaryMac))
             assertFalse(serialized2.contains(canarySubnet))
             assertFalse(serialized2.contains(canaryToken))
+            assertFalse(serialized2.contains("终端"))
 
             // Simulate FollowService.startForeground() succeeding + coexistence with terminal following (`shown != null`)
-            follower.onServiceForegroundStarted()
+            val svcTok1 = follower.onServiceForegroundStarted()
             follower.shown.value = com.agentswitch.android.platform.Follower.Shown(state = null, mac = canaryMac)
+            // Backgrounding revokes foreground-only sibling immediately -> notification automatically narrows to count=1 ("停止") while opted-in survives!
             controller.syncRuntime(api = api, profile = macA, connected = true, inFront = false, locked = false, pairedPorts = setOf(4713))
+            assertTrue(wsClosedById["tun-fg-mixed"]!!.get())
             assertFalse(wsClosedById["tun-ka-ok"]!!.get(), "opted-in tunnel must stay alive in background while service is active")
-            assertFalse(wsClosedById["tun-ka-ok2"]!!.get())
+            assertEquals(1, follower.edgeTunnel.value?.count)
+            assertEquals("停止", com.agentswitch.android.platform.Follower.tunnelNotificationCopy(follower.edgeTunnel.value!!).actionLabel)
 
-            // Simulate tapping "全部停止" on persistent notification -> stops ALL tunnels, leaves terminal following (`shown != null`) intact!
+            // Simulate tapping "停止" on persistent notification -> stops tunnel, leaves terminal following (`shown != null`) intact!
             follower.handleStopEdgeTunnelsAction()
             // Repeated Stop is idempotent
             follower.handleStopEdgeTunnelsAction()
             assertTrue(wsClosedById["tun-ka-ok"]!!.get())
-            assertTrue(wsClosedById["tun-ka-ok2"]!!.get())
             assertTrue(controller.tunnelSnapshot.activeTunnels.isEmpty())
             assertNull(follower.edgeTunnel.value)
             assertNotNull(follower.shown.value, "stopping Edge tunnels must NOT disturb active terminal following")
             assertTrue(follower.shouldKeepServiceRunning)
             assertTrue(follower.shouldPollTerminals)
-            // Clearing `shown` now releases service hold completely
+            // Clearing `shown` triggers onServiceStopping(svcTok1) BEFORE async onDestroy(svcTok1) (#8023 K2)
             follower.shown.value = null
+            follower.onServiceStopping(svcTok1)
             assertFalse(follower.shouldKeepServiceRunning)
+            assertFalse(follower.foregroundActive)
 
-            // 3) App Lock (`locked = true`) IMMEDIATELY revokes opted-in tunnel even while FollowService is active (Rev 2 §1.2)
+            // Rapid re-approval BEFORE stale async `onDestroy(svcTok1)` runs MUST start a new service and MUST NOT be wiped by old onDestroy! (#8023 K2)
+            val beforeRapidStarts = startServiceCalls
             controller.syncRuntime(api = api, profile = macA, connected = true, inFront = true, locked = false, pairedPorts = setOf(4713))
+            controller.tunnelManager.onTunnelOpenRequested(
+                api, macA.fingerprint, "pe-a",
+                EdgeTunnelOpenRequest("tun-ka-rapid", "pe-a", "net:wifi:ka-app", "Mac A", "T-rapid", 300, 180, exp),
+            )
+            assertTrue(controller.approveTunnel("tun-ka-rapid", keepAliveInBackground = true))
+            repeat(50) { if (socketsById["tun-ka-rapid"] != null) return@repeat; delay(20L) }
+            listenersById["tun-ka-rapid"]!!.onOpen(socketsById["tun-ka-rapid"]!!)
+            assertEquals(beforeRapidStarts + 1, startServiceCalls, "rapid re-approval after onServiceStopping must spawn fresh FollowService")
+            val svcTok2 = follower.onServiceForegroundStarted()
+            // Stale onDestroy from previous service instance arrives late -> MUST be ignored!
+            follower.onServiceDestroyed(svcTok1)
+            assertTrue(follower.foregroundActive, "stale onDestroy(oldToken) must not clear new service foregroundActive")
+            assertNotNull(follower.edgeTunnel.value, "stale onDestroy(oldToken) must not clear new edgeTunnel")
+            controller.stopTunnel("tun-ka-rapid")
+            follower.onServiceStopping(svcTok2)
+            follower.onServiceDestroyed(svcTok2)
+
+            // 3) RootView ON_STOP with App Lock enabled — NO Compose recomposition & NO broadcast — MUST synchronously lock & revoke opted-in tunnel (#8023 K1, #8027)
+            val appLockOn = com.agentswitch.android.platform.AppLock(
+                on = true,
+                save = {},
+                authenticate = { _, _, _, done -> done(true) },
+            )
+            appLockOn.ask(null) // Simulate owner unlocked app in foreground
+            assertFalse(appLockOn.locked)
+            var syncedLocked = appLockOn.locked
+            controller.syncRuntime(api = api, profile = macA, connected = true, inFront = true, locked = syncedLocked, pairedPorts = setOf(4713))
             controller.tunnelManager.onTunnelOpenRequested(
                 api, macA.fingerprint, "pe-a",
                 EdgeTunnelOpenRequest("tun-ka-applock", "pe-a", "net:wifi:ka-app", "Mac A", "T3a", 300, 180, exp),
@@ -450,13 +485,49 @@ class AndroidEdgeTunnelControllerTest {
             assertTrue(controller.approveTunnel("tun-ka-applock", keepAliveInBackground = true))
             repeat(50) { if (socketsById["tun-ka-applock"] != null) return@repeat; delay(20L) }
             listenersById["tun-ka-applock"]!!.onOpen(socketsById["tun-ka-applock"]!!)
-            follower.onServiceForegroundStarted()
-            controller.syncRuntime(api = api, profile = macA, connected = true, inFront = false, locked = true, pairedPorts = setOf(4713))
-            assertTrue(wsClosedById["tun-ka-applock"]!!.get(), "App Lock must immediately revoke opted-in background tunnel")
+            val svcTok3 = follower.onServiceForegroundStarted()
+            com.agentswitch.android.handleRootOnStop(
+                lock = appLockOn,
+                onLockedSynced = { syncedLocked = it },
+                onEdgeSync = { inFront, locked ->
+                    controller.syncRuntime(api = api, profile = macA, connected = true, inFront = inFront, locked = locked, pairedPorts = setOf(4713))
+                },
+                demo = false,
+            )
+            assertTrue(appLockOn.locked, "AppLock must lock synchronously in ON_STOP")
+            assertTrue(syncedLocked, "model.locked must sync synchronously without waiting for SideEffect recomposition")
+            assertTrue(wsClosedById["tun-ka-applock"]!!.get(), "ON_STOP with App Lock enabled must immediately revoke opted-in tunnel")
             assertEquals("device_locked", controller.tunnelSnapshot.lastCloseReason)
             assertNull(follower.edgeTunnel.value)
+            follower.onServiceStopping(svcTok3)
+            follower.onServiceDestroyed(svcTok3)
 
-            // 4) FollowService.onDestroy() while backgrounded (not app-locked) immediately revokes opted-in tunnel fail-closed
+            // Contrast: RootView ON_STOP with App Lock disabled keeps opted-in tunnel alive while FollowService is active!
+            val appLockOff = com.agentswitch.android.platform.AppLock(on = false, save = {})
+            controller.syncRuntime(api = api, profile = macA, connected = true, inFront = true, locked = false, pairedPorts = setOf(4713))
+            controller.tunnelManager.onTunnelOpenRequested(
+                api, macA.fingerprint, "pe-a",
+                EdgeTunnelOpenRequest("tun-ka-onstop-keep", "pe-a", "net:wifi:ka-app", "Mac A", "T3b", 300, 180, exp),
+            )
+            assertTrue(controller.approveTunnel("tun-ka-onstop-keep", keepAliveInBackground = true))
+            repeat(50) { if (socketsById["tun-ka-onstop-keep"] != null) return@repeat; delay(20L) }
+            listenersById["tun-ka-onstop-keep"]!!.onOpen(socketsById["tun-ka-onstop-keep"]!!)
+            val svcTok3b = follower.onServiceForegroundStarted()
+            com.agentswitch.android.handleRootOnStop(
+                lock = appLockOff,
+                onLockedSynced = { syncedLocked = it },
+                onEdgeSync = { inFront, locked ->
+                    controller.syncRuntime(api = api, profile = macA, connected = true, inFront = inFront, locked = locked, pairedPorts = setOf(4713))
+                },
+                demo = false,
+            )
+            assertFalse(syncedLocked)
+            assertFalse(wsClosedById["tun-ka-onstop-keep"]!!.get(), "ON_STOP without App Lock keeps opted-in tunnel alive")
+            controller.stopTunnel("tun-ka-onstop-keep")
+            follower.onServiceStopping(svcTok3b)
+            follower.onServiceDestroyed(svcTok3b)
+
+            // 4) FollowService.onDestroy() & notification revocation while backgrounded immediately revoke opted-in tunnel fail-closed
             controller.syncRuntime(api = api, profile = macA, connected = true, inFront = true, locked = false, pairedPorts = setOf(4713))
             controller.tunnelManager.onTunnelOpenRequested(
                 api, macA.fingerprint, "pe-a",
@@ -465,10 +536,10 @@ class AndroidEdgeTunnelControllerTest {
             assertTrue(controller.approveTunnel("tun-ka-kill", keepAliveInBackground = true))
             repeat(50) { if (socketsById["tun-ka-kill"] != null) return@repeat; delay(20L) }
             listenersById["tun-ka-kill"]!!.onOpen(socketsById["tun-ka-kill"]!!)
-            follower.onServiceForegroundStarted()
+            val svcTok4 = follower.onServiceForegroundStarted()
             controller.syncRuntime(api = api, profile = macA, connected = true, inFront = false, locked = false, pairedPorts = setOf(4713))
             assertFalse(wsClosedById["tun-ka-kill"]!!.get())
-            follower.onServiceDestroyed()
+            follower.onServiceDestroyed(svcTok4)
             assertTrue(wsClosedById["tun-ka-kill"]!!.get(), "service destroy must immediately revoke background tunnel fail-closed")
             assertEquals("background_service_stopped", controller.tunnelSnapshot.lastCloseReason)
             assertNull(follower.edgeTunnel.value)

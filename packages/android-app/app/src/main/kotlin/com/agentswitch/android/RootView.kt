@@ -138,24 +138,40 @@ fun RootView(model: AppModel, settings: AppSettings) {
         // drawn, nothing of it read out, every page, sheet, draft and place kept for when it opens.
         val lock = remember { AppLock.of(settings) }
         val activity = rememberActivity()
-        LifecycleEventEffect(Lifecycle.Event.ON_STOP) { lock.lockIfEnabled() }
-        LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { lock.ask(activity) }
         AppSwitcherCover(lock.enabled)
         SideEffect { model.locked = lock.locked }
-        if (!demo) {
-            LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+            lock.ask(activity)
+            model.locked = lock.locked
+            if (!demo) {
                 model.edge.onWake()
-                model.edge.syncGateAndStream(model)
+                model.edge.syncGateAndStream(model, lockedOverride = lock.locked)
             }
-            LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) { model.edge.syncGateAndStream(model) }
-            LifecycleEventEffect(Lifecycle.Event.ON_STOP) { model.edge.syncGateAndStream(model) }
-            DisposableEffect(context, model) {
+        }
+        LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) {
+            model.locked = lock.locked
+            if (!demo) model.edge.syncGateAndStream(model, lockedOverride = lock.locked)
+        }
+        LifecycleEventEffect(Lifecycle.Event.ON_STOP) {
+            // Sync `model.locked` synchronously BEFORE gating Edge tunnels so App Lock revokes keep-alive tunnels even without recomposition (#8023 K1, #8027).
+            handleRootOnStop(
+                lock = lock,
+                onLockedSynced = { model.locked = it },
+                onEdgeSync = { inFront, locked ->
+                    model.edge.syncGateAndStream(model, inFrontOverride = inFront, lockedOverride = locked)
+                },
+                demo = demo,
+            )
+        }
+        if (!demo) {
+            DisposableEffect(context, model, lock) {
                 val lockReceiver = object : BroadcastReceiver() {
                     override fun onReceive(ctx: Context?, intent: Intent?) {
+                        model.locked = lock.locked
                         if (intent?.action == Intent.ACTION_SCREEN_ON || intent?.action == Intent.ACTION_USER_PRESENT) {
                             model.edge.onWake()
                         }
-                        model.edge.syncGateAndStream(model)
+                        model.edge.syncGateAndStream(model, lockedOverride = lock.locked)
                     }
                 }
                 val filter = IntentFilter().apply {
@@ -302,4 +318,23 @@ private fun Pages(nav: Nav) {
 /** Touches on it reach nothing in it: a page sliding out is not one to tap on. */
 private fun Modifier.untouched() = pointerInput(Unit) {
     awaitPointerEventScope { while (true) awaitPointerEvent(PointerEventPass.Initial).changes.forEach { it.consume() } }
+}
+
+/**
+ * Synchronous `ON_STOP` gate for `RootView` (`#8023 K1`, `#8027`):
+ * engages `AppLock` if enabled, mirrors `lock.locked` immediately without waiting for Compose `SideEffect`
+ * recomposition or any extra broadcast, and gates Edge tunnels with `inFront = false`.
+ */
+internal fun handleRootOnStop(
+    lock: AppLock,
+    onLockedSynced: (Boolean) -> Unit,
+    onEdgeSync: (inFront: Boolean, locked: Boolean) -> Unit,
+    demo: Boolean,
+) {
+    lock.lockIfEnabled()
+    val nowLocked = lock.locked
+    onLockedSynced(nowLocked)
+    if (!demo) {
+        onEdgeSync(false, nowLocked)
+    }
 }

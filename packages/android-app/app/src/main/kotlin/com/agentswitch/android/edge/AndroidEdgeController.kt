@@ -232,10 +232,11 @@ class AndroidEdgeController(
             tunnelManager.updateBackgroundService(false)
             return
         }
+        // Display total active tunnel count so the notification label ("停止" vs "全部停止") always matches `stopAllTunnels()` scope (#8023 K3).
         val maxExpiry = optedIn.maxOf { it.expiresAt }
         follower.syncEdgeTunnel(
             Follower.EdgeTunnelNotice(
-                count = optedIn.size,
+                count = snap.activeTunnels.size,
                 expiresAtEpochMs = maxExpiry,
             ),
         )
@@ -361,13 +362,13 @@ class AndroidEdgeController(
     }
 
     /** Called by RootView / AppModel whenever foreground, lock, Mac profile, allow-list, or connection state changes. */
-    fun syncGateAndStream(model: AppModel) {
+    fun syncGateAndStream(model: AppModel, inFrontOverride: Boolean? = null, lockedOverride: Boolean? = null) {
         syncRuntime(
             api = model.api,
             profile = model.profile,
             connected = model.connection is ConnectionState.Connected,
-            inFront = model.inFront,
-            locked = model.locked,
+            inFront = inFrontOverride ?: model.inFront,
+            locked = lockedOverride ?: model.locked,
             pairedPorts = model.macs.servers.mapTo(LinkedHashSet()) { it.port },
         )
     }

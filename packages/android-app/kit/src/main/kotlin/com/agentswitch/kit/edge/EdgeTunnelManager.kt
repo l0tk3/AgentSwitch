@@ -535,6 +535,7 @@ class EdgeTunnelManager(
             session.state = EdgeTunnelState.ACCEPTED
             session.keepAliveInBackground = keepAliveInBackground
             session.acceptedMonoMs = nowMono
+            session.activeExpiresAtWall = wallNowMs() + session.ttlSec * 1_000L
             session.attachDeadlineMonoMs = nowMono + ATTACH_TIMEOUT_MS
             session.hardDeadlineMonoMs = nowMono + session.ttlSec * 1_000L
             session.lastActivityMonoMs = nowMono
@@ -640,9 +641,12 @@ class EdgeTunnelManager(
                 if (tunnels.isEmpty()) stopWatchdogLocked()
                 return@synchronized false to td
             }
-            // Apply server-clamped idleTimeoutSec if smaller; NEVER extend beyond approved TTL!
+            // Apply server-clamped idleTimeoutSec/expiresAt if smaller; NEVER extend beyond approved TTL!
             if (reply.idleTimeoutSec in MIN_IDLE_TIMEOUT_SEC until session.idleTimeoutSec) {
                 session.idleTimeoutSec = reply.idleTimeoutSec
+            }
+            if (reply.expiresAt > wallNowMs() && (session.activeExpiresAtWall <= 0L || reply.expiresAt < session.activeExpiresAtWall)) {
+                session.activeExpiresAtWall = reply.expiresAt
             }
             session.state = EdgeTunnelState.OPENING
             true to td
@@ -2003,6 +2007,16 @@ class EdgeTunnelManager(
         var pending: EdgeTunnelUiItem? = null
         val active = ArrayList<EdgeTunnelUiItem>()
         for (s in tunnels.values) {
+            val effectiveExpiresAt = if (s.state == EdgeTunnelState.PENDING_APPROVAL) {
+                s.expiresAtWall
+            } else if (nowMono != null && s.hardDeadlineMonoMs > 0L) {
+                // Report actual remaining TTL countdown (NOT the short approval-window `expiresAtWall`; #8023 K3).
+                val remainingTtlMs = (s.hardDeadlineMonoMs - nowMono).coerceAtLeast(0L)
+                val projected = wallNowMs() + remainingTtlMs
+                if (s.activeExpiresAtWall > 0L) minOf(s.activeExpiresAtWall, projected) else projected
+            } else {
+                s.activeExpiresAtWall.takeIf { it > 0L } ?: s.expiresAtWall
+            }
             val item = EdgeTunnelUiItem(
                 tunnelId = s.tunnelId,
                 state = s.state,
@@ -2021,7 +2035,7 @@ class EdgeTunnelManager(
                 } else {
                     0L
                 },
-                expiresAt = s.expiresAtWall,
+                expiresAt = effectiveExpiresAt,
                 keepAliveInBackground = s.keepAliveInBackground,
             )
             if (s.state == EdgeTunnelState.PENDING_APPROVAL) {
@@ -2172,6 +2186,7 @@ class EdgeTunnelManager(
     ) {
         var keepAliveInBackground: Boolean = false
         var acceptedMonoMs: Long = 0L
+        var activeExpiresAtWall: Long = 0L
         var attachDeadlineMonoMs: Long = 0L
         var hardDeadlineMonoMs: Long = 0L
         var lastActivityMonoMs: Long = createdMonoMs
