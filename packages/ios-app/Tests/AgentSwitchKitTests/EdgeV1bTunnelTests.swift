@@ -1,3 +1,4 @@
+import AgentSwitchLive
 import Darwin
 import Foundation
 import Network
@@ -776,11 +777,13 @@ final class EdgeV1bTunnelTests: XCTestCase {
             ws.decodedSentFrames().contains(where: { $0.streamId == 4 && $0.type == .rst && $0.decodeRstReason() == .protocolError })
         }
 
-        // Stream 5: DATA exceeding 64 KiB recvWindow -> RST(protocol_error)
+        // Stream 5: DATA exceeding 64 KiB recvWindow (with paused writes so credit cannot drain yet) -> RST(protocol_error)
+        dialer.pauseWrites.withLock { $0 = true }
         let block32k = Data(repeating: 0x41, count: 32_768)
         await mgr.handleIncomingBinaryFrame(try EdgeTunnelMuxFrame.data(streamId: 5, bytes: block32k).encode(), tunnelId: "tun-limits")
         await mgr.handleIncomingBinaryFrame(try EdgeTunnelMuxFrame.data(streamId: 5, bytes: block32k).encode(), tunnelId: "tun-limits")
         await mgr.handleIncomingBinaryFrame(try EdgeTunnelMuxFrame.data(streamId: 5, bytes: Data([0x42])).encode(), tunnelId: "tun-limits")
+        dialer.pauseWrites.withLock { $0 = false }
         try await waitUntil(timeoutMs: 1_000) {
             ws.decodedSentFrames().contains(where: { $0.streamId == 5 && $0.type == .rst && $0.decodeRstReason() == .protocolError })
         }
@@ -1062,6 +1065,394 @@ final class EdgeV1bTunnelTests: XCTestCase {
         XCTAssertEqual(api.wsOpenCalls.count, 0)
     }
 
+    // MARK: - 10. iOS <=25s Brief-Background Grace, Idle Timer & Live Activity Routing (#8010 §2)
+
+    func testBackgroundGraceAllowsActiveTunnelWithin25sWhileImmediatelyRejectingPendingRequests() async throws {
+        let clock = MutableMonoClock(initial: 100_000)
+        let api = MockTunnelAPI()
+        let dialer = FakeTunnelDialer()
+        let mgr = EdgeTunnelManager(
+            deviceId: "dev-1",
+            api: api,
+            gate: openGate(),
+            localNetwork: .granted,
+            networkEpoch: "net-A",
+            wifiInfo: sampleWifi,
+            pairingEpoch: "pe-1",
+            dialer: dialer,
+            localInterfaceIps: { ["192.168.31.42"] },
+            bootMonoMs: { try clock.now() },
+            wallNowMs: { 50_000 },
+            sweepIntervalNs: 60_000_000_000
+        )
+
+        // Tunnel 1: active; Tunnel 2: pending_approval
+        await mgr.handleOpenRequested(makeOpenRequest(id: "tun-active-grace", ttlSec: 300, idleTimeoutSec: 180))
+        try await mgr.approve(tunnelId: "tun-active-grace")
+        await mgr.handleOpenRequested(makeOpenRequest(id: "tun-pending-grace", ttlSec: 300, idleTimeoutSec: 180))
+
+        // Transition to brief background with valid 25s OS background-task grace deadline
+        let bgGate = EdgeExecutionGate(isForeground: false, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true)
+        await mgr.updateGate(bgGate, backgroundGraceDeadlineMonoMs: 100_000 + 25_000)
+
+        let snapInGrace = await mgr.currentSnapshot
+        XCTAssertTrue(snapInGrace.pendingRequests.isEmpty, "Pending approval requests MUST be rejected immediately on backgrounding")
+        XCTAssertEqual(snapInGrace.activeTunnels.count, 1, "Active tunnel survives within <=25s grace")
+        XCTAssertTrue(snapInGrace.inBackgroundGrace)
+        XCTAssertNotNil(snapInGrace.graceEndsAtWallMs)
+
+        // Advance +10s (still within 25s grace) -> active tunnel still handles OPEN cleanly
+        clock.advance(by: 10_000)
+        let openPayload = try JSONEncoder().encode(EdgeTunnelOpenPayload(host: "192.168.31.10", port: 22, hostType: "ipv4"))
+        await mgr.handleIncomingBinaryFrame(try EdgeTunnelMuxFrame(type: .open, streamId: 1, payload: openPayload).encode(), tunnelId: "tun-active-grace")
+        try await waitUntil(timeoutMs: 1_000) {
+            await mgr.activeStreamCount(for: "tun-active-grace") == 1
+        }
+        XCTAssertEqual(dialer.dialCalls.withLock { $0 }, 1)
+
+        // Return to foreground before grace expires -> clears grace, active tunnel continues seamlessly!
+        clock.advance(by: 5_000) // total 15s < 25s
+        await mgr.updateGate(openGate())
+        let snapBackFg = await mgr.currentSnapshot
+        XCTAssertEqual(snapBackFg.activeTunnels.count, 1)
+        XCTAssertFalse(snapBackFg.inBackgroundGrace)
+        XCTAssertNil(snapBackFg.graceEndsAtWallMs)
+
+        // Advance past old grace deadline while keeping PONG fresh in foreground -> tunnel STILL alive!
+        await mgr.handleIncomingBinaryFrame(try EdgeTunnelMuxFrame.pong(nonce: 1).encode(), tunnelId: "tun-active-grace")
+        for step in 2...4 {
+            clock.advance(by: 10_000)
+            await mgr.handleIncomingBinaryFrame(try EdgeTunnelMuxFrame.pong(nonce: UInt64(step)).encode(), tunnelId: "tun-active-grace")
+        }
+        let countStillAlive = await mgr.nonTerminalTunnelCount()
+        XCTAssertEqual(countStillAlive, 1)
+        await mgr.invalidate()
+    }
+
+    func testMultiTunnelGraceUsesMaxActiveTTLWithoutKillingLongSibling() async throws {
+        let clock = MutableMonoClock(initial: 100_000)
+        let api = MockTunnelAPI()
+        let mgr = EdgeTunnelManager(
+            deviceId: "dev-1",
+            api: api,
+            gate: openGate(),
+            localNetwork: .granted,
+            networkEpoch: "net-A",
+            wifiInfo: sampleWifi,
+            pairingEpoch: "pe-1",
+            dialer: FakeTunnelDialer(),
+            localInterfaceIps: { ["192.168.31.42"] },
+            bootMonoMs: { try clock.now() },
+            wallNowMs: { 50_000 },
+            sweepIntervalNs: 60_000_000_000
+        )
+
+        // Short sibling: 60s TTL; run 55s in foreground (5s left), then open long sibling (300s TTL)
+        await mgr.handleOpenRequested(makeOpenRequest(id: "tun-short", ttlSec: 60, idleTimeoutSec: 60))
+        try await mgr.approve(tunnelId: "tun-short")
+        for step in 1...5 {
+            clock.advance(by: 10_000)
+            await mgr.handleIncomingBinaryFrame(try EdgeTunnelMuxFrame.pong(nonce: UInt64(step)).encode(), tunnelId: "tun-short")
+        }
+        clock.advance(by: 5_000) // now 155_000; tun-short expires at 160_000 (5s left)
+        await mgr.handleOpenRequested(makeOpenRequest(id: "tun-long", ttlSec: 300, idleTimeoutSec: 180))
+        try await mgr.approve(tunnelId: "tun-long") // expires at 455_000 (300s left)
+
+        // Enter background grace (25s -> deadline 180_000 based on maxActiveTunnelExpiresMonoMs, NOT 160_000!)
+        let bgGate = EdgeExecutionGate(isForeground: false, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true)
+        await mgr.updateGate(bgGate, backgroundGraceDeadlineMonoMs: 155_000 + 25_000)
+
+        // At +6s (161_000): tun-short expires individually on TTL, while tun-long stays alive in grace!
+        clock.advance(by: 6_000)
+        let snapMid = await mgr.currentSnapshot
+        XCTAssertEqual(snapMid.activeTunnels.map(\.tunnelId), ["tun-long"], "Short sibling TTL must NOT kill longer sibling during 25s grace")
+        XCTAssertTrue(snapMid.inBackgroundGrace)
+
+        // At +25s total (180_000): grace expires -> tun-long revoked!
+        clock.advance(by: 19_000)
+        let snapEnd = await mgr.currentSnapshot
+        XCTAssertTrue(snapEnd.activeTunnels.isEmpty)
+        XCTAssertEqual(snapEnd.lastCloseReason, "app_backgrounded")
+    }
+
+    func testInFlightApprovalRaceOnStopAndBackgroundNeverResurrectsAndRepeatedStopIsIdempotent() async throws {
+        for phase in ["during_accept", "during_ws"] {
+            for triggerKind in ["stop", "bg_with_grace"] {
+                let clock = MutableMonoClock(initial: 100_000)
+                let api = MockTunnelAPI()
+                let mgr = EdgeTunnelManager(
+                    deviceId: "dev-1",
+                    api: api,
+                    gate: openGate(),
+                    localNetwork: .granted,
+                    networkEpoch: "net-A",
+                    wifiInfo: sampleWifi,
+                    pairingEpoch: "pe-1",
+                    dialer: FakeTunnelDialer(),
+                    localInterfaceIps: { ["192.168.31.42"] },
+                    bootMonoMs: { try clock.now() },
+                    wallNowMs: { 50_000 },
+                    sweepIntervalNs: 60_000_000_000
+                )
+
+                let hook: @Sendable () async -> Void = {
+                    if triggerKind == "stop" {
+                        await mgr.stopAllTunnels(reason: "user_stopped")
+                        await mgr.stopAllTunnels(reason: "user_stopped") // repeated Stop idempotent
+                    } else {
+                        let bg = EdgeExecutionGate(isForeground: false, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true)
+                        await mgr.updateGate(bg, backgroundGraceDeadlineMonoMs: 125_000)
+                        await mgr.updateGate(EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true))
+                    }
+                }
+                if phase == "during_accept" {
+                    api.onAcceptHook.withLock { $0 = hook }
+                } else {
+                    api.onWsOpenHook.withLock { $0 = hook }
+                }
+
+                await mgr.handleOpenRequested(makeOpenRequest(id: "tun-race-\(phase)-\(triggerKind)"))
+                do {
+                    try await mgr.approve(tunnelId: "tun-race-\(phase)-\(triggerKind)")
+                    XCTFail("In-flight approval race (\(phase)/\(triggerKind)) must fail closed")
+                } catch let err as EdgeFailure {
+                    XCTAssertEqual(err.code, .edgeStaleEpoch)
+                }
+
+                let snap = await mgr.currentSnapshot
+                XCTAssertTrue(snap.activeTunnels.isEmpty, "Late callback after \(triggerKind) must NEVER activate or resurrect tunnel")
+                XCTAssertTrue(snap.pendingRequests.isEmpty)
+                let timerAlive = await mgr.hasActiveSweepTimer()
+                XCTAssertFalse(timerAlive)
+            }
+        }
+    }
+
+    func testBackgroundGraceExpiryBeforeTimerRevokesInlineWithZeroDialsAndZeroBytes() async throws {
+        let clock = MutableMonoClock(initial: 200_000)
+        let api = MockTunnelAPI()
+        let dialer = FakeTunnelDialer()
+        let mgr = EdgeTunnelManager(
+            deviceId: "dev-1",
+            api: api,
+            gate: openGate(),
+            localNetwork: .granted,
+            networkEpoch: "net-A",
+            wifiInfo: sampleWifi,
+            pairingEpoch: "pe-1",
+            dialer: dialer,
+            localInterfaceIps: { ["192.168.31.42"] },
+            bootMonoMs: { try clock.now() },
+            wallNowMs: { 50_000 },
+            sweepIntervalNs: 60_000_000_000 // Timer will NOT fire
+        )
+
+        await mgr.handleOpenRequested(makeOpenRequest(id: "tun-grace-race", ttlSec: 300, idleTimeoutSec: 180))
+        try await mgr.approve(tunnelId: "tun-grace-race")
+
+        let bgGate = EdgeExecutionGate(isForeground: false, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true)
+        // Even if caller passes 999s, manager MUST hard-cap grace at 25s!
+        await mgr.updateGate(bgGate, backgroundGraceDeadlineMonoMs: 200_000 + 999_000)
+
+        // Advance +25_000ms (exact grace boundary) ahead of any timer -> incoming OPEN triggers inline assertFresh() revocation!
+        clock.advance(by: 25_000)
+        let openPayload = try JSONEncoder().encode(EdgeTunnelOpenPayload(host: "192.168.31.10", port: 22, hostType: "ipv4"))
+        await mgr.handleIncomingBinaryFrame(try EdgeTunnelMuxFrame(type: .open, streamId: 1, payload: openPayload).encode(), tunnelId: "tun-grace-race")
+
+        XCTAssertEqual(dialer.dialCalls.withLock { $0 }, 0, "Expired grace must dial 0 connections on pre-timer wake callback")
+        XCTAssertEqual(api.lastWs?.closeCount, 1)
+        let snap = await mgr.currentSnapshot
+        XCTAssertTrue(snap.activeTunnels.isEmpty)
+        XCTAssertEqual(snap.lastCloseReason, "app_backgrounded")
+        XCTAssertFalse(snap.inBackgroundGrace)
+    }
+
+    func testZeroGraceOnLockAppLockDisableNetworkChangeLocalNetDenyAndNilDeadline() async throws {
+        let cases: [(name: String, expectedReason: String)] = [
+            ("device_lock", "device_locked"),
+            ("app_lock", "device_locked"),
+            ("edge_disabled", "edge_disabled"),
+            ("network_change", "network_changed"),
+            ("local_net_denied", "permission_denied"),
+            ("nil_deadline", "app_backgrounded"),
+        ]
+
+        for c in cases {
+            let clock = MutableMonoClock(initial: 100_000)
+            let api = MockTunnelAPI()
+            let mgr = EdgeTunnelManager(
+                deviceId: "dev-1",
+                api: api,
+                gate: openGate(),
+                localNetwork: .granted,
+                networkEpoch: "net-A",
+                wifiInfo: sampleWifi,
+                pairingEpoch: "pe-1",
+                dialer: FakeTunnelDialer(),
+                localInterfaceIps: { ["192.168.31.42"] },
+                bootMonoMs: { try clock.now() },
+                wallNowMs: { 50_000 },
+                sweepIntervalNs: 60_000_000_000
+            )
+            await mgr.handleOpenRequested(makeOpenRequest(id: "tun-nograce-\(c.name)"))
+            try await mgr.approve(tunnelId: "tun-nograce-\(c.name)")
+
+            switch c.name {
+            case "device_lock":
+                await mgr.updateGate(EdgeExecutionGate(isForeground: false, isDeviceUnlocked: false, isAppUnlocked: true, edgeEnabled: true), backgroundGraceDeadlineMonoMs: 125_000)
+            case "app_lock":
+                await mgr.updateGate(EdgeExecutionGate(isForeground: false, isDeviceUnlocked: true, isAppUnlocked: false, edgeEnabled: true), backgroundGraceDeadlineMonoMs: 125_000)
+            case "edge_disabled":
+                await mgr.updateGate(EdgeExecutionGate(isForeground: false, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: false), backgroundGraceDeadlineMonoMs: 125_000)
+            case "network_change":
+                await mgr.updateGate(EdgeExecutionGate(isForeground: false, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true), backgroundGraceDeadlineMonoMs: 125_000)
+                await mgr.updateNetwork(localNetwork: .granted, networkEpoch: "net-B", wifiInfo: sampleWifi)
+            case "local_net_denied":
+                await mgr.updateGate(EdgeExecutionGate(isForeground: false, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true), backgroundGraceDeadlineMonoMs: 125_000)
+                await mgr.updateNetwork(localNetwork: .denied, networkEpoch: "net-A", wifiInfo: sampleWifi)
+            case "nil_deadline":
+                await mgr.updateGate(EdgeExecutionGate(isForeground: false, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true), backgroundGraceDeadlineMonoMs: nil)
+            default:
+                break
+            }
+
+            let snap = await mgr.currentSnapshot
+            XCTAssertTrue(snap.activeTunnels.isEmpty, "\(c.name) must immediately revoke with zero grace")
+            XCTAssertEqual(snap.lastCloseReason, c.expectedReason, "\(c.name)")
+            XCTAssertFalse(snap.inBackgroundGrace, "\(c.name)")
+            XCTAssertEqual(api.lastWs?.closeCount, 1, "\(c.name)")
+        }
+    }
+
+    func testBackgroundGraceCappedByRemainingTunnelTTL() async throws {
+        let clock = MutableMonoClock(initial: 100_000)
+        let api = MockTunnelAPI()
+        let mgr = EdgeTunnelManager(
+            deviceId: "dev-1",
+            api: api,
+            gate: openGate(),
+            localNetwork: .granted,
+            networkEpoch: "net-A",
+            wifiInfo: sampleWifi,
+            pairingEpoch: "pe-1",
+            dialer: FakeTunnelDialer(),
+            localInterfaceIps: { ["192.168.31.42"] },
+            bootMonoMs: { try clock.now() },
+            wallNowMs: { 50_000 },
+            sweepIntervalNs: 60_000_000_000
+        )
+
+        // 60s TTL tunnel; advance 50s in foreground (keeping PONG/activity fresh) so only 10s TTL remains!
+        await mgr.handleOpenRequested(makeOpenRequest(id: "tun-ttl-cap", ttlSec: 60, idleTimeoutSec: 60))
+        try await mgr.approve(tunnelId: "tun-ttl-cap")
+        for step in 1...5 {
+            clock.advance(by: 10_000)
+            await mgr.handleIncomingBinaryFrame(try EdgeTunnelMuxFrame.pong(nonce: UInt64(step)).encode(), tunnelId: "tun-ttl-cap")
+        }
+        // Now at 150_000 (10s left of 60s TTL). Enter background with 25s requested grace -> must cap at 10s (160_000)!
+        let bgGate = EdgeExecutionGate(isForeground: false, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true)
+        await mgr.updateGate(bgGate, backgroundGraceDeadlineMonoMs: 150_000 + 25_000)
+
+        clock.advance(by: 9_000) // 159_000 < 160_000 -> still alive
+        let aliveCount = await mgr.nonTerminalTunnelCount()
+        XCTAssertEqual(aliveCount, 1)
+
+        clock.advance(by: 1_000) // 160_000 == remaining TTL cap -> immediately revoked!
+        let afterCapCount = await mgr.nonTerminalTunnelCount()
+        XCTAssertEqual(afterCapCount, 0)
+    }
+
+    func testIdleTimerControllerAndEdgeTunnelLiveLinkRouting() throws {
+        var events: [Bool] = []
+        var ctrl = EdgeTunnelIdleTimerController { events.append($0) }
+
+        // Inactive initially -> no write
+        ctrl.reconcile(keepScreenAwake: true, isForeground: true, hasActiveTunnels: false)
+        XCTAssertEqual(events, [])
+        XCTAssertFalse(ctrl.isHeld)
+
+        // Foreground + active tunnel + opt-in -> acquires once
+        ctrl.reconcile(keepScreenAwake: true, isForeground: true, hasActiveTunnels: true)
+        ctrl.reconcile(keepScreenAwake: true, isForeground: true, hasActiveTunnels: true)
+        XCTAssertEqual(events, [true])
+        XCTAssertTrue(ctrl.isHeld)
+
+        // Background -> immediately releases
+        ctrl.reconcile(keepScreenAwake: true, isForeground: false, hasActiveTunnels: true)
+        XCTAssertEqual(events, [true, false])
+        XCTAssertFalse(ctrl.isHeld)
+
+        // Foreground again -> re-acquires; then toggle OFF -> releases
+        ctrl.reconcile(keepScreenAwake: true, isForeground: true, hasActiveTunnels: true)
+        ctrl.reconcile(keepScreenAwake: false, isForeground: true, hasActiveTunnels: true)
+        XCTAssertEqual(events, [true, false, true, false])
+
+        // Re-acquire then unconditional release on teardown
+        ctrl.reconcile(keepScreenAwake: true, isForeground: true, hasActiveTunnels: true)
+        ctrl.release()
+        ctrl.release()
+        XCTAssertEqual(events, [true, false, true, false, true, false])
+        XCTAssertFalse(ctrl.isHeld)
+
+        // Deep-link routing for Live Activity / Dynamic Island (#8010 §2.3)
+        XCTAssertEqual(EdgeTunnelLink.route(from: EdgeTunnelLink.stopURL), .stop)
+        XCTAssertEqual(EdgeTunnelLink.route(from: EdgeTunnelLink.focusURL), .focus)
+        XCTAssertEqual(EdgeTunnelLink.route(from: URL(string: "agentswitch://edge-tunnel/stop/")!), .stop)
+        XCTAssertNil(EdgeTunnelLink.route(from: URL(string: "agentswitch://edge-tunnel/other")!))
+        XCTAssertNil(EdgeTunnelLink.route(from: URL(string: "agentswitch://pair?p=abc")!))
+        XCTAssertNil(EdgeTunnelLink.route(from: URL(string: "https://edge-tunnel/stop")!))
+
+        // Privacy-minimized LiveState + synthetic canary test (#8010 §2.3, §2.5 #5, #8016 ②)
+        let canaryToken = "CANARY_TOKEN_9f8e7d"
+        let canaryMacName = "CANARY_MAC_NAME_ALICE"
+        let canarySubnet = "192.168.77.0/24"
+        let snapWithCanaries = EdgeTunnelSnapshot(
+            activeTunnels: [
+                EdgeTunnelSummary(
+                    tunnelId: "tun-canary-1",
+                    state: .active,
+                    requesterName: canaryMacName,
+                    requesterLabel: canaryToken,
+                    allowedSubnet: canarySubnet,
+                    pairingEpoch: "pe-canary",
+                    networkEpoch: "net-canary",
+                    ttlSec: 300,
+                    idleTimeoutSec: 180,
+                    expiresAtWallMs: 1_800_000_000_000,
+                    activeStreams: 2,
+                    bytesIn: 0,
+                    bytesOut: 0
+                ),
+            ],
+            inBackgroundGrace: true,
+            graceEndsAtWallMs: 1_800_000_025_000
+        )
+        let singleState = EdgeTunnelLiveState(
+            tunnelCount: snapWithCanaries.activeTunnels.count,
+            expiresAt: Date(timeIntervalSince1970: Double(snapWithCanaries.activeTunnels[0].expiresAtWallMs) / 1000.0),
+            inBackgroundGrace: snapWithCanaries.inBackgroundGrace,
+            graceEndsAt: snapWithCanaries.graceEndsAtWallMs.map { Date(timeIntervalSince1970: Double($0) / 1000.0) },
+            classicLook: true
+        )
+        let encodedSingle = try JSONEncoder().encode(singleState)
+        let jsonStr = String(decoding: encodedSingle, as: UTF8.self)
+        XCTAssertFalse(jsonStr.contains(canaryToken), "Live Activity state must never leak tokens")
+        XCTAssertFalse(jsonStr.contains(canaryMacName), "Live Activity state must never leak requester/Mac names")
+        XCTAssertFalse(jsonStr.contains(canarySubnet), "Live Activity state must never leak LAN subnets")
+        XCTAssertEqual(singleState.stopLabel, "停止")
+
+        let multiState = EdgeTunnelLiveState(
+            tunnelCount: 2,
+            expiresAt: singleState.expiresAt,
+            inBackgroundGrace: false,
+            graceEndsAt: nil,
+            classicLook: false
+        )
+        XCTAssertEqual(multiState.stopLabel, "全部停止")
+        let decoded = try JSONDecoder().decode(EdgeTunnelLiveState.self, from: encodedSingle)
+        XCTAssertEqual(decoded, singleState)
+    }
+
     // MARK: - Helpers
 
     private func waitUntil(timeoutMs: Int, _ predicate: @escaping @Sendable () async -> Bool) async throws {
@@ -1230,15 +1621,21 @@ private final class FakeStreamConn: EdgeTunnelStreamConnection, @unchecked Senda
     let connectedPort: Int
     private let cancelledBox = OSAllocatedUnfairLock(initialState: false)
     private let readCont = OSAllocatedUnfairLock<CheckedContinuation<(data: Data, isEOF: Bool), Error>?>(initialState: nil)
+    private let pauseWrites: OSAllocatedUnfairLock<Bool>
     private let onCancelCb: @Sendable () -> Void
 
-    init(ip: String, port: Int, onCancel: @escaping @Sendable () -> Void) {
+    init(ip: String, port: Int, pauseWrites: OSAllocatedUnfairLock<Bool>, onCancel: @escaping @Sendable () -> Void) {
         self.connectedIp = ip
         self.connectedPort = port
+        self.pauseWrites = pauseWrites
         self.onCancelCb = onCancel
     }
 
     func write(_ data: Data) async throws {
+        while pauseWrites.withLock({ $0 }) {
+            if cancelledBox.withLock({ $0 }) { throw CancellationError() }
+            try await Task.sleep(for: .milliseconds(5))
+        }
         if cancelledBox.withLock({ $0 }) { throw CancellationError() }
     }
 
@@ -1276,6 +1673,7 @@ private final class FakeStreamConn: EdgeTunnelStreamConnection, @unchecked Senda
 
 private final class FakeTunnelDialer: EdgeTunnelDialer, @unchecked Sendable {
     let dialCalls = OSAllocatedUnfairLock(initialState: 0)
+    let pauseWrites = OSAllocatedUnfairLock(initialState: false)
     private let activeCount = OSAllocatedUnfairLock(initialState: 0)
 
     func activeConnectionsCount() -> Int { activeCount.withLock { $0 } }
@@ -1288,7 +1686,7 @@ private final class FakeTunnelDialer: EdgeTunnelDialer, @unchecked Sendable {
         dialCalls.withLock { $0 += 1 }
         activeCount.withLock { $0 += 1 }
         let counter = activeCount
-        let conn = FakeStreamConn(ip: target.pinnedIp, port: target.port) {
+        let conn = FakeStreamConn(ip: target.pinnedIp, port: target.port, pauseWrites: pauseWrites) {
             counter.withLock { $0 = max(0, $0 - 1) }
         }
         return .success(conn)

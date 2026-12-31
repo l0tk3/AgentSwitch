@@ -64,6 +64,13 @@ final class EdgeCoordinator {
 
     @ObservationIgnored private var runtime: EdgeRuntime?
     @ObservationIgnored private var tunnelManager: EdgeTunnelManager?
+    @ObservationIgnored private let tunnelLiveActivity = EdgeTunnelLiveActivityController()
+    @ObservationIgnored private var idleTimerController: EdgeTunnelIdleTimerController
+    /// Per-request opted-in active tunnel IDs (always defaults to false per request, zero carryover, #8010 §2.2, #8016 ①).
+    @ObservationIgnored private var keepAwakeTunnelIds: Set<String> = []
+    @ObservationIgnored private var backgroundTaskId: UIBackgroundTaskIdentifier = .invalid
+    @ObservationIgnored private var backgroundGraceActiveDeadlineMonoMs: Int64?
+    @ObservationIgnored private var backgroundGraceTimerTask: Task<Void, Never>?
     @ObservationIgnored private var streamTask: Task<Void, Never>?
     @ObservationIgnored private var probeTask: Task<Void, Never>?
     @ObservationIgnored private var probeGen = 0
@@ -97,6 +104,11 @@ final class EdgeCoordinator {
     init(allowList: EdgeNodeAllowList = EdgeNodeAllowList()) {
         self.allowList = allowList
         self.nodePermissions = allowList.allEntries()
+        self.idleTimerController = EdgeTunnelIdleTimerController { disabled in
+            MainActor.assumeIsolated {
+                UIApplication.shared.isIdleTimerDisabled = disabled
+            }
+        }
         let initialPath = EdgeNetworkPathSnapshot(
             status: "unsatisfied",
             interfaceTypes: [],
@@ -115,6 +127,13 @@ final class EdgeCoordinator {
         reloadEnrolledCredentials()
         startPathMonitor()
         observeDeviceLock()
+        let liveCtrl = self.tunnelLiveActivity
+        Task {
+            #if DEBUG
+            if UserDefaults.standard.bool(forKey: "uiDemo") { return }
+            #endif
+            await liveCtrl.cleanupOrphanedOnLaunch()
+        }
     }
 
     // MARK: - Per-Node Outgoing Edge Allow-List (`#7191`)
@@ -169,16 +188,9 @@ final class EdgeCoordinator {
             )
             if !on, let active = activeProfile, EdgeNodeAllowList.normalizeFingerprint(active.fingerprint) == norm {
                 snapshot = EdgeRuntimeSnapshot()
-                let oldTunnel = tunnelManager
-        tunnelManager = nil
-        if let oldTunnel {
-            Task { await oldTunnel.invalidate() }
-        }
-        tunnelSnapshot = EdgeTunnelSnapshot()
-        presentedTunnelApproval = nil
-        busyTunnelId = nil
-        tunnelError = nil
-        presentedApproval = nil
+                tunnelSnapshot = EdgeTunnelSnapshot()
+                presentedTunnelApproval = nil
+                presentedApproval = nil
             }
             return
         }
@@ -464,6 +476,7 @@ final class EdgeCoordinator {
             rotateNetworkEpoch(satisfied: true)
         }
         syncGate()
+        reconcileIdleTimer()
         let activeUI = foreground && !appLocked && isDeviceUnlocked
         if !activeUI {
             probeGen += 1
@@ -1117,7 +1130,7 @@ final class EdgeCoordinator {
 
     // MARK: - Reverse Jump-Host Tunnel Foreground Actions (Edge v1b, Rev 5)
 
-    func approveTunnel(_ req: EdgeTunnelOpenRequest) async {
+    func approveTunnel(_ req: EdgeTunnelOpenRequest, keepScreenAwake: Bool = false) async {
         #if DEBUG
         if isDemoMode {
             if presentedTunnelApproval?.tunnelId == req.tunnelId {
@@ -1132,13 +1145,21 @@ final class EdgeCoordinator {
         }
         busyTunnelId = req.tunnelId
         tunnelError = nil
+        if keepScreenAwake {
+            keepAwakeTunnelIds.insert(req.tunnelId)
+        } else {
+            keepAwakeTunnelIds.remove(req.tunnelId)
+        }
         defer { if busyTunnelId == req.tunnelId { busyTunnelId = nil } }
         do {
             try await mgr.approve(tunnelId: req.tunnelId)
             if presentedTunnelApproval?.tunnelId == req.tunnelId {
                 presentedTunnelApproval = nil
             }
+            reconcileIdleTimer()
         } catch {
+            keepAwakeTunnelIds.remove(req.tunnelId)
+            reconcileIdleTimer()
             tunnelError = error.localizedDescription
         }
     }
@@ -1175,15 +1196,106 @@ final class EdgeCoordinator {
                 activeTunnels: tunnelSnapshot.activeTunnels.filter { $0.tunnelId != tunnelId },
                 lastCloseReason: "user_stopped"
             )
+            reconcileIdleTimer()
             return
         }
         #endif
-        guard let mgr = tunnelManager else { return }
+        guard let mgr = tunnelManager else {
+            endBackgroundGraceHold()
+            reconcileIdleTimer()
+            await tunnelLiveActivity.endAll()
+            return
+        }
         await mgr.stopTunnel(tunnelId: tunnelId, reason: "user_stopped")
+    }
+
+    /// Immediately stops ALL active & pending jump tunnels (e.g., from Dynamic Island / Lock Screen `agentswitch://edge-tunnel/stop`, #8010 §0 #3, §2.3).
+    func stopAllTunnels() async {
+        #if DEBUG
+        if isDemoMode {
+            tunnelSnapshot = EdgeTunnelSnapshot(lastCloseReason: "user_stopped")
+            presentedTunnelApproval = nil
+            keepAwakeTunnelIds.removeAll()
+            reconcileIdleTimer()
+            return
+        }
+        #endif
+        presentedTunnelApproval = nil
+        keepAwakeTunnelIds.removeAll()
+        reconcileIdleTimer()
+        if let mgr = tunnelManager {
+            await mgr.stopAllTunnels(reason: "user_stopped")
+        }
+        tunnelSnapshot = EdgeTunnelSnapshot(lastCloseReason: "user_stopped")
+        await tunnelLiveActivity.endAllWithShortTimeout()
+        endBackgroundGraceHold()
+    }
+
+    private func reconcileIdleTimer() {
+        idleTimerController.reconcile(
+            keepScreenAwake: !keepAwakeTunnelIds.isEmpty,
+            isForeground: isForeground,
+            hasActiveTunnels: !tunnelSnapshot.activeTunnels.isEmpty
+        )
+    }
+
+    private func endBackgroundGraceHold() {
+        backgroundGraceTimerTask?.cancel()
+        backgroundGraceTimerTask = nil
+        backgroundGraceActiveDeadlineMonoMs = nil
+        if backgroundTaskId != .invalid {
+            let id = backgroundTaskId
+            backgroundTaskId = .invalid
+            UIApplication.shared.endBackgroundTask(id)
+        }
+    }
+
+    /// Grace expiry / OS expirationHandler: revoke tunnels FIRST, then end Live Activity `.immediate` with short bounded
+    /// timeout BEFORE calling `endBackgroundTask` (#8018 #4).
+    private func expireBackgroundGrace() {
+        backgroundGraceTimerTask?.cancel()
+        backgroundGraceTimerTask = nil
+        backgroundGraceActiveDeadlineMonoMs = nil
+        keepAwakeTunnelIds.removeAll()
+        reconcileIdleTimer()
+        let mgr = tunnelManager
+        let liveCtrl = tunnelLiveActivity
+        let heldTaskId = backgroundTaskId
+        backgroundTaskId = .invalid
+        Task { @MainActor in
+            if let mgr {
+                await mgr.expireBackgroundGrace()
+            }
+            await liveCtrl.endAllWithShortTimeout(timeoutSeconds: 1.0)
+            if heldTaskId != .invalid {
+                UIApplication.shared.endBackgroundTask(heldTaskId)
+            }
+        }
     }
 
     private func applyTunnelSnapshot(_ next: EdgeTunnelSnapshot) {
         tunnelSnapshot = next
+        let liveActiveIds = Set(next.activeTunnels.map(\.tunnelId))
+        keepAwakeTunnelIds.formIntersection(liveActiveIds)
+        reconcileIdleTimer()
+        let liveCtrl = tunnelLiveActivity
+        let classic = InterfaceLook.current.isClassic
+        if next.activeTunnels.isEmpty {
+            let heldTaskId = backgroundTaskId
+            backgroundGraceTimerTask?.cancel()
+            backgroundGraceTimerTask = nil
+            backgroundGraceActiveDeadlineMonoMs = nil
+            backgroundTaskId = .invalid
+            Task { @MainActor in
+                await liveCtrl.endAllWithShortTimeout(timeoutSeconds: 1.0)
+                if heldTaskId != .invalid {
+                    UIApplication.shared.endBackgroundTask(heldTaskId)
+                }
+            }
+        } else {
+            Task { await liveCtrl.sync(snapshot: next, classicLook: classic) }
+        }
+
         if !currentGate.canAcceptNewJob || snapshot.disabledByMac {
             presentedTunnelApproval = nil
             return
@@ -1237,6 +1349,7 @@ final class EdgeCoordinator {
                 }
             }
         }
+        endBackgroundGraceHold()
         let oldTunnel = tunnelManager
         tunnelManager = nil
         if let oldTunnel {
@@ -1246,6 +1359,10 @@ final class EdgeCoordinator {
         presentedTunnelApproval = nil
         busyTunnelId = nil
         tunnelError = nil
+        keepAwakeTunnelIds.removeAll()
+        idleTimerController.release()
+        let liveCtrl = tunnelLiveActivity
+        Task { await liveCtrl.endAll() }
         presentedApproval = nil
         probedCertByJob.removeAll()
         probingCertJobId = nil
@@ -1309,11 +1426,54 @@ final class EdgeCoordinator {
         if !g.canAcceptNewJob {
             presentedTunnelApproval = nil
         }
-        if let mgr = tunnelManager {
-            Task { await mgr.updateGate(g) }
+        // Always keep `EdgeRuntime` (v1a short jobs) strictly foreground/unlocked (#8010 §0 #1)
+        if let rt = runtime {
+            Task { await rt.updateGate(g) }
         }
-        guard let rt = runtime else { return }
-        Task { await rt.updateGate(g) }
+
+        guard let mgr = tunnelManager else {
+            endBackgroundGraceHold()
+            return
+        }
+
+        // Brief <=25s background grace ONLY when active tunnels exist, device & App Lock are unlocked,
+        // Edge is enabled, and `beginBackgroundTask` succeeds (#8010 §2.1).
+        if !g.isForeground && g.edgeEnabled && g.isDeviceUnlocked && g.isAppUnlocked
+            && !snapshot.disabledByMac && !tunnelSnapshot.activeTunnels.isEmpty {
+            let deadlineMono: Int64?
+            if backgroundTaskId != .invalid, let existing = backgroundGraceActiveDeadlineMonoMs {
+                deadlineMono = existing
+            } else {
+                let bgId = UIApplication.shared.beginBackgroundTask(withName: "AgentSwitchEdgeTunnelGrace") { [weak self] in
+                    Task { @MainActor [weak self] in
+                        self?.expireBackgroundGrace()
+                    }
+                }
+                if bgId != .invalid, let nowMono = try? EdgeTunnelClock.bootMonoMs() {
+                    let dl = nowMono + EdgeTunnelConstants.backgroundGraceMaxMs
+                    backgroundTaskId = bgId
+                    backgroundGraceActiveDeadlineMonoMs = dl
+                    backgroundGraceTimerTask?.cancel()
+                    backgroundGraceTimerTask = Task { [weak self] in
+                        try? await Task.sleep(for: .seconds(EdgeTunnelConstants.backgroundGraceMaxSec))
+                        guard !Task.isCancelled else { return }
+                        await MainActor.run { [weak self] in
+                            self?.expireBackgroundGrace()
+                        }
+                    }
+                    deadlineMono = dl
+                } else {
+                    if bgId != .invalid {
+                        UIApplication.shared.endBackgroundTask(bgId)
+                    }
+                    deadlineMono = nil
+                }
+            }
+            Task { await mgr.updateGate(g, backgroundGraceDeadlineMonoMs: deadlineMono) }
+        } else {
+            endBackgroundGraceHold()
+            Task { await mgr.updateGate(g, backgroundGraceDeadlineMonoMs: nil) }
+        }
     }
 
     private func startStreamLoop(runtime rt: EdgeRuntime, gen: Int) {
@@ -1465,13 +1625,36 @@ final class EdgeCoordinator {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.isDeviceUnlocked = false
+                self.keepAwakeTunnelIds.removeAll()
+                self.reconcileIdleTimer()
                 self.probeGen += 1
                 self.probeTask?.cancel()
                 self.probeTask = nil
                 self.probingCertJobId = nil
                 self.remoteLocalPollTask?.cancel()
                 self.remoteLocalPollTask = nil
-                self.syncGate()
+                // Revoke tunnels with zero grace, end Live Activity `.immediate` with short timeout, THEN end background task (#8018 #4)
+                let heldTaskId = self.backgroundTaskId
+                self.backgroundGraceTimerTask?.cancel()
+                self.backgroundGraceTimerTask = nil
+                self.backgroundGraceActiveDeadlineMonoMs = nil
+                self.backgroundTaskId = .invalid
+                let g = self.currentGate
+                self.presentedTunnelApproval = nil
+                if let rt = self.runtime {
+                    Task { await rt.updateGate(g) }
+                }
+                let mgr = self.tunnelManager
+                let liveCtrl = self.tunnelLiveActivity
+                Task { @MainActor in
+                    if let mgr {
+                        await mgr.updateGate(g, backgroundGraceDeadlineMonoMs: nil)
+                    }
+                    await liveCtrl.endAllWithShortTimeout(timeoutSeconds: 1.0)
+                    if heldTaskId != .invalid {
+                        UIApplication.shared.endBackgroundTask(heldTaskId)
+                    }
+                }
             }
         }
         let unlockedObs = center.addObserver(forName: UIApplication.protectedDataDidBecomeAvailableNotification, object: nil, queue: .main) { [weak self] _ in

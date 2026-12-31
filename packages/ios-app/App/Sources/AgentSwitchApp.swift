@@ -182,7 +182,14 @@ struct AgentSwitchApp: App {
     /// A Live Activity's agentswitch://terminal/<id> opens that terminal; an agentswitch://pair link opens pairing, the
     /// same as a scanned QR code.
     private func open(_ url: URL) {
-        if let id = LiveLink.terminalId(from: url) {
+        if let route = EdgeTunnelLink.route(from: url) {
+            switch route {
+            case .stop:
+                Task { await model.edge.stopAllTunnels() }
+            case .focus:
+                break
+            }
+        } else if let id = LiveLink.terminalId(from: url) {
             model.openTerminal(id)
         } else if let id = LiveLink.roomId(from: url) {
             model.openRoom(id)

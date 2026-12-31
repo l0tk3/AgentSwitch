@@ -14,6 +14,8 @@ struct EdgeTunnelApprovalSheet: View {
     @Environment(\.interfaceLook) private var look
     @Environment(\.paletteSignature) private var paletteSignature
     @Environment(\.dismiss) private var dismiss
+    /// Per-request opt-in keep-screen-awake toggle — ALWAYS defaults to `false` with zero carryover across requests (#8010 §2.2, #8016 ①).
+    @State private var keepScreenAwake = false
 
     private var edge: EdgeCoordinator { model.edge }
     private var busy: Bool { edge.busyTunnelId == request.tunnelId }
@@ -51,6 +53,12 @@ struct EdgeTunnelApprovalSheet: View {
             }
             .safeAreaInset(edge: .bottom) {
                 actionBar
+            }
+            .onAppear {
+                keepScreenAwake = false
+            }
+            .onChange(of: request.tunnelId) { _, _ in
+                keepScreenAwake = false
             }
             .navigationTitle("Jump Tunnel Request")
             .navigationBarTitleDisplayMode(.inline)
@@ -110,8 +118,12 @@ struct EdgeTunnelApprovalSheet: View {
                 detailRow("LAN DNS Server", value: dns, mono: true)
             }
             detailRow("Network Epoch", value: edge.pathSnapshot.networkEpoch ?? "Unknown", mono: true)
+            Toggle("隧道活跃期间保持亮屏", isOn: $keepScreenAwake)
+                .tint(look.isClassic ? Theme.signal : Theme.ink)
         } header: {
             SectionLabel("Tunnel Scope & Limits")
+        } footer: {
+            Text("默认不阻止息屏，仅对本次请求生效。未锁屏短暂切后台最多宽限 25 秒，锁屏或 App 上锁立即断开；可随时通过顶部横幅或灵动岛/锁屏实时活动一键停止。")
         }
     }
 
@@ -181,7 +193,7 @@ struct EdgeTunnelApprovalSheet: View {
             .disabled(busy)
 
             Button {
-                Task { await edge.approveTunnel(request) }
+                Task { await edge.approveTunnel(request, keepScreenAwake: keepScreenAwake) }
             } label: {
                 HStack(spacing: 6) {
                     if busy { ProgressView().controlSize(.small) }

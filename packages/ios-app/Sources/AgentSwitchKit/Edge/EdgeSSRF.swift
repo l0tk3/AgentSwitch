@@ -287,6 +287,24 @@ public enum EdgeSSRF {
         return rel
     }
 
+    /// Returns true when `host` is a literal IPv4 or IPv6 address (with or without `[...]` brackets or `%zone`).
+    /// Used to omit RFC 6066 TLS SNI for IP literals while keeping `SecPolicyCreateSSL` SAN/pin verification intact (#8010 §2.4).
+    public static func isIpLiteral(_ host: String) -> Bool {
+        var s = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.hasPrefix("[") && s.hasSuffix("]") {
+            s = String(s.dropFirst().dropLast())
+        }
+        if let pct = s.firstIndex(of: "%") {
+            s = String(s[..<pct])
+        }
+        guard !s.isEmpty else { return false }
+        var addr4 = in_addr()
+        if inet_pton(AF_INET, s, &addr4) == 1 { return true }
+        var addr6 = in6_addr()
+        if inet_pton(AF_INET6, s, &addr6) == 1 { return true }
+        return false
+    }
+
     /// Normalize IPv4 or IPv6 (expanding IPv4-mapped IPv6 `::ffff:127.0.0.1` / `::ffff:7f00:1` to normalized IPv4).
     public static func normalizeIp(_ raw: String) -> (ip: String, family: Int)? {
         var s = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -1489,7 +1507,11 @@ public final class EdgeFieldClient: Sendable {
         verifyQueue: DispatchQueue
     ) -> NWProtocolTLS.Options {
         let tlsOptions = NWProtocolTLS.Options()
-        sec_protocol_options_set_tls_server_name(tlsOptions.securityProtocolOptions, sniHost)
+        // RFC 6066 §3: literal IPv4/IPv6 addresses MUST NOT be sent in TLS SNI (`server_name` is HostName only);
+        // `SecPolicyCreateSSL(true, sniHost)` still verifies SAN/IP & exact leaf `tls_sha256` pin below (#8010 §2.4).
+        if !EdgeSSRF.isIpLiteral(sniHost) {
+            sec_protocol_options_set_tls_server_name(tlsOptions.securityProtocolOptions, sniHost)
+        }
         sec_protocol_options_set_verify_block(tlsOptions.securityProtocolOptions, { _, trustRef, completion in
             let trust = sec_trust_copy_ref(trustRef).takeRetainedValue()
             let policy = SecPolicyCreateSSL(true, sniHost as CFString)

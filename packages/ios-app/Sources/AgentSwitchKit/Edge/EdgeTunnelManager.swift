@@ -44,6 +44,7 @@ public actor EdgeTunnelManager {
         let effectiveDnsServer: String?
         let pairingEpoch: String
         let networkEpoch: String
+        let approvalGateEpochAtCreate: Int
         let gateEpochAtCreate: Int
         let netRevEpochAtCreate: Int
         let pairRevEpochAtCreate: Int
@@ -75,6 +76,7 @@ public actor EdgeTunnelManager {
             effectiveDnsServer: String?,
             pairingEpoch: String,
             networkEpoch: String,
+            approvalGateEpochAtCreate: Int,
             gateEpochAtCreate: Int,
             netRevEpochAtCreate: Int,
             pairRevEpochAtCreate: Int,
@@ -86,6 +88,7 @@ public actor EdgeTunnelManager {
             self.effectiveDnsServer = effectiveDnsServer
             self.pairingEpoch = pairingEpoch
             self.networkEpoch = networkEpoch
+            self.approvalGateEpochAtCreate = approvalGateEpochAtCreate
             self.gateEpochAtCreate = gateEpochAtCreate
             self.netRevEpochAtCreate = netRevEpochAtCreate
             self.pairRevEpochAtCreate = pairRevEpochAtCreate
@@ -142,9 +145,18 @@ public actor EdgeTunnelManager {
     private var disabledByMac: Bool = false
     private var invalidated: Bool = false
 
+    /// Monotonic epoch bumped whenever `!gate.canAcceptNewJob` (including backgrounding),
+    /// strictly invalidating pending/accepted/opening approvals so new approvals NEVER survive background (#8010 §0).
+    private var approvalGateEpoch: Int = 0
+    /// Monotonic epoch bumped on hard revocations (lock, app lock, disable, expired grace, invalidate) for already-active tunnels.
     private var gateEpoch: Int = 0
     private var networkRevocationEpoch: Int = 0
     private var pairingRevocationEpoch: Int = 0
+
+    /// Monotonic `CLOCK_MONOTONIC_RAW` deadline for the brief <=25s iOS background grace window (#8010 §2.1).
+    /// Nil whenever in foreground or when no valid OS background task grace is active.
+    private var backgroundGraceDeadlineMonoMs: Int64?
+    private var backgroundGraceEndsAtWallMs: Int64?
 
     private var lastBootMonoMs: Int64?
     private var tunnels: [String: TunnelRecord] = [:]
@@ -214,7 +226,34 @@ public actor EdgeTunnelManager {
         }
         lastBootMonoMs = now
 
-        if tunnels.isEmpty { return now }
+        if tunnels.isEmpty {
+            backgroundGraceDeadlineMonoMs = nil
+            backgroundGraceEndsAtWallMs = nil
+            return now
+        }
+
+        // Enforce <=25s brief-background grace window inline BEFORE any WS frame, OPEN, DATA, WINDOW, or dial (#8010 §2.1).
+        if !gate.isForeground {
+            guard let graceDeadline = backgroundGraceDeadlineMonoMs,
+                  now < graceDeadline,
+                  gate.edgeEnabled,
+                  gate.isDeviceUnlocked,
+                  gate.isAppUnlocked else {
+                let reason: String
+                if !gate.edgeEnabled {
+                    reason = "edge_disabled"
+                } else if !gate.isDeviceUnlocked || !gate.isAppUnlocked {
+                    reason = "device_locked"
+                } else {
+                    reason = "app_backgrounded"
+                }
+                backgroundGraceDeadlineMonoMs = nil
+                backgroundGraceEndsAtWallMs = nil
+                gateEpoch += 1
+                revokeAll(reason: reason, notifyRemote: true)
+                return now
+            }
+        }
 
         var expired: [(id: String, reason: String, notifyRemote: Bool)] = []
         for (id, rec) in tunnels {
@@ -263,7 +302,18 @@ public actor EdgeTunnelManager {
             .filter { $0.state == .accepted || $0.state == .opening || $0.state == .active }
             .sorted { $0.createdBootMonoMs < $1.createdBootMonoMs }
             .map { $0.makeSummary() }
-        return EdgeTunnelSnapshot(pendingRequests: pending, activeTunnels: active, lastCloseReason: lastCloseReason)
+        return EdgeTunnelSnapshot(
+            pendingRequests: pending,
+            activeTunnels: active,
+            lastCloseReason: lastCloseReason,
+            inBackgroundGrace: !gate.isForeground && backgroundGraceDeadlineMonoMs != nil && !active.isEmpty,
+            graceEndsAtWallMs: (!gate.isForeground && !active.isEmpty) ? backgroundGraceEndsAtWallMs : nil
+        )
+    }
+
+    private var canActiveTunnelOperate: Bool {
+        !invalidated && !disabledByMac && gate.edgeEnabled && gate.isDeviceUnlocked && gate.isAppUnlocked
+            && localNetwork != .denied && (gate.isForeground || backgroundGraceDeadlineMonoMs != nil)
     }
 
     private func emitSnapshot() {
@@ -300,26 +350,124 @@ public actor EdgeTunnelManager {
         let prev = disabledByMac
         disabledByMac = disabled
         if disabled && !prev {
+            approvalGateEpoch += 1
             gateEpoch += 1
+            backgroundGraceDeadlineMonoMs = nil
+            backgroundGraceEndsAtWallMs = nil
             revokeAll(reason: "edge_disabled", notifyRemote: false)
         }
     }
 
-    public func updateGate(_ next: EdgeExecutionGate) {
-        _ = assertFresh()
-        gate = next
-        if !next.canAcceptNewJob {
-            gateEpoch += 1
-            let reason: String
-            if !next.edgeEnabled {
-                reason = "edge_disabled"
-            } else if !next.isDeviceUnlocked || !next.isAppUnlocked {
-                reason = "device_locked"
-            } else {
-                reason = "app_backgrounded"
-            }
-            revokeAll(reason: reason, notifyRemote: true)
+    /// Updates execution gate with optional iOS <=25s brief-background grace deadline (`CLOCK_MONOTONIC_RAW` ms, #8010 §2.1).
+    /// - Default (`backgroundGraceDeadlineMonoMs == nil`): fail-closed immediate revocation on `!isForeground`.
+    /// - Device lock, App Lock, or Edge disabled ALWAYS revoke immediately with ZERO grace.
+    /// - Any `pending_approval`/`accepted`/`opening` requests are ALWAYS immediately rejected on `!isForeground`.
+    /// - Valid grace applies ONLY to already-`.active` tunnels and is strictly clamped to `min(provided, now + 25_000, minActiveTTL)`.
+    public func updateGate(_ next: EdgeExecutionGate, backgroundGraceDeadlineMonoMs providedGraceDeadlineMonoMs: Int64? = nil) {
+        guard let now = assertFresh() else {
+            gate = next
+            backgroundGraceDeadlineMonoMs = nil
+            backgroundGraceEndsAtWallMs = nil
+            return
         }
+        gate = next
+
+        if !next.edgeEnabled {
+            approvalGateEpoch += 1
+            gateEpoch += 1
+            backgroundGraceDeadlineMonoMs = nil
+            backgroundGraceEndsAtWallMs = nil
+            revokeAll(reason: "edge_disabled", notifyRemote: true)
+            return
+        }
+
+        if !next.isDeviceUnlocked || !next.isAppUnlocked {
+            // Zero grace on device lock or App Lock (#8010 §2.1)
+            approvalGateEpoch += 1
+            gateEpoch += 1
+            backgroundGraceDeadlineMonoMs = nil
+            backgroundGraceEndsAtWallMs = nil
+            revokeAll(reason: "device_locked", notifyRemote: true)
+            return
+        }
+
+        if !next.isForeground {
+            // Pending / accepted / opening requests NEVER survive backgrounding (#8010 §0 #1, §2.1)
+            approvalGateEpoch += 1
+            let nonActiveIds = tunnels.values
+                .filter { $0.state != .active }
+                .map { $0.request.tunnelId }
+            for id in nonActiveIds {
+                closeTunnelInternal(tunnelId: id, reason: "app_backgrounded", notifyRemote: true)
+            }
+
+            let activeRecords = tunnels.values.filter { $0.state == .active }
+            guard !activeRecords.isEmpty, let provided = providedGraceDeadlineMonoMs else {
+                backgroundGraceDeadlineMonoMs = nil
+                backgroundGraceEndsAtWallMs = nil
+                gateEpoch += 1
+                if !activeRecords.isEmpty {
+                    revokeAll(reason: "app_backgrounded", notifyRemote: true)
+                }
+                return
+            }
+
+            // Use `max` (not `min`) so a shorter sibling tunnel expiring early does not kill a longer sibling tunnel;
+            // each tunnel's individual TTL is still enforced by `assertFresh()` (#8018 #3).
+            let maxActiveTtlDeadlineMono = activeRecords
+                .map { $0.ttlStartBootMonoMs + Int64($0.ttlSec) * 1000 }
+                .max() ?? now
+            let effectiveDeadline = min(
+                provided,
+                now + EdgeTunnelConstants.backgroundGraceMaxMs,
+                maxActiveTtlDeadlineMono
+            )
+            guard effectiveDeadline > now else {
+                backgroundGraceDeadlineMonoMs = nil
+                backgroundGraceEndsAtWallMs = nil
+                gateEpoch += 1
+                revokeAll(reason: "app_backgrounded", notifyRemote: true)
+                return
+            }
+            backgroundGraceDeadlineMonoMs = effectiveDeadline
+            backgroundGraceEndsAtWallMs = wallNowMsProvider() + (effectiveDeadline - now)
+            emitSnapshot()
+            return
+        }
+
+        // Returned to foreground & unlocked before grace expired: clear grace, active tunnels continue seamlessly
+        if backgroundGraceDeadlineMonoMs != nil || backgroundGraceEndsAtWallMs != nil {
+            backgroundGraceDeadlineMonoMs = nil
+            backgroundGraceEndsAtWallMs = nil
+            emitSnapshot()
+        }
+    }
+
+    /// Immediately terminates any active brief-background grace window (called on `beginBackgroundTask` expiration
+    /// or grace timer fire, #8010 §2.1).
+    public func expireBackgroundGrace() {
+        _ = assertFresh()
+        guard !gate.isForeground else {
+            backgroundGraceDeadlineMonoMs = nil
+            backgroundGraceEndsAtWallMs = nil
+            return
+        }
+        backgroundGraceDeadlineMonoMs = nil
+        backgroundGraceEndsAtWallMs = nil
+        gateEpoch += 1
+        revokeAll(reason: "app_backgrounded", notifyRemote: true)
+    }
+
+    /// Stops ALL active & pending tunnels immediately (used by Dynamic Island / Lock Screen Stop link & Stop All, #8010 §0 #3).
+    public func stopAllTunnels(reason: String = "user_stopped") {
+        _ = assertFresh()
+        let ids = Array(tunnels.keys)
+        for id in ids {
+            stoppedTunnelIds.insert(id)
+        }
+        backgroundGraceDeadlineMonoMs = nil
+        backgroundGraceEndsAtWallMs = nil
+        revokeAll(reason: reason, notifyRemote: true)
     }
 
     public func updateNetwork(
@@ -352,6 +500,8 @@ public actor EdgeTunnelManager {
         self.wifiInfo = nextWifi
         if revoked {
             networkRevocationEpoch += 1
+            backgroundGraceDeadlineMonoMs = nil
+            backgroundGraceEndsAtWallMs = nil
             revokeAll(reason: reason, notifyRemote: true)
         }
     }
@@ -359,9 +509,12 @@ public actor EdgeTunnelManager {
     /// Permanently invalidates this tunnel manager (Mac switch, forget, disconnect). Idempotent.
     public func invalidate() {
         invalidated = true
+        approvalGateEpoch += 1
         gateEpoch += 1
         networkRevocationEpoch += 1
         pairingRevocationEpoch += 1
+        backgroundGraceDeadlineMonoMs = nil
+        backgroundGraceEndsAtWallMs = nil
         revokeAll(reason: "invalidated", notifyRemote: false)
     }
 
@@ -470,6 +623,7 @@ public actor EdgeTunnelManager {
             effectiveDnsServer: validatedDns,
             pairingEpoch: curPairing,
             networkEpoch: curNet,
+            approvalGateEpochAtCreate: approvalGateEpoch,
             gateEpochAtCreate: gateEpoch,
             netRevEpochAtCreate: networkRevocationEpoch,
             pairRevEpochAtCreate: pairingRevocationEpoch,
@@ -520,7 +674,8 @@ public actor EdgeTunnelManager {
             closeTunnelInternal(tunnelId: tunnelId, reason: "approval_expired", notifyRemote: false)
             throw EdgeFailure(.edgeExpired, localDetail: "tunnel approval request has expired")
         }
-        guard rec.gateEpochAtCreate == gateEpoch,
+        guard rec.approvalGateEpochAtCreate == approvalGateEpoch,
+              rec.gateEpochAtCreate == gateEpoch,
               rec.netRevEpochAtCreate == networkRevocationEpoch,
               rec.pairRevEpochAtCreate == pairingRevocationEpoch,
               rec.pairingEpoch == pairingEpoch,
@@ -565,6 +720,7 @@ public actor EdgeTunnelManager {
               !invalidated, !disabledByMac, gate.canAcceptNewJob,
               localNetwork != .denied,
               rec.state == .accepted,
+              rec.approvalGateEpochAtCreate == approvalGateEpoch,
               rec.gateEpochAtCreate == gateEpoch,
               rec.netRevEpochAtCreate == networkRevocationEpoch,
               rec.pairRevEpochAtCreate == pairingRevocationEpoch,
@@ -593,8 +749,12 @@ public actor EdgeTunnelManager {
             // Only narrow (never exceed what the user consented to, #7938 ①)
             rec.idleTimeoutSec = min(rec.idleTimeoutSec, serverIdle)
         }
+        // Switch `expiresAtWallMs` from the 30s approval deadline to the active tunnel TTL expiry (capped by server `expiresAt`, #7949)
+        let localPostApprovalWallExp = wallNowMsProvider() + Int64(rec.ttlSec) * 1000
         if let serverExp = reply.expiresAt, serverExp > 0 {
-            rec.expiresAtWallMs = min(rec.expiresAtWallMs, serverExp)
+            rec.expiresAtWallMs = min(localPostApprovalWallExp, serverExp)
+        } else {
+            rec.expiresAtWallMs = localPostApprovalWallExp
         }
 
         // Enforce strict wsPath == "/edge/tunnel/ws" before opening WebSocket (#7939 I3)
@@ -639,6 +799,7 @@ public actor EdgeTunnelManager {
               !invalidated, !disabledByMac, gate.canAcceptNewJob,
               localNetwork != .denied,
               rec.state == .opening,
+              rec.approvalGateEpochAtCreate == approvalGateEpoch,
               rec.gateEpochAtCreate == gateEpoch,
               rec.netRevEpochAtCreate == networkRevocationEpoch,
               rec.pairRevEpochAtCreate == pairingRevocationEpoch,
@@ -892,8 +1053,7 @@ public actor EdgeTunnelManager {
         expectedPairRev: Int
     ) -> Bool {
         guard assertFresh() != nil,
-              !invalidated, !disabledByMac, gate.canAcceptNewJob,
-              localNetwork != .denied,
+              canActiveTunnelOperate,
               gateEpoch == expectedGate,
               networkRevocationEpoch == expectedNetRev,
               pairingRevocationEpoch == expectedPairRev,
@@ -995,8 +1155,7 @@ public actor EdgeTunnelManager {
               let rec = tunnels[tunnelId],
               rec.instanceId == instanceId,
               rec.state == .active,
-              !invalidated, !disabledByMac, gate.canAcceptNewJob,
-              localNetwork != .denied,
+              canActiveTunnelOperate,
               gateEpoch == expectedGate,
               networkRevocationEpoch == expectedNetRev,
               pairingRevocationEpoch == expectedPairRev,
@@ -1407,6 +1566,10 @@ public actor EdgeTunnelManager {
         ws?.close(code: wsCloseCode, reason: reason)
 
         rec.state = .closed
+        if !tunnels.values.contains(where: { $0.state == .active }) {
+            backgroundGraceDeadlineMonoMs = nil
+            backgroundGraceEndsAtWallMs = nil
+        }
         stopSweepTimerIfIdle()
         emitSnapshot()
 

@@ -39,6 +39,9 @@ public enum EdgeTunnelConstants {
     public static let maxTtlSec = 900
     public static let minIdleTimeoutSec = 30
     public static let maxIdleTimeoutSec = 600
+    /// Hard maximum brief-background grace window on iOS when `beginBackgroundTask` succeeds (#8010 §2.1).
+    public static let backgroundGraceMaxSec = 25
+    public static let backgroundGraceMaxMs: Int64 = 25_000
 }
 
 // MARK: - Control-Plane Wire Types (Non-Secret SSE & Phone-Only Routes, Rev 5 §1.2 & §3.2)
@@ -239,15 +242,46 @@ public struct EdgeTunnelSnapshot: Sendable, Equatable {
     public let pendingRequests: [EdgeTunnelOpenRequest]
     public let activeTunnels: [EdgeTunnelSummary]
     public let lastCloseReason: String?
+    public let inBackgroundGrace: Bool
+    public let graceEndsAtWallMs: Int64?
 
     public init(
         pendingRequests: [EdgeTunnelOpenRequest] = [],
         activeTunnels: [EdgeTunnelSummary] = [],
-        lastCloseReason: String? = nil
+        lastCloseReason: String? = nil,
+        inBackgroundGrace: Bool = false,
+        graceEndsAtWallMs: Int64? = nil
     ) {
         self.pendingRequests = pendingRequests
         self.activeTunnels = activeTunnels
         self.lastCloseReason = lastCloseReason
+        self.inBackgroundGrace = inBackgroundGrace
+        self.graceEndsAtWallMs = graceEndsAtWallMs
+    }
+}
+
+/// Pure, testable idle-timer hold controller for `UIApplication.shared.isIdleTimerDisabled` (#8010 §2.2).
+/// Transitions only on state change and unconditionally restores `false` when active tunnels empty,
+/// app leaves foreground, or coordinator tears down.
+public struct EdgeTunnelIdleTimerController {
+    public private(set) var isHeld: Bool = false
+    private let setDisabled: (Bool) -> Void
+
+    public init(setDisabled: @escaping (Bool) -> Void) {
+        self.setDisabled = setDisabled
+    }
+
+    public mutating func reconcile(keepScreenAwake: Bool, isForeground: Bool, hasActiveTunnels: Bool) {
+        let shouldHold = keepScreenAwake && isForeground && hasActiveTunnels
+        guard shouldHold != isHeld else { return }
+        isHeld = shouldHold
+        setDisabled(shouldHold)
+    }
+
+    public mutating func release() {
+        guard isHeld else { return }
+        isHeld = false
+        setDisabled(false)
     }
 }
 

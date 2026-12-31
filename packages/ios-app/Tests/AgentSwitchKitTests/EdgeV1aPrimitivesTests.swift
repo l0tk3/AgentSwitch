@@ -1179,6 +1179,185 @@ final class EdgeV1aPrimitivesTests: XCTestCase {
         }
     }
 
+    // MARK: - 15. RFC 6066 IP-Literal TLS SNI Omission (#8010 §2.4)
+
+    func testIsIpLiteralAndMakeTLSOptionsOmitsSniForIpLiterals() async throws {
+        // IPv4, IPv6, bracketed IPv6, IPv6 with zone -> true
+        XCTAssertTrue(EdgeSSRF.isIpLiteral("127.0.0.1"))
+        XCTAssertTrue(EdgeSSRF.isIpLiteral("192.168.31.10"))
+        XCTAssertTrue(EdgeSSRF.isIpLiteral("::1"))
+        XCTAssertTrue(EdgeSSRF.isIpLiteral("fd00::10"))
+        XCTAssertTrue(EdgeSSRF.isIpLiteral("[fd00::10]"))
+        XCTAssertTrue(EdgeSSRF.isIpLiteral("fe80::1%en0"))
+
+        // Hostnames & invalid strings -> false
+        XCTAssertFalse(EdgeSSRF.isIpLiteral("example.com"))
+        XCTAssertFalse(EdgeSSRF.isIpLiteral("nas.local"))
+        XCTAssertFalse(EdgeSSRF.isIpLiteral("192.168.1.999"))
+        XCTAssertFalse(EdgeSSRF.isIpLiteral(""))
+
+        // Capture real TLS ClientHello bytes from NWConnection with `EdgeFieldClient.makeTLSOptions`:
+        // 1) sniHost = "127.0.0.1" MUST NOT contain ASCII "127.0.0.1" (RFC 6066 §3)
+        // 2) sniHost = "lan-host.example" MUST contain ASCII "lan-host.example"
+        func captureClientHello(sniHost: String) async throws -> Data {
+            let listener = try NWListener(using: .tcp)
+            let q = DispatchQueue(label: "test.sni.capture.\(sniHost)")
+            let portBox = OSAllocatedUnfairLock<UInt16>(initialState: 0)
+            let readySem = DispatchSemaphore(value: 0)
+            let helloBox = OSAllocatedUnfairLock<Data>(initialState: Data())
+            let gotHello = OSAllocatedUnfairLock<CheckedContinuation<Data, Never>?>(initialState: nil)
+
+            listener.stateUpdateHandler = { st in
+                if case .ready = st {
+                    portBox.withLock { $0 = listener.port?.rawValue ?? 0 }
+                    readySem.signal()
+                }
+            }
+            listener.newConnectionHandler = { conn in
+                conn.start(queue: q)
+                conn.receive(minimumIncompleteLength: 1, maximumLength: 4096) { data, _, _, _ in
+                    let bytes = data ?? Data()
+                    let cont = gotHello.withLock { c -> CheckedContinuation<Data, Never>? in
+                        helloBox.withLock { $0 = bytes }
+                        let out = c
+                        c = nil
+                        return out
+                    }
+                    cont?.resume(returning: bytes)
+                    conn.cancel()
+                }
+            }
+            listener.start(queue: q)
+            defer { listener.cancel() }
+            XCTAssertEqual(readySem.wait(timeout: .now() + 3), .success)
+            let port = portBox.withLock { $0 }
+
+            let observed = LockedBox<String?>(nil)
+            let trustErr = LockedBox<EdgeFailure?>(nil)
+            let tlsOpts = EdgeFieldClient.makeTLSOptions(
+                sniHost: sniHost,
+                expectedPin: nil,
+                allowSelfSignedForTests: true,
+                observedIdentity: observed,
+                trustFailure: trustErr,
+                verifyQueue: q
+            )
+            let params = EdgeFieldClient.makeFieldTLSParameters(tlsOptions: tlsOpts, requireWifi: false)
+            let client = NWConnection(host: NWEndpoint.Host("127.0.0.1"), port: NWEndpoint.Port(rawValue: port)!, using: params)
+            defer { client.cancel() }
+
+            return await withCheckedContinuation { cont in
+                let already = gotHello.withLock { c -> Data? in
+                    let existing = helloBox.withLock { $0 }
+                    if !existing.isEmpty { return existing }
+                    c = cont
+                    return nil
+                }
+                if let already {
+                    cont.resume(returning: already)
+                    return
+                }
+                client.start(queue: q)
+            }
+        }
+
+        let helloIp = try await captureClientHello(sniHost: "127.0.0.1")
+        XCTAssertGreaterThan(helloIp.count, 40, "Expected valid TLS ClientHello bytes")
+        XCTAssertNil(helloIp.range(of: Data("127.0.0.1".utf8)), "TLS ClientHello MUST NOT carry IP literal in SNI (RFC 6066)")
+
+        let helloDns = try await captureClientHello(sniHost: "lan-host.example")
+        XCTAssertNotNil(helloDns.range(of: Data("lan-host.example".utf8)), "TLS ClientHello MUST still send DNS hostname in SNI")
+
+        // 3) End-to-end pinned self-signed TLS handshake against literal IP 127.0.0.1 succeeds without IP SNI (#8010 §2.5 #6)
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("edge-ip-tls-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let keyPath = tmpDir.appendingPathComponent("key.pem").path
+        let certPath = tmpDir.appendingPathComponent("cert.pem").path
+        let derPath = tmpDir.appendingPathComponent("cert.der").path
+        let p12Path = tmpDir.appendingPathComponent("id.p12").path
+        let openssl = Process()
+        openssl.executableURL = URL(fileURLWithPath: "/usr/bin/openssl")
+        openssl.arguments = [
+            "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+            "-keyout", keyPath, "-out", certPath, "-days", "1",
+            "-subj", "/CN=127.0.0.1",
+            "-addext", "subjectAltName=IP:127.0.0.1"
+        ]
+        try openssl.run()
+        openssl.waitUntilExit()
+        guard openssl.terminationStatus == 0 else { return }
+
+        let toDer = Process()
+        toDer.executableURL = URL(fileURLWithPath: "/usr/bin/openssl")
+        toDer.arguments = ["x509", "-in", certPath, "-outform", "DER", "-out", derPath]
+        try toDer.run()
+        toDer.waitUntilExit()
+        let certDer = try Data(contentsOf: URL(fileURLWithPath: derPath))
+        let expectedPin = "tls_sha256:" + EdgeCanonical.sha256Hex(certDer)
+
+        let toP12 = Process()
+        toP12.executableURL = URL(fileURLWithPath: "/usr/bin/openssl")
+        toP12.arguments = ["pkcs12", "-export", "-inkey", keyPath, "-in", certPath, "-out", p12Path, "-passout", "pass:testpass"]
+        try toP12.run()
+        toP12.waitUntilExit()
+        let p12Data = try Data(contentsOf: URL(fileURLWithPath: p12Path))
+        var imported: CFArray?
+        let status = SecPKCS12Import(p12Data as CFData, [kSecImportExportPassphrase as String: "testpass"] as CFDictionary, &imported)
+        if status == errSecSuccess,
+           let items = imported as? [[String: Any]],
+           let identity = items.first?[kSecImportItemIdentity as String],
+           let secIdentity = sec_identity_create(identity as! SecIdentity) {
+            let serverTls = NWProtocolTLS.Options()
+            sec_protocol_options_set_local_identity(serverTls.securityProtocolOptions, secIdentity)
+            let serverParams = NWParameters(tls: serverTls, tcp: NWProtocolTCP.Options())
+            serverParams.requiredLocalEndpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: .any)
+            let tlsListener = try NWListener(using: serverParams)
+            let serverQueue = DispatchQueue(label: "test.ip.tls.server")
+            let portBox = OSAllocatedUnfairLock<UInt16>(initialState: 0)
+            let sem = DispatchSemaphore(value: 0)
+            tlsListener.stateUpdateHandler = { st in
+                if case .ready = st {
+                    portBox.withLock { $0 = tlsListener.port?.rawValue ?? 0 }
+                    sem.signal()
+                }
+            }
+            tlsListener.newConnectionHandler = { conn in
+                conn.start(queue: serverQueue)
+                conn.send(content: Data("OK\n".utf8), completion: .contentProcessed { _ in
+                    conn.cancel()
+                })
+            }
+            tlsListener.start(queue: serverQueue)
+            defer { tlsListener.cancel() }
+            XCTAssertEqual(sem.wait(timeout: .now() + 3), .success)
+            let tlsPort = Int(portBox.withLock { $0 })
+
+            let observed = LockedBox<String?>(nil)
+            let trustErr = LockedBox<EdgeFailure?>(nil)
+            let clientQueue = DispatchQueue(label: "test.ip.tls.client")
+            let tlsOpts = EdgeFieldClient.makeTLSOptions(
+                sniHost: "127.0.0.1",
+                expectedPin: expectedPin,
+                allowSelfSignedForTests: true,
+                observedIdentity: observed,
+                trustFailure: trustErr,
+                verifyQueue: clientQueue
+            )
+            let clientParams = EdgeFieldClient.makeFieldTLSParameters(tlsOptions: tlsOpts, requireWifi: false)
+            let conn = NWConnection(host: NWEndpoint.Host("127.0.0.1"), port: NWEndpoint.Port(rawValue: UInt16(tlsPort))!, using: clientParams)
+            defer { conn.cancel() }
+            try await EdgeFieldClient.waitForReady(
+                conn: conn,
+                queue: clientQueue,
+                deadline: ContinuousClock.now + .seconds(3),
+                trustFailure: trustErr
+            )
+            XCTAssertNil(trustErr.withLock { $0 })
+            XCTAssertEqual(observed.withLock { $0 }, expectedPin, "Pinned self-signed TLS to literal IP 127.0.0.1 must succeed without IP SNI")
+        }
+    }
+
     private static func countOpenFDs() -> Int {
         var count = 0
         for fd in Int32(0)..<Int32(256) {

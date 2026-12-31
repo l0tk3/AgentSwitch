@@ -34,7 +34,7 @@ struct EdgeTunnelBanner: View {
                         onStop(t.tunnelId)
                     }
                 } label: {
-                    Text(tunnels.count > 1 ? "Stop All" : "Stop")
+                    Text(tunnels.count > 1 ? "全部停止" : "停止")
                         .font(look.isClassic ? .caption.weight(.semibold) : .system(size: 12, weight: .semibold, design: .monospaced))
                         .padding(.horizontal, 10)
                         .padding(.vertical, 5)
