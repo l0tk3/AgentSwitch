@@ -582,14 +582,19 @@ class AndroidReleaseClient(
         if (Files.isSymbolicLink(updatesDir.toPath())) {
             throw AndroidReleaseUpdate.UpdateException.InvalidApk("Unsafe updates directory.")
         }
-        if (!updatesDir.exists() && !updatesDir.mkdirs()) {
-            throw AndroidReleaseUpdate.UpdateException.InvalidApk("Unable to create updates directory.")
-        }
-        val expectedSha256 = resolveExpectedSha256(offer, userAgentVersion)
-        val targetFile = AndroidReleaseUpdate.apkFileFor(updatesDir, offer.version)
 
+        // Hold updatesDir BEFORE mkdirs() and resolving SHA256SUMS.txt so concurrent `Settings › Storage` cache
+        // clears cannot move app-updates aside while checksum resolution is in flight (review #7781).
         PhoneStorage.hold(updatesDir)
         try {
+            if (Files.isSymbolicLink(updatesDir.toPath())) {
+                throw AndroidReleaseUpdate.UpdateException.InvalidApk("Unsafe updates directory.")
+            }
+            if (!updatesDir.exists() && !updatesDir.mkdirs()) {
+                throw AndroidReleaseUpdate.UpdateException.InvalidApk("Unable to create updates directory.")
+            }
+            val expectedSha256 = resolveExpectedSha256(offer, userAgentVersion)
+            val targetFile = AndroidReleaseUpdate.apkFileFor(updatesDir, offer.version)
             // Reuse a previously verified APK on disk if intact and matching expected SHA-256.
             if (targetFile.exists()) {
                 if (verifyStagedFileSync(updatesDir, targetFile, expectedSha256, offer.apkSize)) {
@@ -688,6 +693,7 @@ class AndroidReleaseClient(
                     throw AndroidReleaseUpdate.UpdateException.ChecksumMismatch(expected = expectedSha256, actual = actualSha256)
                 }
                 AndroidReleaseUpdate.verifyApkArchive(tempFile, policy.maxApkBytes)
+                currentCoroutineContext().ensureActive()
 
                 if (Files.isSymbolicLink(targetFile.toPath())) {
                     runCatching { targetFile.delete() }
@@ -701,12 +707,16 @@ class AndroidReleaseClient(
                 AndroidReleaseUpdate.DownloadedApk(offer.version, targetFile, expectedSha256, downloaded)
             } catch (e: AndroidReleaseUpdate.UpdateException) {
                 runCatching { tempFile.delete() }
+                currentCoroutineContext().ensureActive()
                 throw e
             } catch (e: CancellationException) {
                 runCatching { tempFile.delete() }
                 throw e
             } catch (e: Throwable) {
                 runCatching { tempFile.delete() }
+                // Cancelling an active OkHttp read throws IOException("Canceled" / "Socket closed") before the next
+                // loop check: always rethrow CancellationException when the coroutine is no longer active (#7780).
+                currentCoroutineContext().ensureActive()
                 throw AndroidReleaseUpdate.UpdateException.Network(
                     "Download failed: ${e.message ?: e.javaClass.simpleName}",
                     e,
@@ -779,10 +789,12 @@ class AndroidReleaseClient(
             }
             code to out.toByteArray()
         } catch (e: AndroidReleaseUpdate.UpdateException) {
+            currentCoroutineContext().ensureActive()
             throw e
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            currentCoroutineContext().ensureActive()
             throw AndroidReleaseUpdate.UpdateException.Network("Network error: ${e.message ?: e.javaClass.simpleName}", e)
         } finally {
             withContext(NonCancellable + Dispatchers.IO) { runCatching { response.close() } }
@@ -811,6 +823,7 @@ class AndroidReleaseClient(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                currentCoroutineContext().ensureActive()
                 throw AndroidReleaseUpdate.UpdateException.Network("Network error: ${e.message ?: e.javaClass.simpleName}", e)
             }
             if (response.code in REDIRECT_CODES) {
@@ -863,6 +876,11 @@ private suspend fun <T> cancelling(call: Call, block: suspend () -> T): T = coro
     }
     try {
         block()
+    } catch (e: IOException) {
+        // OkHttp can resume a blocked read with HTTP/2 CANCEL after the parent job is cancelled.
+        // Preserve coroutine cancellation while still surfacing real peer resets on active jobs (#7782).
+        currentCoroutineContext().ensureActive()
+        throw e
     } finally {
         done.set(true)
         guard.cancel()

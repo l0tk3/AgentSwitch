@@ -477,7 +477,7 @@ internal fun AboutPage(open: (SettingsRoute) -> Unit) {
                             val version = updater.stagedVersion ?: availVersion ?: ""
                             if (updater.signatureMismatch) {
                                 NoteRow(
-                                    "Signature differs from this build (e.g. debug → release). Uninstall this build first, then install v$version from GitHub Releases.",
+                                    "Signature differs from this build (e.g. debug → release). Uninstall this build first (this clears paired Macs and local data), then install v$version from GitHub Releases.",
                                     color = Theme.waiting,
                                 )
                                 offer?.releaseUrl?.let { url ->

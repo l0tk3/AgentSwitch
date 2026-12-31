@@ -541,12 +541,17 @@ class AndroidReleaseUpdateTests {
                     throw e
                 }
             }
-            started.await()
+            kotlinx.coroutines.withTimeout(5_000L) {
+                started.await()
+                while (updatesDir.listFiles().orEmpty().none { it.name.endsWith(".partial") && it.length() >= 4096L }) {
+                    kotlinx.coroutines.delay(5L)
+                }
+            }
             // While download is active, PhoneStorage.clear must NOT delete updatesDir.
             PhoneStorage.clear(PhoneStorage.folders(PhoneStorage.Part.Temporary, caches))
             assertTrue(updatesDir.isDirectory)
 
-            // Cancel download: partial file must be cleaned up and PhoneStorage hold released.
+            // Cancel download: MUST throw CancellationException (never UpdateException.Network), clean partial, release hold.
             job.cancelAndJoin()
             releaseStream.complete(Unit)
             assertTrue(caughtCancellation)
@@ -557,6 +562,117 @@ class AndroidReleaseUpdateTests {
             assertTrue(PhoneStorage.bytes(PhoneStorage.folders(PhoneStorage.Part.Temporary, caches)) >= 128L)
             PhoneStorage.clear(PhoneStorage.folders(PhoneStorage.Part.Temporary, caches))
             assertFalse(updatesDir.exists())
+        } finally {
+            server.close()
+        }
+    }
+
+    @Test
+    fun clearTemporaryCacheDuringSumsFetchDoesNotRaceWithDownload() = runBlocking {
+        val (server, okClient, policy) = tlsServer()
+        try {
+            val apkBytes = fakeApkBytes()
+            val hash = sha256(apkBytes)
+            val base = server.url("").toString().trimEnd('/')
+            val caches = File(tempDir, "race-caches").apply { mkdirs() }
+            val updatesDir = File(caches, AndroidReleaseUpdate.UPDATES_DIR_NAME)
+
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    if (request.target.endsWith("/SHA256SUMS.txt")) {
+                        // Simulate user running Settings › Storage › Clear Caches while SHA256SUMS.txt is in flight.
+                        PhoneStorage.clear(PhoneStorage.folders(PhoneStorage.Part.Temporary, caches))
+                        return MockResponse.Builder().code(200).body("$hash  AgentSwitch-android.apk\n").build()
+                    }
+                    if (request.target.endsWith("/AgentSwitch-android.apk")) {
+                        PhoneStorage.clear(PhoneStorage.folders(PhoneStorage.Part.Temporary, caches))
+                        return MockResponse.Builder()
+                            .code(200)
+                            .addHeader("Content-Length", apkBytes.size.toString())
+                            .body(okio.Buffer().write(apkBytes))
+                            .build()
+                    }
+                    return MockResponse.Builder().code(404).build()
+                }
+            }
+
+            val offer = AndroidReleaseUpdate.Offer(
+                version = "1.8.8",
+                apkUrl = "$base/l0tk3/AgentSwitch/releases/download/v1.8.8/AgentSwitch-android.apk",
+                apkSize = apkBytes.size.toLong(),
+                apiDigestSha256 = hash,
+                checksumsUrl = "$base/l0tk3/AgentSwitch/releases/download/v1.8.8/SHA256SUMS.txt",
+                notes = null,
+                publishedAt = null,
+                releaseUrl = "$base/l0tk3/AgentSwitch/releases/tag/v1.8.8",
+            )
+            val client = AndroidReleaseClient(okClient, policy)
+            val downloaded = client.downloadVerified(offer, updatesDir)
+            assertTrue(downloaded.file.isFile)
+            assertEquals(hash, downloaded.sha256)
+            assertTrue(client.verifyStagedFile(updatesDir, downloaded.file, hash, apkBytes.size.toLong()))
+        } finally {
+            server.close()
+        }
+    }
+
+    @Test
+    fun midReadCancellationAlwaysThrowsCancellationExceptionNotNetworkError() = runBlocking {
+        val (server, okClient, policy) = tlsServer()
+        try {
+            val base = server.url("").toString().trimEnd('/')
+            val hash = "a".repeat(64)
+            val chunkSent = CompletableDeferred<Unit>()
+            val finishBody = CompletableDeferred<Unit>()
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse = when {
+                    request.target.endsWith("/SHA256SUMS.txt") ->
+                        MockResponse.Builder().code(200).body("$hash  AgentSwitch-android.apk\n").build()
+                    request.target.endsWith("/AgentSwitch-android.apk") -> MockResponse.Builder()
+                        .code(200)
+                        .body(
+                            object : MockResponseBody {
+                                override val contentLength: Long = -1L
+                                override fun writeTo(sink: BufferedSink) {
+                                    sink.write(ByteArray(2048) { 7 })
+                                    sink.flush()
+                                    chunkSent.complete(Unit)
+                                    runBlocking { finishBody.await() }
+                                }
+                            },
+                        )
+                        .build()
+                    else -> MockResponse.Builder().code(404).build()
+                }
+            }
+            val updatesDir = File(tempDir, "cancel-read")
+            val offer = AndroidReleaseUpdate.Offer(
+                version = "1.8.8",
+                apkUrl = "$base/l0tk3/AgentSwitch/releases/download/v1.8.8/AgentSwitch-android.apk",
+                apkSize = null,
+                apiDigestSha256 = hash,
+                checksumsUrl = "$base/l0tk3/AgentSwitch/releases/download/v1.8.8/SHA256SUMS.txt",
+                notes = null,
+                publishedAt = null,
+                releaseUrl = "$base/l0tk3/AgentSwitch/releases/tag/v1.8.8",
+            )
+            val client = AndroidReleaseClient(okClient, policy)
+            var caught: Throwable? = null
+            val dl = launch {
+                try {
+                    client.downloadVerified(offer, updatesDir)
+                } catch (t: Throwable) {
+                    caught = t
+                    throw t
+                }
+            }
+            chunkSent.await()
+            // Wait briefly so the reader is actively blocked inside input.read(buf) when cancelled.
+            kotlinx.coroutines.delay(50)
+            dl.cancelAndJoin()
+            finishBody.complete(Unit)
+            assertIs<CancellationException>(caught, "Expected CancellationException, got $caught")
+            assertEquals(emptyList(), updatesDir.listFiles().orEmpty().toList())
         } finally {
             server.close()
         }

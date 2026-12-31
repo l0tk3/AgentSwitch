@@ -98,15 +98,15 @@ class SystemApkInstaller(context: Context) : AndroidApkInstaller {
     override fun inspectArchive(apkFile: File): ApkArchiveInspection? = try {
         val pm = appContext.packageManager
         val archiveInfo = packageArchiveInfo(pm, apkFile.path) ?: return null
-        val archiveCerts = signingCertDigests(archiveInfo)
-        val installedCerts = try {
-            signingCertDigests(installedPackageInfo(pm, appContext.packageName))
+        val archiveCert = currentSingleSignerDigest(archiveInfo)
+        val installedCert = try {
+            currentSingleSignerDigest(installedPackageInfo(pm, appContext.packageName))
         } catch (_: Exception) {
-            emptySet()
+            null
         }
         val sigCheck = when {
-            installedCerts.isEmpty() || archiveCerts.isEmpty() -> ApkSignatureCheck.Unknown
-            installedCerts.intersect(archiveCerts).isNotEmpty() -> ApkSignatureCheck.Compatible
+            installedCert == null || archiveCert == null -> ApkSignatureCheck.Unknown
+            AndroidReleaseUpdate.constantTimeEqualsHex(installedCert, archiveCert) -> ApkSignatureCheck.Compatible
             else -> ApkSignatureCheck.Mismatch
         }
         ApkArchiveInspection(
@@ -160,18 +160,13 @@ class SystemApkInstaller(context: Context) : AndroidApkInstaller {
             pm.getPackageInfo(packageName, PackageManager.GET_SIGNING_CERTIFICATES)
         }
 
-    private fun signingCertDigests(info: PackageInfo?): Set<String> {
-        val signingInfo = info?.signingInfo ?: return emptySet()
-        val sigs = buildList {
-            signingInfo.apkContentsSigners?.let { addAll(it) }
-            if (signingInfo.hasPastSigningCertificates()) {
-                signingInfo.signingCertificateHistory?.let { addAll(it) }
-            }
-        }
-        if (sigs.isEmpty()) return emptySet()
-        return sigs.mapTo(LinkedHashSet()) { sig ->
-            AndroidReleaseUpdate.sha256Hex(sig.toByteArray())
-        }
+    /** Extracts the single current APK signer SHA-256 digest (matches CI's fixed single-signer policy; #7779). */
+    private fun currentSingleSignerDigest(info: PackageInfo?): String? {
+        val signingInfo = info?.signingInfo ?: return null
+        if (signingInfo.hasMultipleSigners()) return null
+        val signers = signingInfo.apkContentsSigners
+        if (signers == null || signers.size != 1) return null
+        return AndroidReleaseUpdate.sha256Hex(signers[0].toByteArray())
     }
 }
 
@@ -422,6 +417,10 @@ class AndroidAppUpdater(
             error = "App cache directory is unavailable."
             return
         }
+        val inst = installer ?: run {
+            error = "Package installer is unavailable."
+            return
+        }
         if (phase == Phase.Downloading || phase == Phase.Verifying || installing) return
         checkJob?.cancel()
         checkJob = null
@@ -445,15 +444,15 @@ class AndroidAppUpdater(
                 }
                 if (myOp != op) return@launch
 
-                val inspection = withContext(Dispatchers.IO) { installer?.inspectArchive(downloaded.file) }
+                val inspection = withContext(Dispatchers.IO) { inst.inspectArchive(downloaded.file) }
                 if (myOp != op) return@launch
 
-                val archiveProblem = validateInspection(inspection, currentOffer.version)
-                if (archiveProblem != null) {
+                val verdict = evaluateInspection(inspection, currentOffer.version)
+                if (verdict is InspectionVerdict.Rejected) {
                     withContext(Dispatchers.IO) { runCatching { downloaded.file.delete() } }
                     clearStaged()
                     progress = null
-                    error = archiveProblem
+                    error = verdict.reason
                     phase = Phase.Available
                     return@launch
                 }
@@ -461,7 +460,7 @@ class AndroidAppUpdater(
                 stagedVersion = downloaded.version
                 stagedFile = downloaded.file
                 stagedSha256 = downloaded.sha256
-                signatureMismatch = inspection?.signature == ApkSignatureCheck.Mismatch
+                signatureMismatch = verdict is InspectionVerdict.SignatureMismatch
                 progress = null
                 error = null
                 phase = Phase.Ready
@@ -525,21 +524,23 @@ class AndroidAppUpdater(
 
                 val inspection = withContext(Dispatchers.IO) { inst.inspectArchive(file) }
                 if (myOp != op) return@launch
-                val archiveProblem = validateInspection(inspection, version)
-                if (archiveProblem != null) {
-                    withContext(Dispatchers.IO) { runCatching { file.delete() } }
-                    clearStaged()
-                    autoInstallAfterPermission = false
-                    phase = if (offer != null) Phase.Available else Phase.Failed
-                    error = archiveProblem
-                    return@launch
-                }
-                if (inspection?.signature == ApkSignatureCheck.Mismatch) {
-                    signatureMismatch = true
-                    autoInstallAfterPermission = false
-                    phase = Phase.Ready
-                    error = null
-                    return@launch
+                when (val verdict = evaluateInspection(inspection, version)) {
+                    is InspectionVerdict.Rejected -> {
+                        withContext(Dispatchers.IO) { runCatching { file.delete() } }
+                        clearStaged()
+                        autoInstallAfterPermission = false
+                        phase = if (offer != null) Phase.Available else Phase.Failed
+                        error = verdict.reason
+                        return@launch
+                    }
+                    InspectionVerdict.SignatureMismatch -> {
+                        signatureMismatch = true
+                        autoInstallAfterPermission = false
+                        phase = Phase.Ready
+                        error = null
+                        return@launch
+                    }
+                    InspectionVerdict.Compatible -> Unit
                 }
 
                 if (!inst.canRequestPackageInstalls()) {
@@ -591,18 +592,37 @@ class AndroidAppUpdater(
         }
     }
 
-    private fun validateInspection(inspection: ApkArchiveInspection?, expectedVersion: String): String? {
-        if (inspection == null) return null
-        if (inspection.packageName != null && inspection.packageName != expectedPackageName) {
-            return "Downloaded APK package ID (${inspection.packageName}) does not match AgentSwitch."
+    private sealed class InspectionVerdict {
+        data object Compatible : InspectionVerdict()
+        data object SignatureMismatch : InspectionVerdict()
+        data class Rejected(val reason: String) : InspectionVerdict()
+    }
+
+    /** Fail-closed APK archive validation shared by post-download and pre-install checks (review #7779). */
+    private fun evaluateInspection(inspection: ApkArchiveInspection?, expectedVersion: String): InspectionVerdict {
+        if (inspection == null) {
+            return InspectionVerdict.Rejected("Unable to inspect the downloaded APK archive.")
         }
-        if (inspection.versionName != null && inspection.versionName != expectedVersion) {
-            return "Downloaded APK version (${inspection.versionName}) does not match v$expectedVersion."
+        val pkg = inspection.packageName?.takeIf { it.isNotBlank() }
+            ?: return InspectionVerdict.Rejected("Downloaded APK is missing package ID metadata.")
+        if (pkg != expectedPackageName) {
+            return InspectionVerdict.Rejected("Downloaded APK package ID ($pkg) does not match AgentSwitch.")
         }
-        if (inspection.versionCode != null && inspection.versionCode <= currentVersionCode) {
-            return "Downloaded APK build (${inspection.versionCode}) is not newer than this build ($currentVersionCode)."
+        val verName = inspection.versionName?.takeIf { it.isNotBlank() }
+            ?: return InspectionVerdict.Rejected("Downloaded APK is missing version name metadata.")
+        if (verName != expectedVersion) {
+            return InspectionVerdict.Rejected("Downloaded APK version ($verName) does not match v$expectedVersion.")
         }
-        return null
+        val verCode = inspection.versionCode
+            ?: return InspectionVerdict.Rejected("Downloaded APK is missing build version metadata.")
+        if (verCode <= currentVersionCode) {
+            return InspectionVerdict.Rejected("Downloaded APK build ($verCode) is not newer than this build ($currentVersionCode).")
+        }
+        return when (inspection.signature) {
+            ApkSignatureCheck.Compatible -> InspectionVerdict.Compatible
+            ApkSignatureCheck.Mismatch -> InspectionVerdict.SignatureMismatch
+            ApkSignatureCheck.Unknown -> InspectionVerdict.Rejected("Unable to verify the downloaded APK signing certificate.")
+        }
     }
 
     private fun clearStaged() {

@@ -244,6 +244,57 @@ class AndroidAppUpdaterTest {
     }
 
     @Test
+    fun failsClosedOnIncompleteArchiveInspectionOrUnknownSignerBeforeAndAfterPermission() = run { scope ->
+        val good = ApkArchiveInspection("com.agentswitch.android", "1.8.8", 88L, ApkSignatureCheck.Compatible)
+        val badInspections: List<ApkArchiveInspection?> = listOf(
+            null,
+            good.copy(packageName = null),
+            good.copy(versionName = null),
+            good.copy(versionCode = null),
+            good.copy(signature = ApkSignatureCheck.Unknown),
+        )
+        val offer = sampleOffer()
+
+        for ((idx, bad) in badInspections.withIndex()) {
+            val client = FakeClient(onCheck = { AndroidReleaseUpdate.CheckOutcome.UpdateAvailable(offer) })
+            val installer = FakeInstaller(canInstall = true, inspection = bad)
+            val dir = File(tempDir, "fail-closed-$idx")
+            val updater = AndroidAppUpdater("1.8.7", 87L, "com.agentswitch.android", scope, dir, installer, client = client)
+            updater.check(manual = true)
+            until { updater.phase == AndroidAppUpdater.Phase.Available }
+            updater.download()
+            until { updater.phase == AndroidAppUpdater.Phase.Available && updater.error != null }
+            assertNull(updater.stagedFile)
+            assertFalse(File(dir, "AgentSwitch-1.8.8.apk").exists())
+            updater.install()
+            yield()
+            assertEquals(0, installer.launched.size)
+        }
+
+        // Also fail closed when inspection degrades to null or Unknown after returning from Unknown Sources settings.
+        for ((idx, degraded) in listOf(null, good.copy(signature = ApkSignatureCheck.Unknown)).withIndex()) {
+            val client = FakeClient(onCheck = { AndroidReleaseUpdate.CheckOutcome.UpdateAvailable(offer) })
+            val installer = FakeInstaller(canInstall = false, inspection = good)
+            val dir = File(tempDir, "fail-closed-return-$idx")
+            val updater = AndroidAppUpdater("1.8.7", 87L, "com.agentswitch.android", scope, dir, installer, client = client)
+            updater.check(manual = true)
+            until { updater.phase == AndroidAppUpdater.Phase.Available }
+            updater.download()
+            until { updater.phase == AndroidAppUpdater.Phase.Ready }
+            updater.install()
+            until { !updater.installing && updater.phase == AndroidAppUpdater.Phase.NeedsInstallPermission }
+
+            installer.inspection = degraded
+            installer.canInstall = true
+            updater.onResume()
+            until { !updater.installing && updater.phase == AndroidAppUpdater.Phase.Available }
+            assertNotNull(updater.error)
+            assertNull(updater.stagedFile)
+            assertEquals(0, installer.launched.size)
+        }
+    }
+
+    @Test
     fun silentThrottleBackoffAndRaceCancellationSafety() = run { scope ->
         var now = 1_000_000L
         var persisted: Long? = null

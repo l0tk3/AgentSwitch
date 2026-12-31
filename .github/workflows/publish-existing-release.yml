@@ -24,6 +24,7 @@ jobs:
       actions: read
     steps:
       - name: Verify source builds and tag
+        id: source
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -40,10 +41,31 @@ jobs:
           test "$(jq -r .head_branch run.json)" = "$RELEASE_TAG"
           test "$(jq -r .head_sha run.json)" = "$(gh api "repos/$GH_REPO/commits/$RELEASE_TAG" --jq .sha)"
           gh api "repos/$GH_REPO/actions/runs/$SOURCE_RUN/jobs?per_page=100" > jobs.json
+          # On version tags the iOS simulator job is intentionally skipped. It still appears in the jobs API.
+          # Verify the identity and conclusion of every required build, not just a count of successful jobs.
           jq -e '
-            [.jobs[] | select(.name != "Publish GitHub Release")] as $jobs |
-            ($jobs | length == 6) and all($jobs[]; .conclusion == "success")
+            [
+              "daemon · typecheck, vitest, build",
+              "secret-gate · pytest",
+              "Linux runtime · x86_64",
+              "Linux runtime · aarch64",
+              "macOS · swift test & AgentSwitch.app",
+              "Android · kit tests, app tests, debug and release builds"
+            ] as $required |
+            [.jobs[] | select(.name != "Publish GitHub Release")
+              | select(.name != "iOS · AgentSwitchKit, simulator build" or .conclusion != "skipped")] as $jobs |
+            ([$jobs[].name] | sort) == ($required | sort) and all($jobs[]; .conclusion == "success")
           ' jobs.json
+          echo "sha=$(jq -r .head_sha run.json)" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.source.outputs.sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            packages/linux/scripts/install.sh
+            CHANGELOG.md
+          sparse-checkout-cone-mode: false
+          path: source
       - uses: actions/download-artifact@v8
         with:
           name: AgentSwitch-mac-arm64.zip
@@ -85,7 +107,9 @@ jobs:
             echo 'Expected a version tag such as v0.1.0 or v0.1.0-beta.1' >&2
             exit 1
           fi
-          assets=(AgentSwitch-mac-arm64.zip agentswitch-runtime-linux-x86_64.tar.gz agentswitch-runtime-linux-aarch64.tar.gz AgentSwitch-android.apk)
+          cp ../source/packages/linux/scripts/install.sh agentswitch-install.sh
+          bash -n agentswitch-install.sh
+          assets=(AgentSwitch-mac-arm64.zip agentswitch-runtime-linux-x86_64.tar.gz agentswitch-runtime-linux-aarch64.tar.gz agentswitch-install.sh AgentSwitch-android.apk)
           for asset in "${assets[@]}"; do test -s "$asset"; done
           unzip -tq AgentSwitch-mac-arm64.zip
           tar -tzf agentswitch-runtime-linux-x86_64.tar.gz > /dev/null
@@ -95,16 +119,15 @@ jobs:
           grep -qx 'AndroidManifest.xml' <<< "$apk_entries"
           grep -qx 'classes.dex' <<< "$apk_entries"
           sha256sum "${assets[@]}" > SHA256SUMS.txt
-          cat > release-notes.md <<'NOTES'
-          Packages built and tested from this version tag:
-          - macOS Apple Silicon: AgentSwitch-mac-arm64.zip.
-          - Linux: self-contained runtimes for x86_64 and aarch64.
-          - Android: AgentSwitch-android.apk (release-signed).
-          - SHA256SUMS.txt: SHA-256 checksums for all release packages.
-
-          iOS simulator compilation is checked, but this release does not include an IPA.
-          Downloading or publishing this release does not update an existing installation automatically.
-          NOTES
+          # Use the concise version section from CHANGELOG.md when present (#5920), else fall back to GitHub auto notes.
+          rm -f release-notes.md
+          if [[ -f ../source/CHANGELOG.md ]]; then
+            awk -v tag="$RELEASE_TAG" '
+              $0 == "## " tag { found = 1; next }
+              /^## / && found { exit }
+              found { print }
+            ' ../source/CHANGELOG.md > release-notes.md
+          fi
           if draft=$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft 2>/dev/null); then
             if [[ "$draft" != true ]]; then
               echo "Release $RELEASE_TAG is already published; leaving its assets unchanged."
@@ -113,8 +136,13 @@ jobs:
           else
             options=()
             if [[ "$RELEASE_TAG" == *-* ]]; then options+=(--prerelease); fi
-            gh release create "$RELEASE_TAG" --verify-tag --draft --title "AgentSwitch $RELEASE_TAG" \
-              --generate-notes --notes-file release-notes.md "${options[@]}"
+            if [[ -s release-notes.md ]] && grep -q '[^[:space:]]' release-notes.md; then
+              gh release create "$RELEASE_TAG" --verify-tag --draft --title "AgentSwitch $RELEASE_TAG" \
+                --notes-file release-notes.md "${options[@]}"
+            else
+              gh release create "$RELEASE_TAG" --verify-tag --draft --title "AgentSwitch $RELEASE_TAG" \
+                --generate-notes "${options[@]}"
+            fi
           fi
           gh release upload "$RELEASE_TAG" "${assets[@]}" SHA256SUMS.txt --clobber
           gh release edit "$RELEASE_TAG" --draft=false
