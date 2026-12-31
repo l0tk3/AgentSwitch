@@ -178,6 +178,7 @@ public actor EdgeTunnelManager {
     private var tunnels: [String: TunnelRecord] = [:]
     private var stoppedTunnelIds: Set<String> = []
     private var lastCloseReason: String?
+    private var lastClosedTunnelId: String?
     private var closeEventSeq: Int = 0
     private var sweepTask: Task<Void, Never>?
 
@@ -336,6 +337,7 @@ public actor EdgeTunnelManager {
             pendingModes: pendingModes,
             activeTunnels: active,
             lastCloseReason: lastCloseReason,
+            lastClosedTunnelId: lastClosedTunnelId,
             closeEventSeq: closeEventSeq,
             inBackgroundGrace: !gate.isForeground && backgroundGraceDeadlineMonoMs != nil && !active.isEmpty,
             graceEndsAtWallMs: (!gate.isForeground && !active.isEmpty) ? backgroundGraceEndsAtWallMs : nil,
@@ -1779,6 +1781,7 @@ public actor EdgeTunnelManager {
         let wasActiveOrOpening = (rec.state == .accepted || rec.state == .opening || rec.state == .active)
         rec.state = .closing
         lastCloseReason = reason
+        lastClosedTunnelId = tunnelId
         closeEventSeq += 1
 
         // Cancel all opening dials synchronously

@@ -58,6 +58,7 @@ final class EdgeCoordinator {
     }
 
     func dismissTunnelNotice() {
+        tunnelNoticeTracker.dismiss()
         tunnelNotice = nil
     }
 
@@ -136,7 +137,7 @@ final class EdgeCoordinator {
     @ObservationIgnored private var keepAwakeTunnelIds: Set<String> = []
     @ObservationIgnored private var backgroundTaskReleaser: EdgeTunnelOneShotRelease<UIBackgroundTaskIdentifier>?
     @ObservationIgnored private var fullTeardownInFlightCount: Int = 0
-    @ObservationIgnored private var lastTunnelCloseEventSeq: Int = 0
+    @ObservationIgnored private var tunnelNoticeTracker = EdgeTunnelNoticeTracker()
     @ObservationIgnored private var pendingPublicEgressUpdates: [Bool] = []
     @ObservationIgnored private var publicEgressSyncTask: Task<Void, Never>?
     @ObservationIgnored private var backgroundGraceActiveDeadlineMonoMs: Int64?
@@ -1227,7 +1228,9 @@ final class EdgeCoordinator {
             tunnelError = nil
             tunnelErrorTunnelId = nil
         }
-        tunnelNotice = nil
+        // Only clear an existing notice if it belonged to THIS same tunnelId; never wipe A's unread notice when approving B (#8110)
+        tunnelNoticeTracker.willApprove(tunnelId: req.tunnelId)
+        tunnelNotice = tunnelNoticeTracker.tunnelNotice
         if keepScreenAwake {
             keepAwakeTunnelIds.insert(req.tunnelId)
         } else {
@@ -1264,9 +1267,13 @@ final class EdgeCoordinator {
             if presentedTunnelApproval?.tunnelId == req.tunnelId {
                 tunnelError = error.localizedDescription
                 tunnelErrorTunnelId = req.tunnelId
-            } else if tunnelNotice == nil {
-                tunnelNotice = EdgeTunnelCloseNotice.message(forCloseReason: tunnelSnapshot.lastCloseReason)
-                    ?? "跳板隧道未获授权：\(error.localizedDescription)"
+            } else {
+                tunnelNoticeTracker.recordApproveFailureFallback(
+                    tunnelId: req.tunnelId,
+                    lastCloseReason: tunnelSnapshot.lastCloseReason,
+                    errorMessage: error.localizedDescription
+                )
+                tunnelNotice = tunnelNoticeTracker.tunnelNotice
             }
         }
     }
@@ -1414,12 +1421,8 @@ final class EdgeCoordinator {
             return
         }
         tunnelSnapshot = next
-        if next.closeEventSeq != lastTunnelCloseEventSeq {
-            lastTunnelCloseEventSeq = next.closeEventSeq
-            if let notice = EdgeTunnelCloseNotice.message(forCloseReason: next.lastCloseReason) {
-                tunnelNotice = notice
-            }
-        }
+        tunnelNoticeTracker.applySnapshot(next)
+        tunnelNotice = tunnelNoticeTracker.tunnelNotice
         var retainedIds = Set(liveActive.map(\.tunnelId))
         if let inFlight = busyTunnelId {
             retainedIds.insert(inFlight)
@@ -1498,7 +1501,7 @@ final class EdgeCoordinator {
         publicEgressSyncTask?.cancel()
         publicEgressSyncTask = nil
         pendingPublicEgressUpdates.removeAll()
-        lastTunnelCloseEventSeq = 0
+        tunnelNoticeTracker.reset()
         tunnelSnapshot = EdgeTunnelSnapshot()
         presentedTunnelApproval = nil
         busyTunnelId = nil

@@ -278,6 +278,7 @@ public struct EdgeTunnelSnapshot: Sendable, Equatable {
     public let pendingModes: [String: EdgeTunnelEgressMode]
     public let activeTunnels: [EdgeTunnelSummary]
     public let lastCloseReason: String?
+    public let lastClosedTunnelId: String?
     public let closeEventSeq: Int
     public let inBackgroundGrace: Bool
     public let graceEndsAtWallMs: Int64?
@@ -289,6 +290,7 @@ public struct EdgeTunnelSnapshot: Sendable, Equatable {
         pendingModes: [String: EdgeTunnelEgressMode] = [:],
         activeTunnels: [EdgeTunnelSummary] = [],
         lastCloseReason: String? = nil,
+        lastClosedTunnelId: String? = nil,
         closeEventSeq: Int = 0,
         inBackgroundGrace: Bool = false,
         graceEndsAtWallMs: Int64? = nil,
@@ -299,6 +301,7 @@ public struct EdgeTunnelSnapshot: Sendable, Equatable {
         self.pendingModes = pendingModes
         self.activeTunnels = activeTunnels
         self.lastCloseReason = lastCloseReason
+        self.lastClosedTunnelId = lastClosedTunnelId
         self.closeEventSeq = closeEventSeq
         self.inBackgroundGrace = inBackgroundGrace
         self.graceEndsAtWallMs = graceEndsAtWallMs
@@ -321,6 +324,55 @@ public enum EdgeTunnelCloseNotice {
         default:
             return nil
         }
+    }
+}
+
+/// Pure, testable tracker preserving unacknowledged out-of-sheet rejection notices across unrelated subsequent
+/// approval taps (e.g. A fails while B's sheet covers root -> user approves B -> returns to root -> A's notice
+/// remains visible until explicitly dismissed via "知道了", `#8110`).
+public struct EdgeTunnelNoticeTracker: Sendable, Equatable {
+    public private(set) var tunnelNotice: String?
+    public private(set) var tunnelNoticeTunnelId: String?
+    public private(set) var lastCloseEventSeq: Int = 0
+
+    public init() {}
+
+    public mutating func applySnapshot(_ snapshot: EdgeTunnelSnapshot) {
+        guard snapshot.closeEventSeq != lastCloseEventSeq else { return }
+        lastCloseEventSeq = snapshot.closeEventSeq
+        if let msg = EdgeTunnelCloseNotice.message(forCloseReason: snapshot.lastCloseReason) {
+            tunnelNotice = msg
+            tunnelNoticeTunnelId = snapshot.lastClosedTunnelId
+        }
+    }
+
+    /// Clears an existing notice ONLY if it belonged to the SAME `tunnelId` being retried;
+    /// approving an unrelated tunnel B NEVER wipes A's unacknowledged notice (`#8110`).
+    public mutating func willApprove(tunnelId: String) {
+        if let existingId = tunnelNoticeTunnelId, existingId == tunnelId {
+            tunnelNotice = nil
+            tunnelNoticeTunnelId = nil
+        }
+    }
+
+    /// Fallback notice when `approve` fails after the sheet dismissed and no newer notice was recorded.
+    public mutating func recordApproveFailureFallback(tunnelId: String, lastCloseReason: String?, errorMessage: String) {
+        if tunnelNotice == nil {
+            tunnelNotice = EdgeTunnelCloseNotice.message(forCloseReason: lastCloseReason)
+                ?? "跳板隧道未获授权：\(errorMessage)"
+            tunnelNoticeTunnelId = tunnelId
+        }
+    }
+
+    public mutating func dismiss() {
+        tunnelNotice = nil
+        tunnelNoticeTunnelId = nil
+    }
+
+    public mutating func reset() {
+        tunnelNotice = nil
+        tunnelNoticeTunnelId = nil
+        lastCloseEventSeq = 0
     }
 }
 

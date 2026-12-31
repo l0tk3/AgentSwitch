@@ -2422,6 +2422,47 @@ final class EdgeV1bTunnelTests: XCTestCase {
         XCTAssertEqual(revoked400Snap.lastCloseReason, "egress_disabled", "Late 400 after revocation must NOT overwrite closeReason with public_egress_rejected")
         XCTAssertNil(EdgeTunnelCloseNotice.message(forCloseReason: revoked400Snap.lastCloseReason))
         await revoked400Mgr.invalidate()
+
+        // 5) Out-of-sheet notice retention across unrelated B approval & explicit dismiss (#8105, #8110):
+        //    A fails (400 or missing egressMode) while B's sheet covers root -> user approves B -> returns to root ->
+        //    A's unacknowledged notice MUST remain visible until user explicitly taps "知道了" (`dismiss()`).
+        for reason in ["public_egress_rejected", "egress_unsupported"] {
+            for flow in ["no_B", "B_dismissed", "B_approved"] {
+                var tracker = EdgeTunnelNoticeTracker()
+                tracker.willApprove(tunnelId: "A")
+                tracker.applySnapshot(EdgeTunnelSnapshot(
+                    lastCloseReason: reason,
+                    lastClosedTunnelId: "A",
+                    closeEventSeq: 1
+                ))
+                let expectedMsg = EdgeTunnelCloseNotice.message(forCloseReason: reason)
+                XCTAssertEqual(tracker.tunnelNotice, expectedMsg)
+                XCTAssertEqual(tracker.tunnelNoticeTunnelId, "A")
+
+                if flow == "B_approved" {
+                    tracker.willApprove(tunnelId: "B")
+                    XCTAssertEqual(tracker.tunnelNotice, expectedMsg, "Approving unrelated B MUST NOT clear A's unread notice (\(reason))")
+                }
+                // Return to root after B succeeds or is dismissed
+                tracker.applySnapshot(EdgeTunnelSnapshot(
+                    lastCloseReason: reason,
+                    lastClosedTunnelId: "A",
+                    closeEventSeq: 1
+                ))
+                XCTAssertEqual(tracker.tunnelNotice, expectedMsg, "A's notice must still be visible back on root (\(reason)/\(flow))")
+
+                // Explicit tap on "知道了" clears notice
+                tracker.dismiss()
+                XCTAssertNil(tracker.tunnelNotice)
+                XCTAssertNil(tracker.tunnelNoticeTunnelId)
+            }
+        }
+        // Control: retrying the SAME tunnelId ("A") clears A's prior notice
+        var retryTracker = EdgeTunnelNoticeTracker()
+        retryTracker.applySnapshot(EdgeTunnelSnapshot(lastCloseReason: "public_egress_rejected", lastClosedTunnelId: "A", closeEventSeq: 1))
+        XCTAssertNotNil(retryTracker.tunnelNotice)
+        retryTracker.willApprove(tunnelId: "A")
+        XCTAssertNil(retryTracker.tunnelNotice)
     }
 
     // MARK: - Helpers
