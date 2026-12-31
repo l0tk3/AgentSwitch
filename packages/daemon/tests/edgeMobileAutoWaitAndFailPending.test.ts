@@ -256,13 +256,21 @@ describe("Edge v1.8.6 mobile auto-approve wait & pre-probe failPending (#7583, #
       idempotencyKey: "k-legacy-deny",
       waitSec: 0,
     });
-    // Invalid arbitrary errorCode rejected with 400
+    // Invalid arbitrary errorCode rejected with 400 (HTTP route AND direct store boundary)
     const bad = await phoneReq("POST", `/edge/jobs/${j1.job.id}/approval`, {
       decision: "deny",
       errorCode: "arbitrary_evil_code",
     });
     expect(bad.status).toBe(400);
     expect(bad.body.error).toBe("edge_bad_request");
+    expect(() => engine.store.failPending(j1.job.id, {
+      providerId: j1.job.providerId,
+      pairingEpoch: j1.job.pairingEpoch,
+      errorCode: "arbitrary_evil_code" as never,
+      actor: j1.job.providerId,
+    })).toThrowError(expect.objectContaining({ status: 400, code: "edge_bad_request" }));
+    expect(engine.store.getJob(j1.job.id)?.executionState).toBe("pending_approval");
+    expect(engine.store.listAudit(10).some((a) => a.errorCode === "arbitrary_evil_code")).toBe(false);
 
     // Another paired phone cannot fail someone else's job
     const wrongDev = await phoneReq("POST", `/edge/jobs/${j1.job.id}/approval`, {

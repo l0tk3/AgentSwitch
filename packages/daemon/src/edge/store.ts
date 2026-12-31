@@ -5,6 +5,7 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
+  EDGE_ERROR_CODE_SET,
   EdgeError,
   TERMINAL_STATES,
   type EdgeAuditRow,
@@ -1147,6 +1148,9 @@ export class EdgeStore {
     readonly actor: string;
     readonly now?: number;
   }): EdgeJobRow | null {
+    if (!EDGE_ERROR_CODE_SET.has(opts.errorCode)) {
+      throw new EdgeError(400, "edge_bad_request", "invalid errorCode");
+    }
     return this.tx(() => {
       const now = opts.now ?? this.now();
       const res = this.db.prepare(`
