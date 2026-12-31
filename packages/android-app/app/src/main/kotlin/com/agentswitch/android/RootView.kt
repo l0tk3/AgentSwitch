@@ -163,6 +163,11 @@ fun RootView(model: AppModel, settings: AppSettings) {
             LaunchedEffect(model.inFront, model.locked, model.api, model.profile, model.connection, model.edge.nodePermissions, model.macs.servers) {
                 model.edge.syncGateAndStream(model)
             }
+            LaunchedEffect(model.inFront, model.locked) {
+                if (model.inFront && !model.locked) {
+                    model.appUpdater.checkIfDue()
+                }
+            }
         }
         val hidden = if (lock.locked) Modifier.clearAndSetSemantics { } else Modifier
         // Only web links open from model output (Markdown's inline parser also drops other schemes): an agentswitch://

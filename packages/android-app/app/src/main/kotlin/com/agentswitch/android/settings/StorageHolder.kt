@@ -148,7 +148,7 @@ class StorageHolder(private val scope: CoroutineScope, private val turn: () -> I
                 val left = sizes()
                 measured += 1 // so has one begun while it went on
                 phone = left
-                val kept = (left[PhoneStorage.Part.Files] ?: 0) > 0
+                val kept = (left[PhoneStorage.Part.Files] ?: 0) > 0 || (left[PhoneStorage.Part.Temporary] ?: 0) > 0
                 said = Said(StorageWords.freed(maxOf(0, before - left.values.sum())), if (kept) listOf(inUse) else emptyList())
             } finally {
                 clearingPhone = false

@@ -28,7 +28,7 @@ object PhoneStorage {
     fun folders(part: Part, caches: File): List<File> = when (part) {
         Part.Files -> listOf(File(caches, "agentswitch-files"), File(caches, "room-imports"))
         Part.Pages -> listOf(File(caches, "responses"))
-        Part.Temporary -> listOf(File(caches, "record-pictures")) + caches.listFiles().orEmpty().filter { isAside(it.name) }
+        Part.Temporary -> listOf(File(caches, "record-pictures"), File(caches, "app-updates")) + caches.listFiles().orEmpty().filter { isAside(it.name) }
     }
 
     /** What the files under [folders] hold. A link counts nothing: what it leads to is kept elsewhere (review #4332). */

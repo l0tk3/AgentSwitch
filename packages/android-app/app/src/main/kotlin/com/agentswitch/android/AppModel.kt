@@ -175,6 +175,17 @@ class AppModel(
     /** Settings › Storage: the Mac's and this phone's, and a clearing under way, past the page. */
     val storage = com.agentswitch.android.settings.StorageHolder(scope) { session }
 
+    /** Settings › About: GitHub Release self-update check, SHA-256 verified download, and system installer handoff. */
+    val appUpdater = com.agentswitch.android.platform.AndroidAppUpdater(
+        currentVersion = BuildConfig.VERSION_NAME,
+        currentVersionCode = BuildConfig.VERSION_CODE.toLong(),
+        expectedPackageName = BuildConfig.APPLICATION_ID,
+        scope = scope,
+        cacheDir = tempDir,
+        context = context,
+        settings = settings,
+    )
+
     /** What the user sent and waits goes once the connection says it can (an address again, a network again). */
     private val outboxWakes = OutboxWakes { rooms.outbox.connected() }
 
@@ -314,6 +325,7 @@ class AppModel(
 
     /** Reads what was saved and connects to the current Mac. Once, when the process starts. */
     fun start() {
+        appUpdater.cleanupObsolete()
         try {
             macs = store?.loadMacs() ?: PairedMacs()
             terminalFolders?.adopt(profile?.fingerprint)

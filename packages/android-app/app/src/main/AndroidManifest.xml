@@ -20,6 +20,8 @@
     <!-- The QR scanner of the pairing flow. A phone without a camera can still paste the link. -->
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-feature android:name="android.hardware.camera.any" android:required="false" />
+    <!-- Settings › About: hand a SHA-256 verified release APK to Android's package installer. -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <application
         android:name=".AgentSwitchApp"

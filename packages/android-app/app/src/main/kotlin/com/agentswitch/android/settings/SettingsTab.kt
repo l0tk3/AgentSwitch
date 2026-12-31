@@ -1,5 +1,9 @@
 package com.agentswitch.android.settings
 
+import android.content.Intent
+import android.net.Uri
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -16,8 +20,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import com.agentswitch.android.BuildConfig
 import com.agentswitch.android.LocalAppModel
 import com.agentswitch.android.LocalSettings
@@ -26,6 +34,8 @@ import com.agentswitch.android.demo.DemoSettingsRoute
 import com.agentswitch.android.demo.LocalDemo
 import com.agentswitch.android.demo.LocalDemoScreen
 import com.agentswitch.android.design.BarBack
+import com.agentswitch.android.design.BarWord
+import com.agentswitch.android.design.BrailleSpinner
 import com.agentswitch.android.design.FormRow
 import com.agentswitch.android.design.FormSection
 import com.agentswitch.android.design.LabeledRow
@@ -36,8 +46,10 @@ import com.agentswitch.android.design.PixelIconView
 import com.agentswitch.android.design.PixelMarkView
 import com.agentswitch.android.design.PixelSprite
 import com.agentswitch.android.design.Theme
+import com.agentswitch.android.design.lookWord
 import com.agentswitch.android.design.mono
 import com.agentswitch.android.design.plain
+import com.agentswitch.android.platform.AndroidAppUpdater
 import com.agentswitch.android.platform.AppLock
 import com.agentswitch.android.platform.rememberActivity
 import com.agentswitch.android.rememberBack
@@ -45,6 +57,8 @@ import com.agentswitch.android.terminals.LookSymbol
 import com.agentswitch.android.terminals.LookSymbolIcon
 import com.agentswitch.android.terminals.RecordTextSize
 import com.agentswitch.kit.api.ClashView
+import com.agentswitch.kit.api.FileSize
+import com.agentswitch.kit.api.ReleaseUpdateInfo
 import com.agentswitch.kit.api.clash
 import com.agentswitch.kit.api.roomSettings
 import kotlinx.coroutines.CancellationException
@@ -207,7 +221,13 @@ fun SettingsTab() {
         }
         FormSection("Storage & About") {
             NavRow("Storage", first = true, monoValue = false) { model.storage.opened(); open(SettingsRoute.Storage) }
-            NavRow("About", monoValue = false) { open(SettingsRoute.About) }
+            val appUpdateVersion = if (demo) null else model.appUpdater.availableVersion
+            NavRow(
+                "About",
+                value = appUpdateVersion?.let { "v$it" },
+                valueColor = if (appUpdateVersion != null) Theme.signal else Theme.secondaryInk,
+                monoValue = appUpdateVersion != null,
+            ) { open(SettingsRoute.About) }
         }
         if (current != null) {
             FormSection {
@@ -380,13 +400,153 @@ internal fun AlertsAndVoicePage(open: (SettingsRoute) -> Unit) {
     }
 }
 
-/** Settings › Storage & About › About page (Batch 1C): build version and open-source licenses. */
+/** Settings › Storage & About › About page: build version, GitHub Release self-update, and open-source licenses. */
 @Composable
 internal fun AboutPage(open: (SettingsRoute) -> Unit) {
-    SettingsPage("About", leading = { BarBack(rememberBack(), "Settings") }) {
-        FormSection("About") {
-            LabeledRow("Version", "${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})", first = true)
-            NavRow("Open Source Licenses", monoValue = false) { open(SettingsRoute.Licenses) }
+    val model = LocalAppModel.current
+    val updater = model.appUpdater
+    val demo = LocalDemo.current
+    val classic = LocalLook.current.isClassic
+    val context = LocalContext.current
+    var changelog by remember { mutableStateOf<ReleaseUpdateInfo?>(null) }
+
+    if (!demo) {
+        LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+            updater.onResume()
+        }
+    }
+
+    fun openExternalUrl(url: String) {
+        if (!url.startsWith("https://github.com/")) return
+        try {
+            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        } catch (_: Exception) {
+        }
+    }
+
+    Box(Modifier.fillMaxSize()) {
+        SettingsPage("About", leading = { BarBack(rememberBack(), "Settings") }) {
+            FormSection("About") {
+                LabeledRow("Version", "${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})", first = true)
+                if (!demo) {
+                    val offer = updater.offer
+                    val withoutApk = updater.releaseWithoutApk
+                    val availVersion = updater.availableVersion
+                    if (availVersion != null) {
+                        val changelogData = updater.changelogInfo()
+                        FormRow {
+                            Text("Available", Modifier.weight(1f), color = Theme.ink, style = plain(16))
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text("v$availVersion", color = Theme.ink, style = mono(13, FontWeight.Medium))
+                                if (changelogData != null) {
+                                    Text("·", color = Theme.inkDim, style = mono(12))
+                                    Text(
+                                        lookWord("Changelog"),
+                                        Modifier.clickable(remember { MutableInteractionSource() }, null, role = Role.Button, onClickLabel = "View changelog") {
+                                            changelog = changelogData
+                                        }.padding(vertical = 4.dp),
+                                        color = Theme.signal,
+                                        style = if (classic) plain(14, FontWeight.Medium) else mono(13, FontWeight.Medium),
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    when (updater.phase) {
+                        AndroidAppUpdater.Phase.Downloading -> {
+                            val p = updater.progress
+                            val label = when {
+                                p?.percent != null -> "Downloading v${availVersion ?: ""} · ${p.percent}%"
+                                else -> "Downloading v${availVersion ?: ""}…"
+                            }
+                            FormRow {
+                                Text(label, Modifier.weight(1f), color = Theme.secondaryInk, style = plain(15))
+                                BrailleSpinner(color = Theme.secondaryInk)
+                                BarWord("Cancel", { updater.cancelDownload() })
+                            }
+                        }
+                        AndroidAppUpdater.Phase.Verifying -> {
+                            FormRow {
+                                Text("Verifying v${availVersion ?: ""}…", Modifier.weight(1f), color = Theme.secondaryInk, style = plain(15))
+                                BrailleSpinner(color = Theme.secondaryInk)
+                            }
+                        }
+                        AndroidAppUpdater.Phase.Ready -> {
+                            val version = updater.stagedVersion ?: availVersion ?: ""
+                            if (updater.signatureMismatch) {
+                                NoteRow(
+                                    "Signature differs from this build (e.g. debug → release). Uninstall this build first, then install v$version from GitHub Releases.",
+                                    color = Theme.waiting,
+                                )
+                                offer?.releaseUrl?.let { url ->
+                                    ActionRow("View on GitHub", color = Theme.signal) { openExternalUrl(url) }
+                                }
+                            } else {
+                                FormRow(onClick = if (updater.installing) null else ({ updater.install() })) {
+                                    Text(
+                                        if (updater.installing) "Preparing v$version…" else "Install v$version",
+                                        Modifier.weight(1f),
+                                        color = if (updater.installing) Theme.secondaryInk else Theme.signal,
+                                        style = if (classic) plain(16, FontWeight.Medium) else mono(14, FontWeight.Medium),
+                                    )
+                                    if (updater.installing) BrailleSpinner(color = Theme.secondaryInk)
+                                }
+                            }
+                        }
+                        AndroidAppUpdater.Phase.NeedsInstallPermission -> {
+                            val version = updater.stagedVersion ?: availVersion ?: ""
+                            FormRow(onClick = { updater.openInstallPermissionSettings() }) {
+                                Text(
+                                    "Allow App Installs",
+                                    Modifier.weight(1f),
+                                    color = Theme.signal,
+                                    style = if (classic) plain(16, FontWeight.Medium) else mono(14, FontWeight.Medium),
+                                )
+                            }
+                            NoteRow("Enable 'Allow from this source' for AgentSwitch, then return here to install v$version.")
+                        }
+                        AndroidAppUpdater.Phase.Available -> {
+                            if (offer != null) {
+                                val sizeSuffix = offer.apkSize?.let { " · ${FileSize.short(it)}" }.orEmpty()
+                                FormRow(onClick = { updater.download() }) {
+                                    Text(
+                                        "Download v${offer.version}$sizeSuffix",
+                                        Modifier.weight(1f),
+                                        color = Theme.signal,
+                                        style = if (classic) plain(16, FontWeight.Medium) else mono(14, FontWeight.Medium),
+                                    )
+                                }
+                            }
+                        }
+                        AndroidAppUpdater.Phase.ReleaseWithoutApk -> {
+                            if (withoutApk != null) {
+                                NoteRow("v${withoutApk.version} does not include an Android APK asset.")
+                                ActionRow("View on GitHub", color = Theme.signal) { openExternalUrl(withoutApk.releaseUrl) }
+                            }
+                        }
+                        else -> Unit
+                    }
+
+                    if (updater.phase != AndroidAppUpdater.Phase.Downloading && updater.phase != AndroidAppUpdater.Phase.Verifying && !updater.installing) {
+                        val checking = updater.phase == AndroidAppUpdater.Phase.Checking
+                        FormRow(onClick = if (checking) null else ({ updater.check(manual = true) })) {
+                            Text("Check for Updates", Modifier.weight(1f), color = Theme.ink, style = plain(16))
+                            when {
+                                checking -> BrailleSpinner(color = Theme.secondaryInk)
+                                updater.phase == AndroidAppUpdater.Phase.UpToDate -> Text("Up to date", color = Theme.secondaryInk, style = mono(12))
+                            }
+                        }
+                    }
+
+                    updater.error?.let { NoteRow(it, color = Theme.failed) }
+                }
+                NavRow("Open Source Licenses", monoValue = false) { open(SettingsRoute.Licenses) }
+            }
+        }
+        changelog?.let { rel ->
+            ReleaseChangelogSheet(rel, onDismiss = { changelog = null })
         }
     }
 }

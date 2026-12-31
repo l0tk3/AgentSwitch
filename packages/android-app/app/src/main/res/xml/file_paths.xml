@@ -4,4 +4,6 @@
     <cache-path name="task_files" path="agentswitch-files/" />
     <!-- The Files tab: copies of the Mac's files fetched to share or save (cacheDir/uploads/<id>/<name>, FilesStore.holder). The viewer's copies (agentswitch-files/mac/) are inside the folder above. -->
     <cache-path name="files_tab_copies" path="uploads/" />
+    <!-- Settings › About: SHA-256 verified release APKs handed to Android's package installer (cacheDir/app-updates/). -->
+    <cache-path name="app_updates" path="app-updates/" />
 </paths>
