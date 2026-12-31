@@ -1177,7 +1177,7 @@ export class EdgeEngine {
     }
     let resolvedDeviceInfo: EdgeDeviceInfo | null = setting.deviceInfo && deviceTypeMatchesPlatform(input.platform, setting.deviceInfo.deviceType)
       ? setting.deviceInfo
-      : defaultDeviceInfoForPlatform(input.platform);
+      : (input.pairedPlatform ? defaultDeviceInfoForRawMobilePlatform(input.pairedPlatform) : null) ?? defaultDeviceInfoForPlatform(input.platform);
     if (input.deviceInfo !== undefined && input.deviceInfo !== null) {
       const sanitized = sanitizeEdgeDeviceInfo(input.deviceInfo);
       if (!sanitized || !deviceTypeMatchesPlatform(input.platform, sanitized.deviceType)) {

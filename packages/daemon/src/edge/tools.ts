@@ -160,17 +160,18 @@ export class EdgeTools {
           const kind = typeof args.kind === "string" ? (args.kind as ProviderKind) : undefined;
           const platform = typeof args.platform === "string" ? (args.platform as ProviderPlatform) : undefined;
           const namespace = typeof args.namespace === "string" ? args.namespace : undefined;
-          const localProviders = this.o.engine.listProviders({
-            ...(kind ? { kind } : {}),
-            ...(platform ? { platform } : {}),
-            ...(namespace ? { namespace } : {}),
-          });
           const peerProviders = (!kind || kind === "node")
             ? await this.o.engine.listPeerProviders({
                 ...(platform ? { platform } : {}),
                 ...(namespace ? { namespace } : {}),
               })
             : [];
+          // Read synchronous local/mobile providers and sessionClient in the same turn AFTER awaiting peers (#7654).
+          const localProviders = this.o.engine.listProviders({
+            ...(kind ? { kind } : {}),
+            ...(platform ? { platform } : {}),
+            ...(namespace ? { namespace } : {}),
+          });
           const providers = [...localProviders, ...peerProviders].map((p) => ({
             providerId: p.providerId,
             kind: p.kind,

@@ -201,6 +201,17 @@ describe("Edge v1.8.6 Part 2: deviceInfo, offline phones, local node name, accur
       platform: "ios",
       deviceInfo: { deviceType: "ipad" },
     });
+    // Legacy iPadOS client registering WITHOUT deviceInfo still resolves deviceType="ipad" (#7655)
+    const legacyIpadReg = await phonePost("/edge/providers/register", {
+      platform: "ios",
+      capabilities: [MOBILE_PATH_CAP],
+      canAcceptNewJob: true,
+    }, legacyIpad.id, "ipados");
+    expect(legacyIpadReg.status).toBe(200);
+    expect(legacyIpadReg.body.provider).toMatchObject({
+      providerId: `device:${legacyIpad.id}`,
+      deviceInfo: { deviceType: "ipad" },
+    });
     // Clean up extra enabled devices before checking single-iPhone restart assertion below
     engine1.setDeviceEnabled(legacyAndroid.id, false);
     engine1.setDeviceEnabled(legacyIpad.id, false);
