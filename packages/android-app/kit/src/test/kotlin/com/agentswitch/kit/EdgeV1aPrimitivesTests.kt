@@ -1088,4 +1088,92 @@ class EdgeV1aPrimitivesTests {
             serverThread.join(1000)
         }
     }
+
+    @Test
+    fun updateGateCancelsDetachedAutoJobsEvenWhenReconcilingWriteThrowsAndOnRepeatedLock() = runBlocking {
+        for (appLock in listOf(false, true)) {
+            val stopped = kotlinx.coroutines.CompletableDeferred<Unit>()
+            val entered = kotlinx.coroutines.CompletableDeferred<Unit>()
+            val release = kotlinx.coroutines.CompletableDeferred<Unit>()
+            val memory = MemoryEdgePartitionStore()
+            var failNextWrite = false
+            var faults = 0
+            val faultyStore = object : com.agentswitch.kit.edge.EdgePartitionStore by memory {
+                override fun update(
+                    key: com.agentswitch.kit.edge.EdgePartitionKey,
+                    transform: (com.agentswitch.kit.edge.EdgePartitionState) -> com.agentswitch.kit.edge.EdgePartitionState,
+                ): com.agentswitch.kit.edge.EdgePartitionState {
+                    if (failNextWrite) {
+                        failNextWrite = false
+                        faults++
+                        throw java.io.IOException("synthetic lock write failure")
+                    }
+                    return memory.update(key, transform)
+                }
+            }
+            val mh = EdgeCanonicalJson.computeManifestHash(EdgeCapabilities.phase1Manifests())
+            val digest = EdgeCanonicalJson.sha256Hex("{}")
+            val now = System.currentTimeMillis()
+            val deadline = now + 60_000L
+            val transport = FakeTransport({ req, _ ->
+                val data = when (req.path) {
+                    "/edge/providers/register" ->
+                        """{"provider":{"providerId":"device:dev-1","pairingEpoch":"pe-1","manifestHash":"$mh"}}"""
+                    "/edge/jobs/pending" -> """
+                        {"snapshot":true,"cursor":2,"pairingEpoch":"pe-1","jobs":[{
+                          "jobId":"auto-lock","providerId":"device:dev-1","pairingEpoch":"pe-1","dispatchEpoch":0,
+                          "capabilityId":"mobile.net.path","manifestHash":"$mh","requesterScope":"local:terminal:t1:s1",
+                          "executionState":"pending_approval","createdAt":$now,"deadlineAt":$deadline,"effectiveRisk":"observe",
+                          "credentialRef":"none","credentialVersion":"none","paramsDigest":"$digest"}]}
+                    """.trimIndent()
+                    "/edge/jobs/auto-lock/approval" -> """
+                        {"ok":true,"jobId":"auto-lock","executionState":"accepted","dispatchEpoch":1,
+                         "lease":{"jobId":"auto-lock","approvalDigest":"ad-1","pairingEpoch":"pe-1","dispatchEpoch":1,
+                         "leaseExpiresAt":$deadline,"canonicalParamsJson":"{}"}}
+                    """.trimIndent()
+                    "/edge/jobs/auto-lock/progress" -> {
+                        entered.complete(Unit)
+                        try { release.await() } finally { stopped.complete(Unit) }
+                        """{"ok":true,"jobId":"auto-lock","executionState":"running","lastCompletedStep":"started"}"""
+                    }
+                    else -> """{"ok":true}"""
+                }
+                data.toByteArray() to httpResponse(req.url, 200)
+            })
+            val api = AgentSwitchAPI(
+                endpoints = FixedEndpoint(APIEndpoint(host = "192.168.1.5", port = 4713, kind = EndpointKind.Lan)),
+                transport = transport,
+                token = "tok",
+            )
+            val coord = EdgeCoordinator(
+                store = faultyStore,
+                networkProvider = { testBinding() },
+                availabilityProvider = {
+                    EdgeRuntimeAvailability(EdgeRuntimeStatus.AVAILABLE.wire) to EdgeRuntimeAvailability(EdgeRuntimeStatus.AVAILABLE.wire)
+                },
+                autoApproveNonCredentialed = true,
+            )
+            val bgScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.Default)
+            try {
+                val open = EdgeGateState(enabled = true, isForeground = true, isDeviceUnlocked = true, isAppUnlocked = true)
+                coord.updateGate(open)
+                coord.syncAndReconcile(api, "fp-mac", "dev-1", bgScope)
+                kotlinx.coroutines.withTimeout(5_000L) { entered.await() }
+
+                // First lock triggers IOException during reconciling persistence -> detached job MUST STILL cancel!
+                failNextWrite = true
+                val locked = if (appLock) open.copy(isAppUnlocked = false) else open.copy(isDeviceUnlocked = false)
+                assertFailsWith<java.io.IOException> { coord.updateGate(locked) }
+                assertEquals(1, faults)
+                kotlinx.coroutines.withTimeout(2_000L) { stopped.await() }
+                assertTrue(stopped.isCompleted, "detached auto job must cancel even when store.update throws")
+
+                // Repeated lock call is idempotent and persists cleanly on retry.
+                coord.updateGate(locked)
+            } finally {
+                release.complete(Unit)
+                bgScope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
+            }
+        }
+    }
 }
