@@ -676,9 +676,12 @@ export class EdgeTunnelManager {
     if (!Number.isInteger(ttlSec) || ttlSec < this.minTtlSec || ttlSec > MAX_TUNNEL_TTL_SEC) {
       throw new EdgeError(400, "edge_bad_request", `ttlSec must be an integer in ${this.minTtlSec}..${MAX_TUNNEL_TTL_SEC}`);
     }
-    const idleSec = input.idleTimeoutSec ?? DEFAULT_TUNNEL_IDLE_SEC;
+    const idleSec = input.idleTimeoutSec ?? Math.min(DEFAULT_TUNNEL_IDLE_SEC, ttlSec);
     if (!Number.isInteger(idleSec) || idleSec < this.minIdleSec || idleSec > MAX_TUNNEL_IDLE_SEC) {
       throw new EdgeError(400, "edge_bad_request", `idleTimeoutSec must be an integer in ${this.minIdleSec}..${MAX_TUNNEL_IDLE_SEC}`);
+    }
+    if (idleSec > ttlSec) {
+      throw new EdgeError(400, "edge_bad_request", "idleTimeoutSec must not exceed ttlSec");
     }
     const waitSec = input.waitSec ?? DEFAULT_TUNNEL_WAIT_SEC;
     if (typeof waitSec !== "number" || !Number.isFinite(waitSec) || waitSec < 0 || waitSec > MAX_TUNNEL_WAIT_SEC) {
