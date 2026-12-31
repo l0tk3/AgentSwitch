@@ -21,6 +21,7 @@ import { RoomError, RoomStore } from "../src/rooms/store.js";
 import { agyFullTranscript, agyTranscript } from "../src/sessions/agy.js";
 import { AgySubagentForkUnsupportedError, forkAgySession } from "../src/sessions/agyFork.js";
 import {
+  AgyRevertPostCommitError,
   parseChatOnlyRewindPicker,
   pickerPreviewMatches,
   revertAgySession,
@@ -487,7 +488,7 @@ function makeFakeRevertPty(opts: {
       const lines: string[] = [];
       if (mode === "scrollback-noise") {
         lines.push("Previous chat mentioned Continue with Google and Yes, I trust this folder and press esc again to rewind");
-        lines.push("Also discussed cannot revert to step 99");
+        lines.push("Also discussed Conversation already open in another terminal with /fork and cannot revert to step 99");
       }
       if (mode === "already-open") {
         lines.push("⚠ Conversation already open in another terminal. Use /fork to branch.");
@@ -635,15 +636,29 @@ describe("agy in-place chat-only rewind (agyRevert)", () => {
     expect(parseChatOnlyRewindPicker(fileRewind)).toBeNull();
   });
 
-  it("pickerPreviewMatches enforces non-(current), handles ellipsis & whitespace collapse, and supports media-only turns", () => {
+  it("pickerPreviewMatches enforces non-(current), requires exact equality without ellipsis, handles ellipsis & whitespace collapse, and supports media-only turns", () => {
     expect(pickerPreviewMatches("(current)", "(current)")).toBe(false);
     expect(pickerPreviewMatches("please check auth...", "please check auth\nwith extra lines")).toBe(true);
     expect(pickerPreviewMatches("please check auth…", "please   check\tauth and tokens")).toBe(true);
+    expect(pickerPreviewMatches("target prompt", "target prompt")).toBe(true);
+    expect(pickerPreviewMatches("target pr", "target prompt")).toBe(false);
+    expect(pickerPreviewMatches("target prompt for another task", "target prompt")).toBe(false);
     expect(pickerPreviewMatches("wrong turn", "please check auth")).toBe(false);
     expect(pickerPreviewMatches("(attached media)", "")).toBe(true);
+
+    // Compact transcript truncating closing `</USER_REQUEST>` must still strip opening `<USER_REQUEST>` and match (#7688).
+    const compactTruncated = [
+      JSON.stringify({ step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", created_at: ts(0), content: "<USER_REQUEST>\ninitial\n</USER_REQUEST>" }),
+      JSON.stringify({ step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", created_at: ts(1), content: "ok" }),
+      JSON.stringify({ step_index: 2, source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", created_at: ts(2), content: "<USER_REQUEST>\nlong prompt body here\n<truncated 512 bytes>" }),
+    ];
+    const cut = agyCutAtPoint(compactTruncated, 2, "");
+    expect(cut?.promptText).toBe("long prompt body here\n<truncated 512 bytes>");
+    expect(pickerPreviewMatches("long prompt body here and more full text", cut?.promptText)).toBe(true);
+    expect(pickerPreviewMatches("long prompt body…", cut?.promptText)).toBe(true);
   });
 
-  it("forkAgySession throws AgySubagentForkUnsupportedError on upstream subagent rejection", async () => {
+  it("forkAgySession throws AgySubagentForkUnsupportedError ONLY on explicit session/fork subagent refusal (#7686)", async () => {
     const dir = mkdtempSync(join(tmpdir(), "as-agy-fork-sub-"));
     const geminiDir = join(dir, "gemini");
     createStepsDb(join(geminiDir, "antigravity-cli", "conversations", `${OLD_ID}.db`), 13);
@@ -651,6 +666,28 @@ describe("agy in-place chat-only rewind (agyRevert)", () => {
     await expect(
       forkAgySession({ agyBinary: fakeBin, geminiDir, sessionId: OLD_ID, cwd: dir, beforeStepIndex: 8, prevTurnStepIndex: 2 }),
     ).rejects.toBeInstanceOf(AgySubagentForkUnsupportedError);
+
+    // Must NOT throw AgySubagentForkUnsupportedError on initialize error, stderr crash, or transient error mentioning subagents.
+    for (const mode of ["initialize", "stderr", "unrelated"] as const) {
+      const bin = join(dir, `fake-${mode}.cjs`);
+      writeFileSync(bin, `#!/usr/bin/env node
+const rl = require("node:readline").createInterface({ input: process.stdin });
+const mode = ${JSON.stringify(mode)};
+rl.on("line", (line) => {
+  const { method, id } = JSON.parse(line);
+  if (id === undefined) return;
+  const msg = "forking is not supported for conversations that have invoked subagents";
+  const err = (message) => console.log(JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32603, message } }));
+  if (method === "initialize" && mode === "initialize") return err(msg);
+  if (method === "initialize") return console.log(JSON.stringify({ jsonrpc: "2.0", id, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { fork: {} } } } }));
+  if (mode === "stderr") { console.error(msg); process.exit(17); }
+  err("Temporary error: cannot read list of invoked subagents");
+});
+`, { mode: 0o755 });
+      const err = await forkAgySession({ agyBinary: bin, geminiDir, sessionId: OLD_ID, cwd: dir, beforeStepIndex: 8, prevTurnStepIndex: 2 }).catch((e: Error) => e);
+      expect(err).toBeInstanceOf(Error);
+      expect(err).not.toBeInstanceOf(AgySubagentForkUnsupportedError);
+    }
   });
 
   it("revertAgySession navigates paginated picker (recovering from dropped arrow key), verifies DB prefix, and truncates both transcripts", async () => {
@@ -723,6 +760,7 @@ describe("agy in-place chat-only rewind (agyRevert)", () => {
       { idx: 0, stepType: 14 }, { idx: 1, stepType: 1 },
       { idx: 2, stepType: 14 }, { idx: 3, stepType: 1 },
     ]);
+    const log: { args?: string[]; env?: Record<string, string>; writes: string[]; killed: boolean } = { writes: [], killed: false };
     await revertAgySession({
       agyBinary: "/fake/agy",
       geminiDir,
@@ -731,8 +769,12 @@ describe("agy in-place chat-only rewind (agyRevert)", () => {
       beforeStepIndex: 2,
       expectedPromptText: "second turn",
       timeoutMs: 6_000,
-      spawnPty: makeFakeRevertPty({ dbPath, items: ["first turn", "second turn"], mode: "scrollback-noise", userStepByItem: [0, 2] }),
+      spawnPty: makeFakeRevertPty({ dbPath, items: ["first turn", "second turn"], mode: "scrollback-noise", userStepByItem: [0, 2], log }),
     });
+    const settingsIdx = log.args!.indexOf("--settings");
+    const parsedSettings = JSON.parse(log.args![settingsIdx + 1]!) as { modelProvider?: string; trustedWorkspaces?: string[] };
+    expect(parsedSettings.modelProvider).toBe("");
+    expect(Array.isArray(parsedSettings.trustedWorkspaces) && parsedSettings.trustedWorkspaces.length > 0).toBe(true);
     const db = new DatabaseSync(dbPath, { readOnly: true });
     expect((db.prepare("SELECT COUNT(*) AS n FROM steps").get() as { n: number }).n).toBe(2);
     db.close();
@@ -1380,8 +1422,8 @@ describe("SeatRewind end-to-end for agy", () => {
       }
       await s.rewind.dropping;
 
-      // Terminal MUST be stopped BEFORE in-place revert runs!
-      const stopIdx = s.events.indexOf("DELETE /terminals/t-agy-1");
+      // Terminal MUST be stopped with wait=1 BEFORE in-place revert runs!
+      const stopIdx = s.events.indexOf("DELETE /terminals/t-agy-1?wait=1");
       const revertIdx = s.events.findIndex((e) => e.startsWith("REVERT "));
       const resumeIdx = s.events.indexOf(`POST /terminals/resume ${OLD_ID}`);
       expect(stopIdx).toBeGreaterThanOrEqual(0);
@@ -1412,7 +1454,45 @@ describe("SeatRewind end-to-end for agy", () => {
         await expect(s.rewind.rewindTerminal("t-agy-1", pts.points[0]!.id)).rejects.toThrow(/另一个终端正在使用/);
       }
       expect(s.revertCalls).toHaveLength(0);
+      expect(s.events).not.toContain("DELETE /terminals/t-agy-1?wait=1");
       expect(s.events).not.toContain("DELETE /terminals/t-agy-1");
+    }
+  });
+
+  it("re-checks late live holders and seat replacement AFTER await stop(wait=1) and BEFORE in-place revert (#7687)", async () => {
+    for (const via of ["recall", "terminal"] as const) {
+      for (const race of ["lateHolder", "lateSeat"] as const) {
+        const s = setupSeat(
+          async () => { throw new AgySubagentForkUnsupportedError(); },
+          false,
+          async () => ({ id: OLD_ID }),
+        );
+        const d = (s.rewind as unknown as { d: { callLocal: (m: string, p: string, b?: unknown) => Promise<{ status: number; body: unknown }> } }).d;
+        const orig = d.callLocal;
+        d.callLocal = async (m, p, b) => {
+          const res = await orig(m, p, b);
+          if (m === "DELETE" && p === "/terminals/t-agy-1?wait=1") {
+            if (race === "lateHolder") {
+              s.infos.set("t-third", { ...s.infos.get("t-agy-1")!, id: "t-third", status: "idle", agentSessionId: OLD_ID } as unknown as TerminalInfo);
+            } else {
+              for (const [rid, h] of [[s.room.id, s.dev], [s.otherRoom.id, s.otherHandle]] as const) {
+                s.store.rebind(rid, h, "replacement", s.was, { fresh: true });
+                s.store.note(rid, h, { id: "new-session", cwd: "/other" });
+              }
+            }
+          }
+          return res;
+        };
+        if (via === "recall") {
+          const res = await s.rewind.recall(s.room.id, 4);
+          expect(res.rewound[0]?.ok).toBe(false);
+        } else {
+          const pts = await s.rewind.pointsOf("t-agy-1");
+          await expect(s.rewind.rewindTerminal("t-agy-1", pts.points[0]!.id)).rejects.toThrow(RoomError);
+        }
+        expect(s.revertCalls).toHaveLength(0);
+        expect(s.events).not.toContain(`POST /terminals/resume ${OLD_ID}`);
+      }
     }
   });
 
@@ -1430,8 +1510,8 @@ describe("SeatRewind end-to-end for agy", () => {
         const pts = await s.rewind.pointsOf("t-agy-1");
         await expect(s.rewind.rewindTerminal("t-agy-1", pts.points[0]!.id)).rejects.toThrow(/定位校验未通过/);
       }
-      // Stopped t-agy-1, tried revert, then restored terminal on OLD_ID and rebound seats
-      expect(s.events).toContain("DELETE /terminals/t-agy-1");
+      // Stopped t-agy-1 with wait=1, tried revert, then restored terminal on OLD_ID and rebound seats
+      expect(s.events).toContain("DELETE /terminals/t-agy-1?wait=1");
       expect(s.events).toContain(`POST /terminals/resume ${OLD_ID}`);
       expect(s.events).not.toContain(`DELETE /sessions/agy/${OLD_ID}`);
       expect(s.store.get(s.room.id).seats.find((x) => x.handle === s.dev)).toMatchObject({ terminal: "t-agy-2", session: { id: OLD_ID } });
@@ -1449,6 +1529,26 @@ describe("SeatRewind end-to-end for agy", () => {
     expect(res.rewound[0]).toMatchObject({ ok: false, error: expect.stringContaining("超时") });
     expect(s.revertCalls).toHaveLength(0);
     expect(s.events).not.toContain("DELETE /terminals/t-agy-1");
+  });
+
+  it("does NOT silently resume OLD_ID on AgyRevertPostCommitError when DB was already truncated (#7688)", async () => {
+    for (const via of ["recall", "terminal"] as const) {
+      const s = setupSeat(
+        async () => { throw new AgySubagentForkUnsupportedError(); },
+        false,
+        async () => { throw new AgyRevertPostCommitError("agy 对话数据库已退回，但同步 transcript 失败"); },
+      );
+      if (via === "recall") {
+        const res = await s.rewind.recall(s.room.id, 4);
+        expect(res.rewound[0]).toMatchObject({ ok: false, error: expect.stringContaining("数据库已退回") });
+      } else {
+        const pts = await s.rewind.pointsOf("t-agy-1");
+        await expect(s.rewind.rewindTerminal("t-agy-1", pts.points[0]!.id)).rejects.toThrow(/数据库已退回/);
+      }
+      expect(s.events).toContain("DELETE /terminals/t-agy-1?wait=1");
+      expect(s.events).not.toContain(`POST /terminals/resume ${OLD_ID}`);
+      expect(s.events).not.toContain(`DELETE /sessions/agy/${OLD_ID}`);
+    }
   });
 
   it("preserves replacement seat and never deletes OLD_ID if seat changes during revertAgy", async () => {

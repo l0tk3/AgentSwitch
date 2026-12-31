@@ -957,7 +957,7 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
         ...opts,
         agyBinary: agentBinaries.agy!,
         geminiDir: agyGeminiDir(),
-        apiKeyProfile: Boolean(opts.profile && profiles.apiOf("agy", opts.profile)),
+        apiKeyProfile: Boolean(profiles.apiOf("agy", opts.profile ?? DEFAULT_PROFILE)),
       }),
     } : {}),
     noteProfile: (session, profile, agent = "claude-code") => { const a = PROFILE_AGENTS.find((x) => x === agent); if (a) profiles.noteSession(a, session, profile); },

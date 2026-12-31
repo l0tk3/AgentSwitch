@@ -11,6 +11,7 @@
  *    settings, user #2286) it goes back as soon as Claude Code falls back to another model on such a flag, without
  *    waiting for the safeguard to stop it. */
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, rmSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -21,6 +22,7 @@ import { agyCutAtPoint, agyCutBeforeHanded, agyCutBeforeRead, agyCutBeforeSent, 
 import { RoomError, type RoomStore, type Seat, type SeatSession, type SeatWas } from "../rooms/store.js";
 import { YOU } from "../rooms/names.js";
 import { AgySubagentForkUnsupportedError } from "../sessions/agyFork.js";
+import { AgyRevertPostCommitError } from "../terminals/agyRevert.js";
 import type { TerminalHost, TerminalInfo } from "../terminals/host.js";
 import { headLines, tailLines } from "../sessions/jsonl.js";
 import { writeLines } from "../util/lines.js";
@@ -119,7 +121,44 @@ export class SeatRewind {
    *  there (a flag on what every request carries — its folder, its instructions) goes on with the other model rather
    *  than going back before message after message (review #2289). */
   private readonly cameBack = new Set<string>();
+  /** Shared with `api/shared.ts` `sessionLocks(deps)` so in-place rewinds serialize cleanly with concurrent
+   *  session deletion, batch deletion, and `/terminals/resume` through recovery and rebind (#7689/#7690). */
+  readonly sessionLocks = new Set<string>();
+  private readonly internalResume = new AsyncLocalStorage<{ key: string; used: boolean }>();
   constructor(private readonly d: RewindDeps) {}
+
+  /** Grants a single in-process `POST /terminals/resume` belonging to the active in-place rewind owner without
+   *  releasing `sessionLocks` or exposing any external HTTP parameter (#7690/#7691). */
+  takeResume(key: string): boolean {
+    const permit = this.internalResume.getStore();
+    if (!permit || permit.used || permit.key !== key || !this.sessionLocks.has(key)) return false;
+    permit.used = true;
+    return true;
+  }
+
+  private agyLease() {
+    let key: string | undefined;
+    const wrap = (ask: Ask): Ask => async (method, path, body) => {
+      if (!key || method !== "POST" || path !== "/terminals/resume") return ask(method, path, body);
+      const permit = { key, used: false };
+      try { return await this.internalResume.run(permit, () => ask(method, path, body)); }
+      finally { permit.used = true; }
+    };
+    return {
+      wrap,
+      claim: (id: string): boolean => {
+        const lock = `agy:${id}`;
+        if (this.sessionLocks.has(lock)) return false;
+        this.sessionLocks.add(lock);
+        key = lock;
+        return true;
+      },
+      release: (): void => {
+        if (key) this.sessionLocks.delete(key);
+        key = undefined;
+      },
+    };
+  }
 
   private recordOf(seat: Seat, agent: string): { readonly path: string; readonly session: SeatSession; readonly info: TerminalInfo | null } {
     const info = seat.terminal ? this.d.host()?.get(seat.terminal) ?? null : null;
@@ -232,6 +271,7 @@ export class SeatRewind {
     const key = `${roomId}:${handle}`;
     if (BUSY.has(key)) return { handle, ok: false, error: "正在退回" };
     const heldLocks = [key];
+    const lease = this.agyLease();
     BUSY.add(key);
     const acquireLock = (lock: string): boolean => {
       if (BUSY.has(lock)) return false;
@@ -281,7 +321,7 @@ export class SeatRewind {
       if (agent !== "claude-code" && agent !== "codex" && agent !== "pi" && agent !== "agy") return { handle, ok: false, error: `${agent || "这个 agent"} 还不能退回` };
       if (!this.d.callLocal) return { handle, ok: false, error: "这个服务不能重开会话" };
       const { path, session, info } = this.recordOf(seat, agent);
-      const org = roomOrg(this.d.callLocal);
+      const org = roomOrg(lease.wrap(this.d.callLocal));
       const stop = async () => { if (seat.terminal && info && info.status !== "exited") await org.stop(seat.terminal); };
       // Where else it sits, by its terminal or its session (user #392: after a rewind its other rooms knew only the
       // terminal that was closed): those seats go on in the new terminal too.
@@ -369,8 +409,13 @@ export class SeatRewind {
           await cleanupFork();
           return { handle, ok: false, error: "终端会话已变更，已取消退回" };
         }
-        if (useInPlaceRevert && this.otherLiveTerminalHoldingSession(session.id, seat.terminal)) {
-          return { handle, ok: false, error: "另一个终端正在使用该 Antigravity 会话，请先关闭后再退回" };
+        if (useInPlaceRevert) {
+          if (this.otherLiveTerminalHoldingSession(session.id, seat.terminal)) {
+            return { handle, ok: false, error: "另一个终端正在使用该 Antigravity 会话，请先关闭后再退回" };
+          }
+          if (!lease.claim(session.id)) {
+            return { handle, ok: false, error: "该 Antigravity 会话正在被恢复、切换或删除，请稍后再试" };
+          }
         }
 
         // Persist verified session onto ALL live local seats on `seat.terminal` (including mid-fork joins) before
@@ -395,7 +440,8 @@ export class SeatRewind {
 
         const was = seat.rewound?.record;
         if (hadLiveTerminal) {
-          const stopped = await org.stop(seat.terminal!);
+          // For in-place revert, wait until the old `agy` process actually exits and releases its lock before touching DB.
+          const stopped = await org.stop(seat.terminal!, false, useInPlaceRevert);
           const afterStop = this.d.host()?.get(seat.terminal!);
           if (!stopped && afterStop?.status !== "exited") {
             await cleanupFork();
@@ -405,6 +451,9 @@ export class SeatRewind {
         if (!this.seatStillMatches(roomId, handle, seat.terminal, session.id, seat.member)) {
           await cleanupFork();
           return { handle, ok: false, error: "成员会话已变更，已取消退回" };
+        }
+        if (useInPlaceRevert && this.otherLiveTerminalHoldingSession(session.id, undefined)) {
+          return { handle, ok: false, error: "另一个终端正在使用该 Antigravity 会话，请先关闭后再退回" };
         }
 
         if (useInPlaceRevert) {
@@ -418,8 +467,15 @@ export class SeatRewind {
               ...(session.profile !== undefined ? { profile: session.profile } : {}),
             });
           } catch (err) {
-            // Best-effort restore of the stopped terminal so a failed/cancelled in-place revert does not leave the seat dead.
-            if (hadLiveTerminal && this.seatStillMatches(roomId, handle, seat.terminal, session.id, seat.member)) {
+            // Only restore the stopped terminal when DB was NOT mutated yet (pre-commit failure). If `revertAgy`
+            // threw `AgyRevertPostCommitError`, the DB is already truncated, so surface the error without silently
+            // reviving a mutated DB behind a failed-rewind response (#7688).
+            if (
+              !(err instanceof AgyRevertPostCommitError) &&
+              hadLiveTerminal &&
+              this.seatStillMatches(roomId, handle, seat.terminal, session.id, seat.member) &&
+              !this.otherLiveTerminalHoldingSession(session.id, undefined)
+            ) {
               try {
                 const recovered = await org.resume(resumeOpts(session.id));
                 if (!this.seatStillMatches(roomId, handle, seat.terminal, session.id, seat.member)) {
@@ -445,6 +501,9 @@ export class SeatRewind {
           }
           if (!this.seatStillMatches(roomId, handle, seat.terminal, session.id, seat.member)) {
             return { handle, ok: false, error: "成员会话已变更，已取消退回" };
+          }
+          if (this.otherLiveTerminalHoldingSession(session.id, undefined)) {
+            return { handle, ok: false, error: "另一个终端正在使用该 Antigravity 会话，请先关闭后再退回" };
           }
         }
 
@@ -511,7 +570,10 @@ export class SeatRewind {
       return done;
     } catch (err) {
       return { handle, ok: false, error: err instanceof Error ? err.message : String(err) };
-    } finally { for (const lock of heldLocks) BUSY.delete(lock); }
+    } finally {
+      lease.release();
+      for (const lock of heldLocks) BUSY.delete(lock);
+    }
   }
 
   /** Whether messages of the room are being recalled, or a member of it is being taken back, now. */
@@ -668,6 +730,7 @@ export class SeatRewind {
     const key = `terminal:${terminal}`;
     if (BUSY.has(key)) throw new RoomError(409, "正在退回");
     const heldLocks = [key];
+    const lease = this.agyLease();
     BUSY.add(key);
     const acquireLock = (lock: string): boolean => {
       if (BUSY.has(lock)) return false;
@@ -704,7 +767,7 @@ export class SeatRewind {
 
       if (!this.d.callLocal) throw new RoomError(503, "这个服务不能重开会话");
       const { path, session } = this.terminalRecord(info);
-      const org = roomOrg(this.d.callLocal);
+      const org = roomOrg(lease.wrap(this.d.callLocal));
       const goOn = async (id: string, stopped = false): Promise<string> => {
         if (!stopped && info.status !== "exited") await org.stop(terminal);
         const started = await org.resume({ agent, cwd: session.cwd, session: id, ...(session.profile ? { profile: session.profile } : {}), ...(session.model ? { model: session.model } : {}), ...(session.effort ? { effort: session.effort } : {}), ...(session.mode ? { mode: session.mode } : {}) });
@@ -780,8 +843,13 @@ export class SeatRewind {
           await cleanupFork();
           throw new RoomError(409, "终端会话已变更，已取消退回");
         }
-        if (useInPlaceRevert && this.otherLiveTerminalHoldingSession(session.id, terminal)) {
-          throw new RoomError(409, "另一个终端正在使用该 Antigravity 会话，请先关闭后再退回");
+        if (useInPlaceRevert) {
+          if (this.otherLiveTerminalHoldingSession(session.id, terminal)) {
+            throw new RoomError(409, "另一个终端正在使用该 Antigravity 会话，请先关闭后再退回");
+          }
+          if (!lease.claim(session.id)) {
+            throw new RoomError(409, "该 Antigravity 会话正在被恢复、切换或删除，请稍后再试");
+          }
         }
         // Persist verified session onto ALL live local seats on `terminal` (including mid-fork joins) before
         // `org.stop` removes `terminal` from `host` (#6909, #6926).
@@ -795,11 +863,20 @@ export class SeatRewind {
         }
 
         if (hadLiveTerminal) {
-          const stopped = await org.stop(terminal);
+          // For in-place revert, wait until the old `agy` process actually exits and releases its lock before touching DB.
+          const stopped = await org.stop(terminal, false, useInPlaceRevert);
           const afterStop = this.d.host()?.get(terminal);
           if (!stopped && afterStop?.status !== "exited") {
             await cleanupFork();
             throw new RoomError(409, "原终端未能停止，已取消退回");
+          }
+        }
+        if (useInPlaceRevert) {
+          if (this.otherLiveTerminalHoldingSession(session.id, undefined)) {
+            throw new RoomError(409, "另一个终端正在使用该 Antigravity 会话，请先关闭后再退回");
+          }
+          if (sits.length > 0 && !sits.some(({ room, seat }) => this.seatStillMatches(room.id, seat.handle, terminal, session.id, seat.member))) {
+            throw new RoomError(409, "成员会话已变更，已取消退回");
           }
         }
 
@@ -814,7 +891,11 @@ export class SeatRewind {
               ...(session.profile !== undefined ? { profile: session.profile } : {}),
             });
           } catch (err) {
-            const shouldRestore = hadLiveTerminal && (sits.length === 0 || sits.some(({ room, seat }) => this.seatStillMatches(room.id, seat.handle, terminal, session.id, seat.member)));
+            const shouldRestore =
+              !(err instanceof AgyRevertPostCommitError) &&
+              hadLiveTerminal &&
+              !this.otherLiveTerminalHoldingSession(session.id, undefined) &&
+              (sits.length === 0 || sits.some(({ room, seat }) => this.seatStillMatches(room.id, seat.handle, terminal, session.id, seat.member)));
             if (shouldRestore) {
               try {
                 const recovered = await org.resume(resumeOpts(session.id));
@@ -836,6 +917,9 @@ export class SeatRewind {
           }
           if (sits.length > 0 && !sits.some(({ room, seat }) => this.seatStillMatches(room.id, seat.handle, terminal, session.id, seat.member))) {
             throw new RoomError(409, "成员会话已变更，已取消退回");
+          }
+          if (this.otherLiveTerminalHoldingSession(session.id, undefined)) {
+            throw new RoomError(409, "另一个终端正在使用该 Antigravity 会话，请先关闭后再退回");
           }
         }
 
@@ -880,7 +964,10 @@ export class SeatRewind {
       if (this.d.keep) this.dropping = this.dropRecord(agent, session.id, made.id);
       else this.d.reidentified?.(agent, session.id, made.id);
       return { terminal: next, restored };
-    } finally { for (const lock of heldLocks) BUSY.delete(lock); }
+    } finally {
+      lease.release();
+      for (const lock of heldLocks) BUSY.delete(lock);
+    }
   }
 
   /** What putting a seat's files back to before its last rewind would do. */

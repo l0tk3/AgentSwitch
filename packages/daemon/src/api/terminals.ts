@@ -755,7 +755,9 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
   const start = async (c: Context, resume: boolean) => {
     const request = (await c.req.raw.clone().json().catch(() => ({})) ?? {}) as { harness?: string; agentSessionId?: string };
     const key = resume ? `${request.harness}:${request.agentSessionId}` : null;
-    if (key && starting.has(key)) return c.json({ error: "此会话正在恢复或切换配置，请稍后重试。" }, 409);
+    // In-process restore belonging to the active in-place agy rewind passes through under the outer lock (#7690/#7691).
+    if (key && starting.has(key) && deps.seatRewind?.takeResume?.(key)) return await startUnlocked(c, resume);
+    if (key && starting.has(key)) return c.json({ error: "此会话正在恢复、退回或切换配置，请稍后重试。" }, 409);
     if (key) starting.add(key);
     try { return await startUnlocked(c, resume); }
     finally { if (key) starting.delete(key); }

@@ -14,10 +14,10 @@
 
 import headless from "@xterm/headless";
 import * as pty from "node-pty";
-import { existsSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { existsSync, lstatSync, realpathSync, renameSync, rmSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 import { agyFullTranscript, agyGeminiDir, agyTranscript } from "../sessions/agy.js";
-import { copyTruncatedAgyTranscript, readAgyStepPrefix, type AgyStepSignature } from "../sessions/agyFork.js";
+import { readAgyStepPrefix, stageTruncatedAgyTranscript, type AgyStepSignature } from "../sessions/agyFork.js";
 import { sleep } from "../util/sleep.js";
 import { AGY_HOOK_NODE, AGY_HOOK_SCRIPT } from "./agy.js";
 import { ensureSpawnHelper } from "./host.js";
@@ -33,12 +33,21 @@ const UNTOUCHED_RE = /^\s*Workspace and artifact files are left untouched\.\s*$/
 const FOOTER_RE = /^\s*Keyboard:\s*↑\/↓/;
 const COUNTER_RE = /^\s*\[(\d+)-(\d+)\s+of\s+(\d+)\s+items\]\s*$/;
 const ESC_HINT_RE = /^\s*press esc again to rewind\s*$/i;
-const ALREADY_OPEN_RE = /(?:⚠\s*)?Conversation already open/i;
+const ALREADY_OPEN_RE = /^\s*⚠\s*Conversation already open\b/im;
 const TRUST_PROMPT_RE = /^\s*>\s*Yes,\s*I trust this folder\b/m;
 const ONBOARDING_RE = /(?:^\s*>\s*(?:Continue with Google|Use enterprise SSO)\b|^\s*\[Next\]\s*$\n[\s\S]{0,120}enter Confirm|^\s*\[Previous\]\s+\[Done\]\s*$)/m;
 const PROMPT_RULE_RE = /^[─━]{10,}/;
 const PROMPT_LINE_RE = /^>(?:\s|$)/;
 const REVERT_ERROR_RE = /(?:cannot revert to step[^\n]*|failed to revert[^\n]*|was cleared to save space[^\n]*|step_index out of bounds[^\n]*)/i;
+
+/** Raised when `agy` already committed the SQLite conversation truncation but a subsequent step (e.g. syncing
+ *  transcript files) failed, signaling callers NOT to silently resume the mutated DB under a failed-rewind result. */
+export class AgyRevertPostCommitError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "AgyRevertPostCommitError";
+  }
+}
 
 export type AgyPtyHandle = {
   onData(cb: (data: string) => void): void;
@@ -184,20 +193,30 @@ function normalizePreview(text: string): string {
 }
 
 /** Verifies the highlighted picker row matches the target turn's expected prompt text (fail-closed: never matches
- *  `"(current)"`). Handles ellipsis truncation and media-only prompts (`"(attached media)"`). */
+ *  `"(current)"`). Only allows prefix matching when the picker explicitly truncated the row with an ellipsis
+ *  (`...` / `…`) or when the source transcript entry itself carried a `<truncated N bytes>` marker; otherwise
+ *  requires exact normalized equality. */
 export function pickerPreviewMatches(selectedText: string, expectedPromptText?: string): boolean {
   const trimmed = selectedText.trim();
   if (!trimmed || trimmed === "(current)") return false;
   if (expectedPromptText === undefined) return true;
 
+  const expWasCompactTruncated = /<truncated \d+ bytes>/i.test(expectedPromptText);
+  const selHasEllipsis = /(?:\.{3}|…)$/.test(trimmed);
   const exp = normalizePreview(expectedPromptText);
-  const sel = normalizePreview(trimmed.replace(/(?:\.{3}|…)$/, ""));
+  const sel = normalizePreview(selHasEllipsis ? trimmed.replace(/(?:\.{3}|…)$/, "") : trimmed);
   if (!exp) return sel === "" || /^\(attached media\)$/i.test(sel);
   if (!sel) return false;
 
-  const minOverlap = Math.min(8, exp.length);
-  if (Math.min(exp.length, sel.length) < minOverlap) return exp === sel;
-  return exp.startsWith(sel) || sel.startsWith(exp);
+  if (selHasEllipsis) {
+    const minOverlap = Math.min(8, exp.length);
+    return sel.length >= minOverlap && exp.startsWith(sel);
+  }
+  if (expWasCompactTruncated) {
+    const minOverlap = Math.min(8, exp.length);
+    return exp.length >= minOverlap && sel.startsWith(exp);
+  }
+  return sel === exp;
 }
 
 function stepsEqual(actual: readonly AgyStepSignature[] | null, expected: readonly AgyStepSignature[]): boolean {
@@ -254,9 +273,46 @@ export async function revertAgySession(opts: AgyRevertOptions): Promise<AgyRever
   const expectedTotalItems = dbUserSteps.length + 1; // all USER_INPUT turns + `(current)`
   const wantIndex = targetTurnIdx + 1; // 1-based item index in the picker
 
+  // Pre-verify and stage every existing transcript file BEFORE spawning `agy` or confirming rewind, so an unreadable
+  // or non-regular path (e.g. a directory at `transcript_full.jsonl`) aborts cleanly with zero DB mutation.
+  const compactPath = agyTranscript(home, opts.sessionId);
+  const fullPath = agyFullTranscript(home, opts.sessionId);
+  const srcLogDir = opts.sourceTranscriptPath ? dirname(opts.sourceTranscriptPath) : null;
+  const targetPaths = new Set<string>([compactPath, fullPath]);
+  if (srcLogDir) {
+    targetPaths.add(join(srcLogDir, "transcript.jsonl"));
+    targetPaths.add(join(srcLogDir, "transcript_full.jsonl"));
+  }
+  const stagedTranscripts: { readonly path: string; readonly tmp: string; committed: boolean }[] = [];
+  const cleanupStaged = () => {
+    for (const s of stagedTranscripts) {
+      if (s.committed) continue;
+      try { rmSync(s.tmp, { force: true }); } catch { /* best effort */ }
+    }
+  };
+  try {
+    for (const p of targetPaths) {
+      if (!existsSync(p)) continue;
+      if (!lstatSync(p).isFile()) {
+        throw new Error(`会话记录文件不可读写（${basename(p)}），已取消退回`);
+      }
+      const tmp = stageTruncatedAgyTranscript(p, p, opts.beforeStepIndex);
+      if (tmp) stagedTranscripts.push({ path: p, tmp, committed: false });
+    }
+  } catch (err) {
+    cleanupStaged();
+    throw err;
+  }
+
   const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const deadline = Date.now() + timeoutMs;
   const remaining = () => Math.max(0, deadline - Date.now());
+
+  const effectiveCwd = opts.cwd && existsSync(opts.cwd) ? opts.cwd : process.cwd();
+  const trustedWorkspaces = [...new Set([
+    resolve(effectiveCwd),
+    (() => { try { return realpathSync(effectiveCwd); } catch { return resolve(effectiveCwd); } })(),
+  ])];
 
   const settingsObj: Record<string, unknown> = {
     altScreenMode: "never",
@@ -266,8 +322,9 @@ export async function revertAgySession(opts: AgyRevertOptions): Promise<AgyRever
     notifications: false,
     agentViewOnStart: false,
     hideActiveItems: true,
+    trustedWorkspaces,
+    modelProvider: opts.apiKeyProfile ? "gemini" : "",
     statusLine: { type: "command", command: `cat >/dev/null; printf ${READY_MARKER}`, enabled: true },
-    ...(opts.apiKeyProfile ? { modelProvider: "gemini" } : {}),
   };
 
   const args = [
@@ -279,9 +336,11 @@ export async function revertAgySession(opts: AgyRevertOptions): Promise<AgyRever
   ];
 
   const xterm = new headless.Terminal({ cols: TERM_COLS, rows: TERM_ROWS, scrollback: 250, allowProposedApi: true });
+  let disposed = false;
   let writeChain = Promise.resolve();
   const flushScreen = async (): Promise<string[]> => {
     await writeChain;
+    if (disposed) return [];
     const b = xterm.buffer.active;
     const out: string[] = [];
     for (let i = 0; i < b.length; i++) out.push(b.getLine(i)?.translateToString(true) ?? "");
@@ -296,10 +355,12 @@ export async function revertAgySession(opts: AgyRevertOptions): Promise<AgyRever
       name: "xterm-256color",
       cols: TERM_COLS,
       rows: TERM_ROWS,
-      cwd: opts.cwd && existsSync(opts.cwd) ? opts.cwd : process.cwd(),
+      cwd: effectiveCwd,
       env: cleanHelperEnv(Boolean(opts.apiKeyProfile)),
     });
   } catch (err) {
+    cleanupStaged();
+    disposed = true;
     xterm.dispose();
     throw new Error(`无法启动 agy 退回进程：${err instanceof Error ? err.message : String(err)}`);
   }
@@ -316,11 +377,15 @@ export async function revertAgySession(opts: AgyRevertOptions): Promise<AgyRever
   });
 
   proc.onData((chunk) => {
+    if (disposed) return;
     // Answer standard terminal capability queries so `agy` does not stall waiting for cursor position / DA1 / Kitty probes.
     if (chunk.includes("\x1b[6n")) try { proc.write("\x1b[1;1R"); } catch { /* ignore */ }
     if (chunk.includes("\x1b[?u")) try { proc.write("\x1b[?0u"); } catch { /* ignore */ }
     if (chunk.includes("\x1b[c")) try { proc.write("\x1b[?62;c"); } catch { /* ignore */ }
-    writeChain = writeChain.then(() => new Promise<void>((resolveWrite) => { xterm.write(chunk, resolveWrite); }));
+    writeChain = writeChain.then(() => new Promise<void>((resolveWrite) => {
+      if (disposed) { resolveWrite(); return; }
+      try { xterm.write(chunk, resolveWrite); } catch { resolveWrite(); }
+    }));
   });
 
   const stopHelper = async (): Promise<void> => {
@@ -332,6 +397,7 @@ export async function revertAgySession(opts: AgyRevertOptions): Promise<AgyRever
       try { proc.kill("SIGKILL"); } catch { /* already gone */ }
       await Promise.race([exitPromise, sleep(800)]);
     }
+    disposed = true;
     try { xterm.dispose(); } catch { /* ignore */ }
   };
 
@@ -354,8 +420,12 @@ export async function revertAgySession(opts: AgyRevertOptions): Promise<AgyRever
       const hasPromptBox = visible.slice(-12).some((l) => PROMPT_RULE_RE.test(l.trim()))
         && visible.slice(-12).some((l) => PROMPT_LINE_RE.test(l.trim()));
 
-      if (ALREADY_OPEN_RE.test(bottomBanner) && /another|\/fork/i.test(bottomBanner)) {
-        throw new Error("该 Antigravity 会话正在其他窗口打开，请先关闭后再退回");
+      const alreadyOpenMatch = ALREADY_OPEN_RE.exec(bottomBanner);
+      if (alreadyOpenMatch) {
+        const afterAlert = bottomBanner.slice(alreadyOpenMatch.index, alreadyOpenMatch.index + 240);
+        if (/another|\/fork/i.test(afterAlert)) {
+          throw new Error("该 Antigravity 会话正在其他窗口打开，请先关闭后再退回");
+        }
       }
       if (!hasPromptBox && TRUST_PROMPT_RE.test(bottomBanner)) {
         throw new Error("Antigravity 尚未信任该工作目录，请先信任后再退回");
@@ -428,6 +498,11 @@ export async function revertAgySession(opts: AgyRevertOptions): Promise<AgyRever
         try { proc.write("\x1b"); } catch { /* ignore */ }
         throw new Error("agy 退回面板在定位期间意外关闭，已取消退回");
       }
+      if (updated.totalItems !== expectedTotalItems) {
+        try { proc.write("\x1b"); } catch { /* ignore */ }
+        await sleep(120);
+        throw new Error(`agy 退回列表轮次在定位期间发生变化（面板 ${updated.totalItems} 项，预期 ${expectedTotalItems} 项），已取消退回`);
+      }
       if (updated.selectedIndex === prevIdx) {
         stalledRounds++;
         if (stalledRounds >= 3) break;
@@ -437,8 +512,15 @@ export async function revertAgySession(opts: AgyRevertOptions): Promise<AgyRever
       picker = updated;
     }
 
-    // Phase 4: Final pre-commit gate — exact index AND prompt preview MUST match before pressing Enter.
-    if (picker.selectedIndex !== wantIndex || !pickerPreviewMatches(picker.selectedText, opts.expectedPromptText)) {
+    // Phase 4: Final pre-commit gate on the latest rendered screen — chat-only picker, total item count, exact
+    // 1-based index, AND prompt preview MUST all match immediately before pressing Enter.
+    const latestPicker = parseChatOnlyRewindPicker((await flushScreen()).slice(-TERM_ROWS));
+    if (
+      !latestPicker ||
+      latestPicker.totalItems !== expectedTotalItems ||
+      latestPicker.selectedIndex !== wantIndex ||
+      !pickerPreviewMatches(latestPicker.selectedText, opts.expectedPromptText)
+    ) {
       try { proc.write("\x1b"); } catch { /* ignore */ }
       await sleep(120);
       throw new Error("agy 退回定位校验未通过，已取消退回");
@@ -466,27 +548,28 @@ export async function revertAgySession(opts: AgyRevertOptions): Promise<AgyRever
 
     if (!verified && stepsEqual(readAgyStepPrefix(srcDb), expectedPrefix)) verified = true;
     if (!verified) throw new Error("agy 未按指定回退点完成对话截断，请重试");
+  } catch (err) {
+    cleanupStaged();
+    throw err;
   } finally {
     await stopHelper();
   }
 
-  // Final post-exit DB prefix verification before updating transcripts (ensures clean WAL flush after helper exit).
+  // Final post-exit DB prefix verification before atomically committing the staged transcripts (ensures clean WAL
+  // flush after helper exit).
   if (!stepsEqual(readAgyStepPrefix(srcDb), expectedPrefix)) {
-    throw new Error("agy 退出后数据库回退校验失败，请检查会话状态");
+    cleanupStaged();
+    throw new AgyRevertPostCommitError("agy 退出后数据库回退校验失败，请检查会话状态");
   }
 
-  // Truncate `transcript.jsonl` and `transcript_full.jsonl` atomically in place so SessionMonitor and subsequent
-  // Rewind queries immediately match the reverted DB (idempotent if `agy` already rewrote them).
-  const compactPath = agyTranscript(home, opts.sessionId);
-  const fullPath = agyFullTranscript(home, opts.sessionId);
-  const srcLogDir = opts.sourceTranscriptPath ? dirname(opts.sourceTranscriptPath) : null;
-  const targets = new Set<string>([compactPath, fullPath]);
-  if (srcLogDir) {
-    targets.add(join(srcLogDir, "transcript.jsonl"));
-    targets.add(join(srcLogDir, "transcript_full.jsonl"));
-  }
-  for (const p of targets) {
-    if (existsSync(p)) copyTruncatedAgyTranscript(p, p, opts.beforeStepIndex);
+  try {
+    for (const s of stagedTranscripts) {
+      renameSync(s.tmp, s.path);
+      s.committed = true;
+    }
+  } catch (err) {
+    cleanupStaged();
+    throw new AgyRevertPostCommitError(`agy 对话数据库已退回，但同步 transcript 失败：${err instanceof Error ? err.message : String(err)}`);
   }
 
   return { id: opts.sessionId, dbPath: srcDb, transcriptPath: compactPath };

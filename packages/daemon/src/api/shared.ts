@@ -10,7 +10,9 @@ import type { z } from "zod";
  *  `/sessions/codex/:id/handoff-chatgpt`, and session deletion so concurrent resume/handoff/delete on the same
  *  session serialize cleanly (#7310). */
 const SESSION_LOCKS = new WeakMap<object, Set<string>>();
-export function sessionLocks(deps: object): Set<string> {
+export function sessionLocks(deps: Pick<ApiDeps, "seatRewind">): Set<string> {
+  // Share the exact lock set with SeatRewind so in-place rewinds serialize cleanly with `/sessions` delete & `/terminals/resume` (#7689/#7690).
+  if (deps.seatRewind?.sessionLocks) return deps.seatRewind.sessionLocks;
   let set = SESSION_LOCKS.get(deps);
   if (!set) {
     set = new Set<string>();

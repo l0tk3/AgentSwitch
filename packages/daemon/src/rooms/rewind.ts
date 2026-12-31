@@ -694,7 +694,13 @@ function agyCreatedAt(e: Json): number | null {
 
 function agyPromptText(content: string): string {
   const m = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/.exec(content);
-  return (m ? m[1]! : content.replace(/<ADDITIONAL_METADATA>[\s\S]*$/, "")).trim();
+  if (m) return m[1]!.trim();
+  // Compact `transcript.jsonl` may truncate long prompts before `</USER_REQUEST>`: strip the opening tag while
+  // keeping any `<truncated N bytes>` marker so preview verification knows the expected text was truncated.
+  return content
+    .replace(/^\s*<USER_REQUEST>\s*/i, "")
+    .replace(/<ADDITIONAL_METADATA>[\s\S]*$/, "")
+    .trim();
 }
 
 function agyStopHookText(content: string): string | null {

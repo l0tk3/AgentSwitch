@@ -59,9 +59,16 @@ export type AgyForkResult = {
   readonly transcriptPath: string;
 };
 
-/** Translates known `agy` ACP fork error messages into clear user-facing errors. */
-function makeForkError(raw: string): Error {
-  if (/invoked subagents/i.test(raw)) return new AgySubagentForkUnsupportedError();
+/** Exact upstream `agy acp` `session/fork` rejection wording when a conversation invoked subagents. */
+const SUBAGENT_FORK_UNSUPPORTED_RE = /forking is not supported for conversations that have invoked subagents/i;
+
+/** Translates known `agy` ACP fork error messages into clear user-facing errors. Only explicit `session/fork`
+ *  unsupported-subagent rejections return `AgySubagentForkUnsupportedError` so transient errors, `initialize`
+ *  failures, or stderr-on-crash never trigger an in-place fallback. */
+function makeForkError(raw: string, method?: string): Error {
+  if (method === "session/fork" && SUBAGENT_FORK_UNSUPPORTED_RE.test(raw)) {
+    return new AgySubagentForkUnsupportedError();
+  }
   if (/method not found|-32601|not supported/i.test(raw)) return new Error("当前版本的 agy 不支持会话分叉（session/fork），请升级 agy");
   return new Error(raw ? `agy 会话退回失败：${raw}` : "agy 会话退回失败");
 }
@@ -92,8 +99,8 @@ export function readAgyStepPrefix(dbPath: string, beforeStepIndex?: number): Agy
   }
 }
 
-export function copyTruncatedAgyTranscript(srcPath: string, dstPath: string, beforeStepIndex: number): boolean {
-  if (!existsSync(srcPath)) return false;
+export function stageTruncatedAgyTranscript(srcPath: string, dstPath: string, beforeStepIndex: number): string | null {
+  if (!existsSync(srcPath)) return null;
   const lines = readLines(srcPath);
   const kept: string[] = [];
   for (const line of lines) {
@@ -108,6 +115,17 @@ export function copyTruncatedAgyTranscript(srcPath: string, dstPath: string, bef
   const tmp = `${dstPath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   try {
     writeFileSync(tmp, kept.length ? `${kept.join("\n")}\n` : "", { mode: 0o600 });
+    return tmp;
+  } catch (err) {
+    try { rmSync(tmp, { force: true }); } catch { /* best effort */ }
+    throw err;
+  }
+}
+
+export function copyTruncatedAgyTranscript(srcPath: string, dstPath: string, beforeStepIndex: number): boolean {
+  const tmp = stageTruncatedAgyTranscript(srcPath, dstPath, beforeStepIndex);
+  if (!tmp) return false;
+  try {
     renameSync(tmp, dstPath);
   } catch (err) {
     try { rmSync(tmp, { force: true }); } catch { /* best effort */ }
@@ -170,7 +188,7 @@ export async function forkAgySession(opts: AgyForkOptions): Promise<AgyForkResul
   let stdoutBuf = "";
   let nextId = 1;
   let ended = false;
-  const pending = new Map<number, { resolve: (v: Json) => void; reject: (e: Error) => void }>();
+  const pending = new Map<number, { method: string; resolve: (v: Json) => void; reject: (e: Error) => void }>();
 
   const failAll = (err: Error) => {
     if (ended) return;
@@ -215,7 +233,7 @@ export async function forkAgySession(opts: AgyForkOptions): Promise<AgyForkResul
             : "";
         const base = typeof errObj.message === "string" ? errObj.message : "";
         const combined = [base, detail].filter(Boolean).join(": ");
-        p.reject(makeForkError(combined));
+        p.reject(makeForkError(combined, p.method));
       } else {
         p.resolve((msg.result && typeof msg.result === "object" ? msg.result : {}) as Json);
       }
@@ -236,7 +254,7 @@ export async function forkAgySession(opts: AgyForkOptions): Promise<AgyForkResul
         rejectRpc(new Error("agy acp 进程已结束"));
         return;
       }
-      pending.set(id, { resolve: resolveRpc, reject: rejectRpc });
+      pending.set(id, { method, resolve: resolveRpc, reject: rejectRpc });
       try {
         child.stdin!.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
       } catch (err) {
