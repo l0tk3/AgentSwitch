@@ -19,7 +19,14 @@ import {
 } from "../src/rooms/rewind.js";
 import { RoomError, RoomStore } from "../src/rooms/store.js";
 import { agyFullTranscript, agyTranscript } from "../src/sessions/agy.js";
-import { forkAgySession } from "../src/sessions/agyFork.js";
+import { AgySubagentForkUnsupportedError, forkAgySession } from "../src/sessions/agyFork.js";
+import {
+  parseChatOnlyRewindPicker,
+  pickerPreviewMatches,
+  revertAgySession,
+  type AgyPtyHandle,
+  type AgyPtySpawner,
+} from "../src/terminals/agyRevert.js";
 import type { TerminalHost, TerminalInfo } from "../src/terminals/host.js";
 
 const OLD_ID = "11111111-1111-4111-8111-111111111111";
@@ -408,8 +415,377 @@ describe("forkAgySession (ACP session/fork helper)", () => {
   });
 });
 
+function createTypedStepsDb(dbPath: string, steps: readonly { idx: number; stepType: number }[]): void {
+  mkdirSync(join(dbPath, ".."), { recursive: true });
+  const db = new DatabaseSync(dbPath);
+  db.exec("CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, step_payload BLOB)");
+  const ins = db.prepare("INSERT INTO steps (idx, step_type, step_payload) VALUES (?, ?, X'00')");
+  for (const s of steps) ins.run(s.idx, s.stepType);
+  db.close();
+}
+
+function makeFakeRevertPty(opts: {
+  readonly dbPath: string;
+  readonly items: readonly string[]; // user prompt items (without `(current)`)
+  readonly mode?: "ok" | "drop-one-up" | "wrong-count" | "wrong-preview" | "file-rewind" | "already-open" | "cleared-error" | "wrong-truncate" | "scrollback-noise";
+  readonly windowSize?: number;
+  readonly userStepByItem?: readonly number[];
+  readonly log?: { args?: string[]; env?: Record<string, string>; writes: string[]; killed: boolean };
+}): AgyPtySpawner {
+  const mode = opts.mode ?? "ok";
+  const allItems = mode === "wrong-count" ? [...opts.items.slice(0, -1), "(current)"] : [...opts.items, "(current)"];
+  const windowSize = opts.windowSize ?? 9;
+  return (_file, args, spawnOpts): AgyPtyHandle => {
+    if (opts.log) {
+      opts.log.args = args;
+      opts.log.env = spawnOpts.env;
+    }
+    let onDataCb: ((d: string) => void) | null = null;
+    let onExitCb: ((e: { exitCode: number; signal?: number }) => void) | null = null;
+    let exited = false;
+    let state: "prompt" | "esc1" | "picker" | "done" = "prompt";
+    let cursor = allItems.length - 1; // 0-based index into allItems
+    let droppedOnce = false;
+
+    const emit = (s: string) => { if (!exited) onDataCb?.(s); };
+    const clearAndDraw = (lines: string[]) => emit(`\x1b[2J\x1b[H${lines.join("\r\n")}\r\n`);
+
+    const renderPicker = () => {
+      const total = allItems.length;
+      const paginated = total > windowSize;
+      let start = 0;
+      let end = total - 1;
+      if (paginated) {
+        if (cursor <= total - windowSize) {
+          start = cursor;
+          end = start + windowSize - 1;
+        } else {
+          start = total - windowSize;
+          end = total - 1;
+        }
+      }
+      const lines: string[] = [
+        mode === "file-rewind" ? "Rewind Conversation" : "Rewind Conversation (chat only)",
+        mode === "file-rewind" ? "This will revert workspace files." : "Workspace and artifact files are left untouched.",
+        "",
+      ];
+      for (let i = start; i <= end; i++) {
+        const raw = allItems[i]!;
+        const text = mode === "wrong-preview" && i !== total - 1 ? "completely unrelated prompt" : raw;
+        lines.push(i === cursor ? `> ${text}` : `  ${text}`);
+        if (i !== total - 1) lines.push("    (Dec 31)");
+        lines.push("");
+      }
+      if (paginated) lines.push(`  [${start + 1}-${end + 1} of ${total} items]`);
+      lines.push("");
+      lines.push("Keyboard: ↑/↓ Navigate  enter Select  esc Cancel");
+      lines.push("__AS_REWIND_READY__");
+      clearAndDraw(lines);
+    };
+
+    const startScreen = () => {
+      const lines: string[] = [];
+      if (mode === "scrollback-noise") {
+        lines.push("Previous chat mentioned Continue with Google and Yes, I trust this folder and press esc again to rewind");
+        lines.push("Also discussed cannot revert to step 99");
+      }
+      if (mode === "already-open") {
+        lines.push("⚠ Conversation already open in another terminal. Use /fork to branch.");
+      }
+      lines.push("────────────────────────────────────────");
+      lines.push("> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)");
+      lines.push("────────────────────────────────────────");
+      lines.push("__AS_REWIND_READY__");
+      clearAndDraw(lines);
+    };
+
+    setTimeout(() => {
+      emit("\x1b[6n");
+      startScreen();
+    }, 10);
+
+    const handleKey = (tok: string) => {
+      if (exited) return;
+      if (tok === "\x1b") {
+        if (state === "prompt") {
+          state = "esc1";
+          clearAndDraw([
+            "────────────────────────────────────────",
+            "> Auto mode",
+            "────────────────────────────────────────",
+            "  press esc again to rewind",
+            "__AS_REWIND_READY__",
+          ]);
+        } else if (state === "esc1") {
+          state = "picker";
+          renderPicker();
+        } else if (state === "picker") {
+          state = "prompt";
+          startScreen();
+        }
+        return;
+      }
+      if (state === "picker" && tok === "\x1b[A") {
+        if (mode === "drop-one-up" && !droppedOnce) {
+          droppedOnce = true;
+          return; // simulate dropped arrow key; closed-loop nav must recover!
+        }
+        if (cursor > 0) cursor--;
+        renderPicker();
+        return;
+      }
+      if (state === "picker" && tok === "\x1b[B") {
+        if (cursor < allItems.length - 1) cursor++;
+        renderPicker();
+        return;
+      }
+      if (state === "picker" && tok === "\r") {
+        if (mode === "cleared-error") {
+          clearAndDraw([
+            "Error: cannot revert to step 8: step 8 was cleared to save space and can no longer be reverted",
+            "__AS_REWIND_READY__",
+          ]);
+          return;
+        }
+        const cutStep = opts.userStepByItem?.[cursor];
+        if (cutStep !== undefined) {
+          const db = new DatabaseSync(opts.dbPath);
+          const effectiveCut = mode === "wrong-truncate" ? Math.max(1, cutStep - 1) : cutStep;
+          db.prepare("DELETE FROM steps WHERE idx >= ?").run(effectiveCut);
+          db.close();
+        }
+        state = "done";
+        clearAndDraw(["Rewound conversation", "__AS_REWIND_READY__"]);
+      }
+    };
+
+    return {
+      onData: (cb) => { onDataCb = cb; },
+      onExit: (cb) => { onExitCb = cb; },
+      write: (data) => {
+        opts.log?.writes.push(data);
+        // Tokenize ESC[A, ESC[B, ESC, \r while ignoring DSR reply \x1b[1;1R
+        let i = 0;
+        while (i < data.length) {
+          if (data.startsWith("\x1b[1;1R", i)) { i += 6; continue; }
+          if (data.startsWith("\x1b[A", i)) { handleKey("\x1b[A"); i += 3; continue; }
+          if (data.startsWith("\x1b[B", i)) { handleKey("\x1b[B"); i += 3; continue; }
+          handleKey(data[i]!);
+          i += 1;
+        }
+      },
+      kill: () => {
+        if (opts.log) opts.log.killed = true;
+        if (exited) return;
+        exited = true;
+        setTimeout(() => onExitCb?.({ exitCode: 0 }), 5);
+      },
+    };
+  };
+}
+
+describe("agy in-place chat-only rewind (agyRevert)", () => {
+  it("parseChatOnlyRewindPicker parses paginated and unpaginated chat-only pickers and rejects file-reverting pickers", () => {
+    const paginated = [
+      "Rewind Conversation (chat only)",
+      "Workspace and artifact files are left untouched.",
+      "",
+      "  first message",
+      "    (Dec 24)",
+      "",
+      "> second message...",
+      "    (Dec 24) · 6 files changed +451 -258",
+      "",
+      "  (current)",
+      "  [12-14 of 14 items]",
+      "",
+      "Keyboard: ↑/↓ Navigate  enter Select  esc Cancel",
+    ];
+    expect(parseChatOnlyRewindPicker(paginated)).toMatchObject({
+      windowStart: 12,
+      windowEnd: 14,
+      totalItems: 14,
+      selectedIndex: 13,
+      selectedText: "second message...",
+    });
+
+    const small = [
+      "Rewind Conversation (chat only)",
+      "Workspace and artifact files are left untouched.",
+      "",
+      "  hello",
+      "    (Dec 31)",
+      "",
+      "> (current)",
+      "",
+      "Keyboard: ↑/↓ Navigate  enter Select  esc Cancel",
+    ];
+    expect(parseChatOnlyRewindPicker(small)).toMatchObject({
+      windowStart: 1,
+      windowEnd: 2,
+      totalItems: 2,
+      selectedIndex: 2,
+      selectedText: "(current)",
+    });
+
+    // Must refuse non-chat-only picker!
+    const fileRewind = [...small];
+    fileRewind[0] = "Rewind Conversation";
+    fileRewind[1] = "Workspace files will be reverted.";
+    expect(parseChatOnlyRewindPicker(fileRewind)).toBeNull();
+  });
+
+  it("pickerPreviewMatches enforces non-(current), handles ellipsis & whitespace collapse, and supports media-only turns", () => {
+    expect(pickerPreviewMatches("(current)", "(current)")).toBe(false);
+    expect(pickerPreviewMatches("please check auth...", "please check auth\nwith extra lines")).toBe(true);
+    expect(pickerPreviewMatches("please check auth…", "please   check\tauth and tokens")).toBe(true);
+    expect(pickerPreviewMatches("wrong turn", "please check auth")).toBe(false);
+    expect(pickerPreviewMatches("(attached media)", "")).toBe(true);
+  });
+
+  it("forkAgySession throws AgySubagentForkUnsupportedError on upstream subagent rejection", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "as-agy-fork-sub-"));
+    const geminiDir = join(dir, "gemini");
+    createStepsDb(join(geminiDir, "antigravity-cli", "conversations", `${OLD_ID}.db`), 13);
+    const fakeBin = makeFakeAgyScript(dir, "subagent_error");
+    await expect(
+      forkAgySession({ agyBinary: fakeBin, geminiDir, sessionId: OLD_ID, cwd: dir, beforeStepIndex: 8, prevTurnStepIndex: 2 }),
+    ).rejects.toBeInstanceOf(AgySubagentForkUnsupportedError);
+  });
+
+  it("revertAgySession navigates paginated picker (recovering from dropped arrow key), verifies DB prefix, and truncates both transcripts", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "as-agy-rev-ok-"));
+    const geminiDir = join(dir, "gemini");
+    const home = join(geminiDir, "antigravity-cli");
+    const dbPath = join(home, "conversations", `${OLD_ID}.db`);
+    // 10 USER_INPUT steps (stepType 14) interleaved with model steps (stepType 1)
+    const userStepByItem = [0, 2, 4, 6, 8, 10, 12, 14, 16, 18];
+    const allSteps: { idx: number; stepType: number }[] = [];
+    for (let i = 0; i < 20; i++) allSteps.push({ idx: i, stepType: i % 2 === 0 ? 14 : 1 });
+    createTypedStepsDb(dbPath, allSteps);
+
+    const items = userStepByItem.map((s) => `prompt at step ${s} with details`);
+    const trLines = allSteps.map((s) => JSON.stringify(
+      s.stepType === 14
+        ? { step_index: s.idx, type: "USER_INPUT", content: `<USER_REQUEST>\nprompt at step ${s.idx} with details\n</USER_REQUEST>` }
+        : { step_index: s.idx, type: "PLANNER_RESPONSE", content: `reply ${s.idx}` },
+    ));
+    for (const p of [agyTranscript(home, OLD_ID), agyFullTranscript(home, OLD_ID)]) {
+      mkdirSync(dirname(p), { recursive: true });
+      writeFileSync(p, `${trLines.join("\n")}\n`);
+    }
+
+    const log: { args?: string[]; env?: Record<string, string>; writes: string[]; killed: boolean } = { writes: [], killed: false };
+    const res = await revertAgySession({
+      agyBinary: "/fake/agy",
+      geminiDir,
+      sessionId: OLD_ID,
+      cwd: dir,
+      beforeStepIndex: 4, // turn index 2 (3rd item out of 11)
+      expectedPromptText: "prompt at step 4 with details",
+      apiKeyProfile: true,
+      timeoutMs: 8_000,
+      spawnPty: makeFakeRevertPty({ dbPath, items, mode: "drop-one-up", windowSize: 5, userStepByItem, log }),
+    });
+
+    expect(res.id).toBe(OLD_ID);
+    expect(log.killed).toBe(true);
+    expect(log.env?.GEMINI_API_KEY).toBeTruthy();
+    expect(log.env?.AGENTSWITCH_TERMINAL_ID).toBeUndefined();
+    const settingsIdx = log.args!.indexOf("--settings");
+    expect(JSON.parse(log.args![settingsIdx + 1]!)).toMatchObject({
+      altScreenMode: "never",
+      editorMode: "default",
+      showFeedbackSurvey: false,
+      agentViewOnStart: false,
+      modelProvider: "gemini",
+    });
+
+    // DB truncated strictly to steps 0..3
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    const rows = db.prepare("SELECT idx FROM steps ORDER BY idx ASC").all() as { idx: number }[];
+    db.close();
+    expect(rows.map((r) => r.idx)).toEqual([0, 1, 2, 3]);
+
+    // Both compact and full transcripts truncated atomically to step_index < 4
+    for (const p of [agyTranscript(home, OLD_ID), agyFullTranscript(home, OLD_ID)]) {
+      const kept = readFileSync(p, "utf8").trim().split("\n").map((l) => JSON.parse(l).step_index);
+      expect(kept).toEqual([0, 1, 2, 3]);
+    }
+  });
+
+  it("revertAgySession ignores scrollback noise containing auth/trust/esc phrases", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "as-agy-rev-noise-"));
+    const geminiDir = join(dir, "gemini");
+    const home = join(geminiDir, "antigravity-cli");
+    const dbPath = join(home, "conversations", `${OLD_ID}.db`);
+    createTypedStepsDb(dbPath, [
+      { idx: 0, stepType: 14 }, { idx: 1, stepType: 1 },
+      { idx: 2, stepType: 14 }, { idx: 3, stepType: 1 },
+    ]);
+    await revertAgySession({
+      agyBinary: "/fake/agy",
+      geminiDir,
+      sessionId: OLD_ID,
+      cwd: dir,
+      beforeStepIndex: 2,
+      expectedPromptText: "second turn",
+      timeoutMs: 6_000,
+      spawnPty: makeFakeRevertPty({ dbPath, items: ["first turn", "second turn"], mode: "scrollback-noise", userStepByItem: [0, 2] }),
+    });
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    expect((db.prepare("SELECT COUNT(*) AS n FROM steps").get() as { n: number }).n).toBe(2);
+    db.close();
+  });
+
+  it("revertAgySession fails closed without mutating DB on item-count mismatch, preview mismatch, already-open, file-rewind, cleared-step error, or wrong truncation", async () => {
+    const cases: { mode: NonNullable<Parameters<typeof makeFakeRevertPty>[0]["mode"]>; match: RegExp; dbUnchanged: boolean }[] = [
+      { mode: "wrong-count", match: /轮次不一致/, dbUnchanged: true },
+      { mode: "wrong-preview", match: /定位校验未通过/, dbUnchanged: true },
+      { mode: "already-open", match: /正在其他窗口打开/, dbUnchanged: true },
+      { mode: "file-rewind", match: /超时/, dbUnchanged: true },
+      { mode: "cleared-error", match: /cleared to save space/, dbUnchanged: true },
+      { mode: "wrong-truncate", match: /未按指定回退点完成对话截断/, dbUnchanged: false },
+    ];
+    for (const c of cases) {
+      const dir = mkdtempSync(join(tmpdir(), `as-agy-rev-${c.mode}-`));
+      const geminiDir = join(dir, "gemini");
+      const home = join(geminiDir, "antigravity-cli");
+      const dbPath = join(home, "conversations", `${OLD_ID}.db`);
+      createTypedStepsDb(dbPath, [
+        { idx: 0, stepType: 14 }, { idx: 1, stepType: 1 },
+        { idx: 2, stepType: 14 }, { idx: 3, stepType: 1 },
+        { idx: 4, stepType: 14 }, { idx: 5, stepType: 1 },
+      ]);
+      const log: { args?: string[]; env?: Record<string, string>; writes: string[]; killed: boolean } = { writes: [], killed: false };
+      await expect(
+        revertAgySession({
+          agyBinary: "/fake/agy",
+          geminiDir,
+          sessionId: OLD_ID,
+          cwd: dir,
+          beforeStepIndex: 2,
+          expectedPromptText: "second turn",
+          timeoutMs: c.mode === "file-rewind" || c.mode === "wrong-truncate" ? 700 : 4_000,
+          spawnPty: makeFakeRevertPty({ dbPath, items: ["first turn", "second turn", "third turn"], mode: c.mode, userStepByItem: [0, 2, 4], log }),
+        }),
+      ).rejects.toThrow(c.match);
+      expect(log.killed).toBe(true);
+      if (c.dbUnchanged) {
+        const db = new DatabaseSync(dbPath, { readOnly: true });
+        expect((db.prepare("SELECT COUNT(*) AS n FROM steps").get() as { n: number }).n).toBe(6);
+        db.close();
+      }
+    }
+  });
+});
+
 describe("SeatRewind end-to-end for agy", () => {
-  function setupSeat(forkImpl?: NonNullable<RewindDeps["forkAgy"]>, skipNote = false) {
+  function setupSeat(
+    forkImpl?: NonNullable<RewindDeps["forkAgy"]>,
+    skipNote = false,
+    revertImpl?: NonNullable<RewindDeps["revertAgy"]>,
+  ) {
     const home = mkdtempSync(join(tmpdir(), "as-agy-seat-"));
     let now = Date.UTC(2026, 11, 30, 10, 0, 0);
     const store = new RoomStore(home, () => now);
@@ -444,25 +820,39 @@ describe("SeatRewind end-to-end for agy", () => {
     const lines = sampleTranscript().map((l) => l.replace("room-login-id", room.id));
     writeFileSync(transcriptPath, `${lines.join("\n")}\n`);
 
+    let resumed = false;
     const infos = new Map<string, TerminalInfo>([
       ["t-agy-1", { id: "t-agy-1", harness: "agy", status: "idle", agentSessionId: OLD_ID, cwd: "/work", profile: "work-key" } as unknown as TerminalInfo],
       ["t-agy-2", { id: "t-agy-2", harness: "agy", status: "idle", agentSessionId: NEW_ID, cwd: "/work", profile: "work-key" } as unknown as TerminalInfo],
     ]);
     const host = {
       get: (id: string) => infos.get(id) ?? null,
+      list: () => [...infos.values()].filter((t) => t.id !== "t-agy-2" || resumed),
       recordFileOf: () => null,
     } as unknown as TerminalHost;
 
     const events: string[] = [];
     const callLocal = async (method: string, p: string, body?: unknown) => {
       events.push(`${method} ${p}${body ? ` ${(body as { agentSessionId?: string }).agentSessionId ?? ""}` : ""}`.trim());
-      if (method === "POST" && p === "/terminals/resume") return { status: 201, body: { terminal: { id: "t-agy-2" } } };
+      if (method === "DELETE" && p.startsWith("/terminals/")) {
+        const tid = p.slice("/terminals/".length).split("?")[0]!;
+        const cur = infos.get(tid);
+        if (cur) infos.set(tid, { ...cur, status: "exited" } as unknown as TerminalInfo);
+      }
+      if (method === "POST" && p === "/terminals/resume") {
+        resumed = true;
+        const sid = (body as { agentSessionId?: string } | undefined)?.agentSessionId;
+        const cur = infos.get("t-agy-2");
+        if (cur && sid) infos.set("t-agy-2", { ...cur, status: "idle", agentSessionId: sid } as unknown as TerminalInfo);
+        return { status: 201, body: { terminal: { id: "t-agy-2" } } };
+      }
       if (method === "DELETE" && p.startsWith("/sessions/agy/")) return { status: 200, body: { ok: true } };
       return { status: 200, body: { ok: true } };
     };
     const noted: { session: string; profile: string | null; agent: string | undefined }[] = [];
     const reidentified: { agent: string; from: string; to: string }[] = [];
     const forkCalls: unknown[] = [];
+    const revertCalls: unknown[] = [];
 
     const rewind = new SeatRewind({
       rooms: store,
@@ -474,6 +864,11 @@ describe("SeatRewind end-to-end for agy", () => {
         forkCalls.push(opts);
         return { id: NEW_ID };
       }),
+      ...(revertImpl ? { revertAgy: async (opts) => {
+        events.push(`REVERT ${opts.sessionId} before=${opts.beforeStepIndex}`);
+        revertCalls.push(opts);
+        return revertImpl(opts);
+      } } : {}),
       noteProfile: (session, profile, agent) => noted.push({ session, profile, agent }),
       sessionOf: (i) => {
         if (!i.agentSessionId) return null;
@@ -485,7 +880,7 @@ describe("SeatRewind end-to-end for agy", () => {
       reidentified: (agent, from, to) => reidentified.push({ agent, from, to }),
     });
 
-    return { store, room, otherRoom, dev, otherHandle, rewind, events, noted, reidentified, forkCalls, infos, transcriptPath, was };
+    return { store, room, otherRoom, dev, otherHandle, rewind, events, noted, reidentified, forkCalls, revertCalls, infos, transcriptPath, was };
   }
 
   it("pointsOf and rewindTerminal bind points to sessionId, fork BEFORE stopping old terminal, rebind all rooms, redeliver Stop-hook msgs, and drop old record", async () => {
@@ -960,5 +1355,116 @@ describe("SeatRewind end-to-end for agy", () => {
       expect(reloadedSeat.session?.id).toBe(OLD_ID);
       expect(reloadedSeat.terminal).not.toBe("unrelated");
     }
+  });
+
+  it("falls back to in-place chat-only revertAgy on AgySubagentForkUnsupportedError (stops terminal BEFORE revert, keeps OLD_ID, never deletes OLD_ID)", async () => {
+    for (const via of ["recall", "terminal"] as const) {
+      const s = setupSeat(
+        async () => { throw new AgySubagentForkUnsupportedError(); },
+        false,
+        async (opts) => {
+          expect(opts.sessionId).toBe(OLD_ID);
+          expect(opts.beforeStepIndex).toBe(2);
+          expect(opts.expectedPromptText).toContain("please check auth");
+          expect(opts.profile).toBe("work-key");
+          return { id: OLD_ID };
+        },
+      );
+      if (via === "recall") {
+        const res = await s.rewind.recall(s.room.id, 4);
+        expect(res.rewound).toEqual([{ handle: s.dev, ok: true, terminal: "t-agy-2", again: [2, 7] }]);
+      } else {
+        const pts = await s.rewind.pointsOf("t-agy-1");
+        const done = await s.rewind.rewindTerminal("t-agy-1", pts.points[0]!.id, false);
+        expect(done).toEqual({ terminal: "t-agy-2", restored: [] });
+      }
+      await s.rewind.dropping;
+
+      // Terminal MUST be stopped BEFORE in-place revert runs!
+      const stopIdx = s.events.indexOf("DELETE /terminals/t-agy-1");
+      const revertIdx = s.events.findIndex((e) => e.startsWith("REVERT "));
+      const resumeIdx = s.events.indexOf(`POST /terminals/resume ${OLD_ID}`);
+      expect(stopIdx).toBeGreaterThanOrEqual(0);
+      expect(revertIdx).toBeGreaterThan(stopIdx);
+      expect(resumeIdx).toBeGreaterThan(revertIdx);
+
+      // In-place revert MUST NEVER delete OLD_ID or call reidentified!
+      expect(s.events).not.toContain(`DELETE /sessions/agy/${OLD_ID}`);
+      expect(s.reidentified).toEqual([]);
+      expect(s.store.get(s.room.id).seats.find((x) => x.handle === s.dev)).toMatchObject({ terminal: "t-agy-2", session: { id: OLD_ID } });
+      expect(s.store.get(s.otherRoom.id).seats.find((x) => x.handle === s.otherHandle)).toMatchObject({ terminal: "t-agy-2", session: { id: OLD_ID } });
+    }
+  });
+
+  it("refuses in-place revert BEFORE stopping terminal when another live terminal holds the same agy session", async () => {
+    for (const via of ["recall", "terminal"] as const) {
+      const s = setupSeat(
+        async () => { throw new AgySubagentForkUnsupportedError(); },
+        false,
+        async () => ({ id: OLD_ID }),
+      );
+      s.infos.set("t-agy-other", { id: "t-agy-other", harness: "agy", status: "idle", agentSessionId: OLD_ID, cwd: "/work" } as unknown as TerminalInfo);
+      if (via === "recall") {
+        const res = await s.rewind.recall(s.room.id, 4);
+        expect(res.rewound[0]).toMatchObject({ ok: false, error: expect.stringContaining("另一个终端正在使用") });
+      } else {
+        const pts = await s.rewind.pointsOf("t-agy-1");
+        await expect(s.rewind.rewindTerminal("t-agy-1", pts.points[0]!.id)).rejects.toThrow(/另一个终端正在使用/);
+      }
+      expect(s.revertCalls).toHaveLength(0);
+      expect(s.events).not.toContain("DELETE /terminals/t-agy-1");
+    }
+  });
+
+  it("best-effort restarts stopped terminal on OLD_ID when revertAgy fails, without marking rewind succeeded", async () => {
+    for (const via of ["recall", "terminal"] as const) {
+      const s = setupSeat(
+        async () => { throw new AgySubagentForkUnsupportedError(); },
+        false,
+        async () => { throw new Error("agy 退回定位校验未通过，已取消退回"); },
+      );
+      if (via === "recall") {
+        const res = await s.rewind.recall(s.room.id, 4);
+        expect(res.rewound[0]).toMatchObject({ ok: false, error: expect.stringContaining("定位校验未通过") });
+      } else {
+        const pts = await s.rewind.pointsOf("t-agy-1");
+        await expect(s.rewind.rewindTerminal("t-agy-1", pts.points[0]!.id)).rejects.toThrow(/定位校验未通过/);
+      }
+      // Stopped t-agy-1, tried revert, then restored terminal on OLD_ID and rebound seats
+      expect(s.events).toContain("DELETE /terminals/t-agy-1");
+      expect(s.events).toContain(`POST /terminals/resume ${OLD_ID}`);
+      expect(s.events).not.toContain(`DELETE /sessions/agy/${OLD_ID}`);
+      expect(s.store.get(s.room.id).seats.find((x) => x.handle === s.dev)).toMatchObject({ terminal: "t-agy-2", session: { id: OLD_ID } });
+      expect(s.store.get(s.otherRoom.id).seats.find((x) => x.handle === s.otherHandle)).toMatchObject({ terminal: "t-agy-2", session: { id: OLD_ID } });
+    }
+  });
+
+  it("does NOT fall back to revertAgy or stop terminal on non-subagent forkAgy failures", async () => {
+    const s = setupSeat(
+      async () => { throw new Error("agy 会话退回超时（30s）"); },
+      false,
+      async () => ({ id: OLD_ID }),
+    );
+    const res = await s.rewind.recall(s.room.id, 4);
+    expect(res.rewound[0]).toMatchObject({ ok: false, error: expect.stringContaining("超时") });
+    expect(s.revertCalls).toHaveLength(0);
+    expect(s.events).not.toContain("DELETE /terminals/t-agy-1");
+  });
+
+  it("preserves replacement seat and never deletes OLD_ID if seat changes during revertAgy", async () => {
+    const s = setupSeat(
+      async () => { throw new AgySubagentForkUnsupportedError(); },
+      false,
+      async () => {
+        s.store.rebind(s.room.id, s.dev, "replacement", s.was, { fresh: true });
+        s.store.note(s.room.id, s.dev, { id: "replacement-session", cwd: "/else" });
+        return { id: OLD_ID };
+      },
+    );
+    const res = await s.rewind.recall(s.room.id, 4);
+    expect(res.rewound[0]).toMatchObject({ ok: false, error: "成员会话已变更，已取消退回" });
+    expect(s.store.get(s.room.id).seats.find((x) => x.handle === s.dev)).toMatchObject({ terminal: "replacement", session: { id: "replacement-session" } });
+    expect(s.events).not.toContain(`POST /terminals/resume ${OLD_ID}`);
+    expect(s.events).not.toContain(`DELETE /sessions/agy/${OLD_ID}`);
   });
 });

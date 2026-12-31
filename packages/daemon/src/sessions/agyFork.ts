@@ -12,7 +12,7 @@
  *    SessionMonitor and subsequent Rewind queries see the exact rewound history immediately. */
 
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { readLines } from "../util/lines.js";
@@ -22,6 +22,15 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const DEFAULT_TIMEOUT_MS = 30_000;
 const BUSY_MS = 1_500;
 const MAX_STDERR_LINES = 20;
+
+/** Raised when `agy acp` `session/fork` rejects a conversation because it has invoked subagents, signaling callers
+ *  that they may fall back to official in-place chat-only rewind (`terminals/agyRevert.ts`). */
+export class AgySubagentForkUnsupportedError extends Error {
+  constructor(message = "Antigravity 不支持退回调用过子代理（subagent）的会话") {
+    super(message);
+    this.name = "AgySubagentForkUnsupportedError";
+  }
+}
 
 type Json = Record<string, unknown>;
 
@@ -51,15 +60,15 @@ export type AgyForkResult = {
 };
 
 /** Translates known `agy` ACP fork error messages into clear user-facing errors. */
-function formatForkError(raw: string): string {
-  if (/invoked subagents/i.test(raw)) return "Antigravity 不支持退回调用过子代理（subagent）的会话";
-  if (/method not found|-32601|not supported/i.test(raw)) return "当前版本的 agy 不支持会话分叉（session/fork），请升级 agy";
-  return raw ? `agy 会话退回失败：${raw}` : "agy 会话退回失败";
+function makeForkError(raw: string): Error {
+  if (/invoked subagents/i.test(raw)) return new AgySubagentForkUnsupportedError();
+  if (/method not found|-32601|not supported/i.test(raw)) return new Error("当前版本的 agy 不支持会话分叉（session/fork），请升级 agy");
+  return new Error(raw ? `agy 会话退回失败：${raw}` : "agy 会话退回失败");
 }
 
-type StepSignature = { readonly idx: number; readonly stepType: number };
+export type AgyStepSignature = { readonly idx: number; readonly stepType: number };
 
-function readStepPrefix(dbPath: string, beforeStepIndex?: number): StepSignature[] | null {
+export function readAgyStepPrefix(dbPath: string, beforeStepIndex?: number): AgyStepSignature[] | null {
   if (!existsSync(dbPath)) return null;
   let db: DatabaseSync | null = null;
   try {
@@ -69,7 +78,7 @@ function readStepPrefix(dbPath: string, beforeStepIndex?: number): StepSignature
       ? db.prepare("SELECT idx, step_type FROM steps ORDER BY idx ASC").all()
       : db.prepare("SELECT idx, step_type FROM steps WHERE idx < ? ORDER BY idx ASC").all(beforeStepIndex)
     ) as { idx?: unknown; step_type?: unknown }[];
-    const out: StepSignature[] = [];
+    const out: AgyStepSignature[] = [];
     for (const r of rows) {
       const idx = Number(r.idx), stepType = Number(r.step_type);
       if (!Number.isInteger(idx) || !Number.isInteger(stepType)) return null;
@@ -83,7 +92,7 @@ function readStepPrefix(dbPath: string, beforeStepIndex?: number): StepSignature
   }
 }
 
-function copyTruncatedTranscript(srcPath: string, dstPath: string, beforeStepIndex: number): boolean {
+export function copyTruncatedAgyTranscript(srcPath: string, dstPath: string, beforeStepIndex: number): boolean {
   if (!existsSync(srcPath)) return false;
   const lines = readLines(srcPath);
   const kept: string[] = [];
@@ -96,9 +105,14 @@ function copyTruncatedTranscript(srcPath: string, dstPath: string, beforeStepInd
     } catch { /* skip malformed line */ }
   }
   mkdirSync(dirname(dstPath), { recursive: true, mode: 0o700 });
-  const tmp = `${dstPath}.tmp-${process.pid}-${Date.now()}`;
-  writeFileSync(tmp, kept.length ? `${kept.join("\n")}\n` : "", { mode: 0o600 });
-  renameSync(tmp, dstPath);
+  const tmp = `${dstPath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  try {
+    writeFileSync(tmp, kept.length ? `${kept.join("\n")}\n` : "", { mode: 0o600 });
+    renameSync(tmp, dstPath);
+  } catch (err) {
+    try { rmSync(tmp, { force: true }); } catch { /* best effort */ }
+    throw err;
+  }
   return true;
 }
 
@@ -138,7 +152,7 @@ export async function forkAgySession(opts: AgyForkOptions): Promise<AgyForkResul
   const srcDb = join(convDir, `${opts.sessionId}.db`);
   if (!existsSync(srcDb)) throw new Error("找不到该 Antigravity 会话的数据库文件");
 
-  const expectedPrefix = readStepPrefix(srcDb, opts.beforeStepIndex);
+  const expectedPrefix = readAgyStepPrefix(srcDb, opts.beforeStepIndex);
   if (!expectedPrefix || expectedPrefix.length === 0 || !expectedPrefix.some((s) => s.idx === opts.prevTurnStepIndex)) {
     throw new Error("源 Antigravity 会话数据库缺少回退点前序步骤，已取消退回");
   }
@@ -201,7 +215,7 @@ export async function forkAgySession(opts: AgyForkOptions): Promise<AgyForkResul
             : "";
         const base = typeof errObj.message === "string" ? errObj.message : "";
         const combined = [base, detail].filter(Boolean).join(": ");
-        p.reject(new Error(formatForkError(combined)));
+        p.reject(makeForkError(combined));
       } else {
         p.resolve((msg.result && typeof msg.result === "object" ? msg.result : {}) as Json);
       }
@@ -212,7 +226,7 @@ export async function forkAgySession(opts: AgyForkOptions): Promise<AgyForkResul
   child.on("error", (err) => failAll(new Error(`无法启动 agy acp：${err.message}`)));
   child.on("close", (code, signal) => {
     const tail = stderrRest.trim() ? [...stderrLines, stderrRest.trim()].slice(-3).join(" | ") : stderrLines.slice(-3).join(" | ");
-    failAll(new Error(formatForkError(tail || `agy acp 提前退出 (code=${code ?? "null"}, signal=${signal ?? "null"})`)));
+    failAll(makeForkError(tail || `agy acp 提前退出 (code=${code ?? "null"}, signal=${signal ?? "null"})`));
   });
 
   const rpc = (method: string, params: Json): Promise<Json> => {
@@ -287,7 +301,7 @@ export async function forkAgySession(opts: AgyForkOptions): Promise<AgyForkResul
   }
 
   const newDbPath = join(convDir, `${newId}.db`);
-  const actualSteps = readStepPrefix(newDbPath);
+  const actualSteps = readAgyStepPrefix(newDbPath);
   const exactPrefix =
     actualSteps !== null &&
     actualSteps.length === expectedPrefix.length &&
@@ -307,8 +321,8 @@ export async function forkAgySession(opts: AgyForkOptions): Promise<AgyForkResul
   const compactSource = existsSync(srcCompact) ? srcCompact : (srcLogDir ? join(srcLogDir, "transcript.jsonl") : srcCompact);
   const fullSource = existsSync(srcFull) ? srcFull : (srcLogDir ? join(srcLogDir, "transcript_full.jsonl") : srcFull);
   try {
-    copyTruncatedTranscript(compactSource, dstCompact, opts.beforeStepIndex);
-    copyTruncatedTranscript(fullSource, dstFull, opts.beforeStepIndex);
+    copyTruncatedAgyTranscript(compactSource, dstCompact, opts.beforeStepIndex);
+    copyTruncatedAgyTranscript(fullSource, dstFull, opts.beforeStepIndex);
   } catch (err) {
     try { agyDelete(home, newId); } catch { /* best-effort cleanup */ }
     throw err;

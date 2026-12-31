@@ -672,6 +672,8 @@ export type AgyCut = Cut & {
   readonly beforeStep: number;
   /** Preceding `USER_INPUT` step index passed to `agy acp` `session/fork`, or null when `beforeStep` is the first turn. */
   readonly prevTurnStep: number | null;
+  /** Normalized prompt text of the `USER_INPUT` step at `beforeStep` (used for fail-closed chat-only revert matching). */
+  readonly promptText: string;
 };
 
 type AgyEntry = { readonly step: number; readonly e: Json };
@@ -778,8 +780,14 @@ function agyCutAtEntries(entries: readonly AgyEntry[], userSteps: readonly numbe
   const seqs = new Set<number>();
   let at: number | null = null;
   let headSeq: number | null = null;
+  let promptText = "";
+  let sawPrompt = false;
   for (const { step, e } of entries) {
     if (step < beforeStep) continue;
+    if (step === beforeStep && e.type === "USER_INPUT" && !sawPrompt) {
+      promptText = agyPromptText(str(e.content));
+      sawPrompt = true;
+    }
     if (at === null) {
       const t = agyCreatedAt(e);
       if (t !== null) at = t;
@@ -798,6 +806,7 @@ function agyCutAtEntries(entries: readonly AgyEntry[], userSteps: readonly numbe
     first,
     beforeStep,
     prevTurnStep,
+    promptText,
     ...(read ? { read: true as const } : {}),
   };
 }
