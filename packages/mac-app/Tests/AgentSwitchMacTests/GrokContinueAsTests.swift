@@ -1,3 +1,5 @@
+import AppKit
+import SwiftUI
 import XCTest
 @testable import AgentSwitchMac
 @testable import AgentSwitchMacCore
@@ -238,4 +240,59 @@ final class GrokContinueAsTests: XCTestCase {
         let older = try JSONDecoder().decode(AcpSettings.self, from: Data(olderAnswer.utf8))
         XCTAssertNil(older.agents["grok"])
     }
+
+    #if DEBUG
+    /// `#8403`: Switching the selected node while staying on Settings › Agents › Grok must reset and reload `AcpRow`
+    /// for each node (`local -> mini -> local`) rather than keeping the previous node's ACP state.
+    func testGrokAcpRowReloadsOnNodeSwitchWithoutLeavingAgentPage() async throws {
+        _ = NSApplication.shared
+        let stub = StubTransport { req in
+            let path = req.url?.path ?? ""
+            if path == "/settings/acp" {
+                return (200, #"{"agents":{"grok":{"on":true,"ready":true,"needs":null,"version":null}}}"#)
+            }
+            if path == "/nodes/mini/settings/acp" {
+                return (200, #"{"agents":{}}"#)
+            }
+            return (200, "{}")
+        }
+
+        let model = AppModel()
+        let nav = SettingsNavigation()
+        nav.select(.agents)
+        let state = nav.agents
+        model.loadDemo()
+        model.stageTransportForTests(stub)
+        state.go(.agent("grok"))
+
+        let root = AgentsSettingsView()
+            .environment(nav)
+            .environment(model)
+            .frame(width: 740, height: 880)
+        let view = NSHostingView(rootView: root)
+        let window = NSWindow(
+            contentRect: NSRect(x: -8000, y: 0, width: 740, height: 880),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.contentView = view
+        window.orderBack(nil)
+        defer { window.close() }
+
+        for (idx, node) in ([nil, "mini", nil] as [String?]).enumerated() {
+            state.pick(node)
+            XCTAssertEqual(state.place, .agent("grok"))
+            for _ in 0..<40 {
+                view.layoutSubtreeIfNeeded()
+                try await Task.sleep(for: .milliseconds(20))
+                let acpCount = await stub.requests().filter { $0.path.hasSuffix("/settings/acp") }.count
+                if acpCount > idx { break }
+            }
+        }
+        let acpPaths = await stub.requests().filter { $0.path.hasSuffix("/settings/acp") }.map(\.path)
+        XCTAssertEqual(acpPaths, ["/settings/acp", "/nodes/mini/settings/acp", "/settings/acp"])
+    }
+    #endif
 }

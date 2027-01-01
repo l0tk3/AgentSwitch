@@ -35,7 +35,7 @@ struct AgentPage: View {
             }
             if AcpRow.agents.contains(agent.id) || agent.isClaude {
                 Section {
-                    if AcpRow.agents.contains(agent.id) { AcpRow(agent: agent.id) }
+                    if AcpRow.agents.contains(agent.id) { AcpRow(agent: agent.id).id(state.node) }
                     if agent.isClaude { BypassAllowRows() }
                 } header: {
                     SectionLabel("Options")

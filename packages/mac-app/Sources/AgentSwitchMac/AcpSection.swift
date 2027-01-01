@@ -8,7 +8,6 @@ struct AcpRow: View {
     let agent: String
     @Environment(AppModel.self) private var model
     @Environment(\.profileNodeID) private var node
-    private var client: DaemonClient { model.client(on: node) }
 
     @State private var settings: AcpSettings?
     @State private var said: String?
@@ -35,7 +34,7 @@ struct AcpRow: View {
                 SettingsActionRow(Self.title) { ProgressView().controlSize(.small) }
             }
         }
-        .task { await follow() }
+        .task(id: node) { await follow() }
         .help("On: sessions opened from now on run over ACP. Terminals already open stay as they are")
     }
 
@@ -75,39 +74,69 @@ struct AcpRow: View {
 
     /// Read now, and again every moment while an install goes on.
     private func follow() async {
+        let expectedNode = node
+        settings = nil
+        said = nil
+        asking = []
+        failed = [:]
         if let demo = Self.demo { settings = demo; return }
-        while !Task.isCancelled {
-            await load()
+        while !Task.isCancelled, node == expectedNode {
+            await load(for: expectedNode)
+            guard !Task.isCancelled, node == expectedNode else { return }
             let installing = settings?.agents[agent]?.installing == true
             guard installing else { return }
             try? await Task.sleep(for: .seconds(2))
         }
     }
 
-    private func load() async {
-        do { settings = try await client.acpSettings(); said = nil }
-        catch { settings = nil; said = explain(error) }
+    private func load(for expectedNode: String?) async {
+        let api = model.client(on: expectedNode)
+        do {
+            let fresh = try await api.acpSettings()
+            guard !Task.isCancelled, node == expectedNode else { return }
+            settings = fresh
+            said = nil
+        } catch {
+            guard !Task.isCancelled, node == expectedNode else { return }
+            settings = nil
+            said = explain(error)
+        }
     }
 
     private func set(_ id: String, _ on: Bool) {
+        let expectedNode = node
+        let api = model.client(on: expectedNode)
         asking.insert(id)
         failed[id] = nil
         Task {
-            defer { asking.remove(id) }
-            do { settings = try await client.setAcp(agent: id, on: on) }
-            catch { failed[id] = explain(error) }
+            defer { if node == expectedNode { asking.remove(id) } }
+            do {
+                let fresh = try await api.setAcp(agent: id, on: on)
+                guard node == expectedNode else { return }
+                settings = fresh
+            } catch {
+                guard node == expectedNode else { return }
+                failed[id] = explain(error)
+            }
         }
     }
 
     private func install(_ id: String) {
+        let expectedNode = node
+        let api = model.client(on: expectedNode)
         asking.insert(id)
         failed[id] = nil
         Task {
-            defer { asking.remove(id) }
+            defer { if node == expectedNode { asking.remove(id) } }
             do {
-                settings = try await client.installAcp(agent: id)
+                let fresh = try await api.installAcp(agent: id)
+                guard node == expectedNode else { return }
+                settings = fresh
                 if settings?.agents[id]?.installing == true { await follow() }
-            } catch { failed[id] = explain(error) }
+            } catch {
+                guard node == expectedNode else { return }
+                failed[id] = explain(error)
+            }
         }
     }
 
