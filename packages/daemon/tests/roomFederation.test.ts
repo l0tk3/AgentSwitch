@@ -3206,5 +3206,78 @@ describe("cross-node room federation & weak-network chaos (#6064)", () => {
       expect(lab.peer.listBindings("new")[0]).toMatchObject({ priorSessionId: "s1", sessionPendingHostApproval: true });
       lab.m.hostA.close();
     }
+
+    // 13. #8344 regressions: pendingSessionId MUST be the sole follow source while unconfirmed (both old-peer
+    //     `followRemoteSeatsForPeer` and new-peer `handleReconcile` `fromSessionId`): a mismatched exited `mid`
+    //     (`s4` when `pendingSessionId === "s3"`) MUST NEVER hop to `next` running `s4` or resuming `s4 -> s5`,
+    //     whereas a matching `s3` exit still recovers cleanly!
+    for (const mode of ["old-wrong-exit", "old-wrong-resume", "old-correct-exit", "new-peer-from-mismatch", "new-peer-from-match"] as const) {
+      let nowMs = 1_000;
+      const lab = makeFollowLab({ now: () => nowMs });
+      const nodeId = lab.m.pair.peerBOnA.id;
+      const w = { agent: "codex", name: "worker", cwd: "/p", model: null, profile: null };
+      const room = lab.m.a.store.create({ name: `exit8344-${mode}` });
+      lab.terms.set("old", { agent: "codex", state: "idle", sessionId: "s1" });
+      const seat = await lab.m.hostA.seatRemoteMember(room.id, { nodeId, terminal: "old", was: w, sessionId: "s1" });
+      // Put seat directly into persisted `pendingSessionId: "s3"` on `mid` (epoch 2), simulating unverified old-peer rebind
+      lab.m.a.store.rebindRemote(room.id, seat.handle, { terminal: "mid", was: w, sessionId: null, priorSessionId: null, pendingSessionId: "s3" });
+      lab.m.hostA.noteRemoteState(lab.m.pair.peerBOnA, seat.member, 2, "exited");
+      if (mode.startsWith("new-peer-")) {
+        const fromSid = mode === "new-peer-from-match" ? "s3" : "s4";
+        lab.m.hostA.handleReconcile(lab.m.pair.callerBOnA, {
+          hbSeq: 20,
+          followCapable: true,
+          states: [{
+            roomId: room.id, member: seat.member, leaseEpoch: 2, state: "exited",
+            follow: { terminal: "next", agent: "codex", fromSessionId: fromSid, sessionId: "s5", state: "idle" },
+          }],
+        });
+        const after = lab.m.a.store.remoteSeats(room.id).find((x) => x.seat.member === seat.member)!.seat.remote;
+        if (mode === "new-peer-from-match") {
+          expect(after).toMatchObject({ terminal: "next", leaseEpoch: 3, sessionId: "s5" });
+          expect(after.pendingSessionId).toBeUndefined();
+        } else {
+          expect(after).toMatchObject({ terminal: "mid", leaseEpoch: 2, pendingSessionId: "s3" });
+          expect(after.sessionId).toBeUndefined();
+        }
+      } else {
+        const wrong = mode !== "old-correct-exit";
+        lab.terms.set("mid", { agent: "codex", state: "exited", sessionId: wrong ? "s4" : "s3", resumedFrom: "s1", forked: false });
+        lab.terms.set("next", mode === "old-wrong-resume"
+          ? { agent: "codex", state: "idle", sessionId: "s5", resumedFrom: "s4", forked: false }
+          : { agent: "codex", state: "idle", sessionId: wrong ? "s4" : "s3" });
+        const origA = lab.m.transportA.json;
+        lab.m.transportA.json = async (p, method, path, body, timeoutMs) => {
+          if (method === "GET" && path === "/terminals") {
+            return {
+              status: 200,
+              body: {
+                terminals: [...lab.terms.entries()].map(([id, t]) => ({
+                  id, harness: t.agent ?? "codex", status: t.state, agentSessionId: t.sessionId,
+                  resumedFrom: t.resumedFrom ?? null, forked: Boolean(t.forked), name: id, cwd: "/p",
+                })),
+              },
+            };
+          }
+          if (path === "/rooms/federation/bind") {
+            const res = await origA(p, method, path, body, timeoutMs);
+            const stripped = { ...res.body };
+            delete stripped.sessionId;
+            return { ...res, body: stripped };
+          }
+          return origA(p, method, path, body, timeoutMs);
+        };
+        await lab.m.hostA.followRemoteSeatsForPeer(lab.m.pair.peerBOnA);
+        const after = lab.m.a.store.remoteSeats(room.id).find((x) => x.seat.member === seat.member)!.seat.remote;
+        if (wrong) {
+          expect(after).toMatchObject({ terminal: "mid", leaseEpoch: 2, pendingSessionId: "s3" });
+          expect(after.sessionId).toBeUndefined();
+        } else {
+          expect(after).toMatchObject({ terminal: "next", leaseEpoch: 3, sessionId: "s3" });
+          expect(after.pendingSessionId).toBeUndefined();
+        }
+      }
+      lab.m.hostA.close();
+    }
   });
 });
