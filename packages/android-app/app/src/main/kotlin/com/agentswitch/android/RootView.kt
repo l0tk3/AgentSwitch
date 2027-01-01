@@ -243,6 +243,7 @@ fun RootView(model: AppModel, settings: AppSettings) {
                                     state = model.edge.activityPill,
                                     onClick = {
                                         model.edge.dismissActivityPill()
+                                        model.edge.requestFocusActivityLog()
                                         if (nav.top?.key != "edge-tools") {
                                             nav.push("edge-tools") {
                                                 com.agentswitch.android.edge.EdgeSettingsPage(

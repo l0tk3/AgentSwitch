@@ -52,7 +52,10 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.agentswitch.android.design.BarWord
 import com.agentswitch.android.design.DitherShadow
+import com.agentswitch.android.design.FormRow
+import com.agentswitch.android.design.FormSection
 import com.agentswitch.android.design.LocalLook
 import com.agentswitch.android.design.Theme
 import com.agentswitch.android.design.code
@@ -60,9 +63,16 @@ import com.agentswitch.android.design.floatingShadow
 import com.agentswitch.android.design.mono
 import com.agentswitch.android.design.plain
 import com.agentswitch.android.design.reduceMotion
+import com.agentswitch.android.settings.NoteRow
+import com.agentswitch.kit.edge.EdgeActivityLogController
+import com.agentswitch.kit.edge.EdgeActivityLogEntry
+import com.agentswitch.kit.edge.EdgeActivityLogStatus
 import com.agentswitch.kit.edge.EdgeActivityPillController
 import com.agentswitch.kit.edge.EdgeActivityPillState
 import com.agentswitch.kit.edge.EdgePillPhase
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import kotlinx.coroutines.delay
 
 /** Pure, unit-testable desensitized pill text copy (`#8338`, `#8342`). */
@@ -363,6 +373,161 @@ private fun RunningShimmerBar(color: Color, still: Boolean) {
                 topLeft = Offset(0f, 0f),
                 size = size,
             )
+        }
+    }
+}
+
+/** Pure, unit-testable desensitized row copy for Plan C Settings › Edge Tools › Recent Activity (`#8394`). */
+internal data class EdgeActivityLogRowCopy(
+    val title: String,
+    val subtitle: String,
+    val trailing: String,
+)
+
+private val EDGE_LOG_TIME_FMT: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm:ss")
+
+internal fun edgeActivityLogRowCopy(
+    entry: EdgeActivityLogEntry,
+    zoneId: ZoneId = ZoneId.systemDefault(),
+): EdgeActivityLogRowCopy {
+    val tsMs = entry.finishedAtMs ?: entry.startedAtMs
+    val timeText = Instant.ofEpochMilli(tsMs.coerceAtLeast(0L)).atZone(zoneId).format(EDGE_LOG_TIME_FMT)
+    val statusText = when (entry.status) {
+        EdgeActivityLogStatus.RUNNING -> "执行中"
+        EdgeActivityLogStatus.SUCCEEDED -> "已完成"
+        EdgeActivityLogStatus.BLOCKED -> {
+            val tag = entry.blockTag?.takeIf { it.isNotBlank() }
+            if (tag != null) "已拦截 · $tag" else "已拦截"
+        }
+        EdgeActivityLogStatus.FAILED -> {
+            val tag = entry.blockTag?.takeIf { it.isNotBlank() && it != "失败" }
+            if (tag != null) "调用失败 · $tag" else "调用失败"
+        }
+        EdgeActivityLogStatus.CANCELED -> "已取消"
+    }
+    val trailing = entry.durationMs?.let { EdgeActivityPillController.formatDuration(it) }.orEmpty()
+    return EdgeActivityLogRowCopy(
+        title = "${entry.capabilityShort} · ${entry.nodeName}",
+        subtitle = "$timeText · $statusText",
+        trailing = trailing,
+    )
+}
+
+/**
+ * Plan C in-memory recent 30 calls log section inside Settings › Edge Tools (`#8394`, Classic + Pixel dual-theme).
+ * Purely in-memory & desensitized: shows only allowlisted capability label, sanitized node name, time, safe status, and duration.
+ */
+@Composable
+internal fun EdgeActivityLogSection(
+    entries: List<EdgeActivityLogEntry>,
+    onClear: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val classic = LocalLook.current.isClassic
+    val headerLabel = if (entries.isEmpty()) {
+        "Recent Activity"
+    } else {
+        "Recent Activity (${entries.size}/${EdgeActivityLogController.MAX_ENTRIES})"
+    }
+    FormSection(
+        label = headerLabel,
+        footer = "仅存于内存，最多保留最近 ${EdgeActivityLogController.MAX_ENTRIES} 条脱敏记录（不含目标地址、参数与凭据）；切 Mac、停用节点或锁屏后自动清空。",
+        modifier = modifier,
+        action = if (entries.isNotEmpty()) {
+            { BarWord("清空", onClick = onClear) }
+        } else {
+            null
+        },
+    ) {
+        if (entries.isEmpty()) {
+            NoteRow(
+                "暂无近期调用记录。有 Mac 调用本机 Edge 工具时将实时展示在此处。",
+                first = true,
+                color = Theme.secondaryInk,
+            )
+        } else {
+            entries.forEachIndexed { idx, entry ->
+                val copy = edgeActivityLogRowCopy(entry)
+                val accent = when (entry.status) {
+                    EdgeActivityLogStatus.RUNNING -> Theme.busy
+                    EdgeActivityLogStatus.SUCCEEDED -> Theme.done
+                    EdgeActivityLogStatus.BLOCKED, EdgeActivityLogStatus.FAILED -> Theme.failed
+                    EdgeActivityLogStatus.CANCELED -> Theme.inkDim
+                }
+                FormRow(first = idx == 0) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        LogStatusGlyph(status = entry.status, color = accent, classic = classic)
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                copy.title,
+                                color = Theme.ink,
+                                style = code(13, FontWeight.SemiBold),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                copy.subtitle,
+                                color = if (entry.status == EdgeActivityLogStatus.BLOCKED || entry.status == EdgeActivityLogStatus.FAILED) accent else Theme.secondaryInk,
+                                style = if (classic) plain(12) else mono(11),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        if (copy.trailing.isNotEmpty()) {
+                            Text(
+                                copy.trailing,
+                                color = Theme.secondaryInk,
+                                style = mono(12, FontWeight.Medium),
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LogStatusGlyph(
+    status: EdgeActivityLogStatus,
+    color: Color,
+    classic: Boolean,
+) {
+    val shape = if (classic) CircleShape else RectangleShape
+    when (status) {
+        EdgeActivityLogStatus.RUNNING -> Box(
+            Modifier
+                .size(if (classic) 8.dp else 7.dp)
+                .background(color, shape),
+        )
+        EdgeActivityLogStatus.SUCCEEDED -> Box(
+            Modifier
+                .size(if (classic) 16.dp else 14.dp)
+                .background(color.copy(alpha = if (classic) 0.16f else 1f), shape),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text("✓", color = if (classic) color else Theme.base, style = mono(10, FontWeight.Bold))
+        }
+        EdgeActivityLogStatus.BLOCKED, EdgeActivityLogStatus.FAILED -> Box(
+            Modifier
+                .size(if (classic) 16.dp else 14.dp)
+                .background(color.copy(alpha = if (classic) 0.16f else 1f), shape),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text("!", color = if (classic) color else Theme.base, style = mono(10, FontWeight.Bold))
+        }
+        EdgeActivityLogStatus.CANCELED -> Box(
+            Modifier
+                .size(if (classic) 16.dp else 14.dp)
+                .background(color.copy(alpha = if (classic) 0.16f else 1f), shape),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text("–", color = if (classic) color else Theme.base, style = mono(10, FontWeight.Bold))
         }
     }
 }

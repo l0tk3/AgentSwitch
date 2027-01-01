@@ -32,12 +32,15 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
@@ -60,6 +63,7 @@ import com.agentswitch.android.design.code
 import com.agentswitch.android.design.floatingShadow
 import com.agentswitch.android.design.mono
 import com.agentswitch.android.design.plain
+import com.agentswitch.android.design.reduceMotion
 import com.agentswitch.android.settings.NavRow
 import com.agentswitch.android.settings.NoteRow
 import com.agentswitch.android.settings.SettingsPage
@@ -104,8 +108,19 @@ internal fun EdgeSettingsPage(
     }
     val servers = model.macs.servers
     val activeFpNorm = model.profile?.fingerprint?.let(EdgeNodeAllowList::normalizeFingerprint)
+    val scroll = rememberScrollState()
+    val still = reduceMotion()
+    var recentSectionTopPx by remember { mutableIntStateOf(-1) }
+    var focusedFromPill by remember { mutableStateOf(edge.pendingActivityLogFocus) }
+    if (edge.pendingActivityLogFocus) focusedFromPill = true
+    val focusSeq = edge.activityLogFocusRequestSeq
+    LaunchedEffect(focusSeq, recentSectionTopPx) {
+        if (recentSectionTopPx >= 0 && edge.consumeActivityLogFocusRequest()) {
+            if (still) scroll.scrollTo(recentSectionTopPx) else scroll.animateScrollTo(recentSectionTopPx)
+        }
+    }
 
-    SettingsPage("Edge Tools") {
+    SettingsPage("Edge Tools", scroll = scroll) {
         FormSection(
             "Share Edge Tools With Nodes",
             footer = "Choose which paired Macs may run mobile Edge Tools automatically while AgentSwitch is open. Each Mac starts Off by default, resets to Off if re-paired, and stops immediately when turned Off. Credentialed requests still ask before running.",
@@ -243,6 +258,16 @@ internal fun EdgeSettingsPage(
                     NoteRow("Last error: $err", color = Theme.failed)
                 }
             }
+        }
+
+        if (edge.enabled || edge.activityLog.isNotEmpty() || focusedFromPill) {
+            EdgeActivityLogSection(
+                entries = edge.activityLog,
+                onClear = { edge.clearActivityLog() },
+                modifier = Modifier.onGloballyPositioned { coords ->
+                    recentSectionTopPx = coords.positionInParent().y.toInt().coerceAtLeast(0)
+                },
+            )
         }
 
         val candidates = if (edge.enabled) edge.candidateFieldNetworks() else emptyList()

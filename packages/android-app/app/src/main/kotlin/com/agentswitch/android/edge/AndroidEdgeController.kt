@@ -5,6 +5,7 @@ import android.os.Build
 import android.os.SystemClock
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.agentswitch.android.AppModel
@@ -14,6 +15,9 @@ import com.agentswitch.android.platform.Notifier
 import com.agentswitch.kit.api.APIError
 import com.agentswitch.kit.api.AgentSwitchAPI
 import com.agentswitch.kit.connection.ConnectionState
+import com.agentswitch.kit.edge.EdgeActivityLogController
+import com.agentswitch.kit.edge.EdgeActivityLogEntry
+import com.agentswitch.kit.edge.EdgeActivityLogStatus
 import com.agentswitch.kit.edge.EdgeActivityPillController
 import com.agentswitch.kit.edge.EdgeActivityPillState
 import com.agentswitch.kit.edge.EdgeCapabilities
@@ -131,6 +135,14 @@ class AndroidEdgeController(
         private set
     /** Pure in-memory foreground Edge activity pill state (`#8338`, `#8342`); cleared on lock/background/switch/disable. */
     var activityPill: EdgeActivityPillState? by mutableStateOf(null)
+        private set
+    /** Pure in-memory Plan C recent 30 Edge activity records (`#8394`); zero persistence, cleared on Clear/Mac switch/disable/lock. */
+    var activityLog: List<EdgeActivityLogEntry> by mutableStateOf(emptyList())
+        private set
+    /** Monotonic counter bumped when tapping the floating pill to scroll EdgeSettingsPage directly to Recent Activity (`#8394`). */
+    var activityLogFocusRequestSeq: Long by mutableLongStateOf(0L)
+        private set
+    var pendingActivityLogFocus: Boolean by mutableStateOf(false)
         private set
     var activeApproval: EdgePendingJob? by mutableStateOf(null)
     var verifiedIdentities: Map<String, String> by mutableStateOf(emptyMap())
@@ -274,8 +286,28 @@ class AndroidEdgeController(
         onStateChanged = { next -> activityPill = next },
     )
 
+    /** Strictly in-memory Plan C recent 30 calls log controller (`#8394`). */
+    internal val activityLogController: EdgeActivityLogController = EdgeActivityLogController(
+        onStateChanged = { next -> activityLog = next },
+    )
+
     fun dismissActivityPill() {
         activityPillController.dismiss()
+    }
+
+    fun clearActivityLog() {
+        activityLogController.clear()
+    }
+
+    fun requestFocusActivityLog() {
+        pendingActivityLogFocus = true
+        activityLogFocusRequestSeq += 1L
+    }
+
+    fun consumeActivityLogFocusRequest(): Boolean {
+        if (!pendingActivityLogFocus) return false
+        pendingActivityLogFocus = false
+        return true
     }
 
     val coordinator: EdgeCoordinator = EdgeCoordinator(
@@ -308,6 +340,7 @@ class AndroidEdgeController(
         },
         onTunnelSessionInvalidated = { reason ->
             activityPillController.reset()
+            activityLogController.reset()
             tunnelManager.closeAll(reason, notifyServer = false)
         },
         onActivityEvent = { event ->
@@ -318,6 +351,7 @@ class AndroidEdgeController(
             val sameEpoch = event.pairingEpoch == null || (curEpoch != null && event.pairingEpoch == curEpoch)
             if (isForeground && isAppUnlocked && isDeviceUnlocked && enabled && !disabledByMac && curEpoch != null && sameNode && sameEpoch) {
                 activityPillController.onEvent(event, nodeName = activeNodeName)
+                activityLogController.onEvent(event, nodeName = activeNodeName)
             }
         },
         onStateChanged = { next ->
@@ -327,6 +361,7 @@ class AndroidEdgeController(
             }
             if (next.pairingEpoch == null) {
                 activityPillController.reset()
+                activityLogController.reset()
                 activeApproval = null
                 verifiedIdentities = emptyMap()
             } else {
@@ -373,6 +408,7 @@ class AndroidEdgeController(
             revokedMobileApi = null
             if (!on) {
                 activityPillController.reset()
+                activityLogController.reset()
                 tunnelManager.closeAll("edge_disabled", notifyServer = true)
                 stopStream()
                 network?.stopMonitoring()
@@ -398,6 +434,7 @@ class AndroidEdgeController(
             currentMacFp?.let(EdgeNodeAllowList::normalizeFingerprint) == norm
         ) {
             activityPillController.reset()
+            activityLogController.reset()
         }
         tunnelManager.closeForNode(norm, reason = "node_forgotten")
         val purgeGen = coordinator.purgeNodeNow(norm)
@@ -448,6 +485,7 @@ class AndroidEdgeController(
             (activeNodeDeviceId != null && nextDeviceId != activeNodeDeviceId)
         if (switchedNode) {
             activityPillController.reset()
+            activityLogController.reset()
             tunnelManager.closeAll("node_switched", notifyServer = true)
             disabledByMac = false
             unsupportedMobileApi = null
@@ -479,10 +517,15 @@ class AndroidEdgeController(
         tunnelManager.onGateChanged(gate)
         if (!connected || api == null) {
             activityPillController.reset()
+            activityLogController.reset()
             tunnelManager.closeAll("disconnected", notifyServer = false)
         }
         if (!nodeAllowed || !isForeground || !isAppUnlocked || !deviceUnlocked) {
             activityPillController.reset()
+        }
+        if (!nodeAllowed || !isAppUnlocked || !deviceUnlocked) {
+            pendingActivityLogFocus = false
+            activityLogController.reset()
         }
         scope.launch { coordinator.updateGate(gate) }
 
@@ -927,6 +970,7 @@ class AndroidEdgeController(
             }
             is EdgeNodeAllowList.PairingEpochOutcome.RotatedReset -> {
                 activityPillController.reset()
+                activityLogController.reset()
                 tunnelManager.closeAll("pairing_epoch_rotated", notifyServer = false)
                 disabledByMac = false
                 streamJob?.cancel()
@@ -1025,6 +1069,49 @@ class AndroidEdgeController(
             )
             else -> null
         }
+        val demoNow = System.currentTimeMillis()
+        activityLog = if (screen == "edgesettings" || screen == "edgeactivitylog") {
+            listOf(
+                EdgeActivityLogEntry(
+                    id = 4L,
+                    nodeName = "Mac mini",
+                    capabilityShort = "tcp_batch",
+                    status = EdgeActivityLogStatus.RUNNING,
+                    startedAtMs = demoNow - 400L,
+                ),
+                EdgeActivityLogEntry(
+                    id = 3L,
+                    nodeName = "Mac mini",
+                    capabilityShort = "net.path",
+                    status = EdgeActivityLogStatus.SUCCEEDED,
+                    startedAtMs = demoNow - 12_014L,
+                    finishedAtMs = demoNow - 12_000L,
+                    durationMs = 14L,
+                ),
+                EdgeActivityLogEntry(
+                    id = 2L,
+                    nodeName = "Mac mini",
+                    capabilityShort = "net.http",
+                    status = EdgeActivityLogStatus.BLOCKED,
+                    startedAtMs = demoNow - 38_000L,
+                    finishedAtMs = demoNow - 38_000L,
+                    durationMs = null,
+                    blockTag = "SSRF",
+                ),
+                EdgeActivityLogEntry(
+                    id = 1L,
+                    nodeName = "Mac mini",
+                    capabilityShort = "net.dns",
+                    status = EdgeActivityLogStatus.FAILED,
+                    startedAtMs = demoNow - 65_300L,
+                    finishedAtMs = demoNow - 64_000L,
+                    durationMs = 1_300L,
+                    blockTag = "失败",
+                ),
+            )
+        } else {
+            emptyList()
+        }
     }
 
     private fun startStream(api: AgentSwitchAPI, nodeFingerprint: String, deviceId: String) {
@@ -1045,18 +1132,21 @@ class AndroidEdgeController(
                     throw e
                 } catch (e: APIError.Unauthorized) {
                     activityPillController.reset()
+                    activityLogController.reset()
                     revokedMobileApi = api
                     break
                 } catch (e: APIError.Http) {
                     if (e.status == 404) {
                         // Older Mac without Edge routes: stop cleanly for this API without spinning.
                         activityPillController.reset()
+                        activityLogController.reset()
                         unsupportedMobileApi = api
                         break
                     }
                     if (e.status == 403) {
                         // Mac temporarily disabled this phone: reflect `Paused by Mac` and probe gently so re-enabling on Mac recovers cleanly (#7191).
                         activityPillController.reset()
+                        activityLogController.reset()
                         disabledByMac = true
                         delay(mobileDisabledRetryMs)
                         continue
@@ -1076,6 +1166,7 @@ class AndroidEdgeController(
 
     private fun stopStream() {
         activityPillController.reset()
+        activityLogController.reset()
         tunnelManager.closeAll("stream_stopped", notifyServer = false)
         streamJob?.cancel()
         streamJob = null

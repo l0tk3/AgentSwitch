@@ -813,7 +813,7 @@ class AndroidEdgeTunnelControllerTest {
 
     @Test
     fun activityPillCopyDesensitizationAndLifecycleResetOnLockBackgroundSwitchAndDisable(): Unit = runBlocking {
-        val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
         val settings = HashMap<String, String>()
         val binding = object : EdgeNetworkBinding {
             override val networkEpoch: String = "net:wifi:pill"
@@ -836,8 +836,16 @@ class AndroidEdgeTunnelControllerTest {
             )
         }
         val http = object : HTTPTransport {
-            override suspend fun send(request: HTTPRequest): Pair<ByteArray, HTTPResponse> = """{"ok":true}""".toByteArray() to HTTPResponse(200)
-            override suspend fun <T> stream(request: HTTPRequest, read: suspend (HTTPResponse, Flow<ByteArray>) -> T): T = read(HTTPResponse(200), emptyFlow())
+            override suspend fun send(request: HTTPRequest): Pair<ByteArray, HTTPResponse> = when {
+                request.url.endsWith("/edge/providers/register") ->
+                    """{"provider":{"providerId":"device:dev-a","pairingEpoch":"pe-1","manifestHash":"mh-1"}}""".toByteArray() to HTTPResponse(200)
+                request.url.endsWith("/edge/jobs/pending") ->
+                    """{"snapshot":true,"cursor":1,"pairingEpoch":"pe-1","jobs":[]}""".toByteArray() to HTTPResponse(200)
+                else -> """{"ok":true}""".toByteArray() to HTTPResponse(200)
+            }
+            override suspend fun <T> stream(request: HTTPRequest, read: suspend (HTTPResponse, Flow<ByteArray>) -> T): T {
+                kotlinx.coroutines.awaitCancellation()
+            }
         }
         val api = AgentSwitchAPI(
             endpoints = object : EndpointProviding {
@@ -861,6 +869,7 @@ class AndroidEdgeTunnelControllerTest {
             )
             controller.updateNodeEnabled(macA.fingerprint, macA.deviceId, true)
             controller.syncRuntime(api = api, profile = macA, connected = true, inFront = true, locked = false)
+            assertEquals("pe-1", controller.snapshot.pairingEpoch)
 
             // 1) Running pill + coalesced badge copy (unified ×n across Classic & Pixel, #8372)
             controller.activityPillController.onStarted("j1", com.agentswitch.kit.edge.EdgeCapabilities.MOBILE_NET_TCP_BATCH, "Mac mini", atMs = 1_000L)
@@ -935,6 +944,145 @@ class AndroidEdgeTunnelControllerTest {
             controller.updateNodeEnabled(macA.fingerprint, macA.deviceId, false)
             assertNull(controller.activityPill)
             assertTrue(settings.keys.none { "pill" in it.lowercase() || "activity" in it.lowercase() }, "activity pill must NEVER persist to settings")
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun activityLogPlanCCopyDesensitizationClearFocusAndLifecycleResets(): Unit = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val settings = LinkedHashMap<String, String>()
+        val binding = object : EdgeNetworkBinding {
+            override val networkEpoch: String = "net:wifi:log"
+            override val socketFactory: SocketFactory = SocketFactory.getDefault()
+            override val wifiSocketFactory: SocketFactory = SocketFactory.getDefault()
+            override fun resolveAll(hostname: String): List<InetAddress> = emptyList()
+            override fun isLost(): Boolean = false
+            override fun isWifiLost(): Boolean = false
+            override fun localInterfaceIps(): Set<String> = setOf("192.168.50.12")
+            override fun observeNetPath(): JsonObject = buildJsonObject {}
+            override fun wifiInfo(): EdgeWifiInfo = EdgeWifiInfo(
+                available = true,
+                interfaceName = "wlan0",
+                ipv4 = "192.168.50.12",
+                prefixLength = 24,
+                cidr = EdgeSsrfGuard.ipv4SubnetCidr("192.168.50.12", 24),
+                ipv6 = emptyList(),
+                gateway = "192.168.50.1",
+                dnsServers = listOf("192.168.50.1"),
+                vpnActive = false,
+                vpnLockdown = false,
+            )
+        }
+        val http = object : HTTPTransport {
+            override suspend fun send(request: HTTPRequest): Pair<ByteArray, HTTPResponse> = when {
+                request.url.endsWith("/edge/providers/register") ->
+                    """{"provider":{"providerId":"device:dev-a","pairingEpoch":"pe-1","manifestHash":"mh-1"}}""".toByteArray() to HTTPResponse(200)
+                request.url.endsWith("/edge/jobs/pending") ->
+                    """{"snapshot":true,"cursor":1,"pairingEpoch":"pe-1","jobs":[]}""".toByteArray() to HTTPResponse(200)
+                else -> """{"ok":true}""".toByteArray() to HTTPResponse(200)
+            }
+            override suspend fun <T> stream(request: HTTPRequest, read: suspend (HTTPResponse, Flow<ByteArray>) -> T): T {
+                kotlinx.coroutines.awaitCancellation()
+            }
+        }
+        val api = AgentSwitchAPI(
+            endpoints = object : EndpointProviding {
+                override suspend fun endpoint(): APIEndpoint = APIEndpoint("127.0.0.1", 4713, EndpointKind.Lan)
+                override suspend fun reportFailure(endpoint: APIEndpoint) {}
+            },
+            transport = http,
+            token = "dev-tok",
+        )
+        val macA = ServerProfile("Mac mini", 4713, "aa".repeat(32), listOf("192.168.50.2"), emptyList(), "", "dev-a", 0L)
+        val macB = ServerProfile("Mac Studio", 4713, "bb".repeat(32), listOf("192.168.50.3"), emptyList(), "", "dev-b", 0L)
+
+        try {
+            val controller = AndroidEdgeController(
+                context = null,
+                settings = null,
+                scope = scope,
+                readSetting = { settings[it] },
+                writeSetting = { k, v -> if (v == null) settings.remove(k) else settings[k] = v },
+                networkProviderOverride = { binding },
+            )
+            controller.updateNodeEnabled(macA.fingerprint, macA.deviceId, true)
+            controller.syncRuntime(api = api, profile = macA, connected = true, inFront = true, locked = false)
+            assertEquals("pe-1", controller.snapshot.pairingEpoch)
+
+            // 1) Row copy formatting across all statuses + strict allowlist desensitization (#8394)
+            val utc = java.time.ZoneOffset.UTC
+            controller.activityLogController.onStarted("l-ok", com.agentswitch.kit.edge.EdgeCapabilities.MOBILE_NET_PATH, "Mac mini", atMs = 3_661_000L)
+            controller.activityLogController.onFinished("l-ok", com.agentswitch.kit.edge.EdgeCapabilities.MOBILE_NET_PATH, com.agentswitch.kit.edge.EdgeActivityOutcome.SUCCEEDED, null, "Mac mini", atMs = 3_661_014L)
+            controller.activityLogController.onEvent(
+                com.agentswitch.kit.edge.EdgeActivityEvent.Finished(
+                    jobId = "l-pre-ssrf",
+                    capabilityId = com.agentswitch.kit.edge.EdgeCapabilities.MOBILE_NET_HTTP,
+                    outcome = com.agentswitch.kit.edge.EdgeActivityOutcome.BLOCKED,
+                    errorCode = com.agentswitch.kit.edge.EdgeErrorCode.EDGE_SSRF_BLOCKED.wire,
+                    atMs = 3_662_000L,
+                    preProbeDeny = true,
+                ),
+                nodeName = "Mac mini",
+            )
+            controller.activityLogController.onStarted("l-dirty-fail", "mobile.net.path?key=MARK8394", "Mac mini", atMs = 3_663_000L)
+            controller.activityLogController.onFinished("l-dirty-fail", "mobile.net.path?key=MARK8394", com.agentswitch.kit.edge.EdgeActivityOutcome.FAILED, com.agentswitch.kit.edge.EdgeErrorCode.EDGE_INTERNAL_ERROR.wire, "Mac mini", atMs = 3_664_300L)
+            assertEquals(3, controller.activityLog.size)
+
+            val failCopy = edgeActivityLogRowCopy(controller.activityLog[0], utc)
+            assertEquals("edge · Mac mini", failCopy.title)
+            assertEquals("01:01:04 · 调用失败", failCopy.subtitle)
+            assertEquals("1.3s", failCopy.trailing)
+            assertTrue("MARK8394" !in "${failCopy.title} ${failCopy.subtitle} ${failCopy.trailing}")
+
+            val blockedCopy = edgeActivityLogRowCopy(controller.activityLog[1], utc)
+            assertEquals("net.http · Mac mini", blockedCopy.title)
+            assertEquals("01:01:02 · 已拦截 · SSRF", blockedCopy.subtitle)
+            assertEquals("", blockedCopy.trailing) // pre-probe deny has no fabricated duration
+
+            val okCopy = edgeActivityLogRowCopy(controller.activityLog[2], utc)
+            assertEquals("net.path · Mac mini", okCopy.title)
+            assertEquals("01:01:01 · 已完成", okCopy.subtitle)
+            assertEquals("14ms", okCopy.trailing)
+
+            // 2) One-shot pill direct-focus handshake (`requestFocusActivityLog` / `consumeActivityLogFocusRequest`)
+            assertEquals(0L, controller.activityLogFocusRequestSeq)
+            assertFalse(controller.consumeActivityLogFocusRequest())
+            controller.requestFocusActivityLog()
+            assertEquals(1L, controller.activityLogFocusRequestSeq)
+            assertTrue(controller.pendingActivityLogFocus)
+            assertTrue(controller.consumeActivityLogFocusRequest())
+            assertFalse(controller.pendingActivityLogFocus)
+            assertFalse(controller.consumeActivityLogFocusRequest())
+
+            // 3) User Clear empties displayed log immediately
+            controller.clearActivityLog()
+            assertTrue(controller.activityLog.isEmpty())
+
+            // 4) Brief unlocked background keeps log while clearing ephemeral pill; App Lock immediately wipes log!
+            controller.activityPillController.onStarted("l-bg", com.agentswitch.kit.edge.EdgeCapabilities.MOBILE_NET_DNS, "Mac mini", atMs = 4_000L)
+            controller.activityLogController.onStarted("l-bg", com.agentswitch.kit.edge.EdgeCapabilities.MOBILE_NET_DNS, "Mac mini", atMs = 4_000L)
+            controller.syncRuntime(api = api, profile = macA, connected = true, inFront = false, locked = false)
+            assertNull(controller.activityPill)
+            assertEquals(1, controller.activityLog.size)
+            controller.syncRuntime(api = api, profile = macA, connected = true, inFront = false, locked = true)
+            assertTrue(controller.activityLog.isEmpty(), "App Lock must clear in-memory activity log immediately")
+
+            // 5) Switching Mac immediately clears log
+            controller.syncRuntime(api = api, profile = macA, connected = true, inFront = true, locked = false)
+            controller.activityLogController.onStarted("l-sw", com.agentswitch.kit.edge.EdgeCapabilities.MOBILE_NET_TCP, "Mac mini", atMs = 5_000L)
+            assertEquals(1, controller.activityLog.size)
+            controller.syncRuntime(api = api, profile = macB, connected = true, inFront = true, locked = false)
+            assertTrue(controller.activityLog.isEmpty(), "Switching Mac must clear in-memory activity log immediately")
+
+            // 6) Disabling Edge node clears log immediately & ZERO keys ever written to settings
+            controller.syncRuntime(api = api, profile = macA, connected = true, inFront = true, locked = false)
+            controller.activityLogController.onStarted("l-off", com.agentswitch.kit.edge.EdgeCapabilities.MOBILE_NET_UDP, "Mac mini", atMs = 6_000L)
+            assertEquals(1, controller.activityLog.size)
+            controller.updateNodeEnabled(macA.fingerprint, macA.deviceId, false)
+            assertTrue(controller.activityLog.isEmpty(), "Disabling Edge node must clear in-memory activity log immediately")
+            assertTrue(settings.keys.none { "log" in it.lowercase() || "pill" in it.lowercase() || "activity" in it.lowercase() }, "activity log must NEVER persist to settings")
         } finally {
             scope.cancel()
         }
