@@ -804,25 +804,38 @@ public struct RecordPageState: Sendable, Equatable {
         earlierToken == ticket.requestToken && pageEpoch == ticket.pageEpoch && cursor == ticket.before
     }
 
-    /// Applies the latest tail page over held items: earlier pages stay when the new tail overlaps the held range;
-    /// otherwise performs a full replacement (`replaced == true`), updates `cursor`/`more`, increments `pageEpoch`,
-    /// and invalidates any in-flight `earlier()` request so `loadingEarlier` resets immediately (`#8141`/`#8154`).
+    /// Applies the latest tail page over held items:
+    /// - Earlier pages stay when the new tail overlaps strictly past the earliest held offset (`earliest < first <= last`).
+    /// - Same-anchor live tail updates on the first page (`first == earliest`, same `cursor`/`more`, same anchor item
+    ///   `id` & `at`) refresh `items` in place without bumping `pageEpoch` or clearing an in-flight `earlier()` (`#8168`).
+    /// - Otherwise performs a full replacement (`replaced == true`), updates `cursor`/`more`, increments `pageEpoch`,
+    ///   and invalidates any in-flight `earlier()` request so `loadingEarlier` resets immediately (`#8141`/`#8154`).
     @discardableResult
     public mutating func takeTail(items pageItems: [RecordItem], cursor pageCursor: Int64, more pageMore: Bool) -> Bool {
-        guard let first = pageItems.first?.offset,
-              let earliest = items.first?.offset, earliest < first,
-              let last = items.last(where: { $0.offset != nil })?.offset, last >= first else {
-            // Nothing earlier held (or a gap, or a shrink/rewind, or coarse items without offsets): full replacement.
-            items = pageItems
-            cursor = pageCursor
-            more = pageMore
-            pageEpoch &+= 1
-            earlierToken &+= 1
-            loadingEarlier = false
-            return true
+        if let first = pageItems.first?.offset,
+           let earliest = items.first?.offset,
+           let last = items.last(where: { $0.offset != nil })?.offset {
+            if earliest < first && last >= first {
+                items = items.filter { ($0.offset ?? .max) < first } + pageItems
+                return false
+            }
+            if first == earliest,
+               pageCursor == cursor,
+               pageMore == more,
+               pageItems.first?.id == items.first?.id,
+               pageItems.first?.at == items.first?.at {
+                items = pageItems
+                return false
+            }
         }
-        items = items.filter { ($0.offset ?? .max) < first } + pageItems
-        return false
+        // Nothing earlier held (or a gap, or a shrink/rewind, or anchor changed, or coarse items): full replacement.
+        items = pageItems
+        cursor = pageCursor
+        more = pageMore
+        pageEpoch &+= 1
+        earlierToken &+= 1
+        loadingEarlier = false
+        return true
     }
 
     /// Applies an async `earlier(before:)` page ONLY when `requestToken`, `pageEpoch`, and `cursor` still match `ticket`.

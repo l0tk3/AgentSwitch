@@ -997,6 +997,40 @@ final class RecordTests: XCTestCase {
         XCTAssertFalse(overlapState.more)
         XCTAssertEqual(overlapState.cursor, 0)
 
+        // 3b) First-page in-place live update while initial `earlier(140)` is in flight (#8168):
+        //     same anchor (first == earliest == 140, same id & at, same cursor & more) MUST update items in place
+        //     without bumping pageEpoch or clearing loadingEarlier, so in-flight earlier(140) still merges cleanly!
+        var liveFirstPage = RecordPageState()
+        XCTAssertTrue(liveFirstPage.takeTail(items: oldTail, cursor: 140, more: true))
+        let liveEpoch = liveFirstPage.pageEpoch
+        let liveTicket = try XCTUnwrap(liveFirstPage.beginEarlier())
+        XCTAssertTrue(liveFirstPage.loadingEarlier)
+
+        var updatedTail = oldTail
+        updatedTail[updatedTail.count - 1] = RecordItem(id: "199", kind: .answer, at: 1_199, text: "item-199-streamed")
+        XCTAssertFalse(liveFirstPage.takeTail(items: updatedTail, cursor: 140, more: true), "Same-anchor live tail update must not trigger full replacement")
+        XCTAssertEqual(liveFirstPage.pageEpoch, liveEpoch)
+        XCTAssertTrue(liveFirstPage.loadingEarlier)
+        XCTAssertEqual(liveFirstPage.items.last?.text, "item-199-streamed")
+        XCTAssertTrue(liveFirstPage.applyEarlier(items: oldEarlier, cursor: 60, more: true, ticket: liveTicket))
+        liveFirstPage.finishEarlier(liveTicket)
+        XCTAssertFalse(liveFirstPage.loadingEarlier)
+        XCTAssertEqual(liveFirstPage.items.count, 140)
+        XCTAssertEqual(liveFirstPage.items.first?.text, "item-60")
+        XCTAssertEqual(liveFirstPage.items.last?.text, "item-199-streamed")
+        XCTAssertEqual(liveFirstPage.cursor, 60)
+
+        // Control: same offset/cursor/more but DIFFERENT anchor timestamp (in-place rewrite) MUST still replace & bump epoch!
+        let rewrittenAnchorTail = (140..<200).map { idx in
+            RecordItem(id: "\(idx)", kind: .user, at: Int64(9_999 + idx), text: "rewritten-\(idx)")
+        }
+        var rewriteCheck = RecordPageState()
+        XCTAssertTrue(rewriteCheck.takeTail(items: oldTail, cursor: 140, more: true))
+        let rewriteTicket = try XCTUnwrap(rewriteCheck.beginEarlier())
+        XCTAssertTrue(rewriteCheck.takeTail(items: rewrittenAnchorTail, cursor: 140, more: true))
+        XCTAssertFalse(rewriteCheck.loadingEarlier)
+        XCTAssertFalse(rewriteCheck.applyEarlier(items: oldEarlier, cursor: 60, more: true, ticket: rewriteTicket))
+
         // 4) Same-cursor return control (#8156): old earlier(C=140) in flight -> rewind to 20 -> regrow back to cursor C=140 ->
         //    new earlier(C=140) in flight -> stale old earlier(140) succeeds OR fails MUST NOT touch items/more/cursor/error
         //    and MUST NOT clear new earlier's loadingEarlier; new earlier(140) merges strictly ONCE!
