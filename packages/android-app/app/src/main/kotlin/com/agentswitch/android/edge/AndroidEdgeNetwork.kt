@@ -75,6 +75,7 @@ class AndroidEdgeNetwork(
     private var tetherReceiverRegistered = false
     private var userDeniedLocalNetwork = false
     private val lastHotspotScanMonoMs = AtomicLong(0L)
+    private val asyncHotspotRefreshPending = AtomicBoolean(false)
 
     private val callback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
@@ -186,7 +187,8 @@ class AndroidEdgeNetwork(
         val binding = synchronized(lock) {
             val nowMono = runCatching { SystemClock.elapsedRealtime() }.getOrDefault(System.nanoTime() / 1_000_000L)
             val staleHotspotScan = (nowMono - lastHotspotScanMonoMs.get()) >= HOTSPOT_RESCAN_INTERVAL_MS
-            if (currentBinding == null || currentBinding?.isLost() == true || staleHotspotScan) {
+            val hotspotFlagDropped = currentHotspot != null && currentBinding?.isHotspotFlagLost() == true
+            if (currentBinding == null || currentBinding?.isLost() == true || hotspotFlagDropped || staleHotspotScan) {
                 val prevEpoch = currentEpoch
                 updateSelectionLocked(forceHotspotScan = true, toCancel = toCancel)
                 epochChanged = prevEpoch != currentEpoch
@@ -283,7 +285,7 @@ class AndroidEdgeNetwork(
         toCancel: MutableList<BoundAndroidNetwork>,
     ) {
         val cm = connectivity ?: return
-        val chosen = selectFieldNetwork(cm)
+        val rawChosen = selectFieldNetwork(cm)
         val wifiNet = selectPhysicalWifiNetwork(cm)
         val hotspot = if (forceHotspotScan || currentHotspot == null) {
             lastHotspotScanMonoMs.set(runCatching { SystemClock.elapsedRealtime() }.getOrDefault(System.nanoTime() / 1_000_000L))
@@ -292,8 +294,20 @@ class AndroidEdgeNetwork(
             currentHotspot
         }
 
-        // Allow hotspot-only binding when no upstream ConnectivityManager network exists and user has not pinned a missing interface.
-        val allowHotspotOnly = chosen == null && preferredNetworkHandle == null && hotspot != null && hotspot.available
+        // Never expose a VPN-only network as the upstream of an active hotspot (#8535 ②):
+        // drop `chosen` to `null` (hotspot-only binding) when the only remaining upstream candidate is VPN.
+        val rawChosenIsVpn = rawChosen != null && runCatching {
+            cm.getNetworkCapabilities(rawChosen)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+        }.getOrDefault(false)
+        val hasActiveHotspot = hotspot != null && hotspot.available
+        val chosen = if (shouldDropVpnUpstreamForHotspot(rawChosenIsVpn, hasActiveHotspot, preferredNetworkHandle != null)) {
+            null
+        } else {
+            rawChosen
+        }
+
+        // Allow hotspot-only binding when no non-VPN upstream ConnectivityManager network exists and user has not pinned a missing interface.
+        val allowHotspotOnly = chosen == null && preferredNetworkHandle == null && hasActiveHotspot
         if (chosen == null && !allowHotspotOnly) {
             currentBinding?.let {
                 it.markLostFlagOnly()
@@ -342,6 +356,7 @@ class AndroidEdgeNetwork(
     /**
      * Lock-free throttled liveness verification so turning off hotspot revokes active tunnels even on ROMs that omit
      * AP broadcasts, without ever acquiring `AndroidEdgeNetwork.lock` or invoking external callbacks under caller locks.
+     * On drift, clears the throttle timestamp AND triggers coalesced async epoch rotation + socket cancellation (#8535 ④, #8536).
      */
     private fun verifyHotspotStillPresent(expected: EdgeHotspotInfo?): Boolean {
         if (expected == null || !expected.available) return false
@@ -351,8 +366,28 @@ class AndroidEdgeNetwork(
             return true
         }
         val live = detectActiveHotspot(cm)
-        lastHotspotScanMonoMs.set(nowMono)
-        return live == expected
+        if (live == expected) {
+            lastHotspotScanMonoMs.set(nowMono)
+            return true
+        }
+        // Hotspot dropped or changed: clear throttle timestamp and schedule lock-free async epoch rotation + cancelAll()!
+        lastHotspotScanMonoMs.set(0L)
+        scheduleAsyncHotspotRefresh()
+        return false
+    }
+
+    private fun scheduleAsyncHotspotRefresh() {
+        if (!asyncHotspotRefreshPending.compareAndSet(false, true)) return
+        Thread(
+            {
+                try {
+                    refreshSelection(forceHotspotScan = true)
+                } finally {
+                    asyncHotspotRefreshPending.set(false)
+                }
+            },
+            "EdgeHotspotDriftRefresh",
+        ).apply { isDaemon = true }.start()
     }
 
     private fun detectActiveHotspot(cm: ConnectivityManager): EdgeHotspotInfo? {
@@ -402,8 +437,9 @@ class AndroidEdgeNetwork(
     }
 
     /**
-     * Prefer an explicit non-VPN Wi-Fi/Ethernet field network FIRST — even when cellular is the default active network
-     * alongside a no-internet field Wi-Fi (#6706). Respects explicit [preferredNetworkHandle] when multiple exist.
+     * Prefer an explicit non-VPN Wi-Fi/Ethernet field network FIRST, then non-VPN cellular BEFORE falling back to
+     * `cm.activeNetwork` (so VPN active alongside cellular never shadows non-VPN cellular; #6706, #8535 ②).
+     * Respects explicit [preferredNetworkHandle] when multiple LAN networks exist.
      */
     private fun selectFieldNetwork(cm: ConnectivityManager): Network? {
         @Suppress("DEPRECATION")
@@ -418,6 +454,11 @@ class AndroidEdgeNetwork(
             return lanCandidates.firstOrNull { it.networkHandle == handle }
         }
         if (lanCandidates.isNotEmpty()) return lanCandidates.first()
+        val cellularCandidates = all.filter { net ->
+            val caps = runCatching { cm.getNetworkCapabilities(net) }.getOrNull() ?: return@filter false
+            !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) && caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+        }
+        if (cellularCandidates.isNotEmpty()) return cellularCandidates.first()
         return runCatching { cm.activeNetwork }.getOrNull()
     }
 
@@ -496,6 +537,8 @@ class AndroidEdgeNetwork(
         fun markHotspotLostFlagOnly() {
             hotspotLost.set(true)
         }
+
+        fun isHotspotFlagLost(): Boolean = hotspotLost.get()
 
         fun cancelAll() {
             val toCancel = synchronized(cancelables) {
@@ -697,18 +740,17 @@ class AndroidEdgeNetwork(
         override fun hotspotInfo(): EdgeHotspotInfo? =
             if (isHotspotLost()) null else hotspotSnapshot
 
+        /**
+         * Return filtered DNS servers strictly from THIS bound non-VPN `network` only (`#8535` ③).
+         * NEVER reads `cm.activeNetwork` so pure-hotspot, pinned-interface, and VPN-only bindings stay strictly isolated.
+         */
         override fun systemDnsServers(): List<String> {
-            if (isLost()) return emptyList()
-            val raw = LinkedHashSet<String>()
-            network?.let { net ->
-                runCatching { cm.getLinkProperties(net)?.dnsServers }.getOrNull()
-                    ?.mapNotNull { it.hostAddress }
-                    ?.forEach(raw::add)
-            }
-            runCatching { cm.activeNetwork?.let { cm.getLinkProperties(it)?.dnsServers } }.getOrNull()
+            val net = network
+            if (isLost() || net == null || networkIsVpn) return emptyList()
+            val raw = runCatching { cm.getLinkProperties(net)?.dnsServers }.getOrNull()
                 ?.mapNotNull { it.hostAddress }
-                ?.forEach(raw::add)
-            return filterSystemDnsServers(raw.toList(), localInterfaceIps())
+                .orEmpty()
+            return filterSystemDnsServers(raw, localInterfaceIps())
         }
 
         override fun wifiInfo(): EdgeWifiInfo? {
@@ -784,6 +826,72 @@ class AndroidEdgeNetwork(
         val ipv6Addrs: List<String>,
     )
 
+    /**
+     * Pure testable broadcast-less hotspot drift state machine matching [AndroidEdgeNetwork] (`#8535` ④, `#8536`):
+     * - Refreshes throttle timestamp ONLY when live hotspot still matches expected.
+     * - On drift/stop, clears throttle timestamp to `0L` (zero lag on subsequent `currentBinding()`), marks the
+     *   old binding lost, and triggers unified epoch rotation + cancelables + `onEpochChanged`.
+     */
+    internal class HotspotDriftCoordinator(
+        private val nowMonoMs: () -> Long,
+        private val scanHotspot: () -> EdgeHotspotInfo?,
+        private val onEpochChanged: () -> Unit,
+        private val rescanIntervalMs: Long = HOTSPOT_RESCAN_INTERVAL_MS,
+    ) {
+        private val lastScanMono = AtomicLong(0L)
+        private var currentHotspot: EdgeHotspotInfo? = null
+        private var currentEpoch: String = computeNetworkEpochFromParts(1L, "cellular", "rmnet0", "10.0.0.2/32", hotspot = null)
+        private var hotspotFlagLost = false
+        private val cancelables = LinkedHashSet<() -> Unit>()
+
+        val epoch: String get() = currentEpoch
+        val hotspot: EdgeHotspotInfo? get() = currentHotspot
+
+        fun registerCancelable(cancel: () -> Unit) {
+            cancelables.add(cancel)
+        }
+
+        fun refreshNow(): Boolean {
+            val live = scanHotspot()
+            lastScanMono.set(nowMonoMs())
+            val nextEpoch = computeNetworkEpochFromParts(1L, "cellular", "rmnet0", "10.0.0.2/32", hotspot = live)
+            val changed = live != currentHotspot || nextEpoch != currentEpoch
+            if (changed) {
+                currentHotspot = live
+                currentEpoch = nextEpoch
+                hotspotFlagLost = live == null
+                val toCancel = cancelables.toList().also { cancelables.clear() }
+                for (c in toCancel) runCatching { c() }
+                onEpochChanged()
+            }
+            return changed
+        }
+
+        fun currentBindingEpoch(): String {
+            val now = nowMonoMs()
+            val stale = (now - lastScanMono.get()) >= rescanIntervalMs
+            if (stale || (currentHotspot != null && hotspotFlagLost)) {
+                refreshNow()
+            }
+            return currentEpoch
+        }
+
+        fun verifyHotspotStillPresent(expected: EdgeHotspotInfo?): Boolean {
+            if (expected == null || !expected.available) return false
+            val now = nowMonoMs()
+            if ((now - lastScanMono.get()) < rescanIntervalMs) return true
+            val live = scanHotspot()
+            if (live == expected) {
+                lastScanMono.set(now)
+                return true
+            }
+            lastScanMono.set(0L)
+            hotspotFlagLost = true
+            refreshNow()
+            return false
+        }
+    }
+
     companion object {
         const val PERMISSION_ACCESS_LOCAL_NETWORK = "android.permission.ACCESS_LOCAL_NETWORK"
         private const val ACTION_WIFI_AP_STATE_CHANGED = "android.net.wifi.WIFI_AP_STATE_CHANGED"
@@ -810,6 +918,16 @@ class AndroidEdgeNetwork(
             }
             return "granted"
         }
+
+        /**
+         * When the only remaining ConnectivityManager network is VPN and an active hotspot exists (with no pinned handle),
+         * drop the VPN upstream so the binding stays strictly hotspot-only and never leaks VPN egress (`#8535` ②).
+         */
+        internal fun shouldDropVpnUpstreamForHotspot(
+            rawChosenIsVpn: Boolean,
+            hasActiveHotspot: Boolean,
+            hasPinnedHandle: Boolean,
+        ): Boolean = rawChosenIsVpn && hasActiveHotspot && !hasPinnedHandle
 
         /**
          * Pure runtime availability classifier for field capabilities (`#6783`, `#8485`):

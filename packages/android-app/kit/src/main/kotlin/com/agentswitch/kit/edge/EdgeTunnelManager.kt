@@ -721,9 +721,11 @@ class EdgeTunnelManager(
                     return@synchronized Triple(td, true, buildSnapshotLocked(nowMono))
                 }
                 if (allowPublicEgress) {
-                    // Reject stale UI callback if master switch was toggled OFF (or OFF -> ON) since the sheet rendered (#8081 ①, #8083 5).
+                    // Reject stale UI callback if master switch was toggled OFF (or OFF -> ON) since the sheet rendered (#8081 ①, #8083 5),
+                    // and never permit upgrading a pure-hotspot or VPN-only binding into public egress (#8535 ②).
                     if (!this.allowPublicEgress ||
                         session.networkTransport == "hotspot" ||
+                        session.networkTransport == "vpn" ||
                         (expectedPublicEgressEpoch != null && expectedPublicEgressEpoch != this.publicEgressEpoch)
                     ) {
                         return@synchronized Triple(td, td.isNotEmpty(), buildSnapshotLocked(nowMono))
@@ -2676,7 +2678,8 @@ class EdgeTunnelManager(
                     s.state == EdgeTunnelState.PENDING_APPROVAL &&
                     s.egressMode == EdgeTunnelEgressMode.LAN_ONLY &&
                     s.allowedSubnet != null &&
-                    s.networkTransport != "hotspot",
+                    s.networkTransport != "hotspot" &&
+                    s.networkTransport != "vpn",
                 publicEgressEpoch = publicEgressEpoch,
                 networkTransport = s.networkTransport,
                 networkEpoch = s.networkEpoch,

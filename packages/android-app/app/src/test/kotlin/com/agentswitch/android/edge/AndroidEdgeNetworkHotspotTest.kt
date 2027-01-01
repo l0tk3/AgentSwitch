@@ -267,4 +267,49 @@ class AndroidEdgeNetworkHotspotTest {
         assertNotNull(hsLanAndPub.costNotice)
         assertTrue(hsLanAndPub.badge.contains("热点局域网") && hsLanAndPub.badge.contains("公网"))
     }
+
+    @Test
+    fun vpnHotspotDropsVpnUpstreamAndBroadcastlessHotspotDriftRotatesEpochWithZeroLag() {
+        // 1) VPN-only upstream + active hotspot drops VPN to hotspot-only (#8535 ②)
+        assertTrue(AndroidEdgeNetwork.shouldDropVpnUpstreamForHotspot(rawChosenIsVpn = true, hasActiveHotspot = true, hasPinnedHandle = false))
+        assertFalse(AndroidEdgeNetwork.shouldDropVpnUpstreamForHotspot(rawChosenIsVpn = false, hasActiveHotspot = true, hasPinnedHandle = false))
+        assertFalse(AndroidEdgeNetwork.shouldDropVpnUpstreamForHotspot(rawChosenIsVpn = true, hasActiveHotspot = false, hasPinnedHandle = false))
+        assertFalse(AndroidEdgeNetwork.shouldDropVpnUpstreamForHotspot(rawChosenIsVpn = true, hasActiveHotspot = true, hasPinnedHandle = true))
+
+        // 2) Broadcast-less hotspot start/stop rotates epoch, fires cancelables, and clears throttle timestamp immediately (#8535 ④, #8536)
+        var monoMs = 10_000L
+        val hs = EdgeHotspotInfo(true, "ap0", "192.168.43.1", 24, "192.168.43.0/24")
+        var liveHotspot: EdgeHotspotInfo? = null
+        var epochChanges = 0
+        var canceledCount = 0
+        val drift = AndroidEdgeNetwork.HotspotDriftCoordinator(
+            nowMonoMs = { monoMs },
+            scanHotspot = { liveHotspot },
+            onEpochChanged = { epochChanges += 1 },
+            rescanIntervalMs = 500L,
+        )
+
+        val baseEpoch = drift.currentBindingEpoch()
+        assertNull(drift.hotspot)
+
+        // Broadcast-less hotspot START detected after rescan interval -> rotates epoch
+        liveHotspot = hs
+        monoMs += 500L
+        val hsEpoch = drift.currentBindingEpoch()
+        assertNotEquals(baseEpoch, hsEpoch, "broadcast-less hotspot start must rotate networkEpoch")
+        assertEquals(hs, drift.hotspot)
+        assertEquals(1, epochChanges)
+
+        drift.registerCancelable { canceledCount += 1 }
+
+        // Broadcast-less hotspot STOP detected by verifyHotspotStillPresent -> rotates epoch, fires cancelables,
+        // and leaves ZERO throttle lag for immediate currentBindingEpoch() check!
+        liveHotspot = null
+        monoMs += 500L
+        assertFalse(drift.verifyHotspotStillPresent(hs), "stopped hotspot must fail verification")
+        assertEquals(1, canceledCount, "broadcast-less hotspot drop must cancel active cancelables")
+        assertEquals(2, epochChanges, "broadcast-less hotspot drop must notify epoch change")
+        assertEquals(baseEpoch, drift.currentBindingEpoch(), "immediate currentBindingEpoch() must see rotated epoch with 0ms lag")
+        assertNull(drift.hotspot)
+    }
 }

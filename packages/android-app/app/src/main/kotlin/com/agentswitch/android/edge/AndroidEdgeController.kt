@@ -107,11 +107,12 @@ class AndroidEdgeController(
     )
         private set
 
-    /** Master Settings opt-in allowing jump tunnels on cellular/public egress (`Edge-Public-Egress-Spec-8076.md` §0, §3; default false). */
+    /** Master Settings opt-in allowing jump tunnels and bounded public tcp_batch on cellular/public egress (`#8076`, `#8485`; default false). */
     var allowPublicTunnelEgress: Boolean by mutableStateOf(
         readSetting(KEY_ALLOW_PUBLIC_TUNNEL_EGRESS) == "true",
     )
         private set
+    private val publicEgressEpochCounter = AtomicLong(0L)
 
     var activeNodeFingerprint: String? by mutableStateOf(null)
         private set
@@ -218,12 +219,14 @@ class AndroidEdgeController(
         mgr.updateAllowPublicEgress(allowPublicTunnelEgress)
     }
 
-    /** Toggle phone Settings master switch for cellular/public tunnel egress; turning OFF immediately revokes non-LAN tunnels (§0, §3). */
+    /** Toggle phone Settings master switch for cellular/public egress; turning OFF/ON bumps epoch and revokes in-flight public tunnels & tcp_batch (#8076, #8536). */
     fun updateAllowPublicTunnelEgress(on: Boolean) {
         if (allowPublicTunnelEgress == on) return
         allowPublicTunnelEgress = on
+        publicEgressEpochCounter.incrementAndGet()
         writeSetting(KEY_ALLOW_PUBLIC_TUNNEL_EGRESS, if (on) "true" else "false")
         tunnelManager.updateAllowPublicEgress(on)
+        coordinator.onPublicEgressChanged()
     }
 
     fun attachFollower(follower: Follower?) {
@@ -359,6 +362,7 @@ class AndroidEdgeController(
             tunnelManager.closeAll(reason, notifyServer = false)
         },
         allowPublicEgressProvider = { allowPublicTunnelEgress },
+        publicEgressEpochProvider = { publicEgressEpochCounter.get() },
         onActivityEvent = { event ->
             val curFp = activeNodeFingerprint?.let(EdgeNodeAllowList::normalizeFingerprint)
             val curEpoch = snapshot.pairingEpoch

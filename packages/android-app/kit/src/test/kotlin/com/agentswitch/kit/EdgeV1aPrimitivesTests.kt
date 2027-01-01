@@ -1823,4 +1823,247 @@ class EdgeV1aPrimitivesTests {
             hsThread.join(1000)
         }
     }
+
+    @Test
+    fun audit8535And8536RegressionsHotspotLiteralDiagHttpLockdownAndPublicBatchEpochRevocation() = runBlocking {
+        // 1) Pure hotspot (resolveAll = []) literal IP for executeNetDiag & executeNetHttp MUST skip DNS and dial hotspotSocketFactory (#8535 ①, #8536 ③)
+        val httpServer = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
+        val httpRunning = AtomicBoolean(true)
+        val httpThread = Thread {
+            while (httpRunning.get()) {
+                val s = runCatching { httpServer.accept() }.getOrNull() ?: break
+                Thread {
+                    runCatching {
+                        s.use { sock ->
+                            val buf = ByteArray(1024)
+                            sock.soTimeout = 500
+                            runCatching { sock.getInputStream().read(buf) }
+                            val resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK"
+                            sock.getOutputStream().write(resp.toByteArray(Charsets.UTF_8))
+                            sock.getOutputStream().flush()
+                        }
+                    }
+                }.apply { isDaemon = true; start() }
+            }
+        }.apply { isDaemon = true; start() }
+
+        try {
+            val hsFactory = RedirectingSocketFactory(mapOf("192.168.43.20" to httpServer.localPort))
+            val defaultFactory = RedirectingSocketFactory(mapOf("1.1.1.1" to httpServer.localPort, "8.8.8.8" to httpServer.localPort))
+            val dnsCalled = AtomicInteger(0)
+            val pureHotspotBinding = object : EdgeNetworkBinding {
+                override val networkEpoch: String = "net:hotspot:pure-1"
+                override val socketFactory: SocketFactory = defaultFactory
+                override val wifiSocketFactory: SocketFactory? = null
+                override val hotspotSocketFactory: SocketFactory = hsFactory
+                override fun resolveAll(hostname: String): List<InetAddress> {
+                    dnsCalled.incrementAndGet()
+                    return emptyList()
+                }
+                override fun isLost(): Boolean = false
+                override fun isWifiLost(): Boolean = true
+                override fun isHotspotLost(): Boolean = false
+                override fun networkTransport(): String = "hotspot"
+                override fun localInterfaceIps(): Set<String> = emptySet()
+                override fun observeNetPath(): JsonObject = buildJsonObject {}
+                override fun hotspotInfo(): EdgeHotspotInfo = EdgeHotspotInfo(
+                    available = true,
+                    interfaceName = "ap0",
+                    ipv4 = "192.168.43.1",
+                    prefixLength = 24,
+                    cidr = "192.168.43.0/24",
+                )
+            }
+
+            val diagRes = EdgeFieldTransport.executeNetDiag(
+                targetOrigin = "http://192.168.43.20:${httpServer.localPort}",
+                binding = pureHotspotBinding,
+                policy = EdgeSsrfGuard.Policy(allowApprovedPrivate = true, allowHttp = true),
+                timeoutMs = 2_000,
+                deadlineMs = System.currentTimeMillis() + 5_000L,
+            )
+            assertEquals("192.168.43.20", diagRes.connectedIp)
+            assertEquals(0, dnsCalled.get(), "literal IP diag on pure hotspot must not depend on upstream DNS")
+            assertEquals(1, hsFactory.createdCount.get())
+
+            val httpRes = EdgeFieldTransport.executeNetHttp(
+                targetOrigin = "http://192.168.43.20:${httpServer.localPort}",
+                method = "GET",
+                relativePath = "/health",
+                headers = emptyMap(),
+                body = null,
+                binding = pureHotspotBinding,
+                policy = EdgeSsrfGuard.Policy(allowApprovedPrivate = true, allowHttp = true),
+                expectedTlsIdentity = null,
+                credentialRef = "none",
+                expectedCredentialVersion = "none",
+                authScheme = null,
+                credentialProvider = null,
+                maxRequestBytes = 4096,
+                maxResponseBytes = 4096,
+                timeoutMs = 2_000,
+                deadlineMs = System.currentTimeMillis() + 5_000L,
+            )
+            assertEquals(200, httpRes.status)
+            assertEquals("OK", httpRes.body)
+            assertEquals(0, dnsCalled.get(), "literal IP http on pure hotspot must not depend on upstream DNS")
+            assertEquals(0, defaultFactory.createdCount.get())
+
+            // 2) VPN lockdown + active hotspot + allowPublicTargets=true MUST still block public 1.1.1.1:443 (#8535 ④, #8536 ②)
+            val lockedPublicFactory = RedirectingSocketFactory(mapOf("1.1.1.1" to httpServer.localPort))
+            val lockedHotspotFactory = RedirectingSocketFactory(mapOf("192.168.43.20" to httpServer.localPort))
+            val lockedHotspotBinding = object : EdgeNetworkBinding by pureHotspotBinding {
+                override val socketFactory: SocketFactory = lockedPublicFactory
+                override val hotspotSocketFactory: SocketFactory = lockedHotspotFactory
+                override fun isVpnLockdown(): Boolean = true
+            }
+            val lockErr = assertFailsWith<EdgeException> {
+                EdgeNetPrimitives.executeTcpBatch(
+                    params = buildJsonObject {
+                        put("targets", buildJsonArray { add(buildJsonObject { put("ip", JsonPrimitive("1.1.1.1")); put("port", JsonPrimitive(443)) }) })
+                    },
+                    binding = lockedHotspotBinding,
+                    policy = EdgeSsrfGuard.Policy(),
+                    deadlineMs = System.currentTimeMillis() + 5_000L,
+                    allowPublicTargets = true,
+                )
+            }
+            assertEquals(EdgeErrorCode.EDGE_VPN_LOCKDOWN, lockErr.code)
+            assertEquals(0, lockedPublicFactory.createdCount.get(), "public target must NEVER dial under VPN lockdown even with active hotspot")
+
+            // Pure hotspot-only target still works even if VPN lockdown is observed on upstream network
+            val hsUnderLockRes = EdgeNetPrimitives.executeTcpBatch(
+                params = buildJsonObject {
+                    put("targets", buildJsonArray { add(buildJsonObject { put("ip", JsonPrimitive("192.168.43.20")); put("port", JsonPrimitive(httpServer.localPort)) }) })
+                },
+                binding = lockedHotspotBinding,
+                policy = EdgeSsrfGuard.Policy(),
+                deadlineMs = System.currentTimeMillis() + 5_000L,
+                allowPublicTargets = true,
+            )
+            assertEquals("open", hsUnderLockRes["results"]!!.jsonArray[0].jsonObject["status"]!!.jsonPrimitive.content)
+
+            // 3) Public tcp_batch revocation + OFF->ON epoch bounce stops queued public dials and spares private LAN (#8536 ①)
+            val publicAllowed = AtomicBoolean(true)
+            val publicEpoch = java.util.concurrent.atomic.AtomicLong(1L)
+            val publicConnects = AtomicInteger(0)
+            val revocationCancelables = java.util.concurrent.CopyOnWriteArrayList<() -> Unit>()
+            val bounceFactory = object : SocketFactory() {
+                override fun createSocket(): Socket = object : Socket(Proxy.NO_PROXY) {
+                    private var peer: InetSocketAddress? = null
+                    override fun connect(endpoint: java.net.SocketAddress?, timeout: Int) {
+                        val isa = endpoint as InetSocketAddress
+                        peer = isa
+                        publicConnects.incrementAndGet()
+                        // Simulate user flipping OFF -> ON during the 1st dial: epoch advances 1 -> 2 -> 3!
+                        publicAllowed.set(false)
+                        publicEpoch.incrementAndGet()
+                        revocationCancelables.forEach { runCatching { it() } }
+                        publicAllowed.set(true)
+                        publicEpoch.incrementAndGet()
+                        super.connect(InetSocketAddress(InetAddress.getByName("127.0.0.1"), httpServer.localPort), timeout)
+                    }
+                    override fun getInetAddress(): InetAddress? = peer?.address
+                    override fun getPort(): Int = peer?.port ?: -1
+                }
+                override fun createSocket(h: String?, p: Int): Socket = error("unused")
+                override fun createSocket(h: String?, p: Int, lh: InetAddress?, lp: Int): Socket = error("unused")
+                override fun createSocket(h: InetAddress?, p: Int): Socket = error("unused")
+                override fun createSocket(a: InetAddress?, p: Int, la: InetAddress?, lp: Int): Socket = error("unused")
+            }
+            val revCellBinding = object : EdgeNetworkBinding {
+                override val networkEpoch: String = "net:cellular:rev-1"
+                override val socketFactory: SocketFactory = bounceFactory
+                override fun resolveAll(hostname: String): List<InetAddress> = emptyList()
+                override fun isLost(): Boolean = false
+                override fun isWifiLost(): Boolean = true
+                override fun isHotspotLost(): Boolean = true
+                override fun localInterfaceIps(): Set<String> = emptySet()
+                override fun observeNetPath(): JsonObject = buildJsonObject {}
+            }
+            val batchEpoch = publicEpoch.get()
+            val revErr = assertFailsWith<EdgeException> {
+                EdgeNetPrimitives.executeTcpBatch(
+                    params = buildJsonObject {
+                        put(
+                            "targets",
+                            buildJsonArray {
+                                add(buildJsonObject { put("ip", JsonPrimitive("1.1.1.1")); put("port", JsonPrimitive(443)) })
+                                add(buildJsonObject { put("ip", JsonPrimitive("8.8.8.8")); put("port", JsonPrimitive(443)) })
+                            },
+                        )
+                        put("concurrency", JsonPrimitive(1))
+                    },
+                    binding = revCellBinding,
+                    policy = EdgeSsrfGuard.Policy(),
+                    deadlineMs = System.currentTimeMillis() + 5_000L,
+                    allowPublicTargets = true,
+                    publicEgressAuthorized = { publicAllowed.get() && publicEpoch.get() == batchEpoch },
+                    registerPublicEgressCancelable = { c ->
+                        revocationCancelables.add(c)
+                        val unreg: () -> Unit = { revocationCancelables.remove(c) }
+                        unreg
+                    },
+                )
+            }
+            assertEquals(EdgeErrorCode.EDGE_DENIED, revErr.code)
+            assertEquals(1, publicConnects.get(), "OFF->ON epoch bounce must NEVER allow queued 2nd public target to dial")
+
+            // 3b) Mixed hotspot + public batch: toggling OFF revokes public targets without harming hotspot LAN targets!
+            val mixedPublicAllowed = AtomicBoolean(true)
+            val mixedPublicEpoch = java.util.concurrent.atomic.AtomicLong(10L)
+            val mixedPublicConnects = AtomicInteger(0)
+            val mixedHotspotFactory = RedirectingSocketFactory(mapOf("192.168.43.20" to httpServer.localPort))
+            val mixedPublicFactory = object : SocketFactory() {
+                override fun createSocket(): Socket = object : Socket(Proxy.NO_PROXY) {
+                    private var peer: InetSocketAddress? = null
+                    override fun connect(endpoint: java.net.SocketAddress?, timeout: Int) {
+                        peer = endpoint as InetSocketAddress
+                        mixedPublicConnects.incrementAndGet()
+                        mixedPublicAllowed.set(false)
+                        mixedPublicEpoch.incrementAndGet()
+                        super.connect(InetSocketAddress(InetAddress.getByName("127.0.0.1"), httpServer.localPort), timeout)
+                    }
+                    override fun getInetAddress(): InetAddress? = peer?.address
+                    override fun getPort(): Int = peer?.port ?: -1
+                }
+                override fun createSocket(h: String?, p: Int): Socket = error("unused")
+                override fun createSocket(h: String?, p: Int, lh: InetAddress?, lp: Int): Socket = error("unused")
+                override fun createSocket(h: InetAddress?, p: Int): Socket = error("unused")
+                override fun createSocket(a: InetAddress?, p: Int, la: InetAddress?, lp: Int): Socket = error("unused")
+            }
+            val mixedBinding = object : EdgeNetworkBinding by pureHotspotBinding {
+                override val socketFactory: SocketFactory = mixedPublicFactory
+                override val hotspotSocketFactory: SocketFactory = mixedHotspotFactory
+            }
+            val mixedEpoch = mixedPublicEpoch.get()
+            val mixedRes = EdgeNetPrimitives.executeTcpBatch(
+                params = buildJsonObject {
+                    put(
+                        "targets",
+                        buildJsonArray {
+                            add(buildJsonObject { put("ip", JsonPrimitive("1.1.1.1")); put("port", JsonPrimitive(443)) })
+                            add(buildJsonObject { put("ip", JsonPrimitive("8.8.8.8")); put("port", JsonPrimitive(443)) })
+                            add(buildJsonObject { put("ip", JsonPrimitive("192.168.43.20")); put("port", JsonPrimitive(httpServer.localPort)) })
+                        },
+                    )
+                    put("concurrency", JsonPrimitive(1))
+                },
+                binding = mixedBinding,
+                policy = EdgeSsrfGuard.Policy(),
+                deadlineMs = System.currentTimeMillis() + 5_000L,
+                allowPublicTargets = true,
+                publicEgressAuthorized = { mixedPublicAllowed.get() && mixedPublicEpoch.get() == mixedEpoch },
+            )
+            assertEquals(1, mixedPublicConnects.get(), "queued 2nd public target must not dial after OFF")
+            val mRows = mixedRes["results"]!!.jsonArray
+            assertEquals("blocked", mRows[0].jsonObject["status"]!!.jsonPrimitive.content)
+            assertEquals("blocked", mRows[1].jsonObject["status"]!!.jsonPrimitive.content)
+            assertEquals("open", mRows[2].jsonObject["status"]!!.jsonPrimitive.content, "private hotspot target must succeed unharmed")
+        } finally {
+            httpRunning.set(false)
+            httpServer.close()
+            httpThread.join(1000)
+        }
+    }
 }

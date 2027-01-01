@@ -7,6 +7,7 @@ import com.agentswitch.kit.api.EndpointProviding
 import com.agentswitch.kit.api.HTTPRequest
 import com.agentswitch.kit.api.HTTPResponse
 import com.agentswitch.kit.api.HTTPTransport
+import com.agentswitch.kit.edge.EdgeGateState
 import com.agentswitch.kit.edge.EdgeNetworkBinding
 import com.agentswitch.kit.edge.EdgeSsrfGuard
 import com.agentswitch.kit.edge.EdgeTunnelEgressMode
@@ -19,6 +20,7 @@ import com.agentswitch.kit.edge.EdgeTunnelWebSocketListener
 import com.agentswitch.kit.edge.EdgeWifiInfo
 import com.agentswitch.kit.pairing.ServerProfile
 import java.net.InetAddress
+import java.net.Socket
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import javax.net.SocketFactory
@@ -38,6 +40,7 @@ import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonPrimitive
 
 class AndroidEdgeTunnelControllerTest {
 
@@ -1127,6 +1130,122 @@ class AndroidEdgeTunnelControllerTest {
             controller.updateNodeEnabled(macA.fingerprint, macA.deviceId, false)
             assertTrue(controller.activityLog.isEmpty(), "Disabling Edge node must clear in-memory activity log immediately")
             assertTrue(settings.keys.none { "log" in it.lowercase() || "pill" in it.lowercase() || "activity" in it.lowercase() }, "activity log must NEVER persist to settings")
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun controllerPublicEgressToggleImmediatelyRevokesQueuedPublicTcpBatchAndSurvivesOffOnBounce(): Unit = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val settings = HashMap<String, String>()
+        val connects = java.util.concurrent.atomic.AtomicInteger(0)
+        val resultState = kotlinx.coroutines.CompletableDeferred<String>()
+        lateinit var controller: AndroidEdgeController
+
+        val virtualPublicFactory = object : SocketFactory() {
+            override fun createSocket(): Socket = object : Socket(java.net.Proxy.NO_PROXY) {
+                private var peer: java.net.InetSocketAddress? = null
+                override fun connect(endpoint: java.net.SocketAddress?, timeout: Int) {
+                    peer = endpoint as java.net.InetSocketAddress
+                    connects.incrementAndGet()
+                    // Simulate user toggling OFF -> ON during the 1st public dial!
+                    controller.updateAllowPublicTunnelEgress(false)
+                    controller.updateAllowPublicTunnelEgress(true)
+                }
+                override fun getInetAddress(): InetAddress? = peer?.address
+                override fun getPort(): Int = peer?.port ?: -1
+                override fun isConnected(): Boolean = peer != null
+                override fun setSoTimeout(timeout: Int) {}
+                override fun close() {}
+            }
+            override fun createSocket(h: String?, p: Int): Socket = error("unused")
+            override fun createSocket(h: String?, p: Int, lh: InetAddress?, lp: Int): Socket = error("unused")
+            override fun createSocket(h: InetAddress?, p: Int): Socket = error("unused")
+            override fun createSocket(a: InetAddress?, p: Int, la: InetAddress?, lp: Int): Socket = error("unused")
+        }
+
+        val cellularBinding = object : EdgeNetworkBinding {
+            override val networkEpoch: String = "net:cellular:ctrl-rev"
+            override val socketFactory: SocketFactory = virtualPublicFactory
+            override val wifiSocketFactory: SocketFactory? = null
+            override val hotspotSocketFactory: SocketFactory? = null
+            override fun resolveAll(hostname: String): List<InetAddress> = emptyList()
+            override fun isLost(): Boolean = false
+            override fun isWifiLost(): Boolean = true
+            override fun isHotspotLost(): Boolean = true
+            override fun networkTransport(): String = "cellular"
+            override fun localInterfaceIps(): Set<String> = emptySet()
+            override fun observeNetPath(): JsonObject = buildJsonObject {}
+        }
+
+        controller = AndroidEdgeController(
+            context = null,
+            settings = null,
+            scope = scope,
+            readSetting = { key -> settings[key] },
+            writeSetting = { key, value -> if (value == null) settings.remove(key) else settings[key] = value },
+            networkProviderOverride = { cellularBinding },
+        )
+
+        val mh = com.agentswitch.kit.edge.EdgeCanonicalJson.computeManifestHash(com.agentswitch.kit.edge.EdgeCapabilities.phase1Manifests())
+        val batchParams = """{"concurrency":1,"targets":[{"ip":"1.1.1.1","port":443},{"ip":"8.8.8.8","port":443}]}"""
+        val digest = com.agentswitch.kit.edge.EdgeCanonicalJson.sha256Hex(batchParams)
+        val now = System.currentTimeMillis()
+        val deadline = now + 60_000L
+        val mac = ServerProfile("Mac Studio", 4713, "aa".repeat(32), listOf("127.0.0.1"), emptyList(), "", "dev-rev", 0L)
+        val httpTransport = object : HTTPTransport {
+            override suspend fun send(request: HTTPRequest): Pair<ByteArray, HTTPResponse> {
+                val path = request.url.substringAfter("://").substringAfter("/")
+                val body = when {
+                    path == "edge/providers/register" ->
+                        """{"provider":{"providerId":"device:dev-rev","pairingEpoch":"pe-1","manifestHash":"$mh"}}"""
+                    path == "edge/jobs/pending" -> """
+                        {"snapshot":true,"cursor":1,"pairingEpoch":"pe-1","jobs":[{
+                          "jobId":"pub-rev-job","providerId":"device:dev-rev","pairingEpoch":"pe-1","dispatchEpoch":0,
+                          "capabilityId":"mobile.net.tcp_batch","manifestHash":"$mh","requesterScope":"local:terminal:t1:s1",
+                          "executionState":"pending_approval","createdAt":$now,"deadlineAt":$deadline,"effectiveRisk":"scoped_read",
+                          "credentialRef":"none","credentialVersion":"none","paramsDigest":"$digest"}]}
+                    """.trimIndent()
+                    path == "edge/jobs/pub-rev-job/approval" -> {
+                        val escaped = batchParams.replace("\"", "\\\"")
+                        """{"ok":true,"jobId":"pub-rev-job","executionState":"accepted","dispatchEpoch":1,"lease":{"jobId":"pub-rev-job","approvalDigest":"ad-1","pairingEpoch":"pe-1","dispatchEpoch":1,"leaseExpiresAt":$deadline,"networkEpoch":"net:cellular:ctrl-rev","canonicalParamsJson":"$escaped"}}"""
+                    }
+                    path == "edge/jobs/pub-rev-job/result" -> {
+                        val reqObj = request.body?.let {
+                            kotlinx.serialization.json.Json.parseToJsonElement(String(it, Charsets.UTF_8)) as? JsonObject
+                        }
+                        val errCode = reqObj?.get("errorCode")?.jsonPrimitive?.content.orEmpty()
+                        val st = reqObj?.get("state")?.jsonPrimitive?.content.orEmpty()
+                        if (!resultState.isCompleted) resultState.complete("$st:$errCode")
+                        """{"ok":true,"deliveryAcked":true,"jobId":"pub-rev-job","executionState":"failed"}"""
+                    }
+                    else -> """{"ok":true}"""
+                }
+                return body.toByteArray() to HTTPResponse(200)
+            }
+            override suspend fun <T> stream(request: HTTPRequest, read: suspend (HTTPResponse, Flow<ByteArray>) -> T): T {
+                kotlinx.coroutines.awaitCancellation()
+            }
+        }
+        val api = AgentSwitchAPI(
+            endpoints = object : EndpointProviding {
+                override suspend fun endpoint(): APIEndpoint = APIEndpoint("127.0.0.1", 4713, EndpointKind.Lan)
+                override suspend fun reportFailure(endpoint: APIEndpoint) {}
+            },
+            transport = httpTransport,
+            token = "tok",
+        )
+
+        try {
+            controller.updateAllowPublicTunnelEgress(true)
+            controller.updateNodeEnabled(mac.fingerprint, mac.deviceId, true)
+            controller.coordinator.updateGate(EdgeGateState(enabled = true, isForeground = true, isDeviceUnlocked = true, isAppUnlocked = true))
+            controller.coordinator.syncAndReconcile(api, mac.fingerprint, mac.deviceId, scope)
+            controller.coordinator.approveJob("pub-rev-job", scope = scope)
+            val outcome = kotlinx.coroutines.withTimeout(5_000L) { resultState.await() }
+            assertEquals("failed:edge_denied", outcome, "revoked pure-public tcp_batch must fail closed with edge_denied")
+            assertEquals(1, connects.get(), "second queued public dial must NEVER run after OFF -> ON toggle")
         } finally {
             scope.cancel()
         }

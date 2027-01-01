@@ -2129,6 +2129,30 @@ class EdgeV1bTunnelTests {
             curEpoch.set("net:cellular:no-hs")
             manager.onNetworkChanged()
             assertTrue(manager.snapshot().activeTunnels.isEmpty(), "disabling hotspot must immediately revoke hotspot LAN tunnel")
+
+            // 4) VPN-transport hotspot binding MUST NEVER allow upgrading to LAN_AND_PUBLIC (#8535 ②)
+            hotspotDropped.set(false)
+            curEpoch.set("net:vpn:hs-only")
+            val vpnHotspotBinding = object : EdgeNetworkBinding by binding {
+                override fun networkTransport(): String = "vpn"
+            }
+            val vpnMgr = EdgeTunnelManager(
+                scope = scope,
+                networkProvider = { vpnHotspotBinding },
+                bootMonoMs = clock::now,
+                wsConnector = wsConnector,
+                watchdogIntervalMs = 50L,
+            )
+            vpnMgr.onGateChanged(EdgeGateState(enabled = true, isForeground = true, isDeviceUnlocked = true, isAppUnlocked = true))
+            vpnMgr.updateAllowPublicEgress(true)
+            vpnMgr.onTunnelOpenRequested(api, "fp", "pe-1", sampleRequest("hs-vpn", "net:vpn:hs-only"))
+            val pendingVpn = assertNotNull(vpnMgr.snapshot().pendingApproval)
+            assertFalse(pendingVpn.canOptIntoPublicEgress, "vpn-transport hotspot must not offer public egress opt-in")
+            assertFalse(
+                vpnMgr.approveTunnel("hs-vpn", allowPublicEgress = true, expectedPublicEgressEpoch = pendingVpn.publicEgressEpoch),
+                "vpn-transport hotspot must refuse upgrading to LAN_AND_PUBLIC",
+            )
+            vpnMgr.closeAll("test_done", notifyServer = false)
         } finally {
             manager.closeAll("test_done", notifyServer = false)
             echoRunning.set(false)

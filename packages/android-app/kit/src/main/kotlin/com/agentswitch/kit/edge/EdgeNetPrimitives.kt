@@ -134,6 +134,8 @@ object EdgeNetPrimitives {
         ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
         customTls: EdgeFieldTransport.TlsConfig? = null,
         allowPublicTargets: Boolean = false,
+        publicEgressAuthorized: () -> Boolean = { allowPublicTargets },
+        registerPublicEgressCancelable: ((() -> Unit) -> () -> Unit)? = null,
     ): JsonObject {
         rejectUnknownKeys(params, ALLOWED_TCP_BATCH_KEYS, "mobile.net.tcp_batch")
         val rawTargets = params["targets"] as? JsonArray
@@ -166,6 +168,7 @@ object EdgeNetPrimitives {
 
         val localIps = EdgeFieldTransport.collectAllLocalIps(binding, policy.localInterfaceIps, wifi, hotspot)
 
+        val effectiveAllowPublic = allowPublicTargets && publicEgressAuthorized()
         var publicTargetCount = 0
         var wifiLockdownNeeded = false
         val classifiedTargets = targets.map { target ->
@@ -176,27 +179,37 @@ object EdgeNetPrimitives {
                 binding = binding,
                 localIps = localIps,
                 policy = policy,
-                allowPublicTargets = allowPublicTargets,
+                allowPublicTargets = effectiveAllowPublic,
                 onPublicSeen = { publicTargetCount += 1 },
                 onWifiVpnLockdown = { wifiLockdownNeeded = true },
             )
         }
 
+        val anyNonHotspotRoute = classifiedTargets.any {
+            it.route == BatchTargetRoute.WIFI || it.route == BatchTargetRoute.PUBLIC
+        }
+        val anyPublicRoute = classifiedTargets.any { it.route == BatchTargetRoute.PUBLIC }
+        val anyLanOrTestRoute = classifiedTargets.any {
+            it.route == BatchTargetRoute.WIFI ||
+                it.route == BatchTargetRoute.HOTSPOT ||
+                it.route == BatchTargetRoute.TEST_LOOPBACK
+        }
+
         if (!testLoopbackMode) {
             if (wifiLockdownNeeded ||
-                (binding.isVpnLockdown() && !hotspotHasPrivate) ||
-                (wifi != null && wifi.vpnLockdown && !hotspotHasPrivate && !allowPublicTargets)
+                (binding.isVpnLockdown() && (anyNonHotspotRoute || !hotspotHasPrivate)) ||
+                (wifi != null && wifi.vpnLockdown && !hotspotHasPrivate && !effectiveAllowPublic)
             ) {
-                throw EdgeException(EdgeErrorCode.EDGE_VPN_LOCKDOWN, "OS VPN lockdown blocks physical Wi-Fi binding")
+                throw EdgeException(EdgeErrorCode.EDGE_VPN_LOCKDOWN, "OS VPN lockdown blocks non-hotspot socket binding")
             }
-            if (allowPublicTargets && publicTargetCount > TCP_BATCH_MAX_PUBLIC_TARGETS) {
+            if (effectiveAllowPublic && publicTargetCount > TCP_BATCH_MAX_PUBLIC_TARGETS) {
                 throw EdgeException(
                     EdgeErrorCode.EDGE_BAD_REQUEST,
                     "public targets in mobile.net.tcp_batch cannot exceed $TCP_BATCH_MAX_PUBLIC_TARGETS",
                 )
             }
             if (!hasAnyLan) {
-                if (!allowPublicTargets || publicTargetCount == 0) {
+                if (!effectiveAllowPublic || publicTargetCount == 0) {
                     throw EdgeException(
                         EdgeErrorCode.EDGE_WIFI_UNAVAILABLE,
                         "active Wi-Fi or hotspot LAN required for mobile.net.tcp_batch",
@@ -215,18 +228,36 @@ object EdgeNetPrimitives {
         val startMs = nowMs()
         val budgetDeadlineMs = minOf(deadlineMs, startMs + TCP_BATCH_MAX_BUDGET_MS)
         val activeSockets = ConcurrentHashMap.newKeySet<Closeable>()
+        val activePublicSockets = ConcurrentHashMap.newKeySet<Closeable>()
         val fatalError = AtomicReference<EdgeException?>(null)
         val budgetHit = AtomicBoolean(false)
+        val publicRevoked = AtomicBoolean(false)
 
         fun closeAllSockets() {
             val snapshot = activeSockets.toList()
             for (s in snapshot) {
                 runCatching { s.close() }
                 activeSockets.remove(s)
+                activePublicSockets.remove(s)
+            }
+        }
+
+        fun closePublicSocketsOnly() {
+            publicRevoked.set(true)
+            val snapshot = activePublicSockets.toList()
+            for (s in snapshot) {
+                runCatching { s.close() }
+                activePublicSockets.remove(s)
+                activeSockets.remove(s)
             }
         }
 
         val unregisterNet = binding.registerCancelable { closeAllSockets() }
+        val unregisterPublicEgress = if (anyPublicRoute && registerPublicEgressCancelable != null) {
+            registerPublicEgressCancelable { closePublicSocketsOnly() }
+        } else {
+            {}
+        }
 
         val resultsByIndex = arrayOfNulls<JsonObject>(targets.size)
         val semaphore = Semaphore(concurrency)
@@ -272,6 +303,23 @@ object EdgeNetPrimitives {
                                         closeAllSockets()
                                         return@withPermit
                                     }
+                                    if (route == BatchTargetRoute.PUBLIC && (publicRevoked.get() || !publicEgressAuthorized())) {
+                                        publicRevoked.set(true)
+                                        resultsByIndex[idx] = buildJsonObject {
+                                            put("ip", JsonPrimitive(norm.ip))
+                                            put("port", JsonPrimitive(target.port))
+                                            put("status", JsonPrimitive("blocked"))
+                                        }
+                                        return@withPermit
+                                    }
+                                    if (route != BatchTargetRoute.HOTSPOT && route != BatchTargetRoute.TEST_LOOPBACK && binding.isVpnLockdown()) {
+                                        fatalError.compareAndSet(
+                                            null,
+                                            EdgeException(EdgeErrorCode.EDGE_VPN_LOCKDOWN, "OS VPN lockdown blocks non-hotspot socket binding"),
+                                        )
+                                        closeAllSockets()
+                                        return@withPermit
+                                    }
 
                                     val targetFactory = when (route) {
                                         BatchTargetRoute.WIFI -> binding.wifiSocketFactory
@@ -304,11 +352,41 @@ object EdgeNetPrimitives {
                                     var rawSocket: Socket? = null
                                     var sslSocket: SSLSocket? = null
                                     try {
+                                        // Re-check public egress epoch immediately before creating/dialing a public socket (#8536 ①).
+                                        if (route == BatchTargetRoute.PUBLIC && (publicRevoked.get() || !publicEgressAuthorized())) {
+                                            publicRevoked.set(true)
+                                            resultsByIndex[idx] = buildJsonObject {
+                                                put("ip", JsonPrimitive(norm.ip))
+                                                put("port", JsonPrimitive(target.port))
+                                                put("status", JsonPrimitive("blocked"))
+                                            }
+                                            return@withPermit
+                                        }
                                         rawSocket = createBoundSocket(targetFactory)
                                         activeSockets.add(rawSocket)
+                                        if (route == BatchTargetRoute.PUBLIC) activePublicSockets.add(rawSocket)
+                                        if (route == BatchTargetRoute.PUBLIC && (publicRevoked.get() || !publicEgressAuthorized())) {
+                                            publicRevoked.set(true)
+                                            resultsByIndex[idx] = buildJsonObject {
+                                                put("ip", JsonPrimitive(norm.ip))
+                                                put("port", JsonPrimitive(target.port))
+                                                put("status", JsonPrimitive("blocked"))
+                                            }
+                                            return@withPermit
+                                        }
                                         rawSocket.soTimeout = dialTimeout
                                         rawSocket.connect(InetSocketAddress(addr, target.port), dialTimeout)
                                         val rttMs = elapsedMs(dialStart)
+                                        // Re-verify public egress epoch AFTER connect callback before banner/TLS/reporting open (#8536 ①).
+                                        if (route == BatchTargetRoute.PUBLIC && (publicRevoked.get() || !publicEgressAuthorized())) {
+                                            publicRevoked.set(true)
+                                            resultsByIndex[idx] = buildJsonObject {
+                                                put("ip", JsonPrimitive(norm.ip))
+                                                put("port", JsonPrimitive(target.port))
+                                                put("status", JsonPrimitive("blocked"))
+                                            }
+                                            return@withPermit
+                                        }
                                         // Verify connected peer IP & port.
                                         val peerIp = rawSocket.inetAddress?.let { EdgeSsrfGuard.normalizeIp(it)?.ip }
                                         if (peerIp != norm.ip || rawSocket.port != target.port) {
@@ -347,6 +425,15 @@ object EdgeNetPrimitives {
                                         }
 
                                         if (probeTls) {
+                                            if (route == BatchTargetRoute.PUBLIC && (publicRevoked.get() || !publicEgressAuthorized())) {
+                                                publicRevoked.set(true)
+                                                resultsByIndex[idx] = buildJsonObject {
+                                                    put("ip", JsonPrimitive(norm.ip))
+                                                    put("port", JsonPrimitive(target.port))
+                                                    put("status", JsonPrimitive("blocked"))
+                                                }
+                                                return@withPermit
+                                            }
                                             val tlsRem = (budgetDeadlineMs - nowMs()).coerceAtMost(timeoutMs.toLong())
                                             if (tlsRem > 20L) {
                                                 val sf = customTls?.sslSocketFactory ?: inspectOnlySslFactory
@@ -356,6 +443,7 @@ object EdgeNetPrimitives {
                                                         val fresh = createBoundSocket(targetFactory)
                                                         tlsBaseSocket = fresh
                                                         activeSockets.add(fresh)
+                                                        if (route == BatchTargetRoute.PUBLIC) activePublicSockets.add(fresh)
                                                         fresh.soTimeout = tlsRem.toInt()
                                                         fresh.connect(InetSocketAddress(addr, target.port), tlsRem.toInt())
                                                         fresh
@@ -366,6 +454,7 @@ object EdgeNetPrimitives {
                                                         soTimeout = tlsRem.toInt()
                                                     }
                                                     activeSockets.add(sslSocket)
+                                                    if (route == BatchTargetRoute.PUBLIC) activePublicSockets.add(sslSocket)
                                                     sslSocket.startHandshake()
                                                     val leaf = sslSocket.session.peerCertificates.firstOrNull() as? X509Certificate
                                                     tlsIdentity = leaf?.let { EdgeFieldTransport.tlsIdentityOf(it) }
@@ -378,10 +467,21 @@ object EdgeNetPrimitives {
                                                 } finally {
                                                     tlsBaseSocket?.let {
                                                         runCatching { it.close() }
+                                                        activePublicSockets.remove(it)
                                                         activeSockets.remove(it)
                                                     }
                                                 }
                                             }
+                                        }
+
+                                        if (route == BatchTargetRoute.PUBLIC && (publicRevoked.get() || !publicEgressAuthorized())) {
+                                            publicRevoked.set(true)
+                                            resultsByIndex[idx] = buildJsonObject {
+                                                put("ip", JsonPrimitive(norm.ip))
+                                                put("port", JsonPrimitive(target.port))
+                                                put("status", JsonPrimitive("blocked"))
+                                            }
+                                            return@withPermit
                                         }
 
                                         resultsByIndex[idx] = buildJsonObject {
@@ -415,6 +515,15 @@ object EdgeNetPrimitives {
                                         }
                                     } catch (t: Throwable) {
                                         currentCoroutineContext().ensureActive()
+                                        if (route == BatchTargetRoute.PUBLIC && (publicRevoked.get() || !publicEgressAuthorized())) {
+                                            publicRevoked.set(true)
+                                            resultsByIndex[idx] = buildJsonObject {
+                                                put("ip", JsonPrimitive(norm.ip))
+                                                put("port", JsonPrimitive(target.port))
+                                                put("status", JsonPrimitive("blocked"))
+                                            }
+                                            return@withPermit
+                                        }
                                         if (budgetHit.get() || nowMs() >= budgetDeadlineMs) {
                                             budgetHit.set(true)
                                             return@withPermit
@@ -429,10 +538,12 @@ object EdgeNetPrimitives {
                                     } finally {
                                         sslSocket?.let {
                                             runCatching { it.close() }
+                                            activePublicSockets.remove(it)
                                             activeSockets.remove(it)
                                         }
                                         rawSocket?.let {
                                             runCatching { it.close() }
+                                            activePublicSockets.remove(it)
                                             activeSockets.remove(it)
                                         }
                                     }
@@ -448,10 +559,14 @@ object EdgeNetPrimitives {
             }
         } finally {
             closeAllSockets()
+            unregisterPublicEgress()
             unregisterNet()
         }
 
         fatalError.get()?.let { throw it }
+        if (publicRevoked.get() && !anyLanOrTestRoute) {
+            throw EdgeException(EdgeErrorCode.EDGE_DENIED, "public egress permission revoked during tcp_batch")
+        }
 
         val completed = resultsByIndex.filterNotNull()
         val truncated = budgetHit.get() || completed.size < targets.size
@@ -649,6 +764,9 @@ object EdgeNetPrimitives {
             lanRoute = route
             socketFactory = factory
         } else {
+            if (pinnedNorm !in effectivePolicy.testAllowLoopbackHosts && binding.isVpnLockdown()) {
+                throw EdgeException(EdgeErrorCode.EDGE_VPN_LOCKDOWN, "OS VPN lockdown blocks direct socket binding")
+            }
             lanRoute = null
             socketFactory = binding.socketFactory
         }
@@ -934,6 +1052,12 @@ object EdgeNetPrimitives {
         }
 
         val serverAddr = InetAddress.getByName(serverNorm.ip)
+        if (dnsLanRoute != EdgeFieldTransport.PrivateLanRoute.HOTSPOT &&
+            serverNorm.ip !in effectivePolicy.testAllowLoopbackHosts &&
+            binding.isVpnLockdown()
+        ) {
+            throw EdgeException(EdgeErrorCode.EDGE_VPN_LOCKDOWN, "OS VPN lockdown blocks non-hotspot DNS binding")
+        }
 
         return withContext(ioDispatcher) {
             var effectiveTransport = requestedTransport
@@ -1241,6 +1365,9 @@ object EdgeNetPrimitives {
         val udpLanRoute: EdgeFieldTransport.PrivateLanRoute? = if (isPrivateDest) {
             EdgeFieldTransport.selectPrivateLanRoute(pinnedNormObj, binding, allowWifiGatewayRoute = true).first
         } else {
+            if (pinnedNorm !in effectivePolicy.testAllowLoopbackHosts && binding.isVpnLockdown()) {
+                throw EdgeException(EdgeErrorCode.EDGE_VPN_LOCKDOWN, "OS VPN lockdown blocks direct UDP binding")
+            }
             null
         }
 

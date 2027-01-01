@@ -353,6 +353,43 @@ object EdgeFieldTransport {
     }
 
     /**
+     * Resolve [hostname] for `mobile.net.diag` / `mobile.net.http`:
+     * - Canonical IPv4/IPv6 literals bypass `binding.resolveAll` so pure-hotspot (`network == null`) literal IP
+     *   requests work identically to `tcp`/`udp` (`#8535` ①), while rejecting IPv4-mapped IPv6 (`::ffff:...`).
+     * - Preserves `binding.resolveAll` for DNS hostnames (and test-only `testAllowLoopbackHosts` mocks).
+     */
+    private fun resolveTargetAddresses(
+        hostname: String,
+        binding: EdgeNetworkBinding,
+        policy: EdgeSsrfGuard.Policy,
+    ): List<InetAddress> {
+        if (!EdgeSsrfGuard.hasAmbiguousIpSpelling(hostname)) {
+            val norm = EdgeSsrfGuard.normalizeIp(hostname)
+            if (norm != null) {
+                if (':' in hostname && norm.family != 6) {
+                    throw EdgeException(EdgeErrorCode.EDGE_SSRF_BLOCKED, "IPv4-mapped IPv6 literal is forbidden")
+                }
+                if (norm.ip !in policy.testAllowLoopbackHosts) {
+                    return listOf(InetAddress.getByName(norm.ip))
+                }
+            }
+        }
+        return try {
+            binding.resolveAll(hostname)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: EdgeException) {
+            throw e
+        } catch (e: Exception) {
+            throw EdgeException(
+                EdgeErrorCode.EDGE_INTERNAL_ERROR,
+                "DNS lookup failed: ${e.javaClass.simpleName}",
+                targetUnreachable = !binding.isLost(),
+            )
+        }
+    }
+
+    /**
      * Perform SSRF-guarded DNS, TCP, and TLS diagnostic (`mobile.net.diag`) strictly bound to [binding].
      * No connection reuse; missing TLS handshake on `http://` reports `tlsMs = null`, `tlsIdentity = null`.
      */
@@ -374,19 +411,7 @@ object EdgeFieldTransport {
         val effectivePolicy = policy.copy(localInterfaceIps = collectAllLocalIps(binding, policy.localInterfaceIps, wifi, hotspot))
 
         val dnsStart = System.nanoTime()
-        val rawAddresses = try {
-            binding.resolveAll(target.hostname)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: EdgeException) {
-            throw e
-        } catch (e: Exception) {
-            throw EdgeException(
-                EdgeErrorCode.EDGE_INTERNAL_ERROR,
-                "DNS lookup failed: ${e.javaClass.simpleName}",
-                targetUnreachable = !binding.isLost(),
-            )
-        }
+        val rawAddresses = resolveTargetAddresses(target.hostname, binding, effectivePolicy)
         val dnsMs = elapsedMs(dnsStart)
         val validated = EdgeSsrfGuard.validateResolvedAddresses(target, rawAddresses, effectivePolicy)
         val pinnedAddr = validated.first()
@@ -407,6 +432,9 @@ object EdgeFieldTransport {
         val chosenFactory = if (isPrivateDest) {
             selectPrivateLanRoute(pinnedNormObj, binding, allowWifiGatewayRoute = true).second
         } else {
+            if (pinnedNorm !in effectivePolicy.testAllowLoopbackHosts && binding.isVpnLockdown()) {
+                throw EdgeException(EdgeErrorCode.EDGE_VPN_LOCKDOWN, "OS VPN lockdown blocks direct socket binding")
+            }
             binding.socketFactory
         }
         val rawSocket = createDirectSocket(chosenFactory)
@@ -539,19 +567,7 @@ object EdgeFieldTransport {
         val wifi = binding.wifiInfo()
         val hotspot = binding.hotspotInfo()
         val effectivePolicy = policy.copy(localInterfaceIps = collectAllLocalIps(binding, policy.localInterfaceIps, wifi, hotspot))
-        val rawAddresses = try {
-            binding.resolveAll(target.hostname)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: EdgeException) {
-            throw e
-        } catch (e: Exception) {
-            throw EdgeException(
-                EdgeErrorCode.EDGE_INTERNAL_ERROR,
-                "DNS lookup failed: ${e.javaClass.simpleName}",
-                targetUnreachable = !binding.isLost(),
-            )
-        }
+        val rawAddresses = resolveTargetAddresses(target.hostname, binding, effectivePolicy)
         val validated = EdgeSsrfGuard.validateResolvedAddresses(target, rawAddresses, effectivePolicy)
         val pinnedAddr = validated.first()
         val pinnedNormObj = EdgeSsrfGuard.normalizeIp(pinnedAddr)
@@ -585,6 +601,9 @@ object EdgeFieldTransport {
         val chosenSocketFactory = if (isPrivateDest) {
             selectPrivateLanRoute(pinnedNormObj, binding, allowWifiGatewayRoute = true).second
         } else {
+            if (pinnedNorm !in effectivePolicy.testAllowLoopbackHosts && binding.isVpnLockdown()) {
+                throw EdgeException(EdgeErrorCode.EDGE_VPN_LOCKDOWN, "OS VPN lockdown blocks direct socket binding")
+            }
             binding.socketFactory
         }
         val guardedSocketFactory = object : SocketFactory() {

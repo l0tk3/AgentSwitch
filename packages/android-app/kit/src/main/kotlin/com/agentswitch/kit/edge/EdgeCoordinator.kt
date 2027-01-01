@@ -95,6 +95,7 @@ class EdgeCoordinator(
     private val onTunnelStreamEvent: (suspend (AgentSwitchAPI, EdgePartitionKey, EdgeStreamEvent) -> Unit)? = null,
     private val onTunnelSessionInvalidated: ((String) -> Unit)? = null,
     private val allowPublicEgressProvider: () -> Boolean = { false },
+    private val publicEgressEpochProvider: () -> Long = { 0L },
     private val onActivityEvent: (EdgeActivityEvent) -> Unit = {},
     private val onStateChanged: (EdgeUiSnapshot) -> Unit = {},
 ) {
@@ -156,6 +157,40 @@ class EdgeCoordinator(
     // Highest unreached `Gap.notice.cursor` required before thawing auto-approval on a given partition (#7500/#7506).
     private val pendingGapMinCursorByPartition = HashMap<EdgePartitionKey, Long>()
     private val nodePurgeCounters = java.util.concurrent.ConcurrentHashMap<String, AtomicLong>()
+    // Cancelables bound strictly to public-egress `tcp_batch` sockets (private LAN jobs are NEVER touched on toggle; #8536 ①).
+    private val publicEgressCancelLock = Any()
+    private val publicEgressCancelables = LinkedHashSet<() -> Unit>()
+
+    /** Immediately revoke in-flight/queued public `tcp_batch` probes when public egress toggle/epoch changes (#8536 ①). */
+    fun onPublicEgressChanged() {
+        val toCancel = synchronized(publicEgressCancelLock) {
+            publicEgressCancelables.toList()
+        }
+        for (c in toCancel) runCatching { c() }
+    }
+
+    private fun registerPublicEgressCancelable(
+        batchEnabled: Boolean,
+        batchEpoch: Long,
+        cancel: () -> Unit,
+    ): () -> Unit {
+        fun stillValid(): Boolean =
+            batchEnabled && allowPublicEgressProvider() && publicEgressEpochProvider() == batchEpoch
+        if (!stillValid()) {
+            runCatching { cancel() }
+            return {}
+        }
+        synchronized(publicEgressCancelLock) {
+            if (!stillValid()) {
+                runCatching { cancel() }
+                return {}
+            }
+            publicEgressCancelables.add(cancel)
+        }
+        return {
+            synchronized(publicEgressCancelLock) { publicEgressCancelables.remove(cancel) }
+        }
+    }
 
     private fun isReconciliationSettled(): Boolean =
         !reconciling && reconcileGeneration.get() == committedReconcileGeneration.get()
@@ -3204,6 +3239,8 @@ class EdgeCoordinator(
                         httpRes.toJson() to EdgeTargetReachableReport(origin = origin, status = "reachable", networkEpoch = pinned.networkEpoch)
                     }
                     EdgeCapabilities.MOBILE_NET_TCP_BATCH -> {
+                        val batchPublicAllowed = allowPublicEgressProvider()
+                        val batchPublicEpoch = publicEgressEpochProvider()
                         val batchRes = EdgeNetPrimitives.executeTcpBatch(
                             params = params,
                             binding = binding,
@@ -3217,7 +3254,15 @@ class EdgeCoordinator(
                             nowMs = nowMs,
                             ioDispatcher = ioDispatcher,
                             customTls = customTls,
-                            allowPublicTargets = allowPublicEgressProvider(),
+                            allowPublicTargets = batchPublicAllowed,
+                            publicEgressAuthorized = {
+                                batchPublicAllowed &&
+                                    allowPublicEgressProvider() &&
+                                    publicEgressEpochProvider() == batchPublicEpoch
+                            },
+                            registerPublicEgressCancelable = { cancel ->
+                                registerPublicEgressCancelable(batchPublicAllowed, batchPublicEpoch, cancel)
+                            },
                         )
                         batchRes to null
                     }
