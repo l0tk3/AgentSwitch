@@ -187,7 +187,7 @@ class Builder {
     if (this.open && ts > this.open.end) this.open.end = ts;
   }
 
-  private close(end?: number): void {
+  close(end?: number): void {
     if (this.open && end !== undefined) this.touch(end);
     this.open = null;
   }
@@ -1282,7 +1282,12 @@ function grokBuild(lines: readonly Line[], cwd: string, path?: string, atTail = 
 
   let prevRange: number | undefined;
   for (const { at, value: line, range } of lines) {
-    if (prevRange !== undefined && range !== prevRange) flushStream();
+    if (prevRange !== undefined && range !== prevRange) {
+      flushStream();
+      b.close();
+      // An orphaned update on the new branch may reuse an earlier call ID (#8284).
+      byId.clear();
+    }
     prevRange = range;
     const ts = grokStamp(line);
     const u = obj(obj(line.params).update);
@@ -1461,7 +1466,16 @@ export function readRecord(harness: RecordHarness, path: string, o: { limit?: nu
   } else if (harness === "grok") {
     const plan = grokLiveRanges(effective);
     for (const window of WINDOWS) {
-      const read = readGrokLiveTail(effective, plan, end, window);
+      let read = readGrokLiveTail(effective, plan, end, window);
+      // A single output line larger than the widest window can leave us at the very same
+      // cursor. Skip only that incomplete line, reopening the earlier live history on its boundary.
+      if (window === WINDOWS.at(-1)) {
+        let before = end;
+        while (!read.reachedStart && !read.lines.length && read.from === before) {
+          before = alignAgyLineBefore(effective, Math.max(0, before - window));
+          read = readGrokLiveTail(effective, plan, before, window);
+        }
+      }
       from = read.from;
       built = grokBuild(read.lines, o.cwd ?? "", effective, o.before === undefined);
       if (read.reachedStart || built.items.length > limit) break;

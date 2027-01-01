@@ -23,7 +23,11 @@ export type SessionHit = {
 };
 
 /** A session's words as far as read: `offset` is where `source` was read up to (a whole line). */
-type Words = { source: string; offset: number; updatedAt: number; text: string; lower: string };
+type Words = {
+  source: string; offset: number; updatedAt: number; text: string; lower: string;
+  /** Physical size includes a possibly incomplete last line, unlike offset. */
+  grok?: { file: string; size: number; stamp: string };
+};
 
 /** At most this much of a session's words is kept (the latest). */
 const KEEP_CHARS = 1_000_000;
@@ -73,10 +77,14 @@ export class SessionSearch {
         const text = keep(read.filter((m) => m.role === "user" || m.role === "assistant").map((m) => m.text).join("\n"));
         return this.store(key, { source, offset: 0, updatedAt: s.updatedAt, text, lower: text.toLowerCase() });
       }
-      const size = statSync(source).size;
-      const sameSource = had !== undefined && had.source === source;
-      if (sameSource && had.offset === size) return had;
-      if (s.harness === "grok") {
+      const st = s.harness === "grok" ? statSync(source, { bigint: true }) : statSync(source);
+      const size = Number(st.size);
+      // Same path and length can now describe a different branch. Preserve incremental reads only
+      // for growth of the same file, including completion of a partially written line (#8283).
+      const grok = "mtimeNs" in st ? { file: `${st.dev}:${st.ino}`, size, stamp: `${st.mtimeNs}:${st.ctimeNs}` } : undefined;
+      const sameSource = had !== undefined && had.source === source && had.grok?.file === grok?.file;
+      if (sameSource && had.offset === size && had.grok?.stamp === grok?.stamp) return had;
+      if (grok) {
         const plan = grokLiveRanges(source);
         if (plan.hasRewind) {
           const chunks: string[] = [];
@@ -92,18 +100,18 @@ export class SessionSearch {
           }
           chunks.reverse();
           const text = keep(chunks.join("\n"));
-          return this.store(key, { source, offset: size, updatedAt: s.updatedAt, text, lower: text.toLowerCase() });
+          return this.store(key, { source, grok, offset: size, updatedAt: s.updatedAt, text, lower: text.toLowerCase() });
         }
       }
       // Grown: only what was added. Source changed (e.g. agy compact -> full transcript) or shorter: read afresh.
-      const grown = sameSource && had.offset < size;
+      const grown = sameSource && (had.grok?.size ?? had.offset) < size;
       const from = grown ? had.offset : Math.max(0, size - FIRST_READ_BYTES);
       const said = s.harness === "claude-code" ? claudeSaid : s.harness === "pi" ? piSaid : s.harness === "grok" ? grokSaid : s.harness === "agy" ? agySaid : codexSaid;
       const { lines, end } = readLines(source, from, size, !grown && from > 0);
       const added = lines.map((line) => lineSaid(line, s.harness, said)).filter((t): t is string => !!t).join("\n");
       const base = grown ? had.text : "";
       const text = keep(base && added ? `${base}\n${added}` : base || added);
-      return this.store(key, { source, offset: end, updatedAt: s.updatedAt, text, lower: text.toLowerCase() });
+      return this.store(key, { source, ...(grok ? { grok } : {}), offset: end, updatedAt: s.updatedAt, text, lower: text.toLowerCase() });
     } catch {
       return had ?? null;
     }

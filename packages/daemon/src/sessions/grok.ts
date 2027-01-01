@@ -200,27 +200,29 @@ export function grokLiveRanges(path: string): GrokLivePlan {
       appendRange(activeRanges(), lineStart, lineEnd);
     };
 
-    const chunk = Buffer.alloc(Math.min(PARSE_CHUNK, size));
+    // Keep slices of a split line and join once, not once per chunk of a multi-megabyte tool result.
+    const pending: Buffer[] = [];
     let pos = 0;
-    let carry = Buffer.alloc(0);
-    let carryStart = 0;
+    let lineStart = 0;
     while (pos < size) {
-      const n = readSync(fd, chunk, 0, Math.min(chunk.length, size - pos), pos);
+      const chunk = Buffer.allocUnsafe(Math.min(PARSE_CHUNK, size - pos));
+      const n = readSync(fd, chunk, 0, chunk.length, pos);
       if (n <= 0) break;
-      const buf = carry.length ? Buffer.concat([carry, chunk.subarray(0, n)]) : chunk.subarray(0, n);
+      const buf = chunk.subarray(0, n);
       let off = 0;
       let nl: number;
       while ((nl = buf.indexOf(10, off)) >= 0) {
-        const lineStart = carryStart + off;
-        const lineEnd = carryStart + nl + 1;
-        processLine(buf.subarray(off, nl), lineStart, lineEnd);
+        const part = buf.subarray(off, nl);
+        const line = pending.length ? Buffer.concat([...pending, part]) : part;
+        pending.length = 0;
         off = nl + 1;
+        processLine(line, lineStart, pos + off);
+        lineStart = pos + off;
       }
-      carry = off < buf.length ? Buffer.from(buf.subarray(off)) : Buffer.alloc(0);
-      carryStart = pos + n - carry.length;
+      if (off < n) pending.push(buf.subarray(off));
       pos += n;
     }
-    if (carry.length) processLine(carry, carryStart, carryStart + carry.length);
+    if (pending.length) processLine(pending.length === 1 ? pending[0]! : Buffer.concat(pending), lineStart, pos);
 
     if (!actuallyRewound) return store({ size, hasRewind: false, ranges: [{ start: 0, end: size }] });
     const merged: { start: number; end: number }[] = [];
