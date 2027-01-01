@@ -989,8 +989,8 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
       : harness === "codex" && agentBinaries.codex ? codexSignedIn(agentBinaries.codex, home) : Promise.resolve(null)),
     style: () => DEFAULT_STYLE,
     elsewhere: overrides.terminalElsewhere ?? (overrides.terminalLauncher ? async () => null : elsewhereCheck()),
-    // Its seats in the rooms go with it (user #498).
-    reidentified: (harness: string, from: string, to: string) => { sessionTitles.reidentified(harness, from, to); rooms.reidentified(harness, from, to); },
+    // Its seats in the rooms go with it (user #498, #8300).
+    reidentified: (harness: string, from: string, to: string) => { sessionTitles.reidentified(harness, from, to); rooms.reidentified(harness, from, to); federationPeer?.onSessionReidentified(harness, from, to); },
     ...(agentBinaries["claude-code"] ? { stopClaudeBg: async (bgId: string, opts: { readonly cwd: string; readonly configHome?: string }) => {
       if (!CLAUDE_BG_ID.test(bgId)) return { ok: false, error: "invalid background session id" };
       try {
@@ -1112,6 +1112,30 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
   });
   federationHost = fedHost;
   let apiDepsRef: ApiDeps | null = null;
+  const peerTerminalInfo = (t: import("./terminals/host.js").TerminalInfo): import("./rooms/federation.js").PeerTerminalInfo => {
+    const live = seatLive(t, roomDelivery.waiterState(t.id));
+    const turn = terminalHost?.lastTurn?.(t.id) ?? null;
+    const failed = t.status !== "working" && t.status !== "exited" && turn && !turn.ok && !turn.retrying && turn.at >= t.statusSince - 5_000
+      ? { at: turn.at, line: turn.line.slice(0, 300), session: turn.session ?? null }
+      : null;
+    const asks = t.choices && !t.choices.own && t.status !== "exited"
+      ? { title: t.choices.title, options: t.choices.options.map((o) => o.label), selected: t.choices.selected, trust: trustYes(t) !== null }
+      : null;
+    return {
+      agent: t.harness,
+      state: live?.state ?? "exited",
+      sessionId: t.agentSessionId ?? null,
+      resumedFrom: t.resumedFrom ?? null,
+      forked: t.forked,
+      ...(t.attachedBg || t.startingRecover ? { attachedBg: true } : {}),
+      compacting: t.status === "working" && t.activity?.tool === "Compact",
+      failed,
+      retrying: t.retry ?? null,
+      asks,
+      sayBlocked: live?.sayBlocked ?? null,
+      card: live?.card ?? null,
+    };
+  };
   const fedPeer = new FederationPeer({
     home: cfg.home,
     book: nodes.book,
@@ -1120,26 +1144,9 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
     protected: prot,
     terminalInfo: (id) => {
       const t = terminalHost?.get(id);
-      if (!t) return null;
-      const live = seatLive(t, roomDelivery.waiterState(id));
-      const turn = terminalHost?.lastTurn?.(id) ?? null;
-      const failed = t.status !== "working" && t.status !== "exited" && turn && !turn.ok && !turn.retrying && turn.at >= t.statusSince - 5_000
-        ? { at: turn.at, line: turn.line.slice(0, 300), session: turn.session ?? null }
-        : null;
-      const asks = t.choices && !t.choices.own && t.status !== "exited"
-        ? { title: t.choices.title, options: t.choices.options.map((o) => o.label), selected: t.choices.selected, trust: trustYes(t) !== null }
-        : null;
-      return {
-        state: live?.state ?? "exited",
-        sessionId: t.agentSessionId ?? null,
-        compacting: t.status === "working" && t.activity?.tool === "Compact",
-        failed,
-        retrying: t.retry ?? null,
-        asks,
-        sayBlocked: live?.sayBlocked ?? null,
-        card: live?.card ?? null,
-      };
+      return t ? peerTerminalInfo(t) : null;
     },
+    listTerminals: () => (terminalHost?.list() ?? []).map((t) => ({ id: t.id, ...peerTerminalInfo(t) })),
     activeOwnerOf: (id) => roomDelivery.turnOwnerOf(id),
     onHandoff: (id, bindingKey) => roomDelivery.markRemoteTurn(id, bindingKey),
     terminalScreen: (id) => {

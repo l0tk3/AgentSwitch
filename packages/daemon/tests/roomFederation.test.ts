@@ -23,6 +23,7 @@ import {
   resolveCallerPeer,
   sha256Hex,
   TerminalDeliveryArbiter,
+  type PeerTerminalInfo,
   type PeerTransport,
 } from "../src/rooms/federation.js";
 import { RoomKit } from "../src/rooms/kit.js";
@@ -2354,5 +2355,377 @@ describe("cross-node room federation & weak-network chaos (#6064)", () => {
     const postExited = await kitWithRemote.call("local-ops", "room_post", { room: rFed1.id, text: "@worker ping3" });
     expect(postExited.text).toContain("@worker: its session has ended");
     m.hostA.close();
+  });
+
+  it("automatically follows resumed remote sessions across nodes, guards anti-hijack/chaos races, and falls back for older peers (#8300)", async () => {
+    // Shared harness for #8300 peer-side & host-side follow tests with full `listTerminals` & restart support.
+    const makeFollowLab = (opts?: { now?: () => number; fault?: FaultHook }) => {
+      const m = createMesh(opts?.fault, opts?.now ? { now: opts.now } : undefined);
+      const terms = new Map<string, PeerTerminalInfo>();
+      const buildPeer = () => new FederationPeer({
+        home: m.b.home,
+        book: m.b.book,
+        transport: m.transportB,
+        arbiter: m.b.arbiter,
+        protected: m.b.prot,
+        terminalInfo: (id) => terms.get(id) ?? null,
+        listTerminals: () => [...terms.entries()].map(([id, info]) => ({ id, ...info })),
+        activeOwnerOf: (id) => m.b.delivery.turnOwnerOf(id),
+        onHandoff: (id, bk) => m.b.delivery.markRemoteTurn(id, bk),
+        handoffToTerminal: async (terminal, text, mode) => {
+          m.b.deliveredPrompts.push({ terminal, text, mode });
+          return true;
+        },
+        ...(opts?.now ? { now: opts.now } : {}),
+      });
+      let peer = buildPeer();
+      const origAJson = m.transportA.json;
+      m.transportA.json = async (p, method, path, body, timeoutMs) => {
+        if (path === "/rooms/federation/bind") return peer.handleBind(m.pair.callerAOnB, (body ?? {}) as Record<string, unknown>);
+        if (path === "/rooms/federation/unbind") return peer.handleUnbind(m.pair.callerAOnB, (body ?? {}) as Record<string, unknown>);
+        if (path === "/rooms/federation/deliver") return peer.handleDeliver(m.pair.callerAOnB, (body ?? {}) as Record<string, unknown>);
+        return origAJson(p, method, path, body, timeoutMs);
+      };
+      return {
+        m,
+        terms,
+        get peer() { return peer; },
+        restartPeer: () => { peer = buildPeer(); return peer; },
+      };
+    };
+
+    // 1. Core #8300 flow: Codex remote seat ends, user posts message while ended, peer restarts & resumes same sessionId
+    //    in new terminal -> 1 reconcile auto-follows (leaseEpoch 1->2), flips ended->idle, delivers pending msg once, RPC works!
+    {
+      const lab = makeFollowLab();
+      const room = lab.m.a.store.create({ name: "codex-follow" });
+      lab.terms.set("t1", {
+        agent: "codex", state: "idle", sessionId: "codex-s1",
+        card: { agent: "codex", name: "codex-remote", cwd: "/proj", model: "gpt-6", profile: null, mode: "default", node: null },
+      });
+      const s1 = await lab.m.hostA.seatRemoteMember(room.id, {
+        nodeId: lab.m.pair.peerBOnA.id, terminal: "t1",
+        was: { agent: "codex", name: "codex-remote", cwd: "/proj", model: "gpt-6", profile: null },
+      });
+      expect(s1.remote.sessionId).toBe("codex-s1");
+
+      // Verify SeatRemote.sessionId survives RoomStore SQLite reload
+      const reloaded = new RoomStore(lab.m.a.home);
+      try {
+        expect(reloaded.get(room.id).seats.find((s) => s.handle === s1.handle)?.remote?.sessionId).toBe("codex-s1");
+      } finally { reloaded.federationDb.close(); }
+
+      // Terminal t1 exits -> Host A shows exited; user posts message while ended (queued in epoch-1 inbox, unhanded)
+      lab.terms.set("t1", { agent: "codex", state: "exited", sessionId: "codex-s1" });
+      await lab.peer.reconcileWithHost(lab.m.pair.peerAOnB);
+      expect(lab.m.hostA.remoteLiveState(s1)).toBe("exited");
+      const msg = lab.m.a.store.post(room.id, { from: "you", text: `@${s1.handle} wake-after-resume` });
+      await lab.m.hostA.deliverSeatOnce(room.id, s1.member, 1);
+      const bindKey = lab.peer.listBindings("t1")[0]!.key;
+      await lab.peer.pumpInbox(bindKey);
+      expect(lab.m.b.deliveredPrompts).toHaveLength(0);
+
+      // Peer restarts (t1 gone from memory), user resumes codex-s1 in new terminal t2
+      lab.terms.delete("t1");
+      lab.restartPeer();
+      lab.terms.set("t2", {
+        agent: "codex", state: "idle", sessionId: "codex-s1",
+        card: { agent: "codex", name: "codex-remote", cwd: "/proj", model: "gpt-6", profile: null, mode: "default", node: null },
+      });
+      expect(lab.peer.hasActiveBindings()).toBe(true);
+
+      // Single reconcile upgrades BOTH Host A and Peer B atomically to t2 / leaseEpoch 2!
+      const rec = await lab.peer.reconcileWithHost(lab.m.pair.peerAOnB);
+      expect(rec.pruned).toBe(0);
+      const s2 = lab.m.a.store.get(room.id).seats.find((s) => s.handle === s1.handle)! as typeof s1;
+      expect(s2.remote).toMatchObject({ terminal: "t2", leaseEpoch: 2, sessionId: "codex-s1" });
+      expect(lab.m.hostA.remoteLiveState(s2)).toBe("idle");
+      expect(lab.peer.listBindings("t1")).toHaveLength(0);
+      expect(lab.peer.listBindings("t2")[0]).toMatchObject({ leaseEpoch: 2, terminal: "t2", sessionId: "codex-s1", agent: "codex" });
+
+      // Old epoch-1 RPC & deliver are rejected with 410; pending message delivers cleanly once to t2 on epoch 2!
+      expect(lab.m.hostA.handleRpc(lab.m.pair.callerBOnA, { roomId: room.id, member: s2.member, leaseEpoch: 1, opId: "old", opSeq: 1, tool: "room_read", args: {} }).status).toBe(410);
+      expect(lab.m.a.store.get(room.id).receipts[String(msg.seq)]?.[s2.handle]).toBe("sent");
+      await lab.m.hostA.deliverSeatOnce(room.id, s2.member, 2);
+      await lab.peer.pumpInbox(bindKey);
+      expect(lab.m.b.deliveredPrompts).toHaveLength(1);
+      expect(lab.m.b.deliveredPrompts[0]).toMatchObject({ terminal: "t2" });
+      expect(lab.m.b.deliveredPrompts[0]!.text).toContain("wake-after-resume");
+      const rpc = await lab.peer.callRpc(bindKey, "room_post", { text: "back online!" });
+      expect(rpc.ok).toBe(true);
+      expect(lab.m.a.store.messages(room.id).map((x) => x.text)).toContain("back online!");
+      lab.m.hostA.close();
+    }
+
+    // 2. Multi-room follow: same remote terminal in 2 rooms follows to t2 in 1 reconcile; Claude resumedFrom (null
+    //    sessionId at first -> pins new sessionId "c2" without false swap; crash before SessionStart still follows via priorSessionId!)
+    {
+      const lab = makeFollowLab();
+      const r1 = lab.m.a.store.create({ name: "multi-1" });
+      const r2 = lab.m.a.store.create({ name: "multi-2" });
+      lab.terms.set("c-t1", {
+        agent: "claude-code", state: "idle", sessionId: "c1",
+        card: { agent: "claude-code", name: "cl", cwd: "/p", model: null, profile: null, mode: "default", node: null },
+      });
+      const sr1 = await lab.m.hostA.seatRemoteMember(r1.id, { nodeId: lab.m.pair.peerBOnA.id, terminal: "c-t1", was: { agent: "claude-code", name: "cl", cwd: "/p", model: null, profile: null } });
+      const sr2 = await lab.m.hostA.seatRemoteMember(r2.id, { nodeId: lab.m.pair.peerBOnA.id, terminal: "c-t1", was: { agent: "claude-code", name: "cl", cwd: "/p", model: null, profile: null } });
+
+      // c-t1 exits; Claude resumes in c-t2 with resumedFrom="c1" and sessionId=null (before SessionStart)
+      lab.terms.set("c-t1", { agent: "claude-code", state: "exited", sessionId: "c1" });
+      lab.terms.set("c-t2", {
+        agent: "claude-code", state: "idle", sessionId: null, resumedFrom: "c1", forked: false,
+        card: { agent: "claude-code", name: "cl", cwd: "/p", model: null, profile: null, mode: "default", node: null },
+      });
+      await lab.peer.reconcileWithHost(lab.m.pair.peerAOnB);
+      const u1 = lab.m.a.store.get(r1.id).seats.find((s) => s.member === sr1.member)! as typeof sr1;
+      const u2 = lab.m.a.store.get(r2.id).seats.find((s) => s.member === sr2.member)! as typeof sr2;
+      expect([u1.remote.terminal, u1.remote.leaseEpoch, lab.m.hostA.remoteLiveState(u1)]).toEqual(["c-t2", 2, "idle"]);
+      expect([u2.remote.terminal, u2.remote.leaseEpoch, lab.m.hostA.remoteLiveState(u2)]).toEqual(["c-t2", 2, "idle"]);
+      // Peer B left sessionId unset (so c2 won't trip swap refusal) and kept priorSessionId="c1" as crash fallback
+      expect(lab.peer.listBindings("c-t2")[0]?.sessionId).toBeUndefined();
+      expect(lab.peer.listBindings("c-t2")[0]?.priorSessionId).toBe("c1");
+
+      // c-t2 exits BEFORE SessionStart ever emitted c2 -> c-t3 resumes "c1" -> priorSessionId still recovers!
+      lab.terms.set("c-t2", { agent: "claude-code", state: "exited", sessionId: null, resumedFrom: "c1", forked: false });
+      lab.terms.set("c-t3", {
+        agent: "claude-code", state: "idle", sessionId: null, resumedFrom: "c1", forked: false,
+        card: { agent: "claude-code", name: "cl", cwd: "/p", model: null, profile: null, mode: "default", node: null },
+      });
+      await lab.peer.reconcileWithHost(lab.m.pair.peerAOnB);
+      expect(lab.peer.listBindings("c-t3")).toHaveLength(2);
+
+      // Now SessionStart fires on c-t3 with new sessionId "c2" -> pins "c2", clears priorSessionId, updates Host A!
+      lab.terms.set("c-t3", {
+        agent: "claude-code", state: "idle", sessionId: "c2", resumedFrom: "c1", forked: false,
+        card: { agent: "claude-code", name: "cl", cwd: "/p", model: null, profile: null, mode: "default", node: null },
+      });
+      await lab.peer.reconcileWithHost(lab.m.pair.peerAOnB);
+      const b3 = lab.peer.listBindings("c-t3").find((b) => b.roomId === r1.id)!;
+      expect(b3.sessionId).toBe("c2");
+      expect(b3.priorSessionId).toBeUndefined();
+      expect(lab.m.a.store.get(r1.id).seats.find((s) => s.member === sr1.member)?.remote?.sessionId).toBe("c2");
+
+      // Session swap while c-t3 is ALIVE must still refuse RPC (#6090) and MUST NOT steal another terminal!
+      lab.terms.set("c-t3", { agent: "claude-code", state: "idle", sessionId: "hijack-other" });
+      lab.terms.set("c-t4", { agent: "claude-code", state: "idle", sessionId: "c2" });
+      const swapRpc = await lab.peer.callRpc(b3.key, "room_post", { text: "must-fail" });
+      expect(swapRpc.ok).toBe(false);
+      await lab.peer.reconcileWithHost(lab.m.pair.peerAOnB);
+      expect(lab.m.a.store.get(r1.id).seats.find((s) => s.member === sr1.member)?.remote?.terminal).toBe("c-t3");
+
+      // onSessionReidentified updates persisted binding sessionId so future exit+resume follows compacted ID
+      lab.terms.set("c-t3", { agent: "claude-code", state: "exited", sessionId: "c2" });
+      lab.terms.delete("c-t4");
+      lab.peer.onSessionReidentified("claude-code", "c2", "c2-reid");
+      lab.terms.set("c-t5", { agent: "claude-code", state: "idle", sessionId: "c2-reid" });
+      await lab.peer.reconcileWithHost(lab.m.pair.peerAOnB);
+      expect(lab.m.a.store.get(r1.id).seats.find((s) => s.member === sr1.member)?.remote?.terminal).toBe("c-t5");
+      lab.m.hostA.close();
+    }
+
+    // 3. Anti-hijack guards: fork, attachedBg, cross-harness, same-room taken, departed seat session (#4489),
+    //    forged follow while idle, and stale hbSeq follow are ALL rejected!
+    {
+      const lab = makeFollowLab();
+      const room = lab.m.a.store.create({ name: "guards" });
+      lab.terms.set("ta", { agent: "codex", state: "idle", sessionId: "sa" });
+      lab.terms.set("tb", { agent: "codex", state: "idle", sessionId: "sb" });
+      lab.terms.set("tc", { agent: "codex", state: "idle", sessionId: "sc" });
+      const seatA = await lab.m.hostA.seatRemoteMember(room.id, { nodeId: lab.m.pair.peerBOnA.id, terminal: "ta", was: { agent: "codex", name: "a", cwd: "/p", model: null, profile: null } });
+      const seatB = await lab.m.hostA.seatRemoteMember(room.id, { nodeId: lab.m.pair.peerBOnA.id, terminal: "tb", was: { agent: "codex", name: "b", cwd: "/p", model: null, profile: null } });
+      await lab.m.hostA.seatRemoteMember(room.id, { nodeId: lab.m.pair.peerBOnA.id, terminal: "tc", was: { agent: "codex", name: "c", cwd: "/p", model: null, profile: null } });
+      // Seat A leaves the room; Seat B exits.
+      await lab.m.hostA.unseatRemote(room.id, seatA.handle);
+      lab.terms.set("tb", { agent: "codex", state: "exited", sessionId: "sb" });
+
+      // Candidates that MUST be rejected: fork of sb, attachedBg of sb, claude-code with sb, tc already seated,
+      // and t-stolen resumedFrom sb but now running departed seat A's session sa (#4489)!
+      lab.terms.set("t-fork", { agent: "codex", state: "idle", sessionId: "sf", resumedFrom: "sb", forked: true });
+      lab.terms.set("t-bg", { agent: "codex", state: "idle", sessionId: "sb", attachedBg: true });
+      lab.terms.set("t-wrong-agent", { agent: "claude-code", state: "idle", sessionId: "sb" });
+      lab.terms.set("t-stolen", { agent: "codex", state: "idle", sessionId: "sa", resumedFrom: "sb", forked: false });
+
+      await lab.peer.reconcileWithHost(lab.m.pair.peerAOnB);
+      const bAfter = lab.m.a.store.get(room.id).seats.find((s) => s.member === seatB.member)! as typeof seatB;
+      expect(bAfter.remote).toMatchObject({ terminal: "tb", leaseEpoch: 1 });
+      expect(lab.m.hostA.remoteLiveState(bAfter)).toBe("exited");
+
+      // Direct forged follow tests on Host A:
+      // (a) follow with state !== "exited" refused
+      lab.m.hostA.handleReconcile(lab.m.pair.callerBOnA, {
+        hbSeq: 100, followCapable: true,
+        states: [{ roomId: room.id, member: seatB.member, leaseEpoch: 1, state: "idle", follow: { terminal: "t-legit", agent: "codex", state: "idle" } }],
+      });
+      expect(lab.m.a.store.get(room.id).seats.find((s) => s.member === seatB.member)?.remote?.terminal).toBe("tb");
+      // (b) follow targeting already-seated tc refused (409 caught cleanly)
+      lab.m.hostA.handleReconcile(lab.m.pair.callerBOnA, {
+        hbSeq: 101, followCapable: true,
+        states: [{ roomId: room.id, member: seatB.member, leaseEpoch: 1, state: "exited", follow: { terminal: "tc", agent: "codex", state: "idle" } }],
+      });
+      expect(lab.m.a.store.get(room.id).seats.find((s) => s.member === seatB.member)?.remote?.terminal).toBe("tb");
+      // (c) follow with wrong harness refused
+      lab.m.hostA.handleReconcile(lab.m.pair.callerBOnA, {
+        hbSeq: 102, followCapable: true,
+        states: [{ roomId: room.id, member: seatB.member, leaseEpoch: 1, state: "exited", follow: { terminal: "t-wrong-agent", agent: "claude-code", state: "idle" } }],
+      });
+      expect(lab.m.a.store.get(room.id).seats.find((s) => s.member === seatB.member)?.remote?.terminal).toBe("tb");
+      // (d) stale hbSeq (< 102) refused even with valid follow
+      lab.m.hostA.handleReconcile(lab.m.pair.callerBOnA, {
+        hbSeq: 50, followCapable: true,
+        states: [{ roomId: room.id, member: seatB.member, leaseEpoch: 1, state: "exited", follow: { terminal: "t-stale", agent: "codex", state: "idle" } }],
+      });
+      expect(lab.m.a.store.get(room.id).seats.find((s) => s.member === seatB.member)?.remote?.terminal).toBe("tb");
+      lab.m.hostA.close();
+    }
+
+    // 4. Chaos: dropped reconcile response + deliver racing ahead of reconcile upgrade (409 retriable, not 410!) +
+    //    in-flight crash of t2 before peer upgrades (upgrades in-place without unbinding, then follows to t3!)
+    {
+      let dropNextReconcile = false;
+      const lab = makeFollowLab({
+        fault: (_dir, _method, path) => {
+          if (dropNextReconcile && path === "/rooms/federation/reconcile") {
+            dropNextReconcile = false;
+            return { dropAfterHandle: true };
+          }
+          return undefined;
+        },
+      });
+      const room = lab.m.a.store.create({ name: "chaos-follow" });
+      lab.terms.set("t1", { agent: "codex", state: "idle", sessionId: "s-chaos" });
+      const s1 = await lab.m.hostA.seatRemoteMember(room.id, { nodeId: lab.m.pair.peerBOnA.id, terminal: "t1", was: { agent: "codex", name: "w", cwd: "/p", model: null, profile: null } });
+
+      lab.terms.set("t1", { agent: "codex", state: "exited", sessionId: "s-chaos" });
+      lab.terms.set("t2", { agent: "codex", state: "idle", sessionId: "s-chaos" });
+
+      // Drop the HTTP response after Host A commits epoch 1 -> 2!
+      dropNextReconcile = true;
+      await expect(lab.peer.reconcileWithHost(lab.m.pair.peerAOnB)).rejects.toThrow("injected_drop_after_commit");
+      const s2 = lab.m.a.store.get(room.id).seats.find((s) => s.member === s1.member)! as typeof s1;
+      expect(s2.remote).toMatchObject({ terminal: "t2", leaseEpoch: 2 });
+      // Peer B is still on epoch 1; an early deliver(epoch=2) MUST get 409 (not 410!) so Host A does NOT cancel batch!
+      const msgEarly = lab.m.a.store.post(room.id, { from: "you", text: `@${s2.handle} early-race` });
+      const earlyRes = await lab.m.hostA.deliverSeatOnce(room.id, s2.member, 2);
+      expect(earlyRes.ok).toBe(false);
+      expect(earlyRes.stale).toBeUndefined();
+      expect(lab.m.a.store.federationDb.federationDelivery(earlyRes.deliveryId!)?.phase).toBe("sending");
+      expect(lab.m.a.store.get(room.id).receipts[String(msgEarly.seq)]?.[s2.handle]).toBe("sent");
+
+      // Now t2 ALSO exits before Peer B finishes upgrading to epoch 2!
+      lab.terms.set("t2", { agent: "codex", state: "exited", sessionId: "s-chaos" });
+      const recUpgrade = await lab.peer.reconcileWithHost(lab.m.pair.peerAOnB);
+      expect(recUpgrade.pruned).toBe(0);
+      // Host A did NOT bump epoch to 3 on stale epoch-1 report, and Peer B upgraded in-place to epoch 2 / t2!
+      expect(lab.m.a.store.get(room.id).seats.find((s) => s.member === s1.member)?.remote?.leaseEpoch).toBe(2);
+      expect(lab.peer.listBindings("t2")[0]).toMatchObject({ leaseEpoch: 2, terminal: "t2", sessionId: "s-chaos" });
+
+      // User resumes again in t3 -> seamlessly follows t2 -> t3 (epoch 3)!
+      lab.terms.set("t3", { agent: "codex", state: "idle", sessionId: "s-chaos" });
+      await lab.peer.reconcileWithHost(lab.m.pair.peerAOnB);
+      const s3 = lab.m.a.store.get(room.id).seats.find((s) => s.member === s1.member)! as typeof s1;
+      expect(s3.remote).toMatchObject({ terminal: "t3", leaseEpoch: 3 });
+      expect(lab.m.hostA.remoteLiveState(s3)).toBe("idle");
+      lab.m.hostA.close();
+    }
+
+    // 5. Legacy pre-patch bindings.json without `agent`: Host A rejects colliding wrong harness & backfills `agent`,
+    //    then next reconcile follows the matching harness terminal cleanly!
+    {
+      const lab = makeFollowLab();
+      const room = lab.m.a.store.create({ name: "legacy-binding" });
+      lab.terms.set("t1", { agent: "codex", state: "idle", sessionId: "dup-sid" });
+      const s1 = await lab.m.hostA.seatRemoteMember(room.id, { nodeId: lab.m.pair.peerBOnA.id, terminal: "t1", was: { agent: "codex", name: "w", cwd: "/p", model: null, profile: null } });
+      // Strip `agent` from bindings.json to simulate upgrading from pre-#8300 peer state
+      const bFile = join(lab.m.b.home, "rooms", FEDERATION_STATE_DIR, "bindings.json");
+      const rawBindings = JSON.parse(readFileSync(bFile, "utf8")) as Record<string, unknown>[];
+      for (const b of rawBindings) delete b.agent;
+      writeFileSync(bFile, JSON.stringify(rawBindings));
+      lab.terms.delete("t1");
+      lab.restartPeer();
+      lab.terms.set("t-claude", { agent: "claude-code", state: "idle", sessionId: "dup-sid" });
+      lab.terms.set("t-codex", { agent: "codex", state: "idle", sessionId: "dup-sid" });
+
+      // Tick 1: Peer proposes t-claude -> Host A rejects wrong harness & returns agent="codex" -> Peer backfills agent
+      await lab.peer.reconcileWithHost(lab.m.pair.peerAOnB);
+      expect(lab.m.a.store.get(room.id).seats.find((s) => s.member === s1.member)?.remote?.terminal).toBe("t1");
+      expect(lab.peer.listBindings("t1")[0]?.agent).toBe("codex");
+      // Tick 2: Peer now filters by agent="codex" -> proposes t-codex -> Host A accepts!
+      await lab.peer.reconcileWithHost(lab.m.pair.peerAOnB);
+      const s2 = lab.m.a.store.get(room.id).seats.find((s) => s.member === s1.member)! as typeof s1;
+      expect(s2.remote).toMatchObject({ terminal: "t-codex", leaseEpoch: 2 });
+      expect(lab.m.hostA.remoteLiveState(s2)).toBe("idle");
+      lab.m.hostA.close();
+    }
+
+    // 6. Host-side compatibility fallback for older peers (reconcile without `followCapable: true`):
+    //    Host A queries GET /terminals on old peer, extracts sessionId from exited t1, skips fork/bg/wrong-agent,
+    //    and rebinds to live t2 via POST /rooms/federation/bind (which older peers already handle)!
+    {
+      const now = () => 1_000;
+      const lab = makeFollowLab({ now });
+      const room = lab.m.a.store.create({ name: "old-peer-fallback" });
+      lab.terms.set("t1", { agent: "codex", state: "idle", sessionId: null });
+      const s1 = await lab.m.hostA.seatRemoteMember(room.id, { nodeId: lab.m.pair.peerBOnA.id, terminal: "t1", was: { agent: "codex", name: "codex-remote", cwd: "/p", model: null, profile: null } });
+      expect(s1.remote.sessionId).toBeUndefined();
+
+      // Simulate old peer's GET /terminals response (t1 exited with agentSessionId, plus fork/bg decoys and live t2)
+      lab.terms.set("t1", { agent: "codex", state: "exited", sessionId: "old-peer-s1" });
+      lab.terms.set("t2", { agent: "codex", state: "idle", sessionId: "old-peer-s1" });
+      let listCalls = 0;
+      const prevAJson = lab.m.transportA.json;
+      lab.m.transportA.json = async (p, method, path, body, timeoutMs) => {
+        if (method === "GET" && path === "/terminals") {
+          listCalls++;
+          return {
+            status: 200,
+            body: {
+              terminals: [
+                { id: "t1", harness: "codex", status: "exited", agentSessionId: "old-peer-s1", resumedFrom: null, forked: false, name: "codex-remote", cwd: "/p", workdir: "/p", model: "gpt-6", mode: "default" },
+                { id: "t-fork", harness: "codex", status: "idle", agentSessionId: "fork-s", resumedFrom: "old-peer-s1", forked: true, name: "fork", cwd: "/p", workdir: "/p" },
+                { id: "t-bg", harness: "codex", status: "idle", agentSessionId: "old-peer-s1", attachedBg: true, name: "bg", cwd: "/p", workdir: "/p" },
+                { id: "t2", harness: "codex", status: "idle", agentSessionId: "old-peer-s1", resumedFrom: null, forked: false, name: "codex-remote", cwd: "/p", workdir: "/p", model: "gpt-6", mode: "default" },
+              ],
+            },
+          };
+        }
+        return prevAJson(p, method, path, body, timeoutMs);
+      };
+
+      // Simulate an older peer's reconcile (no `followCapable: true`) reporting exited -> Host A marks exited
+      const recRes = lab.m.hostA.handleReconcile(lab.m.pair.callerBOnA, {
+        hbSeq: 10,
+        states: [{ roomId: room.id, member: s1.member, leaseEpoch: 1, state: "exited", elsewhere: false }],
+      });
+      expect(recRes.status).toBe(200);
+      // Wait for scheduled fallback follow (or call deterministically)
+      await new Promise((r) => setTimeout(r, 20));
+      const s2 = lab.m.a.store.get(room.id).seats.find((s) => s.member === s1.member)! as typeof s1;
+      expect(listCalls).toBe(1);
+      expect(s2.remote).toMatchObject({ terminal: "t2", leaseEpoch: 2, sessionId: "old-peer-s1" });
+      expect(lab.m.hostA.remoteLiveState(s2)).toBe("idle");
+      expect(lab.peer.listBindings("t2")[0]).toMatchObject({ leaseEpoch: 2, terminal: "t2" });
+      // Verify alive session-swapped t1 on old peer does NOT trigger fallback theft
+      const roomSwap = lab.m.a.store.create({ name: "old-peer-swap" });
+      lab.terms.set("ts1", { agent: "codex", state: "idle", sessionId: "swap-s1" });
+      const ss1 = await lab.m.hostA.seatRemoteMember(roomSwap.id, { nodeId: lab.m.pair.peerBOnA.id, terminal: "ts1", was: { agent: "codex", name: "sw", cwd: "/p", model: null, profile: null } });
+      lab.m.hostA.noteRemoteState(lab.m.pair.peerBOnA, ss1.member, 1, "exited");
+      lab.m.transportA.json = async (p, method, path, body, timeoutMs) => {
+        if (method === "GET" && path === "/terminals") {
+          return {
+            status: 200,
+            body: {
+              terminals: [
+                { id: "ts1", harness: "codex", status: "idle", agentSessionId: "other-sid", resumedFrom: null, forked: false, name: "sw", cwd: "/p", workdir: "/p" },
+                { id: "ts2", harness: "codex", status: "idle", agentSessionId: "swap-s1", resumedFrom: null, forked: false, name: "sw", cwd: "/p", workdir: "/p" },
+              ],
+            },
+          };
+        }
+        return prevAJson(p, method, path, body, timeoutMs);
+      };
+      expect(await lab.m.hostA.followRemoteSeatsForPeer(lab.m.pair.peerBOnA)).toBe(0);
+      expect(lab.m.a.store.get(roomSwap.id).seats.find((s) => s.member === ss1.member)?.remote?.terminal).toBe("ts1");
+      lab.m.hostA.close();
+    }
   });
 });

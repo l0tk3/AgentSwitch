@@ -1018,7 +1018,8 @@ export function mountRooms(app: Hono, deps: ApiDeps): void {
           profile: prof && typeof prof.name === "string" ? prof.name : null,
           ...(prof && typeof prof.color === "string" ? { color: prof.color } : {}),
         };
-        const made = await fed.host.seatRemoteMember(id, { nodeId: peer.id, terminal: body.data.terminal, was });
+        const sessionId = typeof info.agentSessionId === "string" && info.agentSessionId ? info.agentSessionId : undefined;
+        const made = await fed.host.seatRemoteMember(id, { nodeId: peer.id, terminal: body.data.terminal, was, ...(sessionId ? { sessionId } : {}) });
         return c.json({ seat: seatView(made, host(), hasKit, undefined, 0, "none", fed.host) }, 201);
       }
       const made = seat(id, body.data.terminal, body.data.canAdd);
@@ -1304,8 +1305,9 @@ export function mountRooms(app: Hono, deps: ApiDeps): void {
         ...(prof && typeof prof.id === "string" ? { profileId: prof.id } : {}),
         ...(newTerm?.sets === true ? { sets: true } : {}),
       };
+      const nextSessionId = typeof newTerm?.agentSessionId === "string" && newTerm.agentSessionId ? newTerm.agentSessionId : null;
       const updated = newId !== seat.remote.terminal
-        ? await fed.host.rebindRemoteSeat(id, seat.handle, { terminal: newId, was: newWas, cardPatch })
+        ? await fed.host.rebindRemoteSeat(id, seat.handle, { terminal: newId, was: newWas, cardPatch, sessionId: nextSessionId })
         : (fed.host.patchRemoteCard(id, seat, cardPatch), seat);
       return c.json({ seat: seatView(updated, host(), hasKit, undefined, 0, "none", fed.host), terminal: newTerm }, rRes.status as 201);
     } catch (err) { return refused(c, err); }

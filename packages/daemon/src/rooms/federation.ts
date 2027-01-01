@@ -73,14 +73,19 @@ function errorStatus(err: unknown): number {
 }
 
 const SAFE_ID = /^[a-zA-Z0-9_-]{1,64}$/;
+const SAFE_TERMINAL_ID = /^[a-zA-Z0-9._:-]{1,100}$/;
 const BACKOFF_BASE_MS = 1_000;
 const BACKOFF_MAX_MS = 15_000;
 const LEASE_VERIFY_MS = 15_000;
+const HOST_FOLLOW_COOLDOWN_MS = 15_000;
 const AUTO_SYNC_MAX_BYTES = 5 * 1024 * 1024;
 /** Live presence TTL (> 30s production reconcile cadence so healthy idle seats stay online between ticks; #6099). */
 const REMOTE_STATE_TTL_MS = 45_000;
 const VALID_SEAT_STATES: ReadonlySet<SeatLive["state"]> = new Set([
   "busy", "waiting", "idle", "exited", "reconnecting", "limited", "signed_out", "blocked", "error", "offline",
+]);
+const LIVE_FOLLOW_STATES: ReadonlySet<SeatLive["state"]> = new Set([
+  "busy", "waiting", "idle", "reconnecting", "limited", "blocked", "error",
 ]);
 
 const PHASE_RANK: Readonly<Record<FederationDeliveryPhase, number>> = {
@@ -222,6 +227,19 @@ export type RemoteSeatLiveDetail = {
   readonly card?: SeatCard | null;
 };
 
+/** Peer-reported follow candidate sent inside `POST /rooms/federation/reconcile` when a bound terminal has ended and
+ *  the same agent session resumed in another live terminal on the same peer (#8300). */
+export type RemoteSeatFollowReport = RemoteSeatLiveDetail & {
+  readonly terminal: string;
+  readonly agent?: string;
+  readonly sessionId?: string;
+};
+
+type ParsedReportedSeat = RemoteSeatLiveDetail & {
+  readonly sessionId?: string;
+  readonly follow?: RemoteSeatFollowReport;
+};
+
 export type RemoteSeatLiveCacheEntry = RemoteSeatLiveDetail & {
   readonly updatedAt: number;
   readonly uncertainDeliveryId?: string;
@@ -274,6 +292,30 @@ function parseRemoteCard(v: unknown, nodeName: string): SeatCard | null {
   };
 }
 
+function parseRemoteFollow(v: unknown, nodeName: string): RemoteSeatFollowReport | undefined {
+  if (!v || typeof v !== "object") return undefined;
+  const o = v as Record<string, unknown>;
+  const terminal = typeof o.terminal === "string" ? o.terminal : "";
+  const st = typeof o.state === "string" ? o.state : "";
+  if (!SAFE_TERMINAL_ID.test(terminal) || !LIVE_FOLLOW_STATES.has(st as SeatLive["state"])) return undefined;
+  const card = o.card !== undefined ? parseRemoteCard(o.card, nodeName) : undefined;
+  const agent = typeof o.agent === "string" && o.agent ? o.agent.slice(0, 40) : card?.agent;
+  const sessionId = typeof o.sessionId === "string" && o.sessionId ? o.sessionId.slice(0, 200) : undefined;
+  return {
+    terminal,
+    state: st as SeatLive["state"],
+    ...(agent ? { agent } : {}),
+    ...(sessionId ? { sessionId } : {}),
+    ...(typeof o.elsewhere === "boolean" ? { elsewhere: o.elsewhere } : {}),
+    ...(typeof o.compacting === "boolean" ? { compacting: o.compacting } : {}),
+    ...(o.failed !== undefined ? { failed: parseRemoteFailed(o.failed) } : {}),
+    ...(o.retrying !== undefined ? { retrying: parseRemoteRetrying(o.retrying) } : {}),
+    ...(o.asks !== undefined ? { asks: parseRemoteAsk(o.asks) } : {}),
+    ...(typeof o.sayBlocked === "string" ? { sayBlocked: o.sayBlocked.slice(0, 200) } : o.sayBlocked === null ? { sayBlocked: null } : {}),
+    ...(card !== undefined ? { card } : {}),
+  };
+}
+
 // ============================================================================
 // HOST NODE (A): owns room truth, frozen batches, atomic RPCs, manifest/blobs
 // ============================================================================
@@ -299,6 +341,8 @@ export class FederationHost {
   private readonly now: () => number;
   private readonly rand: () => number;
   private readonly inFlightSeat = new Set<string>();
+  private readonly inFlightHostFollow = new Set<string>();
+  private readonly lastHostFollowAt = new Map<string, number>();
   private readonly backoff = new Map<string, PeerBackoff>();
   private readonly liveCache = new Map<string, RemoteSeatLiveCacheEntry>();
   /** Highest `hbSeq` applied per peer fingerprint so out-of-order stale heartbeats never overwrite newer states (#6107). */
@@ -314,6 +358,8 @@ export class FederationHost {
     this.closed = true;
     for (const b of this.backoff.values()) if (b.timer) clearTimeout(b.timer);
     this.backoff.clear();
+    this.inFlightHostFollow.clear();
+    this.lastHostFollowAt.clear();
   }
 
   private seatKey(roomId: string, member: string, leaseEpoch: number): string {
@@ -379,9 +425,13 @@ export class FederationHost {
   }
 
   /** Rebinds an active remote seat (and any sibling remote seats on Host A sharing the same peer+terminal) to a new
-   *  terminal after `Continue As` switches profiles on the peer, bumping `leaseEpoch`, re-binding on Peer B, and
-   *  refreshing live `card` metadata across all rebound rooms (#6229). */
-  async rebindRemoteSeat(roomId: string, handle: string, o: { readonly terminal: string; readonly was: SeatWas; readonly cardPatch?: Partial<SeatCard> }): Promise<Seat & { readonly remote: SeatRemote }> {
+   *  terminal after `Continue As` switches profiles on the peer or fallback remote session following detects a resumed
+   *  terminal, bumping `leaseEpoch`, re-binding on Peer B, and refreshing live `card` metadata across all rebound rooms (#6229, #8300). */
+  async rebindRemoteSeat(
+    roomId: string,
+    handle: string,
+    o: { readonly terminal: string; readonly was: SeatWas; readonly cardPatch?: Partial<SeatCard>; readonly sessionId?: string | null; readonly state?: SeatLive["state"] },
+  ): Promise<Seat & { readonly remote: SeatRemote }> {
     const { seat: orig, peer } = this.peerForRemoteSeat(roomId, handle);
     const prevTerminal = orig.remote.terminal;
     const targets: { readonly roomId: string; readonly handle: string }[] = [{ roomId, handle: orig.handle }];
@@ -392,12 +442,17 @@ export class FederationHost {
       }
     }
     const self = this.o.selfInfo();
+    const nextState: SeatLive["state"] = o.state && LIVE_FOLLOW_STATES.has(o.state) ? o.state : "idle";
     let primary: (Seat & { readonly remote: SeatRemote }) | null = null;
     for (const target of targets) {
       const isPrimary = target.roomId === roomId && target.handle === orig.handle;
       let bound: ReturnType<RoomStore["rebindRemote"]>;
       try {
-        bound = this.o.store.rebindRemote(target.roomId, target.handle, o);
+        bound = this.o.store.rebindRemote(target.roomId, target.handle, {
+          terminal: o.terminal,
+          was: o.was,
+          ...(o.sessionId !== undefined ? { sessionId: o.sessionId } : {}),
+        });
       } catch (err) {
         if (isPrimary) throw err;
         continue;
@@ -412,6 +467,7 @@ export class FederationHost {
         handle: bound.seat.handle,
         leaseEpoch: bound.seat.remote.leaseEpoch,
         terminal: bound.seat.remote.terminal,
+        agent: o.was.agent,
         hostName: self.name,
         hostFingerprint: self.fingerprint,
         contentRev: room.contentRev ?? 0,
@@ -422,7 +478,13 @@ export class FederationHost {
           const bindHbSeq = typeof res.body.hbSeq === "number" && Number.isSafeInteger(res.body.hbSeq) && res.body.hbSeq > 0 ? res.body.hbSeq : 0;
           const prevHb = this.lastHbSeq.get(peer.fingerprint) ?? 0;
           if (bindHbSeq > prevHb) this.lastHbSeq.set(peer.fingerprint, bindHbSeq);
-          this.noteRemoteState(peer, bound.seat.member, bound.seat.remote.leaseEpoch, "idle", undefined, bindHbSeq || undefined);
+          if (typeof res.body.sessionId === "string" && res.body.sessionId) {
+            this.o.store.rememberRemote(target.roomId, bound.seat.handle, {}, res.body.sessionId);
+            if (isPrimary) {
+              primary = this.o.store.get(target.roomId).seats.find((s) => s.member === bound.seat.member && s.left === undefined && s.remote) as (Seat & { readonly remote: SeatRemote }) | undefined ?? primary;
+            }
+          }
+          this.noteRemoteState(peer, bound.seat.member, bound.seat.remote.leaseEpoch, nextState, undefined, bindHbSeq || undefined);
         }
       } catch {
         // Peer B `reconcileWithHost` upgrades in-place when `hit.leaseEpoch > b.leaseEpoch` and `hit.terminal` is alive (#6229).
@@ -483,7 +545,7 @@ export class FederationHost {
   }
 
   /** Seats a remote terminal from mutually-paired peer `nodeId` into `roomId`. */
-  async seatRemoteMember(roomId: string, o: { readonly nodeId: string; readonly terminal: string; readonly was: SeatWas; readonly by?: string }): Promise<Seat & { readonly remote: SeatRemote }> {
+  async seatRemoteMember(roomId: string, o: { readonly nodeId: string; readonly terminal: string; readonly was: SeatWas; readonly sessionId?: string; readonly by?: string }): Promise<Seat & { readonly remote: SeatRemote }> {
     const peer = this.o.book.getById(o.nodeId);
     if (!peer) throw new RoomError(404, `未找到配对节点 ${o.nodeId}`);
     if (!peer.inbound) throw new RoomError(409, `节点「${peer.name}」尚未完成双向配对，请先双向配对后再拉入群聊`);
@@ -494,6 +556,7 @@ export class FederationHost {
       peerFingerprint: peer.fingerprint,
       terminal: o.terminal,
       was: o.was,
+      ...(o.sessionId ? { sessionId: o.sessionId } : {}),
       ...(o.by ? { by: o.by } : {}),
     });
     const self = this.o.selfInfo();
@@ -505,6 +568,7 @@ export class FederationHost {
         handle: seat.handle,
         leaseEpoch: seat.remote.leaseEpoch,
         terminal: seat.remote.terminal,
+        agent: o.was.agent,
         hostName: self.name,
         hostFingerprint: self.fingerprint,
         contentRev: this.o.store.get(roomId).contentRev ?? 0,
@@ -523,6 +587,11 @@ export class FederationHost {
         void this.sendUnbind(peer, roomId, seat.member, seat.remote.leaseEpoch);
         throw new RoomError(409, "远端席位已在绑定期间被移出");
       }
+      let outSeat: Seat & { readonly remote: SeatRemote } = seat;
+      if (typeof res.body.sessionId === "string" && res.body.sessionId) {
+        this.o.store.rememberRemote(roomId, seat.handle, {}, res.body.sessionId);
+        outSeat = this.o.store.get(roomId).seats.find((s) => s.member === seat.member && s.left === undefined && s.remote) as (Seat & { readonly remote: SeatRemote }) | undefined ?? seat;
+      }
       const prevHb = this.lastHbSeq.get(peer.fingerprint) ?? 0;
       const bindHbSeq = typeof res.body.hbSeq === "number" && Number.isSafeInteger(res.body.hbSeq) && res.body.hbSeq > 0 ? res.body.hbSeq : 0;
       if (bindHbSeq > prevHb) this.lastHbSeq.set(peer.fingerprint, bindHbSeq);
@@ -533,7 +602,7 @@ export class FederationHost {
         this.noteRemoteState(peer, seat.member, seat.remote.leaseEpoch, "idle", undefined, bindHbSeq || undefined);
       }
       this.o.changed?.(roomId);
-      return seat;
+      return outSeat;
     } catch (err) {
       // Roll back ONLY if this exact (member, leaseEpoch) is still active — NEVER evict a newer seat with the same handle (#6085)!
       try {
@@ -1073,7 +1142,7 @@ export class FederationHost {
   }
 
   /** Authoritative active-bindings snapshot `POST /rooms/federation/reconcile` (or legacy `GET`) for peer B to prune
-   *  orphans & report real per-seat terminal liveness (separating daemon reachability from terminal survival; #6090, #6099). */
+   *  orphans, report real per-seat terminal liveness (#6090, #6099), and atomically follow resumed sessions (#8300). */
   handleReconcile(
     caller: RemoteCaller | null,
     reportedInput?: readonly string[] | Record<string, unknown>,
@@ -1082,9 +1151,10 @@ export class FederationHost {
     if (!peer) return { status: 403, body: { ok: false, error: "unpaired_peer" } };
     this.resetBackoff(peer.fingerprint);
     const now = this.now();
-    const reported = new Map<string, RemoteSeatLiveDetail>();
+    const reported = new Map<string, ParsedReportedSeat>();
     const reportedMaxEpoch = new Map<string, number>();
     let hasReported = false;
+    let followCapable = false;
     let applyHeartbeat = true;
     let incomingHbSeq = 0;
     if (Array.isArray(reportedInput)) {
@@ -1101,20 +1171,23 @@ export class FederationHost {
       }
     } else if (reportedInput && typeof reportedInput === "object" && Array.isArray((reportedInput as Record<string, unknown>).states)) {
       hasReported = true;
-      const hbSeq = (reportedInput as Record<string, unknown>).hbSeq;
+      const recObj = reportedInput as Record<string, unknown>;
+      followCapable = recObj.followCapable === true;
+      const hbSeq = recObj.hbSeq;
       if (typeof hbSeq === "number" && Number.isSafeInteger(hbSeq) && hbSeq > 0) {
         incomingHbSeq = hbSeq;
         const prevHb = this.lastHbSeq.get(peer.fingerprint) ?? 0;
         if (hbSeq < prevHb) applyHeartbeat = false;
         else this.lastHbSeq.set(peer.fingerprint, hbSeq);
       }
-      for (const item of (reportedInput as Record<string, unknown>).states as Record<string, unknown>[]) {
+      for (const item of recObj.states as Record<string, unknown>[]) {
         const rId = typeof item?.roomId === "string" ? item.roomId : "";
         const mem = typeof item?.member === "string" ? item.member : "";
         const ep = typeof item?.leaseEpoch === "number" ? item.leaseEpoch : 0;
         const st = typeof item?.state === "string" ? item.state : "";
         if (!rId || !mem || !Number.isSafeInteger(ep) || !VALID_SEAT_STATES.has(st as SeatLive["state"])) continue;
-        const detail: RemoteSeatLiveDetail = {
+        const follow = parseRemoteFollow(item.follow, peer.name);
+        const detail: ParsedReportedSeat = {
           state: st as SeatLive["state"],
           ...(typeof item.elsewhere === "boolean" ? { elsewhere: item.elsewhere } : {}),
           ...(typeof item.compacting === "boolean" ? { compacting: item.compacting } : {}),
@@ -1123,15 +1196,20 @@ export class FederationHost {
           ...(item.asks !== undefined ? { asks: parseRemoteAsk(item.asks) } : {}),
           ...(typeof item.sayBlocked === "string" ? { sayBlocked: item.sayBlocked.slice(0, 200) } : item.sayBlocked === null ? { sayBlocked: null } : {}),
           ...(item.card !== undefined ? { card: parseRemoteCard(item.card, peer.name) } : {}),
+          ...(typeof item.sessionId === "string" && item.sessionId ? { sessionId: item.sessionId.slice(0, 200) } : {}),
+          ...(follow ? { follow } : {}),
         };
         reported.set(`${rId}:${mem}:${ep}`, detail);
         reportedMaxEpoch.set(`${rId}:${mem}`, Math.max(reportedMaxEpoch.get(`${rId}:${mem}`) ?? 0, ep));
       }
     }
     const changedRooms = new Set<string>();
+    let hasUnfollowedExited = false;
     const bindings = this.o.store.remoteSeats()
       .filter(({ seat }) => safeEqual(seat.remote.peerFingerprint, peer.fingerprint))
       .map(({ room, seat }) => {
+        let curRoom = room;
+        let curSeat = seat;
         if (applyHeartbeat) {
           const cacheKey = this.seatKey("", seat.member, seat.remote.leaseEpoch);
           const prev = this.liveCache.get(cacheKey);
@@ -1141,50 +1219,269 @@ export class FederationHost {
           // never clobber the newer leaseEpoch's fresh live state with `"offline"` (#6112)!
           const staleForEpoch = hasReported && exact === undefined && seenEpoch > 0 && seenEpoch < seat.remote.leaseEpoch;
           if (!staleForEpoch) {
-            let nextState: SeatLive["state"];
-            if (hasReported) {
-              nextState = exact?.state ?? "offline";
-            } else {
-              nextState = prev && prev.state !== "offline" ? prev.state : "idle";
+            let followed = false;
+            if (exact?.state === "exited" && exact.follow && exact.follow.terminal !== seat.remote.terminal) {
+              const f = exact.follow;
+              const followAgent = f.agent ?? f.card?.agent;
+              const agentOk = !seat.was?.agent || (Boolean(followAgent) && followAgent === seat.was.agent);
+              const freshRoom = this.o.store.get(room.id);
+              const sessionOwnedByOther = Boolean(
+                f.sessionId
+                && f.sessionId !== seat.remote.sessionId
+                && freshRoom.seats.some((s) =>
+                  s.member !== seat.member
+                  && s.kind === "session"
+                  && s.remote
+                  && safeEqual(s.remote.peerFingerprint, peer.fingerprint)
+                  && (!s.was?.agent || !followAgent || s.was.agent === followAgent)
+                  && s.remote.sessionId === f.sessionId,
+                ),
+              );
+              if (agentOk && !sessionOwnedByOther) {
+                const nextWas: SeatWas = f.card
+                  ? {
+                    agent: f.card.agent,
+                    name: f.card.name,
+                    cwd: f.card.cwd,
+                    model: f.card.model,
+                    profile: f.card.profile,
+                    ...(f.card.color ? { color: f.card.color } : {}),
+                  }
+                  : (seat.was ?? { agent: followAgent ?? "claude-code", name: seat.handle, cwd: "", model: null, profile: null });
+                try {
+                  const bound = this.o.store.rebindRemote(room.id, seat.handle, {
+                    terminal: f.terminal,
+                    was: nextWas,
+                    ...(f.sessionId ? { sessionId: f.sessionId } : {}),
+                  });
+                  curSeat = bound.seat;
+                  curRoom = this.o.store.get(room.id);
+                  this.liveCache.delete(this.seatKey("", bound.seat.member, bound.prevLeaseEpoch));
+                  const nextHb = incomingHbSeq > 0 ? incomingHbSeq : prev?.hbSeq;
+                  this.liveCache.set(this.seatKey("", curSeat.member, curSeat.remote.leaseEpoch), {
+                    state: f.state,
+                    updatedAt: now,
+                    ...(f.elsewhere !== undefined ? { elsewhere: f.elsewhere } : {}),
+                    ...(f.compacting !== undefined ? { compacting: f.compacting } : {}),
+                    ...(f.failed !== undefined ? { failed: f.failed } : {}),
+                    ...(f.retrying !== undefined ? { retrying: f.retrying } : {}),
+                    ...(f.asks !== undefined ? { asks: f.asks } : {}),
+                    ...(f.sayBlocked !== undefined ? { sayBlocked: f.sayBlocked } : {}),
+                    ...(f.card !== undefined ? { card: f.card } : {}),
+                    ...(nextHb !== undefined ? { hbSeq: nextHb } : {}),
+                  });
+                  changedRooms.add(room.id);
+                  followed = true;
+                } catch {
+                  // Conflict (e.g. target terminal already seated in this room): keep current seat exited.
+                }
+              }
             }
-            const nextHb = incomingHbSeq > 0 ? Math.max(prev?.hbSeq ?? 0, incomingHbSeq) : prev?.hbSeq;
-            const nextEntry: RemoteSeatLiveCacheEntry = {
-              state: nextState,
-              updatedAt: now,
-              ...(exact?.elsewhere !== undefined ? { elsewhere: exact.elsewhere } : !hasReported && prev?.elsewhere !== undefined ? { elsewhere: prev.elsewhere } : {}),
-              ...(exact?.compacting !== undefined ? { compacting: exact.compacting } : !hasReported && prev?.compacting !== undefined ? { compacting: prev.compacting } : {}),
-              ...(exact?.failed !== undefined ? { failed: exact.failed } : !hasReported && prev?.failed !== undefined ? { failed: prev.failed } : {}),
-              ...(exact?.retrying !== undefined ? { retrying: exact.retrying } : !hasReported && prev?.retrying !== undefined ? { retrying: prev.retrying } : {}),
-              ...(exact?.asks !== undefined ? { asks: exact.asks } : !hasReported && prev?.asks !== undefined ? { asks: prev.asks } : {}),
-              ...(exact?.sayBlocked !== undefined ? { sayBlocked: exact.sayBlocked } : !hasReported && prev?.sayBlocked !== undefined ? { sayBlocked: prev.sayBlocked } : {}),
-              ...(exact?.card !== undefined ? { card: exact.card } : prev?.card !== undefined ? { card: prev.card } : {}),
-              ...(prev?.uncertainDeliveryId ? { uncertainDeliveryId: prev.uncertainDeliveryId } : {}),
-              ...(nextHb !== undefined ? { hbSeq: nextHb } : {}),
-            };
-            const prevSig = prev ? JSON.stringify({ s: prev.state, e: prev.elsewhere, c: prev.compacting, f: prev.failed, r: prev.retrying, a: prev.asks, b: prev.sayBlocked, k: prev.card }) : "";
-            const nextSig = JSON.stringify({ s: nextEntry.state, e: nextEntry.elsewhere, c: nextEntry.compacting, f: nextEntry.failed, r: nextEntry.retrying, a: nextEntry.asks, b: nextEntry.sayBlocked, k: nextEntry.card });
-            this.liveCache.set(cacheKey, nextEntry);
-            if (exact?.card) {
-              const { mode: _m, node: _n, effort: _ef, profileId: _pid, sets: _sets, ...was } = exact.card;
-              this.o.store.rememberRemote(room.id, seat.handle, was);
+            if (!followed) {
+              let nextState: SeatLive["state"];
+              if (hasReported) {
+                nextState = exact?.state ?? "offline";
+              } else {
+                nextState = prev && prev.state !== "offline" ? prev.state : "idle";
+              }
+              const nextHb = incomingHbSeq > 0 ? Math.max(prev?.hbSeq ?? 0, incomingHbSeq) : prev?.hbSeq;
+              const nextEntry: RemoteSeatLiveCacheEntry = {
+                state: nextState,
+                updatedAt: now,
+                ...(exact?.elsewhere !== undefined ? { elsewhere: exact.elsewhere } : !hasReported && prev?.elsewhere !== undefined ? { elsewhere: prev.elsewhere } : {}),
+                ...(exact?.compacting !== undefined ? { compacting: exact.compacting } : !hasReported && prev?.compacting !== undefined ? { compacting: prev.compacting } : {}),
+                ...(exact?.failed !== undefined ? { failed: exact.failed } : !hasReported && prev?.failed !== undefined ? { failed: prev.failed } : {}),
+                ...(exact?.retrying !== undefined ? { retrying: exact.retrying } : !hasReported && prev?.retrying !== undefined ? { retrying: prev.retrying } : {}),
+                ...(exact?.asks !== undefined ? { asks: exact.asks } : !hasReported && prev?.asks !== undefined ? { asks: prev.asks } : {}),
+                ...(exact?.sayBlocked !== undefined ? { sayBlocked: exact.sayBlocked } : !hasReported && prev?.sayBlocked !== undefined ? { sayBlocked: prev.sayBlocked } : {}),
+                ...(exact?.card !== undefined ? { card: exact.card } : prev?.card !== undefined ? { card: prev.card } : {}),
+                ...(prev?.uncertainDeliveryId ? { uncertainDeliveryId: prev.uncertainDeliveryId } : {}),
+                ...(nextHb !== undefined ? { hbSeq: nextHb } : {}),
+              };
+              const prevSig = prev ? JSON.stringify({ s: prev.state, e: prev.elsewhere, c: prev.compacting, f: prev.failed, r: prev.retrying, a: prev.asks, b: prev.sayBlocked, k: prev.card }) : "";
+              const nextSig = JSON.stringify({ s: nextEntry.state, e: nextEntry.elsewhere, c: nextEntry.compacting, f: nextEntry.failed, r: nextEntry.retrying, a: nextEntry.asks, b: nextEntry.sayBlocked, k: nextEntry.card });
+              this.liveCache.set(cacheKey, nextEntry);
+              const liveSid = exact && exact.state !== "exited" && exact.state !== "signed_out" ? exact.sessionId : undefined;
+              if (exact?.card || liveSid) {
+                const wasPatch: Partial<SeatWas> = exact?.card
+                  ? (({ mode: _m, node: _n, effort: _ef, profileId: _pid, sets: _sets, ...was }) => was)(exact.card)
+                  : {};
+                this.o.store.rememberRemote(room.id, seat.handle, wasPatch, liveSid);
+                curRoom = this.o.store.get(room.id);
+                curSeat = curRoom.seats.find((s) => s.member === seat.member && s.left === undefined && s.remote) as (Seat & { readonly remote: SeatRemote }) | undefined ?? curSeat;
+              }
+              if (prevSig !== nextSig) changedRooms.add(room.id);
+              if (nextState === "exited") hasUnfollowedExited = true;
             }
-            if (prevSig !== nextSig) changedRooms.add(room.id);
           }
         }
         return {
-          roomId: room.id,
-          roomName: room.name,
-          member: seat.member,
-          handle: seat.handle,
-          leaseEpoch: seat.remote.leaseEpoch,
-          terminal: seat.remote.terminal,
-          contentRev: room.contentRev ?? 0,
-          deleteRev: room.deleteRev ?? 0,
-          clearedSeq: room.cleared?.seq ?? 0,
+          roomId: curRoom.id,
+          roomName: curRoom.name,
+          member: curSeat.member,
+          handle: curSeat.handle,
+          leaseEpoch: curSeat.remote.leaseEpoch,
+          terminal: curSeat.remote.terminal,
+          ...(curSeat.was?.agent ? { agent: curSeat.was.agent } : {}),
+          ...(curSeat.remote.sessionId ? { sessionId: curSeat.remote.sessionId } : {}),
+          contentRev: curRoom.contentRev ?? 0,
+          deleteRev: curRoom.deleteRev ?? 0,
+          clearedSeq: curRoom.cleared?.seq ?? 0,
         };
       });
     for (const rId of changedRooms) this.o.changed?.(rId);
+    // Compatibility fallback for older peers that do not report `followCapable: true`: bounded `GET /terminals` lookup (#8300).
+    if (applyHeartbeat && hasReported && !followCapable && hasUnfollowedExited && !this.closed) {
+      this.scheduleHostFallbackFollow(peer);
+    }
     return { status: 200, body: { ok: true, bindings } };
+  }
+
+  private scheduleHostFallbackFollow(peer: Peer): void {
+    if (this.closed || this.inFlightHostFollow.has(peer.fingerprint)) return;
+    const now = this.now();
+    const last = this.lastHostFollowAt.get(peer.fingerprint);
+    if (last !== undefined && now - last < HOST_FOLLOW_COOLDOWN_MS) return;
+    this.lastHostFollowAt.set(peer.fingerprint, now);
+    void this.followRemoteSeatsForPeer(peer).catch(() => undefined);
+  }
+
+  /** Host-side compatibility fallback (#8300): queries `GET /terminals` on an older peer whose reconcile reported
+   *  `exited` without `followCapable`, matches resumed terminals by exact session ID / non-forked `resumedFrom`, and
+   *  rebinds via `rebindRemoteSeat` (which older peers already accept via `POST /rooms/federation/bind`). */
+  async followRemoteSeatsForPeer(peer: Peer): Promise<number> {
+    if (this.closed || !peer.inbound || this.inFlightHostFollow.has(peer.fingerprint)) return 0;
+    this.inFlightHostFollow.add(peer.fingerprint);
+    try {
+      const res = await this.o.transport.json(peer, "GET", "/terminals", undefined, 8_000);
+      if (this.closed || res.status !== 200 || !Array.isArray(res.body.terminals)) return 0;
+      type PeerListTerm = {
+        readonly id: string;
+        readonly harness: string;
+        readonly status: string;
+        readonly agentSessionId: string | null;
+        readonly resumedFrom: string | null;
+        readonly forked: boolean;
+        readonly attachedBg: boolean;
+        readonly name: string;
+        readonly cwd: string;
+        readonly model: string | null;
+        readonly mode: string | null;
+        readonly effort: string | null;
+        readonly sets: boolean;
+        readonly profile: { readonly id: string; readonly name: string; readonly color?: string } | null;
+      };
+      const terms: PeerListTerm[] = [];
+      for (const raw of res.body.terminals as Record<string, unknown>[]) {
+        if (!raw || typeof raw !== "object") continue;
+        const id = typeof raw.id === "string" ? raw.id : "";
+        const harness = typeof raw.harness === "string" ? raw.harness : "";
+        const status = typeof raw.status === "string" ? raw.status : "";
+        if (!SAFE_TERMINAL_ID.test(id) || !harness || !status) continue;
+        const prof = raw.profile && typeof raw.profile === "object" ? (raw.profile as Record<string, unknown>) : null;
+        terms.push({
+          id,
+          harness,
+          status,
+          agentSessionId: typeof raw.agentSessionId === "string" && raw.agentSessionId ? raw.agentSessionId : null,
+          resumedFrom: typeof raw.resumedFrom === "string" && raw.resumedFrom ? raw.resumedFrom : null,
+          forked: raw.forked === true,
+          attachedBg: raw.attachedBg === true || raw.startingRecover === true,
+          name: typeof raw.name === "string" && raw.name ? raw.name : id,
+          cwd: typeof raw.workdir === "string" ? raw.workdir : (typeof raw.cwd === "string" ? raw.cwd : ""),
+          model: typeof raw.modelNow === "string" ? raw.modelNow : (typeof raw.model === "string" ? raw.model : null),
+          mode: typeof raw.modeNow === "string" ? raw.modeNow : (typeof raw.mode === "string" ? raw.mode : null),
+          effort: typeof raw.effort === "string" ? raw.effort : null,
+          sets: raw.sets === true,
+          profile: prof && typeof prof.id === "string" && typeof prof.name === "string"
+            ? { id: prof.id, name: prof.name, ...(typeof prof.color === "string" ? { color: prof.color } : {}) }
+            : null,
+        });
+      }
+      const byId = new Map(terms.map((t) => [t.id, t]));
+      const alive = terms.filter((t) => t.status !== "exited" && !t.attachedBg);
+      if (!alive.length) return 0;
+
+      const roomIds = [...new Set(
+        this.o.store.remoteSeats()
+          .filter(({ seat }) => safeEqual(seat.remote.peerFingerprint, peer.fingerprint))
+          .map(({ room }) => room.id),
+      )];
+      let moved = 0;
+      for (const roomId of roomIds) {
+        if (this.closed) break;
+        let room: Room;
+        try { room = this.o.store.get(roomId); } catch { continue; }
+        const allPeerSeats = room.seats.filter((s): s is Seat & { readonly remote: SeatRemote } =>
+          s.kind === "session" && Boolean(s.remote) && safeEqual(s.remote!.peerFingerprint, peer.fingerprint),
+        );
+        const activeSeats = allPeerSeats.filter((s) => s.left === undefined);
+        const taken = new Set(activeSeats.map((s) => s.remote.terminal));
+        const knownSessions = new Map(allPeerSeats.map((s) => [
+          s,
+          [s.remote.sessionId, byId.get(s.remote.terminal)?.agentSessionId].filter((x): x is string => Boolean(x)),
+        ]));
+        const waiting = new Set(activeSeats.filter((s) => {
+          if (this.remoteLiveState(s) !== "exited") return false;
+          const oldT = byId.get(s.remote.terminal);
+          // Never steal a seat whose original terminal is still alive (e.g. session swap #6090).
+          return !oldT || oldT.status === "exited";
+        }));
+        const sidOf = (s: Seat & { readonly remote: SeatRemote }): string | null =>
+          s.remote.sessionId ?? byId.get(s.remote.terminal)?.agentSessionId ?? null;
+        const free = (s: Seat & { readonly remote: SeatRemote }): PeerListTerm[] =>
+          alive.filter((t) => !taken.has(t.id) && t.id !== s.remote.terminal && (!s.was?.agent || t.harness === s.was.agent));
+        const others = (seat: Seat & { readonly remote: SeatRemote }, t: PeerListTerm, sid: string | null): boolean =>
+          Boolean(sid) && sid !== seat.remote.sessionId && allPeerSeats.some((s) => s !== seat && (!s.was?.agent || s.was.agent === t.harness) && (knownSessions.get(s)?.includes(sid!) ?? false));
+        const plan: { readonly seat: Seat & { readonly remote: SeatRemote }; readonly to: PeerListTerm; readonly wantedSid: string }[] = [];
+        const pick = (seat: Seat & { readonly remote: SeatRemote }, to: PeerListTerm | undefined, wantedSid: string): void => {
+          if (!to) return;
+          waiting.delete(seat);
+          taken.add(to.id);
+          if (to.agentSessionId) knownSessions.get(seat)!.push(to.agentSessionId);
+          plan.push({ seat, to, wantedSid });
+        };
+        for (const s of [...waiting]) { const sid = sidOf(s); if (sid) pick(s, free(s).find((t) => t.agentSessionId === sid), sid); }
+        for (const s of [...waiting]) { const sid = sidOf(s); if (sid) pick(s, free(s).find((t) => t.resumedFrom === sid && !t.forked && !others(s, t, t.agentSessionId)), sid); }
+        for (const { seat, to, wantedSid } of plan) {
+          if (this.closed) break;
+          let freshSeat: (Seat & { readonly remote: SeatRemote }) | undefined;
+          try {
+            freshSeat = this.o.store.get(roomId).seats.find((s) => s.member === seat.member && s.left === undefined && s.remote?.leaseEpoch === seat.remote.leaseEpoch) as (Seat & { readonly remote: SeatRemote }) | undefined;
+          } catch { continue; }
+          if (!freshSeat || this.remoteLiveState(freshSeat) !== "exited") continue;
+          const was: SeatWas = {
+            agent: to.harness,
+            name: to.name,
+            cwd: to.cwd || seat.was?.cwd || "",
+            model: to.model,
+            profile: to.profile?.name ?? null,
+            ...(to.profile?.color ? { color: to.profile.color } : {}),
+          };
+          const cardPatch: Partial<SeatCard> = {
+            ...was,
+            mode: to.mode,
+            ...(to.effort ? { effort: to.effort } : {}),
+            ...(to.profile ? { profileId: to.profile.id } : {}),
+            ...(to.sets ? { sets: true } : {}),
+          };
+          const nextState: SeatLive["state"] = to.status === "working" ? "busy" : to.status === "waiting" ? "waiting" : "idle";
+          try {
+            await this.rebindRemoteSeat(roomId, freshSeat.handle, {
+              terminal: to.id,
+              was,
+              cardPatch,
+              sessionId: to.agentSessionId ?? wantedSid,
+              state: nextState,
+            });
+            moved++;
+          } catch { /* conflict or peer unavailable */ }
+        }
+      }
+      return moved;
+    } finally {
+      this.inFlightHostFollow.delete(peer.fingerprint);
+    }
   }
 
   /** On-demand sync manifest `GET /rooms/federation/:roomId/manifest` with real SHA-256 + `revision` + `complete`. */
@@ -1351,7 +1648,9 @@ export type RemoteBinding = {
   readonly handle: string;
   readonly leaseEpoch: number;
   readonly terminal: string;
+  agent?: string;                    // Captured agent harness so remote session follow never crosses harnesses (#8300)
   sessionId?: string;                // Captured terminal session ID so arbiter verifies target identity (pinned on first observation if null at bind; #6098)
+  priorSessionId?: string;           // Temporary follow-only fallback when upgraded onto a resumed terminal before its own sessionId arrives (cleared once sessionId pins; NEVER used by verifyTerminalIdentity; #8300)
   readonly boundAt: number;
   lastLeaseVerifiedAt: number;
   contentRev: number;
@@ -1426,8 +1725,12 @@ export type PendingTurnEnd = {
 };
 
 export type PeerTerminalInfo = {
+  readonly agent?: string;
   readonly state: SeatLive["state"];
   readonly sessionId?: string | null;
+  readonly resumedFrom?: string | null;
+  readonly forked?: boolean;
+  readonly attachedBg?: boolean;
   readonly compacting?: boolean;
   readonly failed?: RemoteSeatFailed | null;
   readonly retrying?: RemoteSeatRetrying | null;
@@ -1435,6 +1738,8 @@ export type PeerTerminalInfo = {
   readonly sayBlocked?: string | null;
   readonly card?: SeatCard | null;
 };
+
+export type PeerTerminalSnapshot = PeerTerminalInfo & { readonly id: string };
 
 export type FederationPeerOptions = {
   readonly home: string;
@@ -1444,6 +1749,8 @@ export type FederationPeerOptions = {
   readonly protected?: ProtectedPaths;
   /** Checks whether local terminal `terminal` is alive and returns its live state + optional sessionId & rich card/status. */
   readonly terminalInfo: (terminal: string) => PeerTerminalInfo | null;
+  /** Lists all local terminals on this peer so ended remote bindings can automatically follow resumed sessions (#8300). */
+  readonly listTerminals?: () => readonly PeerTerminalSnapshot[];
   /** Hands a delivery prompt to the local terminal (`true` = handed to waiter/hook/PTY, `false` = busy/refused). */
   readonly handoffToTerminal: (terminal: string, text: string, mode: string) => Promise<boolean>;
   /** Raw turn owner of a local terminal (`"remote:<bindingKey>"`, local `roomId`, `null` for user, or `undefined`; #6229). */
@@ -1568,27 +1875,27 @@ export class FederationPeer {
   private verifyTerminalIdentity(binding: RemoteBinding): boolean {
     const info = this.o.terminalInfo(binding.terminal);
     if (!info || info.state === "exited" || info.state === "signed_out") return false;
-    if (binding.sessionId) return info.sessionId === binding.sessionId;
+    let dirty = false;
+    const observedAgent = info.agent ?? info.card?.agent;
+    if (!binding.agent && observedAgent) {
+      binding.agent = observedAgent;
+      dirty = true;
+    }
+    if (binding.sessionId) {
+      if (dirty) this.saveBindings();
+      return info.sessionId === binding.sessionId;
+    }
     if (info.sessionId) {
       binding.sessionId = info.sessionId;
-      this.saveBindings();
+      delete binding.priorSessionId;
+      dirty = true;
     }
+    if (dirty) this.saveBindings();
     return true;
   }
 
-  /** Computes the real local terminal state + rich live metadata + `elsewhere` to report during reconcile heartbeats (#6099, #6229),
-   *  pinning first observed non-empty `sessionId` even if no tool call has fired yet (#6109). */
-  private reportedSeatDetail(binding: RemoteBinding): RemoteSeatLiveDetail {
-    const info = this.o.terminalInfo(binding.terminal);
-    if (!info) return { state: "exited", elsewhere: false };
-    if (info.state === "exited" || info.state === "signed_out") return { state: info.state, elsewhere: false };
-    if (binding.sessionId) {
-      if (info.sessionId !== binding.sessionId) return { state: "exited", elsewhere: false };
-    } else if (info.sessionId) {
-      binding.sessionId = info.sessionId;
-      this.saveBindings();
-    }
-    const owner = this.o.activeOwnerOf?.(binding.terminal);
+  private liveDetailOf(binding: RemoteBinding, terminalId: string, info: PeerTerminalInfo): RemoteSeatLiveDetail {
+    const owner = this.o.activeOwnerOf?.(terminalId);
     const elsewhere = owner !== undefined && owner !== `remote:${binding.key}`;
     return {
       state: info.state,
@@ -1604,16 +1911,134 @@ export class FederationPeer {
     };
   }
 
-  /** True when any active remote binding has a working/waiting/reconnecting terminal or pending inbox/turn-end work,
-   *  allowing `daemon.ts` to reconcile every 5s instead of 30s while active (#6229). */
+  /** Computes the real local terminal state + rich live metadata + `elsewhere` to report during reconcile heartbeats (#6099, #6229),
+   *  pinning first observed non-empty `sessionId` even if no tool call has fired yet (#6109). */
+  private reportedSeatDetail(binding: RemoteBinding): RemoteSeatLiveDetail {
+    const info = this.o.terminalInfo(binding.terminal);
+    if (!info) return { state: "exited", elsewhere: false };
+    if (info.state === "exited" || info.state === "signed_out") return { state: info.state, elsewhere: false };
+    let dirty = false;
+    const observedAgent = info.agent ?? info.card?.agent;
+    if (!binding.agent && observedAgent) {
+      binding.agent = observedAgent;
+      dirty = true;
+    }
+    if (binding.sessionId) {
+      if (dirty) this.saveBindings();
+      if (info.sessionId !== binding.sessionId) return { state: "exited", elsewhere: false };
+    } else if (info.sessionId) {
+      binding.sessionId = info.sessionId;
+      delete binding.priorSessionId;
+      dirty = true;
+    }
+    if (dirty) this.saveBindings();
+    return this.liveDetailOf(binding, binding.terminal, info);
+  }
+
+  /** Updates persisted session IDs on active bindings when a local session is re-identified (e.g. compact/transfer; #8300). */
+  onSessionReidentified(agent: string, from: string, to: string): void {
+    if (!from || !to || from === to) return;
+    let dirty = false;
+    for (const b of this.bindings.values()) {
+      if (b.agent && b.agent !== agent) continue;
+      if (b.sessionId === from) {
+        b.sessionId = to;
+        delete b.priorSessionId;
+        dirty = true;
+      } else if (b.priorSessionId === from) {
+        b.priorSessionId = to;
+        dirty = true;
+      }
+    }
+    if (dirty) this.saveBindings();
+  }
+
+  /** Finds live local terminal follow candidates for ended bindings of `hostFingerprint`, scoped per room and strictly
+   *  matching local `rooms/follow.ts` rules: exact `sessionId` first, then non-forked `resumedFrom` not owned by any
+   *  sibling binding, never stealing an alive terminal or `attachedBg` terminal (#8300). */
+  private findFollowCandidatesForHost(hostFingerprint: string): Map<string, PeerTerminalSnapshot> {
+    const out = new Map<string, PeerTerminalSnapshot>();
+    if (!this.o.listTerminals) return out;
+    const allTerms = this.o.listTerminals();
+    const alive = allTerms.filter((t) => LIVE_FOLLOW_STATES.has(t.state) && !t.attachedBg);
+    if (!alive.length) return out;
+
+    const byRoom = new Map<string, RemoteBinding[]>();
+    for (const b of this.bindings.values()) {
+      if (!safeEqual(b.hostFingerprint, hostFingerprint)) continue;
+      const list = byRoom.get(b.roomId) ?? [];
+      list.push(b);
+      byRoom.set(b.roomId, list);
+    }
+
+    const agentOf = (t: PeerTerminalInfo): string | null => t.agent ?? t.card?.agent ?? null;
+    for (const roomBindings of byRoom.values()) {
+      const taken = new Set<string>(roomBindings.map((b) => b.terminal));
+      const knownSessions = new Map<RemoteBinding, string[]>(roomBindings.map((b) => [
+        b,
+        [b.sessionId, b.priorSessionId, this.o.terminalInfo(b.terminal)?.sessionId].filter((x): x is string => Boolean(x)),
+      ]));
+      const waiting = new Set<RemoteBinding>();
+      for (const b of roomBindings) {
+        const sid = b.sessionId ?? b.priorSessionId;
+        if (!sid) continue;
+        const cur = this.o.terminalInfo(b.terminal);
+        // Only follow once the previously bound terminal is gone or exited (never steal an alive session-swapped terminal; #6090).
+        if (!cur || cur.state === "exited") waiting.add(b);
+      }
+      if (!waiting.size) continue;
+
+      const matchesAgent = (b: RemoteBinding, t: PeerTerminalSnapshot): boolean => {
+        if (!b.agent) return true;
+        return agentOf(t) === b.agent;
+      };
+      const others = (b: RemoteBinding, t: PeerTerminalSnapshot, sid: string | null): boolean =>
+        Boolean(sid) && roomBindings.some((s) => {
+          if (s === b) return false;
+          const ta = agentOf(t);
+          if (s.agent && ta && s.agent !== ta) return false;
+          return knownSessions.get(s)!.includes(sid!);
+        });
+      const free = (b: RemoteBinding): PeerTerminalSnapshot[] =>
+        alive.filter((t) =>
+          !taken.has(t.id)
+          && matchesAgent(b, t)
+          && !this.isRevoked(b.hostFingerprint, b.roomId, b.member, t.id, b.leaseEpoch + 1),
+        );
+      const claim = (b: RemoteBinding, to: PeerTerminalSnapshot | undefined): void => {
+        if (!to) return;
+        waiting.delete(b);
+        taken.add(to.id);
+        if (to.sessionId) knownSessions.get(b)!.push(to.sessionId);
+        out.set(b.key, to);
+      };
+      for (const b of [...waiting]) {
+        const sid = b.sessionId ?? b.priorSessionId!;
+        claim(b, free(b).find((t) => t.sessionId === sid));
+      }
+      for (const b of [...waiting]) {
+        const sid = b.sessionId ?? b.priorSessionId!;
+        claim(b, free(b).find((t) => t.resumedFrom === sid && !t.forked && !others(b, t, t.sessionId ?? null)));
+      }
+    }
+    return out;
+  }
+
+  /** True when any active remote binding has a working/waiting/reconnecting terminal, pending inbox/turn-end work, or
+   *  an ended binding with a live resumed follow candidate, allowing `daemon.ts` to reconcile every 5s (#6229, #8300). */
   hasActiveBindings(): boolean {
     if (this.pendingTurnEnds.length > 0) return true;
+    const hostFps = new Set<string>();
     for (const b of this.bindings.values()) {
+      hostFps.add(b.hostFingerprint);
       const info = this.o.terminalInfo(b.terminal);
       if (info && (info.state === "busy" || info.state === "waiting" || info.state === "reconnecting" || Boolean(info.asks) || Boolean(info.retrying))) {
         return true;
       }
       if (this.loadInbox(b.key, b.leaseEpoch).some((e) => e.phase !== "settled")) return true;
+    }
+    for (const fp of hostFps) {
+      if (this.findFollowCandidatesForHost(fp).size > 0) return true;
     }
     return false;
   }
@@ -1733,6 +2158,7 @@ export class FederationPeer {
     const handle = typeof body.handle === "string" ? body.handle : "";
     const leaseEpoch = typeof body.leaseEpoch === "number" && Number.isSafeInteger(body.leaseEpoch) ? body.leaseEpoch : 0;
     const terminal = typeof body.terminal === "string" ? body.terminal : "";
+    const bodyAgent = typeof body.agent === "string" && body.agent ? body.agent.slice(0, 40) : undefined;
     const hostFingerprint = typeof body.hostFingerprint === "string" ? body.hostFingerprint : "";
     const contentRev = typeof body.contentRev === "number" ? body.contentRev : 0;
 
@@ -1749,6 +2175,7 @@ export class FederationPeer {
     if (!info || info.state === "exited" || info.state === "signed_out") {
       return { status: 409, body: { ok: false, error: "terminal_not_running" } };
     }
+    const resolvedAgent = info.agent ?? info.card?.agent ?? bodyAgent;
 
     const key = this.bindingKey(hostPeer.fingerprint, roomId, member);
     const existing = this.bindings.get(key);
@@ -1762,15 +2189,22 @@ export class FederationPeer {
         return { status: 409, body: { ok: false, error: "terminal_mismatch_for_lease" } };
       }
       existing.lastLeaseVerifiedAt = now;
+      if (!existing.agent && resolvedAgent) existing.agent = resolvedAgent;
       if (contentRev > existing.contentRev) existing.contentRev = contentRev;
       this.saveBindings();
       const hbSeq = this.nextOpSeq(`__hb:${hostPeer.fingerprint}`);
-      return { status: 200, body: { ok: true, member, leaseEpoch, terminal, hbSeq } };
+      return { status: 200, body: { ok: true, member, leaseEpoch, terminal, hbSeq, ...(existing.sessionId ? { sessionId: existing.sessionId } : {}) } };
     }
-    // Higher leaseEpoch supersedes previous epoch: remove old epoch's inbox so new lease never inherits old deliveries!
+    // Higher leaseEpoch supersedes previous epoch: remove old epoch's inbox, pending turn-ends & pending reads!
     if (existing && existing.leaseEpoch < leaseEpoch) {
       this.recordRevoked(hostPeer.fingerprint, roomId, member, existing.terminal, existing.leaseEpoch);
       try { rmSync(this.inboxFile(key, existing.leaseEpoch), { force: true }); } catch { /* absent */ }
+      const beforeTe = this.pendingTurnEnds.length;
+      this.pendingTurnEnds = this.pendingTurnEnds.filter((t) => !(t.bindingKey === key && t.leaseEpoch <= existing.leaseEpoch));
+      if (this.pendingTurnEnds.length !== beforeTe) this.saveTurnEnds();
+      const beforePr = this.pendingReads.length;
+      this.pendingReads = this.pendingReads.filter((pr) => !(pr.bindingKey === key && pr.leaseEpoch <= existing.leaseEpoch));
+      if (this.pendingReads.length !== beforePr) this.savePendingReads();
     }
 
     const binding: RemoteBinding = {
@@ -1784,7 +2218,8 @@ export class FederationPeer {
       handle,
       leaseEpoch,
       terminal,
-      ...(info.sessionId ? { sessionId: info.sessionId } : {}),
+      ...(resolvedAgent ? { agent: resolvedAgent } : {}),
+      ...(info.sessionId ? { sessionId: info.sessionId } : info.resumedFrom && !info.forked ? { priorSessionId: info.resumedFrom } : {}),
       boundAt: now,
       lastLeaseVerifiedAt: now,
       contentRev,
@@ -1793,7 +2228,7 @@ export class FederationPeer {
     this.bindings.set(key, binding);
     this.saveBindings();
     const hbSeq = this.nextOpSeq(`__hb:${hostPeer.fingerprint}`);
-    return { status: 200, body: { ok: true, member, leaseEpoch, terminal, hbSeq } };
+    return { status: 200, body: { ok: true, member, leaseEpoch, terminal, hbSeq, ...(binding.sessionId ? { sessionId: binding.sessionId } : {}) } };
   }
 
   /** Inbound `POST /rooms/federation/unbind`: records revoked tombstone, clears ONLY this lease's inbox, and removes
@@ -1864,8 +2299,13 @@ export class FederationPeer {
     }
     const key = this.bindingKey(hostPeer.fingerprint, roomId, member);
     const binding = this.bindings.get(key);
-    if (!binding || binding.leaseEpoch !== leaseEpoch) {
+    if (!binding || this.isRevoked(hostPeer.fingerprint, roomId, member, binding.terminal, leaseEpoch) || binding.leaseEpoch > leaseEpoch) {
       return { status: 410, body: { ok: false, error: "stale_seat_lease" } };
+    }
+    if (binding.leaseEpoch < leaseEpoch) {
+      // Host A already bumped leaseEpoch (e.g. follow rebind inside `/reconcile`) and its response has not upgraded
+      // this peer yet: return retriable 409 instead of 410 so Host A does not cancel the delivery batch (#8300).
+      return { status: 409, body: { ok: false, error: "binding_upgrade_pending" } };
     }
     // Security (#6085): a delayed inbound `deliver` MUST NEVER refresh `lastLeaseVerifiedAt` — it cannot self-attest
     // that the lease is still active! Only a synchronous B->A round-trip (`bind`, `/lease`, `/reconcile`, `/rpc`) does.
@@ -2215,24 +2655,45 @@ export class FederationPeer {
     }
   }
 
-  /** Reconciles bindings for a host peer against Host A's authoritative list (#6074, #6080):
+  /** Reconciles bindings for a host peer against Host A's authoritative list (#6074, #6080, #8300):
    *  Snapshots `(key -> leaseEpoch)` BEFORE the network call so a new/upgraded `bind` arriving while `/reconcile` is
-   *  in flight is NEVER erased by an older empty snapshot! */
+   *  in flight is NEVER erased by an older empty snapshot! When an ended binding's session resumed in another live
+   *  terminal on this peer, reports `follow` and upgrades in-place upon receiving Host A's bumped `leaseEpoch`. */
   async reconcileWithHost(hostPeer: Peer): Promise<{ readonly pruned: number; readonly active: number }> {
     const snapshot = new Map<string, number>();
-    const states: (RemoteSeatLiveDetail & { readonly roomId: string; readonly member: string; readonly leaseEpoch: number })[] = [];
+    const follows = this.findFollowCandidatesForHost(hostPeer.fingerprint);
+    const states: (RemoteSeatLiveDetail & { readonly roomId: string; readonly member: string; readonly leaseEpoch: number; readonly sessionId?: string; readonly follow?: RemoteSeatFollowReport })[] = [];
     for (const b of this.bindings.values()) {
       if (safeEqual(b.hostFingerprint, hostPeer.fingerprint)) {
         snapshot.set(b.key, b.leaseEpoch);
-        states.push({ roomId: b.roomId, member: b.member, leaseEpoch: b.leaseEpoch, ...this.reportedSeatDetail(b) });
+        const detail = this.reportedSeatDetail(b);
+        const liveSid = detail.state !== "exited" && detail.state !== "signed_out" && b.sessionId ? b.sessionId : undefined;
+        const followTerm = detail.state === "exited" ? follows.get(b.key) : undefined;
+        const followAgent = followTerm ? (followTerm.agent ?? followTerm.card?.agent) : undefined;
+        const follow: RemoteSeatFollowReport | undefined = followTerm
+          ? {
+            terminal: followTerm.id,
+            ...(followAgent ? { agent: followAgent } : {}),
+            ...(followTerm.sessionId ? { sessionId: followTerm.sessionId } : {}),
+            ...this.liveDetailOf(b, followTerm.id, followTerm),
+          }
+          : undefined;
+        states.push({
+          roomId: b.roomId,
+          member: b.member,
+          leaseEpoch: b.leaseEpoch,
+          ...detail,
+          ...(liveSid ? { sessionId: liveSid } : {}),
+          ...(follow ? { follow } : {}),
+        });
       }
     }
     const hbSeq = this.nextOpSeq(`__hb:${hostPeer.fingerprint}`);
-    const res = await this.o.transport.json(hostPeer, "POST", "/rooms/federation/reconcile", { hbSeq, states }, 8_000);
+    const res = await this.o.transport.json(hostPeer, "POST", "/rooms/federation/reconcile", { hbSeq, followCapable: true, states }, 8_000);
     if (res.status !== 200 || res.body.ok !== true || !Array.isArray(res.body.bindings)) {
       throw new Error(`reconcile failed (${res.status})`);
     }
-    const auth = new Map<string, { leaseEpoch: number; terminal: string; handle: string; roomName: string; contentRev: number; deleteRev: number; clearedSeq: number }>();
+    const auth = new Map<string, { leaseEpoch: number; terminal: string; handle: string; roomName: string; agent: string; sessionId: string; contentRev: number; deleteRev: number; clearedSeq: number }>();
     for (const raw of res.body.bindings as Record<string, unknown>[]) {
       if (typeof raw?.roomId === "string" && typeof raw?.member === "string" && typeof raw?.leaseEpoch === "number") {
         auth.set(this.bindingKey(hostPeer.fingerprint, raw.roomId, raw.member), {
@@ -2240,6 +2701,8 @@ export class FederationPeer {
           terminal: typeof raw.terminal === "string" ? raw.terminal : "",
           handle: typeof raw.handle === "string" ? raw.handle : "",
           roomName: typeof raw.roomName === "string" ? raw.roomName : "",
+          agent: typeof raw.agent === "string" ? raw.agent : "",
+          sessionId: typeof raw.sessionId === "string" ? raw.sessionId : "",
           contentRev: typeof raw.contentRev === "number" ? raw.contentRev : 0,
           deleteRev: typeof raw.deleteRev === "number" ? raw.deleteRev : 0,
           clearedSeq: typeof raw.clearedSeq === "number" ? raw.clearedSeq : 0,
@@ -2254,40 +2717,55 @@ export class FederationPeer {
       if (!b || b.leaseEpoch !== seenEpoch) continue;
       const hit = auth.get(b.key);
       if (hit && hit.leaseEpoch > b.leaseEpoch && hit.terminal && !this.isRevoked(b.hostFingerprint, b.roomId, b.member, hit.terminal, hit.leaseEpoch)) {
-        // Authoritative epoch upgrade (e.g. `Continue As` rebound on Host A while `/bind` dropped transiently; #6229):
-        // if the new terminal is alive on this peer, upgrade in-place instead of unbinding!
+        // Authoritative epoch upgrade (e.g. `Continue As` rebound on Host A while `/bind` dropped, or remote session
+        // follow accepted by Host A; #6229, #8300): upgrade in-place even if the new terminal already exited in-flight
+        // so the seat never gets permanently stranded as `offline`!
         const tInfo = this.o.terminalInfo(hit.terminal);
-        if (tInfo && tInfo.state !== "exited" && tInfo.state !== "signed_out") {
-          this.recordRevoked(b.hostFingerprint, b.roomId, b.member, b.terminal, b.leaseEpoch);
-          try { rmSync(this.inboxFile(b.key, b.leaseEpoch), { force: true }); } catch { /* absent */ }
-          const beforeTe = this.pendingTurnEnds.length;
-          this.pendingTurnEnds = this.pendingTurnEnds.filter((t) => !(t.bindingKey === b.key && t.leaseEpoch <= b.leaseEpoch));
-          if (this.pendingTurnEnds.length !== beforeTe) this.saveTurnEnds();
-          const beforePr = this.pendingReads.length;
-          this.pendingReads = this.pendingReads.filter((pr) => !(pr.bindingKey === b.key && pr.leaseEpoch <= b.leaseEpoch));
-          if (this.pendingReads.length !== beforePr) this.savePendingReads();
-          const { sessionId: _oldSid, ...baseB } = b;
-          const upgraded: RemoteBinding = {
-            ...baseB,
-            roomName: hit.roomName || b.roomName,
-            handle: hit.handle || b.handle,
-            leaseEpoch: hit.leaseEpoch,
-            terminal: hit.terminal,
-            ...(tInfo.sessionId ? { sessionId: tInfo.sessionId } : {}),
-            lastLeaseVerifiedAt: now,
-            contentRev: Math.max(b.contentRev, hit.contentRev),
-            deleteRev: Math.max(b.deleteRev ?? 0, hit.deleteRev),
-          };
-          this.bindings.set(b.key, upgraded);
-          if (hit.clearedSeq > upgraded.clearedSeq) this.advanceClearedSeq(upgraded, hit.clearedSeq);
-          continue;
-        }
+        const tAlive = Boolean(tInfo && tInfo.state !== "exited" && tInfo.state !== "signed_out");
+        this.recordRevoked(b.hostFingerprint, b.roomId, b.member, b.terminal, b.leaseEpoch);
+        try { rmSync(this.inboxFile(b.key, b.leaseEpoch), { force: true }); } catch { /* absent */ }
+        const beforeTe = this.pendingTurnEnds.length;
+        this.pendingTurnEnds = this.pendingTurnEnds.filter((t) => !(t.bindingKey === b.key && t.leaseEpoch <= b.leaseEpoch));
+        if (this.pendingTurnEnds.length !== beforeTe) this.saveTurnEnds();
+        const beforePr = this.pendingReads.length;
+        this.pendingReads = this.pendingReads.filter((pr) => !(pr.bindingKey === b.key && pr.leaseEpoch <= b.leaseEpoch));
+        if (this.pendingReads.length !== beforePr) this.savePendingReads();
+        const { sessionId: _oldSid, priorSessionId: _oldPrior, ...baseB } = b;
+        const nextAgent = tInfo?.agent ?? tInfo?.card?.agent ?? (hit.agent || b.agent);
+        // On a live terminal whose own sessionId has not yet been reported (e.g. Claude resume before SessionStart),
+        // leave `sessionId` unset so the first observed ID pins cleanly without triggering a false session-swap refusal,
+        // while keeping `priorSessionId` solely as follow fallback if it exits before reporting!
+        const nextSessionId = tInfo?.sessionId || (!tAlive && hit.terminal === b.terminal ? b.sessionId : undefined);
+        const nextPriorSessionId = !nextSessionId
+          ? ((tInfo?.resumedFrom && !tInfo.forked ? tInfo.resumedFrom : undefined) || hit.sessionId || undefined)
+          : undefined;
+        const upgraded: RemoteBinding = {
+          ...baseB,
+          roomName: hit.roomName || b.roomName,
+          handle: hit.handle || b.handle,
+          leaseEpoch: hit.leaseEpoch,
+          terminal: hit.terminal,
+          ...(nextAgent ? { agent: nextAgent } : {}),
+          ...(nextSessionId ? { sessionId: nextSessionId } : {}),
+          ...(nextPriorSessionId ? { priorSessionId: nextPriorSessionId } : {}),
+          lastLeaseVerifiedAt: now,
+          contentRev: Math.max(b.contentRev, hit.contentRev),
+          deleteRev: Math.max(b.deleteRev ?? 0, hit.deleteRev),
+        };
+        this.bindings.set(b.key, upgraded);
+        if (hit.clearedSeq > upgraded.clearedSeq) this.advanceClearedSeq(upgraded, hit.clearedSeq);
+        continue;
       }
       if (!hit || hit.leaseEpoch !== b.leaseEpoch) {
         this.unbindLocal(b.hostFingerprint, b.hostNodeId, b.roomId, b.member, b.leaseEpoch);
         pruned++;
       } else {
         b.lastLeaseVerifiedAt = now;
+        if (!b.agent && hit.agent) b.agent = hit.agent;
+        if (!b.sessionId && !b.priorSessionId && hit.sessionId) {
+          const cur = this.o.terminalInfo(b.terminal);
+          if (!cur || cur.state === "exited") b.priorSessionId = hit.sessionId;
+        }
         if (hit.contentRev > b.contentRev) b.contentRev = hit.contentRev;
         if (hit.deleteRev > (b.deleteRev ?? 0)) b.deleteRev = hit.deleteRev;
         if (hit.clearedSeq > b.clearedSeq) {
