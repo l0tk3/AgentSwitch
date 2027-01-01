@@ -14,6 +14,8 @@ import com.agentswitch.android.platform.Notifier
 import com.agentswitch.kit.api.APIError
 import com.agentswitch.kit.api.AgentSwitchAPI
 import com.agentswitch.kit.connection.ConnectionState
+import com.agentswitch.kit.edge.EdgeActivityPillController
+import com.agentswitch.kit.edge.EdgeActivityPillState
 import com.agentswitch.kit.edge.EdgeCapabilities
 import com.agentswitch.kit.edge.EdgeCoordinator
 import com.agentswitch.kit.edge.EdgeDeviceInfo
@@ -126,6 +128,9 @@ class AndroidEdgeController(
     var snapshot: EdgeUiSnapshot by mutableStateOf(EdgeUiSnapshot())
         private set
     var tunnelSnapshot: EdgeTunnelSnapshot by mutableStateOf(EdgeTunnelSnapshot())
+        private set
+    /** Pure in-memory foreground Edge activity pill state (`#8338`, `#8342`); cleared on lock/background/switch/disable. */
+    var activityPill: EdgeActivityPillState? by mutableStateOf(null)
         private set
     var activeApproval: EdgePendingJob? by mutableStateOf(null)
     var verifiedIdentities: Map<String, String> by mutableStateOf(emptyMap())
@@ -262,6 +267,17 @@ class AndroidEdgeController(
         )
     }
 
+    /** Strictly in-memory foreground activity pill state machine (`#8338`, `#8342`). */
+    internal val activityPillController: EdgeActivityPillController = EdgeActivityPillController(
+        scope = scope,
+        nowMs = nowMs,
+        onStateChanged = { next -> activityPill = next },
+    )
+
+    fun dismissActivityPill() {
+        activityPillController.dismiss()
+    }
+
     val coordinator: EdgeCoordinator = EdgeCoordinator(
         store = store,
         networkProvider = { networkProviderOverride?.invoke() ?: network?.currentBinding() },
@@ -291,7 +307,13 @@ class AndroidEdgeController(
             }
         },
         onTunnelSessionInvalidated = { reason ->
+            activityPillController.reset()
             tunnelManager.closeAll(reason, notifyServer = false)
+        },
+        onActivityEvent = { event ->
+            if (isForeground && isAppUnlocked && isDeviceUnlocked && enabled) {
+                activityPillController.onEvent(event, nodeName = activeNodeName)
+            }
         },
         onStateChanged = { next ->
             snapshot = next
@@ -344,6 +366,7 @@ class AndroidEdgeController(
             unsupportedMobileApi = null
             revokedMobileApi = null
             if (!on) {
+                activityPillController.reset()
                 tunnelManager.closeAll("edge_disabled", notifyServer = true)
                 stopStream()
                 network?.stopMonitoring()
@@ -365,6 +388,11 @@ class AndroidEdgeController(
             writeSetting(KEY_NODE_ALLOW_LIST, EdgeNodeAllowList.encode(next))
         }
         // Increment node purge epoch synchronously BEFORE deleting files so late in-flight callbacks cannot write back (#7239).
+        if (activeNodeFingerprint?.let(EdgeNodeAllowList::normalizeFingerprint) == norm ||
+            currentMacFp?.let(EdgeNodeAllowList::normalizeFingerprint) == norm
+        ) {
+            activityPillController.reset()
+        }
         tunnelManager.closeForNode(norm, reason = "node_forgotten")
         val purgeGen = coordinator.purgeNodeNow(norm)
         if (activeNodeFingerprint?.let(EdgeNodeAllowList::normalizeFingerprint) == norm ||
@@ -413,6 +441,7 @@ class AndroidEdgeController(
         val switchedNode = (prevNormFp != null && nextNormFp != prevNormFp) ||
             (activeNodeDeviceId != null && nextDeviceId != activeNodeDeviceId)
         if (switchedNode) {
+            activityPillController.reset()
             tunnelManager.closeAll("node_switched", notifyServer = true)
             disabledByMac = false
             unsupportedMobileApi = null
@@ -443,7 +472,11 @@ class AndroidEdgeController(
         // Synchronously gate jump tunnels BEFORE async coordinator updates so lock/background/OFF closes non-opted-in sockets immediately (§1.2).
         tunnelManager.onGateChanged(gate)
         if (!connected || api == null) {
+            activityPillController.reset()
             tunnelManager.closeAll("disconnected", notifyServer = false)
+        }
+        if (!nodeAllowed || !isForeground || !isAppUnlocked || !deviceUnlocked) {
+            activityPillController.reset()
         }
         scope.launch { coordinator.updateGate(gate) }
 
@@ -950,6 +983,40 @@ class AndroidEdgeController(
             "edgetunnelapproval" -> EdgeTunnelSnapshot(pendingApproval = DemoEdge.pendingTunnel)
             "edgetunnelactive" -> EdgeTunnelSnapshot(activeTunnels = listOf(DemoEdge.activeTunnel))
             else -> EdgeTunnelSnapshot()
+        }
+        activityPill = when (screen) {
+            "edgepillrunning" -> EdgeActivityPillState(
+                phase = com.agentswitch.kit.edge.EdgePillPhase.RUNNING,
+                nodeName = "Mac mini",
+                capabilityShort = "tcp_batch",
+                batchCount = 1,
+                startedAtMs = System.currentTimeMillis() - 400L,
+            )
+            "edgepillmulti" -> EdgeActivityPillState(
+                phase = com.agentswitch.kit.edge.EdgePillPhase.RUNNING,
+                nodeName = "Mac mini",
+                capabilityShort = "tcp_batch",
+                batchCount = 2,
+                startedAtMs = System.currentTimeMillis() - 600L,
+            )
+            "edgepilldone" -> EdgeActivityPillState(
+                phase = com.agentswitch.kit.edge.EdgePillPhase.DONE,
+                nodeName = "Mac mini",
+                capabilityShort = "net.path",
+                batchCount = 1,
+                startedAtMs = System.currentTimeMillis() - 1_500L,
+                durationMs = 14L,
+            )
+            "edgepillblocked" -> EdgeActivityPillState(
+                phase = com.agentswitch.kit.edge.EdgePillPhase.BLOCKED,
+                nodeName = "Mac mini",
+                capabilityShort = "net.http",
+                batchCount = 1,
+                startedAtMs = System.currentTimeMillis() - 1_500L,
+                durationMs = 12L,
+                blockTag = "SSRF",
+            )
+            else -> null
         }
     }
 

@@ -919,6 +919,7 @@ fun EdgeActiveTunnelBanner(
     onStopOne: (String) -> Unit,
     onStopAll: () -> Unit,
     modifier: Modifier = Modifier,
+    applyStatusBarsPadding: Boolean = true,
 ) {
     if (tunnels.isEmpty()) return
     val classic = LocalLook.current.isClassic
@@ -928,8 +929,8 @@ fun EdgeActiveTunnelBanner(
     Box(
         modifier
             .fillMaxWidth()
-            .statusBarsPadding()
-            .padding(start = 16.dp, end = 16.dp, top = 6.dp),
+            .then(if (applyStatusBarsPadding) Modifier.statusBarsPadding().padding(top = 6.dp) else Modifier)
+            .padding(horizontal = 16.dp),
         contentAlignment = Alignment.TopCenter,
     ) {
         Box(Modifier.widthIn(max = 480.dp)) {

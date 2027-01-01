@@ -94,6 +94,7 @@ class EdgeCoordinator(
     private val deviceInfoProvider: () -> EdgeDeviceInfo? = { null },
     private val onTunnelStreamEvent: (suspend (AgentSwitchAPI, EdgePartitionKey, EdgeStreamEvent) -> Unit)? = null,
     private val onTunnelSessionInvalidated: ((String) -> Unit)? = null,
+    private val onActivityEvent: (EdgeActivityEvent) -> Unit = {},
     private val onStateChanged: (EdgeUiSnapshot) -> Unit = {},
 ) {
     private val mutex = Mutex()
@@ -3068,6 +3069,31 @@ class EdgeCoordinator(
         // Only trust local approval/grant `snapshot.allowApprovedPrivate` (NEVER remote `job.allowApprovedPrivate`; #6804).
         val allowPrivate = allowPrivateForTarget(snapshot.targetOrigin, explicitlyApproved = snapshot.allowApprovedPrivate == true)
         var fieldIoEntered = false
+        var activityFinished = false
+        fun emitActivityFinished(outcome: EdgeActivityOutcome, errorCode: String? = null) {
+            if (activityFinished) return
+            activityFinished = true
+            runCatching {
+                onActivityEvent(
+                    EdgeActivityEvent.Finished(
+                        jobId = job.jobId,
+                        capabilityId = job.capabilityId,
+                        outcome = outcome,
+                        errorCode = errorCode,
+                        atMs = nowMs(),
+                    ),
+                )
+            }
+        }
+        runCatching {
+            onActivityEvent(
+                EdgeActivityEvent.Started(
+                    jobId = job.jobId,
+                    capabilityId = job.capabilityId,
+                    atMs = nowMs(),
+                ),
+            )
+        }
 
         try {
             assertCredentialAllowedForCapability(job.capabilityId, job.credentialRef, job.credentialVersion)
@@ -3263,12 +3289,14 @@ class EdgeCoordinator(
                 ),
                 expectedPurgeGen = pinned.nodePurgeGen,
             )
+            emitActivityFinished(EdgeActivityOutcome.SUCCEEDED)
         } catch (e: CancellationException) {
             if (nodePurgeCount(key.nodeFingerprint) == pinned.nodePurgeGen) {
                 val isCanceled = job.jobId in store.load(key).canceledJobIds
                 val isWrite = job.risk == EdgeRiskLevel.MUTATING ||
                     (job.capabilityId == EdgeCapabilities.MOBILE_NET_HTTP && job.method?.uppercase() !in setOf("GET", "HEAD"))
                 if (isCanceled) {
+                    emitActivityFinished(EdgeActivityOutcome.CANCELED, EdgeErrorCode.EDGE_DENIED.wire)
                     withContext(NonCancellable) {
                         submitAndPersistResult(
                             api,
@@ -3283,6 +3311,7 @@ class EdgeCoordinator(
                         )
                     }
                 } else if ((pinned.autoApproved || job.capabilityId in EdgeCapabilities.NON_GRANTABLE_CAPABILITIES) && gateGeneration.get() != pinned.gateGeneration) {
+                    emitActivityFinished(EdgeActivityOutcome.BLOCKED, EdgeErrorCode.EDGE_DENIED.wire)
                     withContext(NonCancellable) {
                         submitAndPersistResult(
                             api,
@@ -3298,9 +3327,13 @@ class EdgeCoordinator(
                     }
                 }
             }
+            emitActivityFinished(EdgeActivityOutcome.CANCELED)
             throw e
         } catch (e: EdgeException) {
-            if (nodePurgeCount(key.nodeFingerprint) != pinned.nodePurgeGen) return
+            if (nodePurgeCount(key.nodeFingerprint) != pinned.nodePurgeGen) {
+                emitActivityFinished(EdgeActivityOutcome.CANCELED)
+                return
+            }
             val isCanceled = job.jobId in store.load(key).canceledJobIds
             val isWrite = job.risk == EdgeRiskLevel.MUTATING ||
                 (job.capabilityId == EdgeCapabilities.MOBILE_NET_HTTP && job.method?.uppercase() !in setOf("GET", "HEAD"))
@@ -3310,6 +3343,10 @@ class EdgeCoordinator(
                 isCanceled -> "canceled"
                 else -> "failed"
             }
+            emitActivityFinished(
+                outcome = EdgeActivityPillController.classifyOutcome(finalState, e.code.wire),
+                errorCode = e.code.wire,
+            )
             // Report `unreachable` ONLY when bound field network is still alive (!isLost) and DNS/TCP/TLS/HTTP failed (#6742).
             val unreachableReport = if (
                 pinned.requireNetwork &&
@@ -3335,7 +3372,11 @@ class EdgeCoordinator(
                 expectedPurgeGen = pinned.nodePurgeGen,
             )
         } catch (_: Exception) {
-            if (nodePurgeCount(key.nodeFingerprint) != pinned.nodePurgeGen) return
+            if (nodePurgeCount(key.nodeFingerprint) != pinned.nodePurgeGen) {
+                emitActivityFinished(EdgeActivityOutcome.CANCELED)
+                return
+            }
+            emitActivityFinished(EdgeActivityOutcome.FAILED, EdgeErrorCode.EDGE_INTERNAL_ERROR.wire)
             submitAndPersistResult(
                 api,
                 key,
@@ -3348,6 +3389,7 @@ class EdgeCoordinator(
                 expectedPurgeGen = pinned.nodePurgeGen,
             )
         } finally {
+            emitActivityFinished(EdgeActivityOutcome.CANCELED)
             withContext(NonCancellable) {
                 mutex.withLock {
                     runningJobs.remove(key to job.jobId)

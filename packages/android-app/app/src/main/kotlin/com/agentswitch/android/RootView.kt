@@ -24,8 +24,15 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.unit.dp
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
@@ -213,13 +220,41 @@ fun RootView(model: AppModel, settings: AppSettings) {
                         Pages(nav)
                         // A tapped link's page, over where the link was (LinkOpener).
                         model.linkedPage?.let { tab -> key(tab.id) { LinkedPage(tab) } }
-                        // Active jump tunnel banner showing total count, per-tunnel Stop, and Stop All (Edge v1b §1.1, #7942 ②).
-                        if (model.isPaired && !lock.locked && model.edge.tunnelSnapshot.activeTunnels.isNotEmpty()) {
-                            com.agentswitch.android.edge.EdgeActiveTunnelBanner(
-                                tunnels = model.edge.tunnelSnapshot.activeTunnels,
-                                onStopOne = { id -> model.edge.stopTunnel(id) },
-                                onStopAll = { model.edge.stopAllTunnels() },
-                            )
+                        // Top floating Edge overlays: active jump tunnel banner + Plan A Edge activity pill stacked
+                        // safely below status bar with zero layout shift and zero mutual overlap (#7942 ②, #8342).
+                        if (model.isPaired && !lock.locked) {
+                            Column(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .statusBarsPadding()
+                                    .padding(top = 6.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                if (model.edge.tunnelSnapshot.activeTunnels.isNotEmpty()) {
+                                    com.agentswitch.android.edge.EdgeActiveTunnelBanner(
+                                        tunnels = model.edge.tunnelSnapshot.activeTunnels,
+                                        onStopOne = { id -> model.edge.stopTunnel(id) },
+                                        onStopAll = { model.edge.stopAllTunnels() },
+                                        applyStatusBarsPadding = false,
+                                    )
+                                }
+                                com.agentswitch.android.edge.EdgeActivityPill(
+                                    state = model.edge.activityPill,
+                                    onClick = {
+                                        model.edge.dismissActivityPill()
+                                        if (nav.top?.key != "edge-tools") {
+                                            nav.push("edge-tools") {
+                                                com.agentswitch.android.edge.EdgeSettingsPage(
+                                                    onOpenApproval = { job -> model.edge.activeApproval = job },
+                                                    onOpenRemoteLocalApproval = { item -> model.edge.openRemoteLocalApproval(item) },
+                                                )
+                                            }
+                                        }
+                                    },
+                                    onDismiss = { model.edge.dismissActivityPill() },
+                                )
+                            }
                         }
                         // What the app says in passing, over all of them; the pairing page shows it itself.
                         if (model.isPaired) model.banner?.let { BannerStrip(it) { model.banner = null } }
