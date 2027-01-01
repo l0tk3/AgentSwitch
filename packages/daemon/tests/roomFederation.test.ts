@@ -2884,5 +2884,66 @@ describe("cross-node room federation & weak-network chaos (#6064)", () => {
       expect(seAfterSpoof.was?.agent).toBe("codex");
       lab.m.hostA.close();
     }
+
+    // 10. #8317 ①② & #8318 regressions:
+    // (a) Unpinned `resumedFrom` terminal that acquires its first real ID ("s2") and exits BEFORE reconcile MUST prefer
+    //     "s2" over `priorSessionId` ("s1"), following "s2" (never mis-following "s1" when only "s1" is running);
+    for (const variant of ["silent", "exited", "exited-only-old"] as const) {
+      const lab = makeFollowLab();
+      const nodeId = lab.m.pair.peerBOnA.id;
+      const w = { agent: "codex", name: "worker", cwd: "/p", model: null, profile: null };
+      const room = lab.m.a.store.create({ name: `pin8317-a-${variant}` });
+      lab.terms.set("old", { agent: "codex", state: "idle", sessionId: "s1" });
+      const seat = await lab.m.hostA.seatRemoteMember(room.id, { nodeId, terminal: "old", was: w });
+      lab.terms.delete("old");
+      await lab.peer.reconcileWithHost(lab.m.pair.peerAOnB);
+      lab.terms.set("mid", { agent: "codex", state: "idle", sessionId: null, resumedFrom: "s1", forked: false });
+      await lab.peer.reconcileWithHost(lab.m.pair.peerAOnB);
+      lab.terms.set("mid", { agent: "codex", state: "exited", sessionId: variant === "silent" ? null : "s2", resumedFrom: "s1", forked: false });
+      lab.terms.set("r-old", { agent: "codex", state: "idle", sessionId: "s1" });
+      if (variant !== "exited-only-old") lab.terms.set("r-new", { agent: "codex", state: "idle", sessionId: "s2" });
+      await lab.peer.reconcileWithHost(lab.m.pair.peerAOnB);
+      const cur = lab.m.a.store.remoteSeats(room.id).find((x) => x.seat.member === seat.member)!.seat.remote;
+      expect(cur.terminal).toBe(variant === "silent" ? "r-old" : variant === "exited-only-old" ? "mid" : "r-new");
+      lab.m.hostA.close();
+    }
+
+    // (b) Unpinned `resumedFrom` follow blocks handoff AND RPC until Host A approves first real sessionId:
+    //     if first real ID belongs to a departed member ("s2") — arriving during reconcile, after reconcile, before
+    //     second reconcile (direct pump/RPC), or after restart — delivery & RPC stay blocked; unowned ("s3") succeeds!
+    for (const when of ["during", "after", "before-second-reconcile", "after-restart", "unowned"] as const) {
+      const lab = makeFollowLab();
+      const nodeId = lab.m.pair.peerBOnA.id;
+      const w = { agent: "codex", name: "worker", cwd: "/p", model: null, profile: null };
+      const room = lab.m.a.store.create({ name: `pin8317-b-${when}` });
+      lab.terms.set("old", { agent: "codex", state: "idle", sessionId: "s1" });
+      const seat = await lab.m.hostA.seatRemoteMember(room.id, { nodeId, terminal: "old", was: w });
+      const key = lab.peer.listBindings("old")[0]!.key;
+      lab.terms.set("prev", { agent: "codex", state: "idle", sessionId: "s2" });
+      const dep = await lab.m.hostA.seatRemoteMember(room.id, { nodeId, terminal: "prev", was: { ...w, name: "other" } });
+      await lab.m.hostA.unseatRemote(room.id, dep.handle);
+      lab.terms.delete("prev");
+      lab.terms.delete("old");
+      await lab.peer.reconcileWithHost(lab.m.pair.peerAOnB);
+      lab.m.a.store.post(room.id, { from: "you", text: `@${seat.handle} check-8317` });
+      const actual: PeerTerminalInfo = { agent: "codex", state: "idle", sessionId: when === "unowned" ? "s3" : "s2", resumedFrom: "s1", forked: false };
+      lab.terms.set("new", { ...actual, sessionId: null });
+      const origB = lab.m.transportB.json;
+      lab.m.transportB.json = async (...args) => {
+        const res = await origB(...args);
+        if (args[2].endsWith("/reconcile") && when === "during") lab.terms.set("new", actual);
+        return res;
+      };
+      await lab.peer.reconcileWithHost(lab.m.pair.peerAOnB);
+      if (when === "after-restart") lab.restartPeer();
+      lab.terms.set("new", actual);
+      if (when !== "before-second-reconcile") await lab.peer.reconcileWithHost(lab.m.pair.peerAOnB);
+      await lab.m.hostA.deliverSeatOnce(room.id, seat.member, 2);
+      await lab.peer.pumpInbox(key);
+      const rpc = await lab.peer.callRpc(key, "room_post", { text: "post-8317" });
+      const allowed = when === "unowned";
+      expect({ delivered: lab.m.b.deliveredPrompts.length, posted: rpc.ok }).toEqual({ delivered: allowed ? 1 : 0, posted: allowed });
+      lab.m.hostA.close();
+    }
   });
 });
