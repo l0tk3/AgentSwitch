@@ -82,7 +82,7 @@ final class SubagentRecordModel {
     /// True when the daemon answered 404 for the sub-agent record route (older Mac predating v1.6.0, `#5968`).
     private(set) var notFound = false
     var error: String?
-    @ObservationIgnored private var cursor: Int64 = 0
+    @ObservationIgnored private var pages = RecordPageState()
     @ObservationIgnored private var harness = ""
     @ObservationIgnored private var sessionId = ""
     @ObservationIgnored private var subagentId = ""
@@ -98,12 +98,12 @@ final class SubagentRecordModel {
         sessionId = session
         self.subagentId = subagentId
         subagent = seed
+        pages.reset()
         items = []
         plan = []
         more = false
-        cursor = 0
         loaded = false
-        loadingEarlier = false
+        loadingEarlier = pages.loadingEarlier
         notFound = false
         error = nil
     }
@@ -152,22 +152,31 @@ final class SubagentRecordModel {
     }
 
     func earlier(_ api: AgentSwitchAPI?) async {
-        guard let api, !subagentId.isEmpty, !sessionId.isEmpty, more, !loadingEarlier else { return }
+        guard let api, !subagentId.isEmpty, !sessionId.isEmpty, let ticket = pages.beginEarlier() else { return }
         let gen = gate.generation
         let targetHarness = harness
         let targetSession = sessionId
         let targetSub = subagentId
-        loadingEarlier = true
-        defer { if gate.isCurrent(gen) { loadingEarlier = false } }
+        loadingEarlier = pages.loadingEarlier
+        defer {
+            if gate.isCurrent(gen) {
+                pages.finishEarlier(ticket)
+                loadingEarlier = pages.loadingEarlier
+            }
+        }
         do {
-            let page = try await api.subagentRecord(harness: targetHarness, id: targetSession, subId: targetSub, limit: 80, before: cursor)
+            let page = try await api.subagentRecord(harness: targetHarness, id: targetSession, subId: targetSub, limit: 80, before: ticket.before)
             guard gate.isCurrent(gen) else { return }
-            let known = Set(items.map(\.id))
-            items = page.items.filter { !known.contains($0.id) } + items
-            cursor = page.cursor
-            more = page.more
+            if pages.applyEarlier(items: page.items, cursor: page.cursor, more: page.more, ticket: ticket) {
+                items = pages.items
+                more = pages.more
+            }
+        } catch is CancellationError {
+            return
         } catch {
-            if gate.isCurrent(gen) { self.error = error.localizedDescription }
+            if gate.isCurrent(gen), pages.shouldReportEarlierError(for: ticket) {
+                self.error = error.localizedDescription
+            }
         }
     }
 
@@ -175,13 +184,9 @@ final class SubagentRecordModel {
         subagent = page.subagent
         plan = page.plan
         defer { loaded = true }
-        guard let first = page.items.first?.offset, let earliest = items.first?.offset, earliest < first,
-              let last = items.last(where: { $0.offset != nil })?.offset, last >= first else {
-            items = page.items
-            cursor = page.cursor
-            more = page.more
-            return
-        }
-        items = items.filter { ($0.offset ?? .max) < first } + page.items
+        _ = pages.takeTail(items: page.items, cursor: page.cursor, more: page.more)
+        items = pages.items
+        more = pages.more
+        loadingEarlier = pages.loadingEarlier
     }
 }

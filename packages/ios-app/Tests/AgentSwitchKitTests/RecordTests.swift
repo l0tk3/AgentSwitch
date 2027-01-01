@@ -911,4 +911,155 @@ final class RecordTests: XCTestCase {
             ["run-a", "child-1"]
         )
     }
+
+    func testRecordPageStateDropsLateEarlierAfterRewindAndAllowsNormalOrderAndOverlap() throws {
+        func makeItems(_ range: Range<Int>) -> [RecordItem] {
+            range.map { idx in
+                RecordItem(id: "\(idx)", kind: .user, at: Int64(1_000 + idx), text: "item-\(idx)")
+            }
+        }
+
+        let oldTail = makeItems(140..<200)
+        let oldEarlier = makeItems(60..<140)
+        let rewoundTail = makeItems(0..<20)
+
+        // 1) Late `earlier()` race (#8141/#8147): 200 -> old tail 140..199 -> earlier(before: 140) in flight ->
+        //    /rewind shrinks to 20 items 0..19 arrives FIRST -> stale earlier(60..139) arrives LATE -> discarded!
+        var lateState = RecordPageState()
+        XCTAssertTrue(lateState.takeTail(items: oldTail, cursor: 140, more: true))
+        let epochAfterInitial = lateState.pageEpoch
+        let staleTicket = try XCTUnwrap(lateState.beginEarlier())
+        XCTAssertEqual(staleTicket.pageEpoch, epochAfterInitial)
+        XCTAssertEqual(staleTicket.before, 140)
+        XCTAssertTrue(lateState.loadingEarlier)
+
+        // Rewind shrinks to 20 items (full replacement increments pageEpoch, resets loadingEarlier, sets more=false)
+        XCTAssertTrue(lateState.takeTail(items: rewoundTail, cursor: 0, more: false))
+        XCTAssertGreaterThan(lateState.pageEpoch, epochAfterInitial)
+        XCTAssertFalse(lateState.loadingEarlier)
+        XCTAssertEqual(lateState.items.count, 20)
+        XCTAssertEqual(lateState.items.first?.text, "item-0")
+        XCTAssertFalse(lateState.more)
+        XCTAssertEqual(lateState.cursor, 0)
+
+        // Late earlier(60..139) arrives after rewind -> MUST be discarded; no resurrected items, more stays false, no error
+        XCTAssertFalse(lateState.applyEarlier(items: oldEarlier, cursor: 60, more: true, ticket: staleTicket))
+        XCTAssertFalse(lateState.shouldReportEarlierError(for: staleTicket))
+        lateState.finishEarlier(staleTicket)
+        XCTAssertFalse(lateState.loadingEarlier)
+        XCTAssertEqual(lateState.items.count, 20)
+        XCTAssertEqual(lateState.items.first?.text, "item-0")
+        XCTAssertEqual(lateState.items.last?.text, "item-19")
+        XCTAssertFalse(lateState.more)
+        XCTAssertEqual(lateState.cursor, 0)
+        XCTAssertNil(lateState.beginEarlier())
+
+        // 2) Reverse / normal order control: earlier(60..139) arrives BEFORE /rewind tail 0..19
+        var normalState = RecordPageState()
+        XCTAssertTrue(normalState.takeTail(items: oldTail, cursor: 140, more: true))
+        let normalTicket = try XCTUnwrap(normalState.beginEarlier())
+        XCTAssertTrue(normalState.applyEarlier(items: oldEarlier, cursor: 60, more: true, ticket: normalTicket))
+        normalState.finishEarlier(normalTicket)
+        XCTAssertFalse(normalState.loadingEarlier)
+        XCTAssertEqual(normalState.items.count, 140)
+        XCTAssertEqual(normalState.items.first?.text, "item-60")
+        XCTAssertEqual(normalState.cursor, 60)
+        XCTAssertTrue(normalState.more)
+
+        XCTAssertTrue(normalState.takeTail(items: rewoundTail, cursor: 0, more: false))
+        XCTAssertEqual(normalState.items.count, 20)
+        XCTAssertEqual(normalState.items.first?.text, "item-0")
+        XCTAssertEqual(normalState.cursor, 0)
+        XCTAssertFalse(normalState.more)
+
+        // 3) Overlapping live tail growth while `earlier()` is in flight MUST preserve pageEpoch & allow earlier merge (#8154)
+        var overlapState = RecordPageState()
+        XCTAssertTrue(overlapState.takeTail(items: oldTail, cursor: 140, more: true))
+        let t1 = try XCTUnwrap(overlapState.beginEarlier())
+        XCTAssertTrue(overlapState.applyEarlier(items: oldEarlier, cursor: 60, more: true, ticket: t1))
+        overlapState.finishEarlier(t1)
+        let epochBeforeOverlap = overlapState.pageEpoch
+        let t2 = try XCTUnwrap(overlapState.beginEarlier())
+        XCTAssertEqual(t2.before, 60)
+        XCTAssertTrue(overlapState.loadingEarlier)
+
+        let grownTail = makeItems(145..<206)
+        XCTAssertFalse(overlapState.takeTail(items: grownTail, cursor: 145, more: true), "Overlapping tail must merge, not replace")
+        XCTAssertEqual(overlapState.pageEpoch, epochBeforeOverlap)
+        XCTAssertTrue(overlapState.loadingEarlier)
+        XCTAssertEqual(overlapState.cursor, 60)
+        XCTAssertTrue(overlapState.applyEarlier(items: makeItems(0..<60), cursor: 0, more: false, ticket: t2))
+        overlapState.finishEarlier(t2)
+        XCTAssertFalse(overlapState.loadingEarlier)
+        XCTAssertEqual(overlapState.items.count, 206)
+        XCTAssertEqual(overlapState.items.first?.text, "item-0")
+        XCTAssertEqual(overlapState.items.last?.text, "item-205")
+        XCTAssertFalse(overlapState.more)
+        XCTAssertEqual(overlapState.cursor, 0)
+
+        // 4) Same-cursor return control (#8156): old earlier(C=140) in flight -> rewind to 20 -> regrow back to cursor C=140 ->
+        //    new earlier(C=140) in flight -> stale old earlier(140) succeeds OR fails MUST NOT touch items/more/cursor/error
+        //    and MUST NOT clear new earlier's loadingEarlier; new earlier(140) merges strictly ONCE!
+        var sameCursor = RecordPageState()
+        XCTAssertTrue(sameCursor.takeTail(items: oldTail, cursor: 140, more: true))
+        let oldTicketC = try XCTUnwrap(sameCursor.beginEarlier())
+        XCTAssertTrue(sameCursor.loadingEarlier)
+
+        // Rewind to 20 items -> full replacement resets loadingEarlier
+        XCTAssertTrue(sameCursor.takeTail(items: rewoundTail, cursor: 0, more: false))
+        XCTAssertFalse(sameCursor.loadingEarlier)
+
+        // Regrow back to tail starting at same cursor C=140 (different rewritten items)
+        let regrownTail = (140..<200).map { idx in
+            RecordItem(id: "\(idx)", kind: .user, at: Int64(9_000 + idx), text: "new-item-\(idx)")
+        }
+        let regrownEarlier = (60..<140).map { idx in
+            RecordItem(id: "\(idx)", kind: .user, at: Int64(9_000 + idx), text: "new-item-\(idx)")
+        }
+        XCTAssertTrue(sameCursor.takeTail(items: regrownTail, cursor: 140, more: true))
+        let newTicketC = try XCTUnwrap(sameCursor.beginEarlier())
+        XCTAssertEqual(newTicketC.before, 140)
+        XCTAssertNotEqual(newTicketC.pageEpoch, oldTicketC.pageEpoch)
+        XCTAssertNotEqual(newTicketC.requestToken, oldTicketC.requestToken)
+        XCTAssertTrue(sameCursor.loadingEarlier)
+
+        // Stale old earlier(140) finishes (either success OR error) while new earlier(140) is still in flight
+        XCTAssertFalse(sameCursor.applyEarlier(items: oldEarlier, cursor: 60, more: true, ticket: oldTicketC))
+        XCTAssertFalse(sameCursor.shouldReportEarlierError(for: oldTicketC))
+        sameCursor.finishEarlier(oldTicketC)
+        XCTAssertTrue(sameCursor.loadingEarlier, "Stale old earlier(C) MUST NOT prematurely clear new earlier(C)'s loadingEarlier")
+        XCTAssertEqual(sameCursor.items.count, 60)
+        XCTAssertEqual(sameCursor.items.first?.text, "new-item-140")
+        XCTAssertEqual(sameCursor.cursor, 140)
+        XCTAssertTrue(sameCursor.more)
+
+        // New earlier(140) returns -> merges strictly ONCE and restores loadingEarlier = false
+        XCTAssertTrue(sameCursor.applyEarlier(items: regrownEarlier, cursor: 60, more: true, ticket: newTicketC))
+        XCTAssertTrue(sameCursor.shouldReportEarlierError(for: newTicketC) == false) // cursor moved from 140 -> 60
+        sameCursor.finishEarlier(newTicketC)
+        XCTAssertFalse(sameCursor.loadingEarlier)
+        XCTAssertEqual(sameCursor.items.count, 140)
+        XCTAssertEqual(sameCursor.items.first?.text, "new-item-60")
+        XCTAssertEqual(sameCursor.cursor, 60)
+        XCTAssertTrue(sameCursor.more)
+
+        // 5) Session switch / reset() AND cursor mismatch both reject stale earlier tickets & errors
+        var resetState = RecordPageState()
+        XCTAssertTrue(resetState.takeTail(items: oldTail, cursor: 140, more: true))
+        let beforeResetTicket = try XCTUnwrap(resetState.beginEarlier())
+        let wrongCursorTicket = RecordPageState.EarlierTicket(
+            pageEpoch: beforeResetTicket.pageEpoch,
+            before: 999,
+            requestToken: beforeResetTicket.requestToken
+        )
+        XCTAssertFalse(resetState.applyEarlier(items: oldEarlier, cursor: 60, more: true, ticket: wrongCursorTicket))
+        XCTAssertFalse(resetState.shouldReportEarlierError(for: wrongCursorTicket))
+        resetState.reset()
+        XCTAssertFalse(resetState.loadingEarlier)
+        XCTAssertFalse(resetState.applyEarlier(items: oldEarlier, cursor: 60, more: true, ticket: beforeResetTicket))
+        XCTAssertFalse(resetState.shouldReportEarlierError(for: beforeResetTicket))
+        resetState.finishEarlier(beforeResetTicket)
+        XCTAssertTrue(resetState.items.isEmpty)
+        XCTAssertFalse(resetState.more)
+    }
 }

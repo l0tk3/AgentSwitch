@@ -746,3 +746,101 @@ public struct SubagentRecord: Decodable, Sendable, Hashable {
         mode = try? c.decodeIfPresent(String.self, forKey: .mode)
     }
 }
+
+/// Paged record window with monotonic `pageEpoch` and per-request `requestToken` protecting in-flight
+/// `earlier(before:)` calls against concurrent tail-page full replacement (e.g. `/rewind` shrinking 200 items to 20),
+/// same-cursor re-growth (`C -> 20 -> C`), or session reset (`#8141`/`#8147`/`#8154`/`#8156`).
+public struct RecordPageState: Sendable, Equatable {
+    public struct EarlierTicket: Sendable, Equatable {
+        public let pageEpoch: UInt64
+        public let before: Int64
+        public let requestToken: UInt64
+
+        public init(pageEpoch: UInt64, before: Int64, requestToken: UInt64) {
+            self.pageEpoch = pageEpoch
+            self.before = before
+            self.requestToken = requestToken
+        }
+    }
+
+    public private(set) var items: [RecordItem] = []
+    public private(set) var cursor: Int64 = 0
+    public private(set) var more: Bool = false
+    public private(set) var loadingEarlier: Bool = false
+    /// Monotonic epoch incremented on `reset()` and on every tail-page full replacement (`replaced == true`).
+    public private(set) var pageEpoch: UInt64 = 0
+    private var earlierToken: UInt64 = 0
+
+    public init() {}
+
+    /// Resets held items/cursor/more on session switch or clear, increments `pageEpoch`, and invalidates any in-flight `earlier()`.
+    public mutating func reset() {
+        items = []
+        cursor = 0
+        more = false
+        pageEpoch &+= 1
+        earlierToken &+= 1
+        loadingEarlier = false
+    }
+
+    /// Starts an `earlier()` fetch and captures `(pageEpoch, before: cursor, requestToken)`.
+    /// Returns `nil` when `more == false` or another current `earlier()` fetch is already in flight.
+    public mutating func beginEarlier() -> EarlierTicket? {
+        guard more, !loadingEarlier else { return nil }
+        earlierToken &+= 1
+        loadingEarlier = true
+        return EarlierTicket(pageEpoch: pageEpoch, before: cursor, requestToken: earlierToken)
+    }
+
+    /// Restores `loadingEarlier = false` ONLY if `ticket` is still the active `earlier()` request (`#8154`/`#8156`).
+    public mutating func finishEarlier(_ ticket: EarlierTicket) {
+        if earlierToken == ticket.requestToken {
+            loadingEarlier = false
+        }
+    }
+
+    /// Returns `true` ONLY when an error from `ticket` belongs to the current epoch, cursor, and active request (`#8154`/`#8156`).
+    public func shouldReportEarlierError(for ticket: EarlierTicket) -> Bool {
+        earlierToken == ticket.requestToken && pageEpoch == ticket.pageEpoch && cursor == ticket.before
+    }
+
+    /// Applies the latest tail page over held items: earlier pages stay when the new tail overlaps the held range;
+    /// otherwise performs a full replacement (`replaced == true`), updates `cursor`/`more`, increments `pageEpoch`,
+    /// and invalidates any in-flight `earlier()` request so `loadingEarlier` resets immediately (`#8141`/`#8154`).
+    @discardableResult
+    public mutating func takeTail(items pageItems: [RecordItem], cursor pageCursor: Int64, more pageMore: Bool) -> Bool {
+        guard let first = pageItems.first?.offset,
+              let earliest = items.first?.offset, earliest < first,
+              let last = items.last(where: { $0.offset != nil })?.offset, last >= first else {
+            // Nothing earlier held (or a gap, or a shrink/rewind, or coarse items without offsets): full replacement.
+            items = pageItems
+            cursor = pageCursor
+            more = pageMore
+            pageEpoch &+= 1
+            earlierToken &+= 1
+            loadingEarlier = false
+            return true
+        }
+        items = items.filter { ($0.offset ?? .max) < first } + pageItems
+        return false
+    }
+
+    /// Applies an async `earlier(before:)` page ONLY when `requestToken`, `pageEpoch`, and `cursor` still match `ticket`.
+    /// Returns `true` if applied, or `false` if discarded as stale.
+    @discardableResult
+    public mutating func applyEarlier(
+        items pageItems: [RecordItem],
+        cursor pageCursor: Int64,
+        more pageMore: Bool,
+        ticket: EarlierTicket
+    ) -> Bool {
+        guard earlierToken == ticket.requestToken,
+              ticket.pageEpoch == pageEpoch,
+              ticket.before == cursor else { return false }
+        let known = Set(items.map(\.id))
+        items = pageItems.filter { !known.contains($0.id) } + items
+        cursor = pageCursor
+        more = pageMore
+        return true
+    }
+}

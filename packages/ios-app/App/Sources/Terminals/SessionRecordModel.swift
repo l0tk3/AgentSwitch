@@ -19,7 +19,7 @@ final class SessionRecordModel {
     private(set) var loaded = false
     private(set) var loadingEarlier = false
     var error: String?
-    @ObservationIgnored private var cursor: Int64 = 0
+    @ObservationIgnored private var pages = RecordPageState()
     @ObservationIgnored private var harness = ""
     @ObservationIgnored private var sessionId: String?
     @ObservationIgnored private var etag: String?
@@ -37,13 +37,14 @@ final class SessionRecordModel {
         generation += 1
         reading = false
         again = false
+        pages.reset()
+        loadingEarlier = pages.loadingEarlier
         items = []
         plan = []
         usage = nil
         mode = nil
         self.session = nil
         more = false
-        cursor = 0
         loaded = session == nil
         error = nil
     }
@@ -92,40 +93,47 @@ final class SessionRecordModel {
         } while again && gen == generation
     }
 
-    /// The page before the earliest shown.
+    /// The page before the earliest shown. Guarded by `(pageEpoch, before == cursor, requestToken)` so a late response
+    /// after a tail-page full replacement (e.g. `/rewind`) or session reset is discarded without resurrecting items,
+    /// polluting `error`, or clearing a newer request's `loadingEarlier` (`#8141`/`#8147`/`#8154`/`#8156`).
     func earlier(_ api: AgentSwitchAPI?) async {
-        guard let api, let id = sessionId, more, !loadingEarlier else { return }
+        guard let api, let id = sessionId, let ticket = pages.beginEarlier() else { return }
         let gen = generation
-        loadingEarlier = true
-        defer { if gen == generation { loadingEarlier = false } }
+        loadingEarlier = pages.loadingEarlier
+        defer {
+            if gen == generation {
+                pages.finishEarlier(ticket)
+                loadingEarlier = pages.loadingEarlier
+            }
+        }
         do {
-            let page = try await api.sessionRecord(harness: harness, id: id, limit: 80, before: cursor)
+            let page = try await api.sessionRecord(harness: harness, id: id, limit: 80, before: ticket.before)
             guard gen == generation, id == sessionId else { return }
-            let known = Set(items.map(\.id))
-            items = page.items.filter { !known.contains($0.id) } + items
-            cursor = page.cursor
-            more = page.more
+            if pages.applyEarlier(items: page.items, cursor: page.cursor, more: page.more, ticket: ticket) {
+                items = pages.items
+                more = pages.more
+            }
+        } catch is CancellationError {
+            return
         } catch {
-            if gen == generation { self.error = error.localizedDescription }
+            if gen == generation, id == sessionId, pages.shouldReportEarlierError(for: ticket) {
+                self.error = error.localizedDescription
+            }
         }
     }
 
     /// The latest page over what is held: earlier pages stay, the page's own stretch is replaced (its last run of work
-    /// may have grown, a queued message may have been read).
+    /// may have grown, a queued message may have been read). A full replacement advances `pageEpoch` and clears any
+    /// in-flight `loadingEarlier` state so stale `earlier()` responses cannot resurrect removed items (`#8141`/`#8147`).
     private func take(_ page: SessionRecord) {
         session = page.session
         plan = page.plan
         usage = page.usage
         mode = page.mode
         defer { loaded = true }
-        guard let first = page.items.first?.offset, let earliest = items.first?.offset, earliest < first,
-              let last = items.last(where: { $0.offset != nil })?.offset, last >= first else {
-            // Nothing earlier held (or a gap, or a record without places in a file): the page is the record.
-            items = page.items
-            cursor = page.cursor
-            more = page.more
-            return
-        }
-        items = items.filter { ($0.offset ?? .max) < first } + page.items
+        _ = pages.takeTail(items: page.items, cursor: page.cursor, more: page.more)
+        items = pages.items
+        more = pages.more
+        loadingEarlier = pages.loadingEarlier
     }
 }
