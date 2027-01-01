@@ -39,7 +39,7 @@ struct SettingsSaidTests {
         let src = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("../../../daemon/src").standardized
         let quoted = try NSRegularExpression(pattern: "\"([^\"`\\n]*\\p{Han}[^\"`\\n]*)\"|`([^`\\n]*\\p{Han}[^`\\n]*)`")
         // Never on these pages: said to a terminal or a browser being opened, or a part of another message.
-        let elsewhere = ["终端没有开", "浏览器没有开", "独立浏览器", "这个服务用不了它", "agy ACP", "启动 ACP", "没有启动", "配置目录", "（空）", " 等", "、"]
+        let elsewhere = ["终端没有开", "浏览器没有开", "独立浏览器", "这个服务用不了它", "agy ACP", "grok ACP", "启动 ACP", "没有启动", "配置目录", "（空）", " 等", "、"]
         var unknown: [String] = [], seen = 0
         for file in ["profiles/apiKeys.ts", "profiles/store.ts", "profiles/health.ts", "profiles/addons.ts", "profiles/claudeCopies.ts", "profileHealthProviders.ts", "api/profiles.ts", "api/agentsBoard.ts", "browser/exits.ts", "terminals/acp.ts"] {
             for line in try String(contentsOf: src.appendingPathComponent(file), encoding: .utf8).split(separator: "\n") {
