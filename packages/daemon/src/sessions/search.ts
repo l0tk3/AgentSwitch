@@ -8,7 +8,7 @@ import { closeSync, openSync, readSync, statSync } from "node:fs";
 import { claudeSaid } from "./claude.js";
 import { codexSaid } from "./codex.js";
 import { piSaid } from "./pi.js";
-import { grokSaid } from "./grok.js";
+import { grokLiveRanges, grokSaid } from "./grok.js";
 import { agySaid } from "./agy.js";
 import { obj } from "./jsonl.js";
 import type { SessionMonitor } from "./monitor.js";
@@ -76,6 +76,25 @@ export class SessionSearch {
       const size = statSync(source).size;
       const sameSource = had !== undefined && had.source === source;
       if (sameSource && had.offset === size) return had;
+      if (s.harness === "grok") {
+        const plan = grokLiveRanges(source);
+        if (plan.hasRewind) {
+          const chunks: string[] = [];
+          let left = FIRST_READ_BYTES;
+          for (let i = plan.ranges.length - 1; i >= 0 && left > 0; i--) {
+            const r = plan.ranges[i]!;
+            const take = Math.min(r.end - r.start, left);
+            const start = r.end - take;
+            const { lines } = readLines(source, start, r.end, start > r.start);
+            const part = lines.map((line) => lineSaid(line, "grok", grokSaid)).filter((t): t is string => !!t).join("\n");
+            if (part) chunks.push(part);
+            left -= take;
+          }
+          chunks.reverse();
+          const text = keep(chunks.join("\n"));
+          return this.store(key, { source, offset: size, updatedAt: s.updatedAt, text, lower: text.toLowerCase() });
+        }
+      }
       // Grown: only what was added. Source changed (e.g. agy compact -> full transcript) or shorter: read afresh.
       const grown = sameSource && had.offset < size;
       const from = grown ? had.offset : Math.max(0, size - FIRST_READ_BYTES);

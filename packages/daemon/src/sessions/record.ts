@@ -15,6 +15,7 @@ import { isTypedText, obj, str, time, unwrapPastes, type Json } from "./jsonl.js
 import { codexLimits, type UsageLimit } from "./usageLimits.js";
 import { errorNote, type SessionMessage } from "./types.js";
 import { grokTool } from "../util/grok.js";
+import { grokLiveRanges, isGrokOffsetLive, type GrokLivePlan } from "./grok.js";
 
 export type StepKind = "read" | "search" | "list" | "run" | "edit" | "write" | "web" | "agent" | "todo" | "think" | "tool";
 
@@ -92,7 +93,7 @@ const WINDOWS = [2, 8, 32].map((mb) => mb * 1024 * 1024);
 // lines, with where each begins
 // ---------------------------------------------------------------------------------------------------------------------
 
-type Line = { readonly at: number; readonly value: Json };
+type Line = { readonly at: number; readonly value: Json; /** Live-range index when reading around Grok rewind gaps. */ readonly range?: number };
 
 /** The whole lines in `[start, end)`: one cut at the start is dropped, one still being written at the end too. */
 function readLines(path: string, start: number, end: number): { lines: Line[]; from: number } {
@@ -1197,11 +1198,70 @@ function grokApplyToolUpdate(step: Step, u: Json, at: number, callId: string, cw
   }
 }
 
+/** Reads up to `windowBytes` of live Grok lines ending before `end` (skipping rewound gaps while preserving exact file offsets). */
+function readGrokLiveTail(path: string, plan: GrokLivePlan, end: number, windowBytes: number): { lines: Line[]; from: number; reachedStart: boolean } {
+  if (!plan.hasRewind) {
+    const start = Math.max(0, end - windowBytes);
+    const read = readLines(path, start, end);
+    return { lines: read.lines, from: read.from, reachedStart: start === 0 };
+  }
+  const chunks: Line[][] = [];
+  let remaining = windowBytes;
+  let earliestFrom = end;
+  let reachedStart = true;
+  const firstRangeStart = plan.ranges[0]?.start ?? 0;
+  for (let i = plan.ranges.length - 1; i >= 0; i--) {
+    const r = plan.ranges[i]!;
+    if (r.start >= end) continue;
+    const rEnd = Math.min(r.end, end);
+    if (rEnd <= r.start) continue;
+    const len = rEnd - r.start;
+    if (len <= remaining) {
+      const read = readLines(path, r.start, rEnd);
+      chunks.push(read.lines.map((l) => ({ ...l, range: i })));
+      earliestFrom = Math.min(earliestFrom, read.from);
+      remaining -= len;
+    } else {
+      const cut = rEnd - remaining;
+      const read = readLines(path, cut, rEnd);
+      chunks.push(read.lines.map((l) => ({ ...l, range: i })));
+      earliestFrom = Math.min(earliestFrom, read.from);
+      reachedStart = false;
+      break;
+    }
+  }
+  chunks.reverse();
+  const lines = chunks.flat();
+  if (reachedStart || earliestFrom <= firstRangeStart) return { lines, from: 0, reachedStart: true };
+  return { lines, from: earliestFrom, reachedStart: false };
+}
+
+/** Reads up to `maxBytes` of live Grok lines starting at exact offset `at`; returns null if `at` was rewound. */
+function readGrokLiveForward(path: string, plan: GrokLivePlan, at: number, maxBytes: number): Line[] | null {
+  if (!plan.hasRewind) return readLines(path, at, Math.min(plan.size, at + maxBytes)).lines.filter((l) => l.at >= at);
+  if (!isGrokOffsetLive(plan, at)) return null;
+  const out: Line[] = [];
+  let remaining = maxBytes;
+  for (let i = 0; i < plan.ranges.length && remaining > 0; i++) {
+    const r = plan.ranges[i]!;
+    if (r.end <= at) continue;
+    const segStart = Math.max(r.start, at);
+    const segEnd = Math.min(r.end, segStart + remaining);
+    if (segEnd <= segStart) continue;
+    const read = readLines(path, segStart, segEnd);
+    for (const l of read.lines) {
+      if (l.at >= segStart) out.push({ ...l, range: i });
+    }
+    remaining -= (segEnd - segStart);
+  }
+  return out;
+}
+
 function grokBuild(lines: readonly Line[], cwd: string, path?: string, atTail = true): Builder {
   const b = new Builder();
   const byId = new Map<string, Step>();
   const hasAcpDiff = new WeakSet<Step>();
-  let stream: { kind: "user" | "thought" | "answer"; at: number; ts: number; text: string; images: number } | null = null;
+  let stream: { kind: "user" | "thought" | "answer"; at: number; ts: number; text: string; images: number; promptIndex: number | null; range: number | undefined } | null = null;
 
   const flushStream = () => {
     if (!stream) return;
@@ -1220,7 +1280,10 @@ function grokBuild(lines: readonly Line[], cwd: string, path?: string, atTail = 
     }
   };
 
-  for (const { at, value: line } of lines) {
+  let prevRange: number | undefined;
+  for (const { at, value: line, range } of lines) {
+    if (prevRange !== undefined && range !== prevRange) flushStream();
+    prevRange = range;
     const ts = grokStamp(line);
     const u = obj(obj(line.params).update);
     const kind = str(u.sessionUpdate);
@@ -1235,13 +1298,20 @@ function grokBuild(lines: readonly Line[], cwd: string, path?: string, atTail = 
         grokExtractImagesFromBlock(blk, imgs);
       }
       if (!text && !imgs.length) continue;
-      if (stream?.kind === "user" && (stream.ts === 0 || ts === 0 || ts - stream.ts < 2000)) {
+      const rawIdx = obj(u._meta).promptIndex ?? obj(u._meta).prompt_index;
+      const pIdx = typeof rawIdx === "number" && Number.isInteger(rawIdx) && rawIdx >= 0 ? rawIdx : null;
+      const samePrompt = stream?.kind === "user" && stream.range === range && (
+        stream.promptIndex !== null && pIdx !== null
+          ? stream.promptIndex === pIdx
+          : (stream.ts === 0 || ts === 0 || ts - stream.ts < 2000)
+      );
+      if (samePrompt && stream) {
         stream.text += text;
         stream.images += imgs.length;
         if (ts > stream.ts) stream.ts = ts;
       } else {
         flushStream();
-        stream = { kind: "user", at, ts, text, images: imgs.length };
+        stream = { kind: "user", at, ts, text, images: imgs.length, promptIndex: pIdx, range };
       }
       continue;
     }
@@ -1252,12 +1322,12 @@ function grokBuild(lines: readonly Line[], cwd: string, path?: string, atTail = 
       let text = "";
       for (const blk of blocks) if (str(blk.type) === "text") text += str(blk.text);
       if (!text) continue;
-      if (stream?.kind === targetKind) {
+      if (stream?.kind === targetKind && stream.range === range) {
         stream.text += text;
         if (ts > stream.ts) stream.ts = ts;
       } else {
         flushStream();
-        stream = { kind: targetKind, at, ts, text, images: 0 };
+        stream = { kind: targetKind, at, ts, text, images: 0, promptIndex: null, range };
       }
       continue;
     }
@@ -1388,6 +1458,14 @@ export function readRecord(harness: RecordHarness, path: string, o: { limit?: nu
     const res = readAgyRecord(effective, end, size, limit, o.cwd ?? "", o.before === undefined, db, dbBusy);
     built = res.built;
     from = res.from;
+  } else if (harness === "grok") {
+    const plan = grokLiveRanges(effective);
+    for (const window of WINDOWS) {
+      const read = readGrokLiveTail(effective, plan, end, window);
+      from = read.from;
+      built = grokBuild(read.lines, o.cwd ?? "", effective, o.before === undefined);
+      if (read.reachedStart || built.items.length > limit) break;
+    }
   } else {
     for (const window of WINDOWS) {
       const start = Math.max(0, end - window);
@@ -1430,18 +1508,30 @@ export function readChanges(harness: RecordHarness, path: string, o: { work?: st
   if (o.work !== undefined) {
     const at = Number(o.work.split(".")[0]);
     if (!Number.isInteger(at) || at < 0 || at >= size) return null;
-    const built = harness === "agy"
-      ? readAgyWorkSlice(effective, at, size, o.cwd ?? "")
-      : build(harness, readLines(effective, at, Math.min(size, at + WINDOWS[1]!)).lines.filter((l) => l.at >= at), o.cwd ?? "", undefined, true, o.includeSidechain === true);
+    let built: Builder | null;
+    if (harness === "agy") {
+      built = readAgyWorkSlice(effective, at, size, o.cwd ?? "");
+    } else if (harness === "grok") {
+      const slice = readGrokLiveForward(effective, grokLiveRanges(effective), at, WINDOWS[1]!);
+      built = slice ? grokBuild(slice, o.cwd ?? "", undefined, true) : null;
+    } else {
+      built = build(harness, readLines(effective, at, Math.min(size, at + WINDOWS[1]!)).lines.filter((l) => l.at >= at), o.cwd ?? "", undefined, true, o.includeSidechain === true);
+    }
     const all = built?.items ?? [];
     const i = ids(all).indexOf(o.work);
     const hit = all[i];
     if (!hit || hit.type !== "work" || hit.at !== at) return null;
     works = [hit];
   } else {
-    const built = harness === "agy"
-      ? readAgyRecord(effective, size, size, RECORD_LIMIT, o.cwd ?? "", true, agyDbSummary(effective)).built
-      : build(harness, readLines(effective, Math.max(0, size - WINDOWS[1]!), size).lines, o.cwd ?? "", undefined, true, o.includeSidechain === true);
+    let built: Builder | null;
+    if (harness === "agy") {
+      built = readAgyRecord(effective, size, size, RECORD_LIMIT, o.cwd ?? "", true, agyDbSummary(effective)).built;
+    } else if (harness === "grok") {
+      const read = readGrokLiveTail(effective, grokLiveRanges(effective), size, WINDOWS[1]!);
+      built = grokBuild(read.lines, o.cwd ?? "", undefined, true);
+    } else {
+      built = build(harness, readLines(effective, Math.max(0, size - WINDOWS[1]!), size).lines, o.cwd ?? "", undefined, true, o.includeSidechain === true);
+    }
     if (!built) return null;
     const last = built.items.findLastIndex((it) => it.type === "user" && !it.queued);
     works = built.items.slice(last + 1).filter((it): it is Extract<Built, { type: "work" }> => it.type === "work");
@@ -1495,9 +1585,15 @@ function stepOf(harness: RecordHarness, path: string, o: { work: string; n: numb
   const { size } = fileRev(effective);
   const at = Number(o.work.split(".")[0]);
   if (!Number.isInteger(at) || at < 0 || at >= size || !Number.isInteger(o.n) || o.n < 0) return null;
-  const built = harness === "agy"
-    ? readAgyWorkSlice(effective, at, size, o.cwd ?? "")
-    : build(harness, readLines(effective, at, Math.min(size, at + WINDOWS[1]!)).lines.filter((l) => l.at >= at), o.cwd ?? "", undefined, true, o.includeSidechain === true);
+  let built: Builder | null;
+  if (harness === "agy") {
+    built = readAgyWorkSlice(effective, at, size, o.cwd ?? "");
+  } else if (harness === "grok") {
+    const slice = readGrokLiveForward(effective, grokLiveRanges(effective), at, WINDOWS[1]!);
+    built = slice ? grokBuild(slice, o.cwd ?? "", undefined, true) : null;
+  } else {
+    built = build(harness, readLines(effective, at, Math.min(size, at + WINDOWS[1]!)).lines.filter((l) => l.at >= at), o.cwd ?? "", undefined, true, o.includeSidechain === true);
+  }
   const all = built?.items ?? [];
   const hit = all[ids(all).indexOf(o.work)];
   if (!hit || hit.type !== "work" || hit.at !== at) return null;
@@ -1529,14 +1625,19 @@ export function readImage(harness: RecordHarness, path: string, item: string, n:
   const at = Number(item.split(".")[0]);
   const { size } = fileRev(effective);
   if (!Number.isInteger(at) || at < 0 || at >= size || !Number.isInteger(n) || n < 0) return null;
-  const slice = readLines(effective, at, Math.min(size, at + IMAGE_LINE_BYTES)).lines;
-  const idx = slice.findIndex((l) => l.at === at);
-  if (idx < 0) return null;
   if (harness === "grok") {
+    const grokSlice = readGrokLiveForward(effective, grokLiveRanges(effective), at, IMAGE_LINE_BYTES);
+    if (!grokSlice) return null;
+    const gIdx = grokSlice.findIndex((l) => l.at === at);
+    if (gIdx < 0) return null;
+    const startRange = grokSlice[gIdx]!.range;
     const imgs: GrokImageRef[] = [];
     let prevTs = 0;
-    for (let i = idx; i < slice.length; i++) {
-      const line = slice[i]!.value;
+    let firstPromptIndex: number | null = null;
+    for (let i = gIdx; i < grokSlice.length; i++) {
+      const entry = grokSlice[i]!;
+      if (entry.range !== startRange) break;
+      const line = entry.value;
       const u = obj(obj(line.params).update);
       const k = str(u.sessionUpdate);
       if (!k) continue;
@@ -1549,19 +1650,34 @@ export function readImage(harness: RecordHarness, path: string, item: string, n:
           grokExtractImagesFromBlock(blk, chunkImgs);
         }
         if (!hasText && !chunkImgs.length) continue;
+        const rawIdx = obj(u._meta).promptIndex ?? obj(u._meta).prompt_index;
+        const pIdx = typeof rawIdx === "number" && Number.isInteger(rawIdx) && rawIdx >= 0 ? rawIdx : null;
+        if (i === gIdx) firstPromptIndex = pIdx;
+        else if (firstPromptIndex !== null && pIdx !== null) {
+          if (pIdx !== firstPromptIndex) break;
+        } else {
+          const ts = grokStamp(line);
+          if (prevTs > 0 && ts > 0 && ts - prevTs >= 2000) break;
+        }
         const ts = grokStamp(line);
-        if (i > idx && prevTs > 0 && ts > 0 && ts - prevTs >= 2000) break;
         if (ts > prevTs) prevTs = ts;
         imgs.push(...chunkImgs);
         continue;
       }
-      // Match `grokBuild`: skip metadata-only updates (`usage_update`, `current_mode_update`, `plan`, non-`post_compact` hooks) (#8250).
-      if (k === "agent_thought_chunk" || k === "agent_message_chunk" || k === "tool_call" || k === "tool_call_update" || k === "turn_completed" || (k === "hook_execution" && str(u.event_name) === "post_compact")) break;
+      // Match `grokBuild`: skip metadata-only updates and empty-text agent chunks (#8250, #8257).
+      if (k === "agent_thought_chunk" || k === "agent_message_chunk") {
+        if (grokContentBlocks(u.content).some((blk) => str(blk.type) === "text" && str(blk.text))) break;
+        continue;
+      }
+      if (k === "tool_call" || k === "tool_call_update" || k === "turn_completed" || (k === "hook_execution" && str(u.event_name) === "post_compact")) break;
     }
     const hit = imgs[n];
     if (!hit) return null;
     return hit.kind === "base64" ? decoded(hit.type, hit.data) : file(hit.path);
   }
+  const slice = readLines(effective, at, Math.min(size, at + IMAGE_LINE_BYTES)).lines;
+  const idx = slice.findIndex((l) => l.at === at);
+  if (idx < 0) return null;
   const line = slice[idx]!.value;
   const pictures: Json[] = harness === "claude-code"
     ? (line.type === "attachment" ? (Array.isArray(obj(line.attachment).prompt) ? (obj(line.attachment).prompt as unknown[]).map(obj) : []) : parts(line)).filter((p) => p.type === "image")
@@ -1600,8 +1716,12 @@ export function readStepImage(harness: RecordHarness, path: string, o: { work: s
   if ("file" in shots) return o.k === 0 ? file(shots.file) : null;
   if ("files" in shots) return shots.files[o.k] ? file(shots.files[o.k]!) : null;
   if ("grokAt" in shots) {
+    const grokSlice = readGrokLiveForward(effective, grokLiveRanges(effective), shots.grokAt, IMAGE_LINE_BYTES);
+    if (!grokSlice?.length) return null;
+    const startRange = grokSlice[0]!.range;
     const imgs: GrokImageRef[] = [];
-    for (const l of readLines(effective, shots.grokAt, Math.min(fileRev(effective).size, shots.grokAt + IMAGE_LINE_BYTES)).lines) {
+    for (const l of grokSlice) {
+      if (l.range !== startRange) break;
       const u = obj(obj(l.value.params).update);
       const k = str(u.sessionUpdate);
       if (!shots.callId) {

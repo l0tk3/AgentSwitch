@@ -412,10 +412,13 @@ export function workingOnScreen(lines: readonly string[]): TurnProgress | null {
   return null;
 }
 
-/** Grok's working status row (measured on Grok Build 1.0.77 & 1.0.92: `◆ Remove probe-file.txt… 1.5s   10s ⇣24.0k [↓][stop]`). */
+/** Grok's working status row (1.0.77/1.0.92: `◆ Remove probe-file.txt… 1.5s   10s ⇣24.0k [↓][stop]`;
+ *  1.0.122: braille spinner or `◆`, elapsed time and a single `[stop]`, `#8265`/`#8268`). */
 export function grokWorkingOnScreen(lines: readonly string[]): TurnProgress | null {
   for (let i = lines.length - 1; i >= 0; i--) {
-    const m = /^\s*◆\s+\S.*?(?:^|\s)([↑↓⇡⇣])\s*(\d+(?:\.\d+)?)\s*([kKmM])?\s+\[↓\]\[stop\]\s*$/u.exec(lines[i]!);
+    const row = lines[i]!;
+    const m = /^\s*◆\s+\S.*?\s([↑↓⇡⇣])\s*(\d+(?:\.\d+)?)\s*([kKmM])?\s+\[↓\]\[stop\]\s*$/u.exec(row)
+      ?? /^\s*[◆⠁-⣿]\s+\S.*?\s\d+(?:\.\d+)?s\s+([↑↓⇡⇣])\s*(\d+(?:\.\d+)?)\s*([kKmM])?\s+\[stop\]\s*$/u.exec(row);
     if (!m) continue;
     const scale = m[3] ? (m[3].toLowerCase() === "k" ? 1_000 : 1_000_000) : 1;
     const tokens = Math.round(Number(m[2]) * scale);

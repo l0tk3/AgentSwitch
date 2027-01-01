@@ -14,8 +14,10 @@ import { mountTerminals, watchRecord } from "../src/api/terminals.js";
 import { ExitPool } from "../src/browser/exits.js";
 import { findGrokSessionInRoot, moveGrokSession, rollbackGrokMove } from "../src/profiles/context.js";
 import { ProfileStore } from "../src/profiles/store.js";
+import { grokFacts, grokMessages } from "../src/sessions/grok.js";
 import { SessionMonitor, type SessionSources } from "../src/sessions/monitor.js";
 import { readChanges, readImage, readRecord, readStep, readStepImage, recordRev } from "../src/sessions/record.js";
+import { SessionSearch } from "../src/sessions/search.js";
 import { grokSubagents } from "../src/sessions/subagents.js";
 import { TerminalHost, type LaunchRequest } from "../src/terminals/host.js";
 import { grokMeterOnScreen, grokWorkingOnScreen, screenTopRows } from "../src/terminals/screenDetect.js";
@@ -369,6 +371,157 @@ describe("Grok structured Simple View (record, step, changes, images, pagination
       off();
       vi.useRealTimers();
     }
+
+    // Empty-text agent_message_chunk / agent_thought_chunk between user text & image does not break readImage (#8257)
+    for (const midKind of ["agent_message_chunk", "agent_thought_chunk"] as const) {
+      const { updatesPath: imgPath } = writeGrokSession(sessions, cwd, `grok-empty-${midKind}`, {
+        updates: [
+          chunk("user_message_chunk", "See pic", t0),
+          { type: midKind, more: { content: { type: "text", text: "" } }, at: t0 + 50 },
+          { type: "user_message_chunk", more: { content: { type: "image", data: PNG_1X1, mimeType: "image/png" } }, at: t0 + 100 },
+        ],
+      });
+      const r = readRecord("grok", imgPath, { cwd })!;
+      expect(r.items).toHaveLength(1);
+      expect(r.items[0]).toMatchObject({ type: "user", images: 1 });
+      expect(readImage("grok", imgPath, r.items[0]!.id, 0)?.type).toBe("image/png");
+    }
+  });
+
+  it("applies Grok 1.0.122 rewind_marker across readRecord, pagination, readStep, readChanges, images, facts, messages, and search (#8267/#8270)", async () => {
+    const root = tmp("grok-rewind");
+    const sessions = join(root, "sessions");
+    const cwd = "/demo";
+    const t0 = 1_798_781_606_000;
+    const uChunk = (text: string, promptIndex: number, at: number): GrokUpdate => ({
+      type: "user_message_chunk",
+      more: { content: { type: "text", text }, _meta: { modelId: "qa8265", promptIndex } },
+      at,
+    });
+
+    const beforeRewindUpdates: GrokUpdate[] = [
+      uChunk("QAONE first prompt", 0, t0),
+      { type: "tool_call", more: { toolCallId: "c1", rawInput: { file_path: `${cwd}/note.txt`, old_string: "v0", new_string: "v1" }, _meta: { "x.ai/tool": { name: "search_replace" } } }, at: t0 + 1_000 },
+      { type: "tool_call_update", more: { toolCallId: "c1", status: "completed", content: [{ type: "diff", path: `${cwd}/note.txt`, oldText: "v0\n", newText: "v1\n" }] }, at: t0 + 1_500 },
+      chunk("agent_message_chunk", "ACKONE reply.", t0 + 2_000),
+      { type: "turn_completed", more: { stop_reason: "end_turn" }, at: t0 + 2_500 },
+      uChunk("QATWO second prompt", 1, t0 + 10_000),
+      chunk("agent_message_chunk", "ACKTWO reply.", t0 + 11_000),
+      { type: "turn_completed", more: { stop_reason: "end_turn" }, at: t0 + 11_500 },
+      // Turn 2 (to be rewound): edits note.txt + attaches user image + step image
+      { type: "user_message_chunk", more: { content: [{ type: "text", text: "QATHREE doomed prompt" }, { type: "image", data: PNG_1X1, mimeType: "image/png" }], _meta: { modelId: "qa8265", promptIndex: 2 } }, at: t0 + 20_000 },
+      { type: "tool_call", more: { toolCallId: "c2", rawInput: { file_path: `${cwd}/note.txt`, old_string: "v1", new_string: "v2" }, _meta: { "x.ai/tool": { name: "search_replace" } } }, at: t0 + 21_000 },
+      {
+        type: "tool_call_update",
+        more: {
+          toolCallId: "c2",
+          status: "completed",
+          content: [
+            { type: "diff", path: `${cwd}/note.txt`, oldText: "v1\n", newText: "v2\n" },
+            { type: "image", data: PNG_1X1, mimeType: "image/png" },
+          ],
+        },
+        at: t0 + 21_500,
+      },
+      chunk("agent_message_chunk", "ACKTHREE doomed reply.", t0 + 22_000),
+      { type: "turn_completed", more: { stop_reason: "end_turn" }, at: t0 + 22_500 },
+    ];
+
+    const { updatesPath } = writeGrokSession(sessions, cwd, "grok-rw", {
+      summary: { generated_title: "" },
+      updates: beforeRewindUpdates,
+    });
+    const recBefore = readRecord("grok", updatesPath, { cwd })!;
+    const worksBefore = recBefore.items.filter((i) => i.type === "work");
+    const survivingWork = worksBefore[0]!.id;
+    const doomedWork = worksBefore[1]!.id;
+    const doomedUser = recBefore.items.filter((i) => i.type === "user")[2]!.id;
+    expect(readStep("grok", updatesPath, { cwd, work: doomedWork, n: 0 })?.kind).toBe("edit");
+    expect(readImage("grok", updatesPath, doomedUser, 0)?.type).toBe("image/png");
+    expect(readStepImage("grok", updatesPath, { cwd, work: doomedWork, n: 0, k: 0 })?.type).toBe("image/png");
+
+    // 1) Rewind marker (target_prompt_index: 2) without continuation yet
+    const rewindOnly: GrokUpdate[] = [
+      ...beforeRewindUpdates,
+      { type: "rewind_marker", more: { target_prompt_index: 2 }, at: t0 + 30_000 },
+    ];
+    writeGrokSession(sessions, cwd, "grok-rw", { summary: { generated_title: "" }, updates: rewindOnly });
+
+    const recMid = readRecord("grok", updatesPath, { cwd })!;
+    expect(recMid.items.filter((i) => i.type === "user").map((i) => i.text.split(" ")[0])).toEqual(["QAONE", "QATWO"]);
+    expect(readStep("grok", updatesPath, { cwd, work: doomedWork, n: 0 })).toBeNull();
+    expect(readChanges("grok", updatesPath, { cwd, work: doomedWork })).toBeNull();
+    expect(readImage("grok", updatesPath, doomedUser, 0)).toBeNull();
+    expect(readStepImage("grok", updatesPath, { cwd, work: doomedWork, n: 0, k: 0 })).toBeNull();
+    // Surviving work from turn 0 stays readable, while latest turn (turn 1) has no changes
+    expect(readStep("grok", updatesPath, { cwd, work: survivingWork, n: 0 })?.kind).toBe("edit");
+    expect(readChanges("grok", updatesPath, { cwd, work: survivingWork })?.map((f) => f.path)).toEqual(["note.txt"]);
+    expect(readChanges("grok", updatesPath, { cwd })).toEqual([]);
+    expect(grokFacts(updatesPath, t0 + 30_000)).toMatchObject({ title: "QAONE first prompt", lastText: "ACKTWO reply." });
+    expect(grokMessages(updatesPath, 20).map((m) => m.text)).not.toContain("QATHREE doomed prompt");
+
+    // 2) Continue after rewind reusing promptIndex: 2 + paginate across the rewind gap
+    const continued: GrokUpdate[] = [
+      ...rewindOnly,
+      uChunk("QAFOUR new branch", 2, t0 + 40_000),
+      chunk("agent_message_chunk", "ACKFOUR new reply.", t0 + 41_000),
+      { type: "turn_completed", more: { stop_reason: "end_turn" }, at: t0 + 41_500 },
+    ];
+    writeGrokSession(sessions, cwd, "grok-rw", { summary: { generated_title: "" }, updates: continued });
+
+    const fullAfter = readRecord("grok", updatesPath, { cwd, limit: 20 })!;
+    expect(fullAfter.items.filter((i) => i.type === "user").map((i) => i.text.split(" ")[0])).toEqual(["QAONE", "QATWO", "QAFOUR"]);
+    expect(readStep("grok", updatesPath, { cwd, work: doomedWork, n: 0 })).toBeNull();
+    expect(readChanges("grok", updatesPath, { cwd, work: doomedWork })).toBeNull();
+
+    // Paginate 2 items at a time across the rewind gap and verify exact reassembly
+    let page = readRecord("grok", updatesPath, { cwd, limit: 2 })!;
+    const collected = [...page.items];
+    for (let guard = 0; guard < 10 && page.more; guard++) {
+      page = readRecord("grok", updatesPath, { cwd, limit: 2, before: page.cursor })!;
+      collected.unshift(...page.items);
+    }
+    expect(page.more).toBe(false);
+    expect(collected).toEqual(fullAfter.items);
+
+    // Search drops rewound branch and finds new branch
+    const monitor = new SessionMonitor({
+      claudeProjects: join(root, "none-c"),
+      codexSessions: join(root, "none-x"),
+      opencodeDb: join(root, "none.db"),
+      grokSessions: sessions,
+      excluded: [],
+    });
+    const search = new SessionSearch(monitor);
+    expect(await search.search("doomed")).toEqual([]);
+    expect((await search.search("QAFOUR")).map((h) => h.id)).toEqual(["grok-rw"]);
+
+    // 3) Rewind to 0 + >512 KiB dead tail + new prompt 0 resolves live title & lastText cleanly
+    const hugeDead = "D".repeat(600_000);
+    const { updatesPath: zeroPath } = writeGrokSession(sessions, cwd, "grok-rw-zero", {
+      summary: { generated_title: "" },
+      updates: [
+        uChunk("OLDZERO", 0, t0),
+        chunk("agent_message_chunk", hugeDead, t0 + 1_000),
+        { type: "rewind_marker", more: { target_prompt_index: 0 }, at: t0 + 2_000 },
+        uChunk("NEWZERO title", 0, t0 + 3_000),
+        chunk("agent_message_chunk", "NEWZERO reply", t0 + 4_000),
+      ],
+    });
+    const zeroRec = readRecord("grok", zeroPath, { cwd })!;
+    expect(zeroRec.items.map((i) => i.type)).toEqual(["user", "answer"]);
+    expect(zeroRec.items[0]!.type === "user" && zeroRec.items[0]!.text).toBe("NEWZERO title");
+    expect(zeroRec.more).toBe(false);
+    expect(grokFacts(zeroPath, t0 + 4_000)).toMatchObject({ title: "NEWZERO title", lastText: "NEWZERO reply" });
+
+    // 4) Literal "rewind_marker" text inside a normal message does not trigger a false rewind
+    const { updatesPath: litPath } = writeGrokSession(sessions, cwd, "grok-literal-rw", {
+      updates: [
+        uChunk("Explain rewind_marker in updates.jsonl", 0, t0),
+        chunk("agent_message_chunk", "rewind_marker trims prompts", t0 + 1_000),
+      ],
+    });
+    expect(readRecord("grok", litPath, { cwd })!.items).toHaveLength(2);
   });
 });
 
@@ -510,6 +663,13 @@ describe("Grok TUI context meter & turn progress (screenDetect + live TerminalHo
       way: "up",
     });
     expect(grokWorkingOnScreen(["  just a line mentioning 24.0k tokens"])).toBeNull();
+  });
+
+  it("parses Grok 1.0.122 spinner and tool rows with a single stop control (#8265/#8268)", () => {
+    expect(grokWorkingOnScreen(["    ⠦ Waiting for response… 0.0s       0.0s ⇣1.33k [stop]"])).toEqual({ tokens: 1_330, way: "down" });
+    expect(grokWorkingOnScreen(["    ⠋ Responding… 2.0s       13s ⇣24.5k [stop]"])).toEqual({ tokens: 24_500, way: "down" });
+    expect(grokWorkingOnScreen(["    ◆ Running Edit note.txt 1.6s       5.3s ⇣24.5k [stop]"])).toEqual({ tokens: 24_500, way: "down" });
+    expect(grokWorkingOnScreen(["  ◆ in a message ⇣24.5k [stop]", "Responding… 2.0s 13s ⇣24.5k [stop]", "⠋ Reply 13s ⇣24.5k"])).toBeNull();
   });
 
   it("emits live meter and progress SSE events from a Grok terminal on TerminalHost", async () => {

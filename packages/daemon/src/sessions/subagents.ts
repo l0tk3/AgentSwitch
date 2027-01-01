@@ -7,7 +7,7 @@ import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { OWN_OPENCODE_AGENTS } from "../core/probes.js";
 import { agyFolder, agyPrompt, agyReadableTranscript, agyTime, agyTranscript } from "./agy.js";
-import { GROK_RECORD, grokChildren } from "./grok.js";
+import { GROK_RECORD, grokChildren, grokLiveTailLines } from "./grok.js";
 import { headLines, isTypedText, obj, str, tailLines, time, unwrapPastes, type Json } from "./jsonl.js";
 import { oneLine } from "./types.js";
 
@@ -926,7 +926,7 @@ export function grokSubagents(parentPath: string, _roots: readonly string[], roo
         let st;
         try { st = statSync(childPath); } catch { continue; }
         const summaryJson = readJson(join(childDir, "summary.json"));
-        const lines = tailLines(childPath).map(obj);
+        const lines = grokLiveTailLines(childPath);
         let steps = 0;
         let firstUser = "";
         let lastAssistant = "";
