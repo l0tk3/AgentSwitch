@@ -457,6 +457,7 @@ enum DesignPreview {
             "codex": AcpAgent(on: false, ready: false, needs: "install", version: nil, installing: true),
             "opencode": AcpAgent(on: false, ready: true, needs: nil, version: nil),
             "pi": AcpAgent(on: false, ready: false, needs: "install", version: nil, error: "下载失败：没有网络连接。"),
+            "grok": AcpAgent(on: false, ready: true, needs: nil, version: nil),
             "agy": AcpAgent(on: true, ready: true, needs: nil, version: nil),
         ])
         defer { AcpRow.demo = nil }

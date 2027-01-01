@@ -20,8 +20,8 @@ struct AcpRow: View {
     /// The design preview's: shown as it is, nothing asked.
     static var demo: AcpSettings?
 
-    /// The agents that have it (not Grok).
-    static let agents: Set<String> = ["claude-code", "codex", "opencode", "pi", "agy"]
+    /// The agents that support ACP mode (`#8394`: includes `grok` via `grok agent stdio`).
+    static let agents: Set<String> = ["claude-code", "codex", "opencode", "pi", "agy", "grok"]
     private static let title = "New Sessions Use ACP"
 
     var body: some View {

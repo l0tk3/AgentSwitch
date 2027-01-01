@@ -4,7 +4,7 @@ import XCTest
 /// 设置 › Agents › New Sessions Use ACP (acp-build/brief.md, user #145): the three calls, on this Mac and through a node,
 /// and a service from before them said so.
 final class AcpSettingsTests: XCTestCase {
-    private static let answer = #"{"agents":{"codex":{"on":false,"ready":false,"needs":"install","version":null},"agy":{"on":true,"ready":true,"needs":null,"version":null},"claude-code":{"on":false,"ready":true,"needs":null,"version":"0.30.0"}}}"#
+    private static let answer = #"{"agents":{"codex":{"on":false,"ready":false,"needs":"install","version":null},"grok":{"on":false,"ready":true,"needs":null,"version":null},"agy":{"on":true,"ready":true,"needs":null,"version":null},"claude-code":{"on":false,"ready":true,"needs":null,"version":"0.30.0"}}}"#
 
     func testReadSetAndInstallSayWhatTheyAreFor() async throws {
         let transport = StubTransport { _ in (200, Self.answer) }
@@ -12,6 +12,8 @@ final class AcpSettingsTests: XCTestCase {
         let read = try await here.acpSettings()
         XCTAssertEqual(read.agents["codex"], AcpAgent(on: false, ready: false, needs: "install", version: nil))
         XCTAssertTrue(read.agents["codex"]!.needsInstall)
+        XCTAssertEqual(read.agents["grok"], AcpAgent(on: false, ready: true, needs: nil, version: nil))
+        XCTAssertFalse(read.agents["grok"]!.needsInstall)
         XCTAssertFalse(read.agents["agy"]!.needsInstall)
         XCTAssertEqual(read.agents["claude-code"]?.version, "0.30.0")
         _ = try await here.setAcp(agent: "agy", on: false)
@@ -41,7 +43,7 @@ final class AcpSettingsTests: XCTestCase {
 
     func testThePagesOrderThenAnyOther() throws {
         let s = try JSONDecoder().decode(AcpSettings.self, from: Data(Self.answer.replacingOccurrences(of: #"{"agents":{"#, with: #"{"agents":{"zeta":{"on":false,"ready":true,"needs":null,"version":null},"#).utf8))
-        XCTAssertEqual(s.ordered(["claude-code", "codex", "opencode", "pi", "agy"]).map(\.id), ["claude-code", "codex", "agy", "zeta"])
+        XCTAssertEqual(s.ordered(["claude-code", "codex", "opencode", "pi", "grok", "agy"]).map(\.id), ["claude-code", "codex", "grok", "agy", "zeta"])
     }
 
     func testAServiceFromBeforeTheSwitchesIsSaidSo() async {

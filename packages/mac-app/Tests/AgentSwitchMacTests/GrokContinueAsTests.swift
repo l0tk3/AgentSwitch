@@ -2,9 +2,8 @@ import XCTest
 @testable import AgentSwitchMac
 @testable import AgentSwitchMacCore
 
-/// Regression tests for `#8181` / `#8203`: Grok enabled across Mac `Continue As` entry points
-/// (single terminal, batch selection, room local/remote seats, and Settings › Profile batch sheet),
-/// while keeping `TerminalRewind` and `AcpRow` unchanged.
+/// Regression tests for `#8181` / `#8203` / `#8394`: Grok enabled across Mac `Continue As` entry points,
+/// `Changes of the Last Turn`, and `AcpRow`, while keeping `TerminalRewind` unchanged.
 @MainActor
 final class GrokContinueAsTests: XCTestCase {
     private actor StubTransport: HTTPTransport {
@@ -24,15 +23,16 @@ final class GrokContinueAsTests: XCTestCase {
         }
     }
 
-    func testContinueAsAgentsIncludeGrokAndKeepRewindAndAcpUnchanged() {
+    func testContinueAsAgentsIncludeGrokAndKeepRewindUnchanged() {
         XCTAssertEqual(ContinueAsWords.agents, ["claude-code", "codex", "agy", "grok"])
         XCTAssertTrue(ContinueAsWords.agents.contains("grok"))
         XCTAssertFalse(ContinueAsWords.agents.contains("opencode"))
         XCTAssertFalse(ContinueAsWords.agents.contains("pi"))
 
-        // #8203: TerminalRewind and AcpRow must remain untouched for grok.
+        // #8394: Grok ACP (`grok agent stdio`) is enabled in Settings › Agents › Options; TerminalRewind stays disabled.
         XCTAssertFalse(TerminalRewind.agents.contains("grok"))
-        XCTAssertFalse(AcpRow.agents.contains("grok"))
+        XCTAssertTrue(AcpRow.agents.contains("grok"))
+        XCTAssertEqual(AcpRow.agents, ["claude-code", "codex", "opencode", "pi", "agy", "grok"])
 
         // #8221: Last Turn Changes supports claude-code, codex, and grok (agy/opencode/pi excluded).
         XCTAssertEqual(TerminalRecordPane.changesAgents, ["claude-code", "codex", "grok"])
@@ -195,5 +195,47 @@ final class GrokContinueAsTests: XCTestCase {
         XCTAssertEqual(sessionDiffs.map(\.path), ["src/app.ts"])
         let subDiffs = try await client.subagentChanges(harness: "grok", id: "s-grok", subId: "sub-1", work: nil)
         XCTAssertEqual(subDiffs.map(\.path), ["src/sub.ts"])
+    }
+
+    func testGrokAcpSettingsLocalRemoteAndOlderDaemonDegradation() async throws {
+        let readyAnswer = #"{"agents":{"grok":{"on":true,"ready":true,"needs":null,"version":null},"agy":{"on":false,"ready":true,"needs":null,"version":null}}}"#
+        let missingAnswer = #"{"agents":{"grok":{"on":false,"ready":false,"needs":"agent","version":null}}}"#
+        let olderAnswer = #"{"agents":{"agy":{"on":true,"ready":true,"needs":null,"version":null}}}"#
+
+        let transport = StubTransport { req in
+            switch (req.httpMethod ?? "GET", req.url?.path ?? "") {
+            case ("GET", "/settings/acp"), ("PUT", "/settings/acp"), ("PUT", "/nodes/mini/settings/acp"):
+                return (200, readyAnswer)
+            default:
+                return (200, "{}")
+            }
+        }
+        let local = DaemonClient(port: 4711, transport: transport)
+        let settings = try await local.acpSettings()
+        XCTAssertEqual(settings.agents["grok"], AcpAgent(on: true, ready: true, needs: nil, version: nil))
+        XCTAssertFalse(settings.agents["grok"]!.needsInstall)
+
+        _ = try await local.setAcp(agent: "grok", on: true)
+        _ = try await local.onNode("mini").setAcp(agent: "grok", on: false)
+        let calls = await transport.requests()
+        XCTAssertEqual(calls.map { "\($0.method) \($0.path)" }, [
+            "GET /settings/acp",
+            "PUT /settings/acp",
+            "PUT /nodes/mini/settings/acp",
+        ])
+        let localPut = try XCTUnwrap(calls[1].body.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] })
+        XCTAssertEqual(localPut["agent"] as? String, "grok")
+        XCTAssertEqual(localPut["on"] as? Bool, true)
+        let remotePut = try XCTUnwrap(calls[2].body.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] })
+        XCTAssertEqual(remotePut["agent"] as? String, "grok")
+        XCTAssertEqual(remotePut["on"] as? Bool, false)
+
+        let missing = try JSONDecoder().decode(AcpSettings.self, from: Data(missingAnswer.utf8))
+        XCTAssertEqual(missing.agents["grok"], AcpAgent(on: false, ready: false, needs: "agent", version: nil))
+        XCTAssertFalse(missing.agents["grok"]!.needsInstall)
+
+        // Older daemon (< v1.8.10) omits `grok` from `/settings/acp` -> AcpRow degrades to "Not Available on This Node".
+        let older = try JSONDecoder().decode(AcpSettings.self, from: Data(olderAnswer.utf8))
+        XCTAssertNil(older.agents["grok"])
     }
 }
