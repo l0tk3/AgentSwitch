@@ -3069,6 +3069,14 @@ class EdgeCoordinator(
         // Only trust local approval/grant `snapshot.allowApprovedPrivate` (NEVER remote `job.allowApprovedPrivate`; #6804).
         val allowPrivate = allowPrivateForTarget(snapshot.targetOrigin, explicitlyApproved = snapshot.allowApprovedPrivate == true)
         var fieldIoEntered = false
+        val activityCommandSummary = EdgeActivityCommandSummary.build(
+            capabilityId = job.capabilityId,
+            targetOrigin = snapshot.targetOrigin ?: job.targetOrigin,
+            method = stringParam(params, "method") ?: job.method,
+            relativePath = stringParam(params, "path") ?: job.canonicalActionPath,
+            params = params,
+            validated = true,
+        )
         var activityFinished = false
         fun emitActivityFinished(outcome: EdgeActivityOutcome, errorCode: String? = null) {
             if (activityFinished) return
@@ -3083,6 +3091,7 @@ class EdgeCoordinator(
                         atMs = nowMs(),
                         nodeFingerprint = key.nodeFingerprint,
                         pairingEpoch = key.pairingEpoch,
+                        commandSummary = activityCommandSummary,
                     ),
                 )
             }
@@ -3095,6 +3104,7 @@ class EdgeCoordinator(
                     atMs = nowMs(),
                     nodeFingerprint = key.nodeFingerprint,
                     pairingEpoch = key.pairingEpoch,
+                    commandSummary = activityCommandSummary,
                 ),
             )
         }
@@ -3843,6 +3853,10 @@ class EdgeCoordinator(
                                             nodeFingerprint = key.nodeFingerprint,
                                             pairingEpoch = key.pairingEpoch,
                                             preProbeDeny = true,
+                                            commandSummary = EdgeActivityCommandSummary.build(
+                                                capabilityId = job.capabilityId,
+                                                validated = false,
+                                            ),
                                         ),
                                     )
                                 }

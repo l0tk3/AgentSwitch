@@ -20,6 +20,7 @@ import com.agentswitch.kit.edge.EdgeActivityLogController
 import com.agentswitch.kit.edge.EdgeActivityLogEntry
 import com.agentswitch.kit.edge.EdgeActivityLogStatus
 import com.agentswitch.kit.edge.EdgeActivityPillController
+import com.agentswitch.kit.edge.EdgeActivityPillItem
 import com.agentswitch.kit.edge.EdgeActivityPillState
 import com.agentswitch.kit.edge.EdgeCapabilities
 import com.agentswitch.kit.edge.EdgeCoordinator
@@ -294,6 +295,14 @@ class AndroidEdgeController(
 
     fun dismissActivityPill() {
         activityPillController.dismiss()
+    }
+
+    fun setActivityPillExpanded(expanded: Boolean) {
+        activityPillController.setExpanded(expanded)
+    }
+
+    fun collapseOrDismissActivityPill() {
+        activityPillController.collapseOrDismiss()
     }
 
     fun clearActivityLog() {
@@ -1053,63 +1062,153 @@ class AndroidEdgeController(
             "edgetunnelactive" -> EdgeTunnelSnapshot(activeTunnels = listOf(DemoEdge.activeTunnel))
             else -> EdgeTunnelSnapshot()
         }
+        val demoNow = System.currentTimeMillis()
         activityPill = when (screen) {
             "edgepillrunning" -> EdgeActivityPillState(
                 phase = com.agentswitch.kit.edge.EdgePillPhase.RUNNING,
                 nodeName = "Mac mini",
                 capabilityShort = "tcp_batch",
+                commandSummary = "TCP_BATCH 192.168.1.10:22 (+7)",
                 batchCount = 1,
-                startedAtMs = System.currentTimeMillis() - 400L,
+                startedAtMs = demoNow - 400L,
+                batchItems = listOf(
+                    EdgeActivityPillItem(
+                        id = 1L,
+                        capabilityShort = "tcp_batch",
+                        commandSummary = "TCP_BATCH 192.168.1.10:22 (+7)",
+                        status = EdgeActivityLogStatus.RUNNING,
+                        startedAtMs = demoNow - 400L,
+                    ),
+                ),
             )
             "edgepillmulti" -> EdgeActivityPillState(
                 phase = com.agentswitch.kit.edge.EdgePillPhase.RUNNING,
                 nodeName = "Mac mini",
                 capabilityShort = "tcp_batch",
+                commandSummary = "TCP_BATCH 192.168.1.10:22 (+7)",
                 batchCount = 2,
-                startedAtMs = System.currentTimeMillis() - 600L,
+                startedAtMs = demoNow - 600L,
+                batchItems = listOf(
+                    EdgeActivityPillItem(
+                        id = 2L,
+                        capabilityShort = "tcp_batch",
+                        commandSummary = "TCP_BATCH 192.168.1.10:22 (+7)",
+                        status = EdgeActivityLogStatus.RUNNING,
+                        startedAtMs = demoNow - 200L,
+                    ),
+                    EdgeActivityPillItem(
+                        id = 1L,
+                        capabilityShort = "net.dns",
+                        commandSummary = "DNS A example.com @ 223.5.5.5",
+                        status = EdgeActivityLogStatus.SUCCEEDED,
+                        startedAtMs = demoNow - 600L,
+                        durationMs = 18L,
+                    ),
+                ),
+            )
+            "edgepillexpanded" -> EdgeActivityPillState(
+                phase = com.agentswitch.kit.edge.EdgePillPhase.DONE,
+                nodeName = "Mac mini",
+                capabilityShort = "net.http",
+                commandSummary = "GET https://1.1.1.1/cdn-cgi/trace",
+                batchCount = 3,
+                startedAtMs = demoNow - 1_500L,
+                durationMs = 82L,
+                expanded = true,
+                batchItems = listOf(
+                    EdgeActivityPillItem(
+                        id = 3L,
+                        capabilityShort = "net.http",
+                        commandSummary = "GET https://1.1.1.1/cdn-cgi/trace",
+                        status = EdgeActivityLogStatus.SUCCEEDED,
+                        startedAtMs = demoNow - 1_500L,
+                        durationMs = 82L,
+                    ),
+                    EdgeActivityPillItem(
+                        id = 2L,
+                        capabilityShort = "net.dns",
+                        commandSummary = "DNS A example.com @ 223.5.5.5",
+                        status = EdgeActivityLogStatus.SUCCEEDED,
+                        startedAtMs = demoNow - 1_650L,
+                        durationMs = 18L,
+                    ),
+                    EdgeActivityPillItem(
+                        id = 1L,
+                        capabilityShort = "net.path",
+                        commandSummary = "PATH",
+                        status = EdgeActivityLogStatus.SUCCEEDED,
+                        startedAtMs = demoNow - 1_700L,
+                        durationMs = 9L,
+                    ),
+                ),
             )
             "edgepilldone" -> EdgeActivityPillState(
                 phase = com.agentswitch.kit.edge.EdgePillPhase.DONE,
                 nodeName = "Mac mini",
                 capabilityShort = "net.path",
+                commandSummary = "PATH",
                 batchCount = 1,
-                startedAtMs = System.currentTimeMillis() - 1_500L,
+                startedAtMs = demoNow - 1_500L,
                 durationMs = 14L,
+                batchItems = listOf(
+                    EdgeActivityPillItem(
+                        id = 1L,
+                        capabilityShort = "net.path",
+                        commandSummary = "PATH",
+                        status = EdgeActivityLogStatus.SUCCEEDED,
+                        startedAtMs = demoNow - 1_500L,
+                        durationMs = 14L,
+                    ),
+                ),
             )
             "edgepillblocked" -> EdgeActivityPillState(
                 phase = com.agentswitch.kit.edge.EdgePillPhase.BLOCKED,
                 nodeName = "Mac mini",
                 capabilityShort = "net.http",
+                commandSummary = "net.http",
                 batchCount = 1,
-                startedAtMs = System.currentTimeMillis() - 1_500L,
+                startedAtMs = demoNow - 1_500L,
                 durationMs = 12L,
                 blockTag = "SSRF",
+                batchItems = listOf(
+                    EdgeActivityPillItem(
+                        id = 1L,
+                        capabilityShort = "net.http",
+                        commandSummary = "net.http",
+                        status = EdgeActivityLogStatus.BLOCKED,
+                        startedAtMs = demoNow - 1_500L,
+                        durationMs = 12L,
+                        blockTag = "SSRF",
+                    ),
+                ),
             )
             else -> null
         }
-        val demoNow = System.currentTimeMillis()
         activityLog = if (screen == "edgesettings" || screen == "edgeactivitylog") {
             listOf(
                 EdgeActivityLogEntry(
                     id = 4L,
                     nodeName = "Mac mini",
                     capabilityShort = "tcp_batch",
+                    commandSummary = "TCP_BATCH 192.168.1.10:22 (+7)",
                     status = EdgeActivityLogStatus.RUNNING,
                     startedAtMs = demoNow - 400L,
                 ),
                 EdgeActivityLogEntry(
                     id = 3L,
                     nodeName = "Mac mini",
-                    capabilityShort = "net.path",
+                    capabilityShort = "net.http",
+                    commandSummary = "GET https://1.1.1.1/cdn-cgi/trace",
                     status = EdgeActivityLogStatus.SUCCEEDED,
-                    startedAtMs = demoNow - 12_014L,
+                    startedAtMs = demoNow - 12_082L,
                     finishedAtMs = demoNow - 12_000L,
-                    durationMs = 14L,
+                    durationMs = 82L,
                 ),
                 EdgeActivityLogEntry(
                     id = 2L,
                     nodeName = "Mac mini",
                     capabilityShort = "net.http",
+                    commandSummary = "net.http",
                     status = EdgeActivityLogStatus.BLOCKED,
                     startedAtMs = demoNow - 38_000L,
                     finishedAtMs = demoNow - 38_000L,
@@ -1120,6 +1219,7 @@ class AndroidEdgeController(
                     id = 1L,
                     nodeName = "Mac mini",
                     capabilityShort = "net.dns",
+                    commandSummary = "DNS A example.com @ 223.5.5.5",
                     status = EdgeActivityLogStatus.FAILED,
                     startedAtMs = demoNow - 65_300L,
                     finishedAtMs = demoNow - 64_000L,

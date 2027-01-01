@@ -20,14 +20,18 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -56,6 +60,7 @@ import com.agentswitch.android.design.BarWord
 import com.agentswitch.android.design.DitherShadow
 import com.agentswitch.android.design.FormRow
 import com.agentswitch.android.design.FormSection
+import com.agentswitch.android.design.HairRule
 import com.agentswitch.android.design.LocalLook
 import com.agentswitch.android.design.Theme
 import com.agentswitch.android.design.code
@@ -68,6 +73,7 @@ import com.agentswitch.kit.edge.EdgeActivityLogController
 import com.agentswitch.kit.edge.EdgeActivityLogEntry
 import com.agentswitch.kit.edge.EdgeActivityLogStatus
 import com.agentswitch.kit.edge.EdgeActivityPillController
+import com.agentswitch.kit.edge.EdgeActivityPillItem
 import com.agentswitch.kit.edge.EdgeActivityPillState
 import com.agentswitch.kit.edge.EdgePillPhase
 import java.time.Instant
@@ -130,18 +136,42 @@ internal fun edgeActivityPillCopy(
     }
 }
 
+/** Pure, unit-testable copy for one row inside the in-place expanded pill card (`#8474`). */
+internal data class EdgePillExpandedItemCopy(
+    val command: String,
+    val trailing: String,
+)
+
+internal fun edgeActivityPillItemCopy(item: EdgeActivityPillItem): EdgePillExpandedItemCopy {
+    val trailing = when (item.status) {
+        EdgeActivityLogStatus.RUNNING -> "执行中"
+        EdgeActivityLogStatus.SUCCEEDED -> item.durationMs?.let { EdgeActivityPillController.formatDuration(it) }.orEmpty()
+        EdgeActivityLogStatus.BLOCKED -> item.blockTag ?: "已拦截"
+        EdgeActivityLogStatus.FAILED -> {
+            val tag = item.blockTag?.takeIf { it != "失败" }
+            tag ?: item.durationMs?.let { EdgeActivityPillController.formatDuration(it) } ?: "失败"
+        }
+        EdgeActivityLogStatus.CANCELED -> "已取消"
+    }
+    return EdgePillExpandedItemCopy(
+        command = item.commandSummary,
+        trailing = trailing,
+    )
+}
+
 /**
- * Plan A floating Edge activity pill (`#8338`, `#8342`, Classic + Pixel dual-theme):
- * - Pure floating overlay — zero layout shift on underlying tabs or navigation bars.
- * - Classic: rounded capsule + subtle ambient shimmer line while running + green/red completion hold.
- * - Pixel: sharp `1dp` square box + hard `DitherShadow` + pulsing square indicator + inverted `×n` badge.
- * - Strictly desensitized: shows ONLY node name, short capability label, coalesced count, duration, and safe tag.
+ * Plan A floating Edge activity pill with in-place expandable command card (`#8338`, `#8342`, `#8474`, Classic + Pixel):
+ * - Pure floating overlay — zero layout shift on underlying tabs, simple view, or chat rooms.
+ * - Tapping the collapsed pill expands a compact in-place card (pausing auto-dismiss) displaying desensitized
+ *   structured commands for the current burst plus a secondary `"全部记录 ›"` link to Settings › Edge Tools.
+ * - Tapping the card header or outside backdrop collapses/closes; swiping up dismisses immediately.
  */
 @Composable
 fun EdgeActivityPill(
     state: EdgeActivityPillState?,
-    onClick: () -> Unit,
-    onDismiss: () -> Unit = onClick,
+    onToggleExpand: () -> Unit,
+    onOpenAllLogs: () -> Unit = {},
+    onDismiss: () -> Unit = onToggleExpand,
     modifier: Modifier = Modifier,
 ) {
     val still = reduceMotion()
@@ -156,6 +186,7 @@ fun EdgeActivityPill(
     ) {
         val current = state ?: lastShown ?: return@AnimatedVisibility
         val classic = LocalLook.current.isClassic
+        val expanded = current.expanded
         var nowMs by remember(current.startedAtMs, current.phase) {
             mutableLongStateOf(maxOf(current.startedAtMs, System.currentTimeMillis()))
         }
@@ -176,13 +207,18 @@ fun EdgeActivityPill(
             EdgePillPhase.DONE -> Theme.done
             EdgePillPhase.BLOCKED -> Theme.failed
         }
-        val shape = if (classic) RoundedCornerShape(999.dp) else RectangleShape
+        val shape = when {
+            !classic -> RectangleShape
+            expanded -> RoundedCornerShape(16.dp)
+            else -> RoundedCornerShape(999.dp)
+        }
 
         Box(
             Modifier
                 .padding(horizontal = 16.dp)
                 .widthIn(max = 360.dp)
-                .pointerInput(current.startedAtMs) {
+                .then(if (expanded) Modifier.fillMaxWidth() else Modifier)
+                .pointerInput(current.startedAtMs, expanded) {
                     var totalUp = 0f
                     detectVerticalDragGestures(
                         onDragStart = { totalUp = 0f },
@@ -205,24 +241,27 @@ fun EdgeActivityPill(
                     Modifier
                         .floatingShadow(shape)
                         .clip(shape)
-                        .background(Theme.panel.copy(alpha = 0.96f), shape)
+                        .background(Theme.panel.copy(alpha = if (expanded) 0.98f else 0.96f), shape)
                         .border(1.dp, accentColor.copy(alpha = 0.42f), shape)
                 } else {
                     Modifier
                         .background(Theme.base)
                         .border(1.dp, Theme.ink)
-                }).clickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null,
-                    role = Role.Button,
-                    onClick = onClick,
-                ),
+                }).then(if (expanded) Modifier.fillMaxWidth() else Modifier),
             ) {
                 Row(
-                    Modifier.padding(
-                        horizontal = if (classic) 12.dp else 10.dp,
-                        vertical = if (classic) 7.dp else 6.dp,
-                    ),
+                    Modifier
+                        .then(if (expanded) Modifier.fillMaxWidth() else Modifier)
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            role = Role.Button,
+                            onClick = onToggleExpand,
+                        )
+                        .padding(
+                            horizontal = if (classic) 12.dp else 10.dp,
+                            vertical = if (classic) (if (expanded) 9.dp else 7.dp) else (if (expanded) 8.dp else 6.dp),
+                        ),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(7.dp),
                 ) {
@@ -264,6 +303,9 @@ fun EdgeActivityPill(
                             )
                         }
                     }
+                    if (expanded) {
+                        Spacer(Modifier.weight(1f))
+                    }
                     if (copy.trailing.isNotEmpty()) {
                         Text(
                             copy.trailing,
@@ -272,12 +314,115 @@ fun EdgeActivityPill(
                             maxLines = 1,
                         )
                     }
-                    if (classic) {
-                        Text("›", color = Theme.inkDim, style = plain(13))
-                    }
+                    Text(
+                        if (expanded) "▴" else "▾",
+                        color = Theme.inkDim,
+                        style = mono(11),
+                    )
                 }
                 if (classic && current.phase == EdgePillPhase.RUNNING) {
                     RunningShimmerBar(color = accentColor, still = still)
+                }
+                if (expanded) {
+                    val items = current.batchItems.ifEmpty {
+                        listOf(
+                            EdgeActivityPillItem(
+                                id = 0L,
+                                capabilityShort = current.capabilityShort,
+                                commandSummary = current.commandSummary,
+                                status = when {
+                                    current.phase == EdgePillPhase.RUNNING -> EdgeActivityLogStatus.RUNNING
+                                    current.phase == EdgePillPhase.DONE -> EdgeActivityLogStatus.SUCCEEDED
+                                    current.isFailure -> EdgeActivityLogStatus.FAILED
+                                    else -> EdgeActivityLogStatus.BLOCKED
+                                },
+                                startedAtMs = current.startedAtMs,
+                                durationMs = current.durationMs,
+                                blockTag = current.blockTag,
+                            ),
+                        )
+                    }
+                    HairRule()
+                    Column(
+                        Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 188.dp)
+                            .verticalScroll(rememberScrollState())
+                            .padding(horizontal = if (classic) 12.dp else 10.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(7.dp),
+                    ) {
+                        items.forEach { item ->
+                            val itemCopy = edgeActivityPillItemCopy(item)
+                            val itemAccent = when (item.status) {
+                                EdgeActivityLogStatus.RUNNING -> Theme.busy
+                                EdgeActivityLogStatus.SUCCEEDED -> Theme.done
+                                EdgeActivityLogStatus.BLOCKED, EdgeActivityLogStatus.FAILED -> Theme.failed
+                                EdgeActivityLogStatus.CANCELED -> Theme.inkDim
+                            }
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Box(
+                                    Modifier
+                                        .size(if (classic) 6.dp else 5.dp)
+                                        .background(itemAccent, if (classic) CircleShape else RectangleShape),
+                                )
+                                Text(
+                                    itemCopy.command,
+                                    color = Theme.ink,
+                                    style = code(12, FontWeight.Medium),
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                if (itemCopy.trailing.isNotEmpty()) {
+                                    Text(
+                                        itemCopy.trailing,
+                                        color = if (item.status == EdgeActivityLogStatus.BLOCKED || item.status == EdgeActivityLogStatus.FAILED) itemAccent else Theme.secondaryInk,
+                                        style = mono(11, FontWeight.Medium),
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    HairRule()
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(
+                                horizontal = if (classic) 12.dp else 10.dp,
+                                vertical = if (classic) 8.dp else 7.dp,
+                            ),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            if (current.batchCount > items.size) {
+                                "本次批次 ${current.batchCount} 项 · 仅内存"
+                            } else {
+                                "仅内存 · 已脱敏"
+                            },
+                            color = Theme.inkDim,
+                            style = if (classic) plain(11) else mono(10),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Text(
+                            "全部记录 ›",
+                            color = Theme.signal,
+                            style = if (classic) plain(12, FontWeight.SemiBold) else mono(11, FontWeight.Bold),
+                            maxLines = 1,
+                            modifier = Modifier.clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                                role = Role.Button,
+                                onClick = onOpenAllLogs,
+                            ),
+                        )
+                    }
                 }
             }
         }
@@ -407,8 +552,8 @@ internal fun edgeActivityLogRowCopy(
     }
     val trailing = entry.durationMs?.let { EdgeActivityPillController.formatDuration(it) }.orEmpty()
     return EdgeActivityLogRowCopy(
-        title = "${entry.capabilityShort} · ${entry.nodeName}",
-        subtitle = "$timeText · $statusText",
+        title = entry.commandSummary,
+        subtitle = "${entry.nodeName} · $timeText · $statusText",
         trailing = trailing,
     )
 }

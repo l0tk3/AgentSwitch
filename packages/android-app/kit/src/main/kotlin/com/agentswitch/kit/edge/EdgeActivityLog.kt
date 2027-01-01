@@ -10,13 +10,15 @@ enum class EdgeActivityLogStatus {
 }
 
 /**
- * Pure in-memory, strictly desensitized record for Settings › Edge Tools › Recent Activity (`#8394`).
- * NEVER persisted; NEVER stores raw jobId, URLs, query params, IPs, credentials, tokens, or raw exception messages.
+ * Pure in-memory, strictly desensitized record for Settings › Edge Tools › Recent Activity (`#8394`, `#8474`).
+ * NEVER persisted; NEVER stores raw jobId, URLs with query/userinfo/fragment, headers, body, credentials, tokens,
+ * or raw exception messages.
  */
 data class EdgeActivityLogEntry(
     val id: Long,
     val nodeName: String,
     val capabilityShort: String,
+    val commandSummary: String = capabilityShort,
     val status: EdgeActivityLogStatus,
     val startedAtMs: Long,
     val finishedAtMs: Long? = null,
@@ -25,11 +27,15 @@ data class EdgeActivityLogEntry(
 )
 
 /**
- * Pure in-memory ring buffer (max 30 newest-first) for Plan C Edge Tools recent activity (`#8394`):
- * - Strict 7-item capability allowlist via [EdgeActivityPillController.shortCapabilityLabel] (unknown -> `"edge"`).
+ * Pure in-memory ring buffer (max 30 newest-first) for Plan C Edge Tools recent activity (`#8394`, `#8474`, `#8477`):
+ * - Strict 7-item capability allowlist via [EdgeActivityPillController.shortCapabilityLabel] (unknown -> `"edge"`) and
+ *   structured desensitized summary via [EdgeActivityCommandSummary.sanitizeForDisplay].
  * - Fixed safe block tags via [EdgeActivityPillController.safeBlockTag] (never raw error text/URLs/IPs).
- * - In-place `Started -> Finished` upgrade; only explicit same-generation `preProbeDeny` may append without `Started`
- *   (with `durationMs = null` so no duration is ever fabricated).
+ * - In-flight job tracking (`activeJobMeta`) is decoupled from the 30-entry display window so slow jobs pushed out of
+ *   the window still finalize cleanly with original `startedAtMs`/`commandSummary` when not cleared, and are fully
+ *   suppressed on `clear()` without resurrecting (#8477).
+ * - Only explicit same-generation `preProbeDeny` may append without `Started` (with `durationMs = null` and fixed
+ *   short capability label so unvalidated input is never echoed).
  * - Monotonic ordered dispatch (`dispatchLock -> lock` + `stateVersion`) prevents concurrent stale overwrites after
  *   `clear()` or `reset()`.
  */
@@ -37,13 +43,21 @@ class EdgeActivityLogController(
     private val maxEntries: Int = MAX_ENTRIES,
     private val onStateChanged: (List<EdgeActivityLogEntry>) -> Unit = {},
 ) {
+    private data class ActiveLogJob(
+        val entryId: Long,
+        val nodeName: String,
+        val capabilityShort: String,
+        val commandSummary: String,
+        val startedAtMs: Long,
+    )
+
     private val lock = Any()
     // Dedicated dispatch lock guarantees strictly monotonic in-order delivery (`dispatchLock -> lock`, never reversed).
     private val dispatchLock = Any()
 
     private val entries = ArrayDeque<EdgeActivityLogEntry>()
-    // Active jobId -> entry.id for in-place completion upgrades.
-    private val activeJobToEntryId = LinkedHashMap<String, Long>()
+    // Decoupled in-flight metadata: preserved across 30-item display trimming so slow jobs never lose ownership (#8477).
+    private val activeJobMeta = LinkedHashMap<String, ActiveLogJob>()
     // Jobs active when user tapped Clear so their late Finished never resurrects cleared rows.
     private val suppressedJobIds = LinkedHashSet<String>()
     // Deduplicate terminal events & ignore out-of-order late Started after Finished.
@@ -84,6 +98,7 @@ class EdgeActivityLogController(
                 capabilityId = event.capabilityId,
                 nodeName = nodeName,
                 atMs = event.atMs,
+                commandSummary = event.commandSummary,
             )
             is EdgeActivityEvent.Finished -> onFinished(
                 jobId = event.jobId,
@@ -102,16 +117,21 @@ class EdgeActivityLogController(
         capabilityId: String,
         nodeName: String?,
         atMs: Long,
+        commandSummary: String? = null,
     ) {
         synchronized(lock) {
-            if (jobId in finishedJobIds || jobId in suppressedJobIds || jobId in activeJobToEntryId) {
+            if (jobId in finishedJobIds || jobId in suppressedJobIds || jobId in activeJobMeta) {
                 return
             }
             val id = nextEntryId++
+            val safeNode = EdgeActivityPillController.sanitizeNodeName(nodeName)
+            val capShort = EdgeActivityPillController.shortCapabilityLabel(capabilityId)
+            val safeSummary = EdgeActivityCommandSummary.sanitizeForDisplay(capabilityId, commandSummary)
             val entry = EdgeActivityLogEntry(
                 id = id,
-                nodeName = EdgeActivityPillController.sanitizeNodeName(nodeName),
-                capabilityShort = EdgeActivityPillController.shortCapabilityLabel(capabilityId),
+                nodeName = safeNode,
+                capabilityShort = capShort,
+                commandSummary = safeSummary,
                 status = EdgeActivityLogStatus.RUNNING,
                 startedAtMs = atMs,
                 finishedAtMs = null,
@@ -119,7 +139,14 @@ class EdgeActivityLogController(
                 blockTag = null,
             )
             entries.addFirst(entry)
-            activeJobToEntryId[jobId] = id
+            activeJobMeta[jobId] = ActiveLogJob(
+                entryId = id,
+                nodeName = safeNode,
+                capabilityShort = capShort,
+                commandSummary = safeSummary,
+                startedAtMs = atMs,
+            )
+            trimActiveMetaLocked()
             trimToCapacityLocked()
             commitSnapshotLocked()
         }
@@ -144,31 +171,49 @@ class EdgeActivityLogController(
             if (suppressedJobIds.remove(jobId)) {
                 return
             }
-            val entryId = activeJobToEntryId.remove(jobId)
+            val meta = activeJobMeta.remove(jobId)
             val status = toLogStatus(outcome)
             val tag = EdgeActivityPillController.safeBlockTag(outcome, errorCode)
-            if (entryId != null) {
-                val idx = entries.indexOfFirst { it.id == entryId }
+            if (meta != null) {
+                val safeNode = if (nodeName != null) EdgeActivityPillController.sanitizeNodeName(nodeName) else meta.nodeName
+                val durMs = (atMs - meta.startedAtMs).coerceAtLeast(0L)
+                val idx = entries.indexOfFirst { it.id == meta.entryId }
                 if (idx >= 0) {
                     val prev = entries[idx]
-                    val safeNode = if (nodeName != null) EdgeActivityPillController.sanitizeNodeName(nodeName) else prev.nodeName
                     entries[idx] = prev.copy(
                         nodeName = safeNode,
                         status = status,
                         finishedAtMs = atMs,
-                        durationMs = (atMs - prev.startedAtMs).coerceAtLeast(0L),
+                        durationMs = durMs,
                         blockTag = tag,
                     )
-                    commitSnapshotLocked()
-                    changed = true
+                } else {
+                    // Slow in-flight job had scrolled past the 30-item window without Clear/Reset: surface at top preserving original startedAtMs/command (#8477).
+                    entries.addFirst(
+                        EdgeActivityLogEntry(
+                            id = meta.entryId,
+                            nodeName = safeNode,
+                            capabilityShort = meta.capabilityShort,
+                            commandSummary = meta.commandSummary,
+                            status = status,
+                            startedAtMs = meta.startedAtMs,
+                            finishedAtMs = atMs,
+                            durationMs = durMs,
+                            blockTag = tag,
+                        ),
+                    )
+                    trimToCapacityLocked()
                 }
+                commitSnapshotLocked()
+                changed = true
             } else if (allowUntracked && (outcome == EdgeActivityOutcome.BLOCKED || outcome == EdgeActivityOutcome.FAILED)) {
-                // Confirmed same-generation pre-probe deny without Started: keep durationMs = null (never fabricate 0ms).
-                val id = nextEntryId++
+                // Confirmed same-generation pre-probe deny without Started: keep durationMs = null and fixed short label (#8477).
+                val capShort = EdgeActivityPillController.shortCapabilityLabel(capabilityId)
                 val entry = EdgeActivityLogEntry(
-                    id = id,
+                    id = nextEntryId++,
                     nodeName = EdgeActivityPillController.sanitizeNodeName(nodeName),
-                    capabilityShort = EdgeActivityPillController.shortCapabilityLabel(capabilityId),
+                    capabilityShort = capShort,
+                    commandSummary = capShort,
                     status = status,
                     startedAtMs = atMs,
                     finishedAtMs = atMs,
@@ -184,14 +229,14 @@ class EdgeActivityLogController(
         if (changed) dispatchLatest()
     }
 
-    /** User-triggered Clear: empties displayed rows and suppresses late completions of currently active jobs. */
+    /** User-triggered Clear: empties displayed rows and suppresses late completions of ALL in-flight jobs (even evicted ones). */
     fun clear() {
         var changed = false
         synchronized(lock) {
-            for (jobId in activeJobToEntryId.keys) {
+            for (jobId in activeJobMeta.keys) {
                 rememberTrackedId(suppressedJobIds, jobId)
             }
-            activeJobToEntryId.clear()
+            activeJobMeta.clear()
             if (entries.isNotEmpty() || snapshot.isNotEmpty()) {
                 entries.clear()
                 commitSnapshotLocked()
@@ -205,7 +250,7 @@ class EdgeActivityLogController(
     fun reset() {
         var changed = false
         synchronized(lock) {
-            activeJobToEntryId.clear()
+            activeJobMeta.clear()
             suppressedJobIds.clear()
             finishedJobIds.clear()
             if (entries.isNotEmpty() || snapshot.isNotEmpty()) {
@@ -220,13 +265,18 @@ class EdgeActivityLogController(
     private fun trimToCapacityLocked() {
         val cap = maxEntries.coerceAtLeast(1)
         while (entries.size > cap) {
-            val evicted = entries.removeLast()
-            val iter = activeJobToEntryId.entries.iterator()
-            while (iter.hasNext()) {
-                if (iter.next().value == evicted.id) {
-                    iter.remove()
-                    break
-                }
+            entries.removeLast()
+        }
+    }
+
+    private fun trimActiveMetaLocked() {
+        while (activeJobMeta.size > MAX_TRACKED_JOB_IDS) {
+            val it = activeJobMeta.entries.iterator()
+            if (it.hasNext()) {
+                it.next()
+                it.remove()
+            } else {
+                break
             }
         }
     }

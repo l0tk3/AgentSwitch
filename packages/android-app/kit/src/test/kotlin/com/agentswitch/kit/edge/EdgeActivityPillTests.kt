@@ -408,4 +408,207 @@ class EdgeActivityPillTests {
             scope.cancel()
         }
     }
+
+    @Test
+    fun structuredCommandSummaryAllowlistDesensitizesUrlsEncodedDelimitersControlCharsAndPreProbe() {
+        // 1) All 7 allowlisted capabilities build exact structured summaries (#8474)
+        assertEquals("PATH", EdgeActivityCommandSummary.build(EdgeCapabilities.MOBILE_NET_PATH))
+        assertEquals(
+            "GET https://1.1.1.1/cdn-cgi/trace",
+            EdgeActivityCommandSummary.build(
+                capabilityId = EdgeCapabilities.MOBILE_NET_HTTP,
+                targetOrigin = "https://1.1.1.1:443",
+                method = "get",
+                relativePath = "/cdn-cgi/trace",
+            ),
+        )
+        assertEquals(
+            "POST https://api.example.com:8443/v1/check",
+            EdgeActivityCommandSummary.build(
+                capabilityId = EdgeCapabilities.MOBILE_NET_HTTP,
+                targetOrigin = "https://api.example.com:8443",
+                method = "POST",
+                relativePath = "/v1/check",
+            ),
+        )
+        assertEquals(
+            "DIAG https://1.1.1.1",
+            EdgeActivityCommandSummary.build(
+                capabilityId = EdgeCapabilities.MOBILE_NET_DIAG,
+                targetOrigin = "https://1.1.1.1",
+            ),
+        )
+        val dnsParams = kotlinx.serialization.json.buildJsonObject {
+            put("name", kotlinx.serialization.json.JsonPrimitive("example.com."))
+            put("recordTypes", kotlinx.serialization.json.buildJsonArray {
+                add(kotlinx.serialization.json.JsonPrimitive("a"))
+                add(kotlinx.serialization.json.JsonPrimitive("INVALID_TYPE"))
+            })
+            put("server", kotlinx.serialization.json.JsonPrimitive("223.5.5.5"))
+        }
+        assertEquals(
+            "DNS A example.com @ 223.5.5.5",
+            EdgeActivityCommandSummary.build(EdgeCapabilities.MOBILE_NET_DNS, params = dnsParams),
+        )
+        assertEquals(
+            "TCP 192.168.1.10:22",
+            EdgeActivityCommandSummary.build(EdgeCapabilities.MOBILE_NET_TCP, targetOrigin = "192.168.1.10:22"),
+        )
+        val tlsParams = kotlinx.serialization.json.buildJsonObject {
+            put("tls", kotlinx.serialization.json.JsonPrimitive(true))
+        }
+        assertEquals(
+            "TCP+TLS example.com:443",
+            EdgeActivityCommandSummary.build(EdgeCapabilities.MOBILE_NET_TCP, targetOrigin = "example.com:443", params = tlsParams),
+        )
+        assertEquals(
+            "UDP 192.168.1.1:53",
+            EdgeActivityCommandSummary.build(EdgeCapabilities.MOBILE_NET_UDP, targetOrigin = "192.168.1.1:53"),
+        )
+        val batchParams = kotlinx.serialization.json.buildJsonObject {
+            put("targets", kotlinx.serialization.json.buildJsonArray {
+                add(kotlinx.serialization.json.buildJsonObject {
+                    put("ip", kotlinx.serialization.json.JsonPrimitive("192.168.1.10"))
+                    put("port", kotlinx.serialization.json.JsonPrimitive(22))
+                })
+                add(kotlinx.serialization.json.buildJsonObject {
+                    put("ip", kotlinx.serialization.json.JsonPrimitive("192.168.1.11"))
+                    put("port", kotlinx.serialization.json.JsonPrimitive(80))
+                })
+            })
+        }
+        assertEquals(
+            "TCP_BATCH 192.168.1.10:22 (+1)",
+            EdgeActivityCommandSummary.build(EdgeCapabilities.MOBILE_NET_TCP_BATCH, params = batchParams),
+        )
+
+        // 2) Strips userinfo, query, fragment, encoded delimiters (%3F/%23/%40/%0D%0A), newlines & control chars (#8477 ①)
+        val stripped = EdgeActivityCommandSummary.build(
+            capabilityId = EdgeCapabilities.MOBILE_NET_HTTP,
+            targetOrigin = "https://alice:SUPER_PASS@1.1.1.1:443/ignored?k=SECRET1#frag1",
+            method = "GET",
+            relativePath = "/v1/items?token=SECRET2#frag2",
+        )
+        assertEquals("GET https://1.1.1.1/v1/items", stripped)
+        assertFalse("alice" in stripped || "SUPER_PASS" in stripped || "SECRET1" in stripped || "SECRET2" in stripped || "frag" in stripped)
+
+        val encodedDelim = EdgeActivityCommandSummary.build(
+            capabilityId = EdgeCapabilities.MOBILE_NET_HTTP,
+            targetOrigin = "https://1.1.1.1",
+            method = "GET",
+            relativePath = "/v1/items%3Ftoken=MARK8477%23frag",
+        )
+        assertEquals("GET https://1.1.1.1/v1/items", encodedDelim)
+        assertFalse("MARK8477" in encodedDelim)
+
+        val crlfPath = EdgeActivityCommandSummary.build(
+            capabilityId = EdgeCapabilities.MOBILE_NET_HTTP,
+            targetOrigin = "https://1.1.1.1",
+            method = "GET",
+            relativePath = "/v1/items\r\nX-Secret: MARK8477\u0000",
+        )
+        assertEquals("GET https://1.1.1.1/v1/items", crlfPath)
+        assertFalse("MARK8477" in crlfPath || '\n' in crlfPath || '\r' in crlfPath)
+
+        val encodedCrlf = EdgeActivityCommandSummary.build(
+            capabilityId = EdgeCapabilities.MOBILE_NET_HTTP,
+            targetOrigin = "https://1.1.1.1",
+            method = "GET",
+            relativePath = "/v1/items%0d%0aSecret",
+        )
+        assertEquals("GET https://1.1.1.1/v1/items", encodedCrlf)
+        assertFalse("Secret" in encodedCrlf)
+
+        // 3) Unparseable URL, unknown verb, unvalidated pre-probe, and unknown capability fall back strictly to fixed short label (#8477 ①)
+        assertEquals("net.http", EdgeActivityCommandSummary.build(EdgeCapabilities.MOBILE_NET_HTTP, targetOrigin = "not a url://SECRET", method = "GET"))
+        assertEquals("net.http", EdgeActivityCommandSummary.build(EdgeCapabilities.MOBILE_NET_HTTP, targetOrigin = "https://1.1.1.1", method = "EVIL_VERB"))
+        assertEquals("net.diag", EdgeActivityCommandSummary.build(EdgeCapabilities.MOBILE_NET_DIAG, targetOrigin = "https://169.254.169.254/latest", validated = false))
+        assertEquals("edge", EdgeActivityCommandSummary.build("mobile.net.path?key=MARK8477", targetOrigin = "https://1.1.1.1"))
+        assertEquals("edge", EdgeActivityCommandSummary.sanitizeForDisplay("mobile.net.path?key=MARK8477", "GET https://1.1.1.1/ok"))
+        assertEquals("net.dns", EdgeActivityCommandSummary.sanitizeForDisplay(EdgeCapabilities.MOBILE_NET_DNS, "DNS A a.com?k=SECRET @ 1.1.1.1"))
+        assertEquals("GET https://1.1.1.1/trace", EdgeActivityCommandSummary.sanitizeForDisplay(EdgeCapabilities.MOBILE_NET_HTTP, "GET https://u:p@1.1.1.1/trace%3Fsecret=1\nEvil"))
+    }
+
+    @Test
+    fun expandedCardPausesAutoDismissUpdatesLiveSupportsConcurrentCallsAndCleansUpOnDismissOrReset(): Unit = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val clock = AtomicLong(100_000L)
+        val timers = FakeTimerHarness()
+        try {
+            val ctrl = EdgeActivityPillController(
+                scope = scope,
+                nowMs = clock::get,
+                delayFn = timers::awaitDelay,
+            )
+
+            // 1) Start job -> expand while RUNNING -> job finishes while expanded -> updates live to DONE, 0 auto-dismiss timers!
+            ctrl.onStarted("e1", EdgeCapabilities.MOBILE_NET_HTTP, "Mac mini", atMs = 100_000L, commandSummary = "GET https://1.1.1.1/cdn-cgi/trace")
+            ctrl.setExpanded(true)
+            assertTrue(ctrl.state?.expanded == true)
+            assertEquals("GET https://1.1.1.1/cdn-cgi/trace", ctrl.state?.batchItems?.single()?.commandSummary)
+
+            ctrl.onFinished("e1", EdgeCapabilities.MOBILE_NET_HTTP, EdgeActivityOutcome.SUCCEEDED, atMs = 100_082L)
+            val doneExpanded = assertNotNull(ctrl.state)
+            assertEquals(EdgePillPhase.DONE, doneExpanded.phase)
+            assertTrue(doneExpanded.expanded, "card must stay expanded when terminal arrives while expanded")
+            assertEquals(82L, doneExpanded.durationMs)
+            assertEquals(0, timers.requestedDelays.size, "auto-dismiss timer must stay paused while expanded (#8474)")
+
+            // 2) Concurrent new call arrives while expanded -> joins batch, keeps card expanded & per-job command ownership (#8477 ②/③)
+            ctrl.onStarted("e2", EdgeCapabilities.MOBILE_NET_DNS, "Mac mini", atMs = 100_500L, commandSummary = "DNS A example.com @ 223.5.5.5")
+            assertTrue(ctrl.state?.expanded == true)
+            assertEquals(EdgePillPhase.RUNNING, ctrl.state?.phase)
+            assertEquals(2, ctrl.state?.batchCount)
+            assertEquals(listOf("DNS A example.com @ 223.5.5.5", "GET https://1.1.1.1/cdn-cgi/trace"), ctrl.state?.batchItems?.map { it.commandSummary })
+
+            // Tapping outside/header while RUNNING collapses back to compact pill without losing active job
+            ctrl.collapseOrDismiss()
+            assertEquals(false, ctrl.state?.expanded)
+            assertEquals(EdgePillPhase.RUNNING, ctrl.state?.phase)
+
+            // Re-expand and dismiss while running -> late BLOCKED completion MUST NOT resurrect (#8477 ③)
+            ctrl.setExpanded(true)
+            ctrl.dismiss()
+            assertNull(ctrl.state)
+            ctrl.onFinished("e2", EdgeCapabilities.MOBILE_NET_DNS, EdgeActivityOutcome.BLOCKED, EdgeErrorCode.EDGE_SSRF_BLOCKED.wire, atMs = 101_000L)
+            assertNull(ctrl.state, "late completion after dismissing expanded running card must never resurrect")
+
+            // 3) Expand during 1.2s running floor promotes pending terminal immediately & pauses hold; setExpanded(false) resumes hold!
+            ctrl.onStarted("e3", EdgeCapabilities.MOBILE_NET_PATH, "Mac mini", atMs = 110_000L, commandSummary = "PATH")
+            ctrl.onFinished("e3", EdgeCapabilities.MOBILE_NET_PATH, EdgeActivityOutcome.SUCCEEDED, atMs = 110_015L)
+            assertEquals(EdgePillPhase.RUNNING, ctrl.state?.phase)
+            timers.waitForDelayCount(1) // floor timer started
+            ctrl.setExpanded(true)
+            assertEquals(EdgePillPhase.DONE, ctrl.state?.phase)
+            assertTrue(ctrl.state?.expanded == true)
+            assertEquals(15L, ctrl.state?.durationMs)
+            // Releasing cancelled floor timer must NOT clear expanded card!
+            timers.releaseNext()
+            assertEquals(EdgePillPhase.DONE, ctrl.state?.phase)
+            assertTrue(ctrl.state?.expanded == true)
+
+            // Collapsing after finish resumes DONE_HOLD_MS (2000ms), then clears
+            ctrl.setExpanded(false)
+            assertEquals(false, ctrl.state?.expanded)
+            timers.waitForDelayCount(2)
+            assertEquals(EdgeActivityPillController.DONE_HOLD_MS, timers.requestedDelays[1])
+            timers.releaseNext()
+            assertNull(ctrl.state)
+
+            // 4) collapseOrDismiss() on already-finished expanded card closes immediately; reset() clears expanded card immediately
+            ctrl.onStarted("e4", EdgeCapabilities.MOBILE_NET_TCP, "Mac mini", atMs = 120_000L, commandSummary = "TCP 192.168.1.10:22")
+            ctrl.onFinished("e4", EdgeCapabilities.MOBILE_NET_TCP, EdgeActivityOutcome.SUCCEEDED, atMs = 121_500L)
+            ctrl.setExpanded(true)
+            assertTrue(ctrl.state?.expanded == true)
+            ctrl.collapseOrDismiss()
+            assertNull(ctrl.state)
+
+            ctrl.onStarted("e5", EdgeCapabilities.MOBILE_NET_UDP, "Mac mini", atMs = 130_000L, commandSummary = "UDP 192.168.1.1:53")
+            ctrl.setExpanded(true)
+            ctrl.reset()
+            assertNull(ctrl.state)
+        } finally {
+            scope.cancel()
+        }
+    }
 }

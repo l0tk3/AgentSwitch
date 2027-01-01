@@ -1011,10 +1011,10 @@ class AndroidEdgeTunnelControllerTest {
             controller.syncRuntime(api = api, profile = macA, connected = true, inFront = true, locked = false)
             assertEquals("pe-1", controller.snapshot.pairingEpoch)
 
-            // 1) Row copy formatting across all statuses + strict allowlist desensitization (#8394)
+            // 1) Row copy formatting across all statuses + structured desensitized command summary (#8394, #8474)
             val utc = java.time.ZoneOffset.UTC
-            controller.activityLogController.onStarted("l-ok", com.agentswitch.kit.edge.EdgeCapabilities.MOBILE_NET_PATH, "Mac mini", atMs = 3_661_000L)
-            controller.activityLogController.onFinished("l-ok", com.agentswitch.kit.edge.EdgeCapabilities.MOBILE_NET_PATH, com.agentswitch.kit.edge.EdgeActivityOutcome.SUCCEEDED, null, "Mac mini", atMs = 3_661_014L)
+            controller.activityLogController.onStarted("l-ok", com.agentswitch.kit.edge.EdgeCapabilities.MOBILE_NET_HTTP, "Mac mini", atMs = 3_661_000L, commandSummary = "GET https://1.1.1.1/cdn-cgi/trace")
+            controller.activityLogController.onFinished("l-ok", com.agentswitch.kit.edge.EdgeCapabilities.MOBILE_NET_HTTP, com.agentswitch.kit.edge.EdgeActivityOutcome.SUCCEEDED, null, "Mac mini", atMs = 3_661_014L)
             controller.activityLogController.onEvent(
                 com.agentswitch.kit.edge.EdgeActivityEvent.Finished(
                     jobId = "l-pre-ssrf",
@@ -1026,25 +1026,38 @@ class AndroidEdgeTunnelControllerTest {
                 ),
                 nodeName = "Mac mini",
             )
-            controller.activityLogController.onStarted("l-dirty-fail", "mobile.net.path?key=MARK8394", "Mac mini", atMs = 3_663_000L)
+            controller.activityLogController.onStarted("l-dirty-fail", "mobile.net.path?key=MARK8394", "Mac mini", atMs = 3_663_000L, commandSummary = "GET https://u:p@1.1.1.1/a?key=MARK8394")
             controller.activityLogController.onFinished("l-dirty-fail", "mobile.net.path?key=MARK8394", com.agentswitch.kit.edge.EdgeActivityOutcome.FAILED, com.agentswitch.kit.edge.EdgeErrorCode.EDGE_INTERNAL_ERROR.wire, "Mac mini", atMs = 3_664_300L)
             assertEquals(3, controller.activityLog.size)
 
             val failCopy = edgeActivityLogRowCopy(controller.activityLog[0], utc)
-            assertEquals("edge · Mac mini", failCopy.title)
-            assertEquals("01:01:04 · 调用失败", failCopy.subtitle)
+            assertEquals("edge", failCopy.title)
+            assertEquals("Mac mini · 01:01:04 · 调用失败", failCopy.subtitle)
             assertEquals("1.3s", failCopy.trailing)
             assertTrue("MARK8394" !in "${failCopy.title} ${failCopy.subtitle} ${failCopy.trailing}")
 
             val blockedCopy = edgeActivityLogRowCopy(controller.activityLog[1], utc)
-            assertEquals("net.http · Mac mini", blockedCopy.title)
-            assertEquals("01:01:02 · 已拦截 · SSRF", blockedCopy.subtitle)
+            assertEquals("net.http", blockedCopy.title)
+            assertEquals("Mac mini · 01:01:02 · 已拦截 · SSRF", blockedCopy.subtitle)
             assertEquals("", blockedCopy.trailing) // pre-probe deny has no fabricated duration
 
             val okCopy = edgeActivityLogRowCopy(controller.activityLog[2], utc)
-            assertEquals("net.path · Mac mini", okCopy.title)
-            assertEquals("01:01:01 · 已完成", okCopy.subtitle)
+            assertEquals("GET https://1.1.1.1/cdn-cgi/trace", okCopy.title)
+            assertEquals("Mac mini · 01:01:01 · 已完成", okCopy.subtitle)
             assertEquals("14ms", okCopy.trailing)
+
+            // 1b) In-place expanded pill card wiring: expand, item copy, lock/background/switch/disable resets (#8474, #8477 ③)
+            controller.activityPillController.onStarted("p-exp", com.agentswitch.kit.edge.EdgeCapabilities.MOBILE_NET_DNS, "Mac mini", atMs = 3_665_000L, commandSummary = "DNS A example.com @ 223.5.5.5")
+            controller.setActivityPillExpanded(true)
+            val expState = assertNotNull(controller.activityPill)
+            assertTrue(expState.expanded)
+            val itemCopy = edgeActivityPillItemCopy(expState.batchItems.single())
+            assertEquals("DNS A example.com @ 223.5.5.5", itemCopy.command)
+            assertEquals("执行中", itemCopy.trailing)
+            // Backgrounding immediately clears even an expanded pill card
+            controller.syncRuntime(api = api, profile = macA, connected = true, inFront = false, locked = false)
+            assertNull(controller.activityPill)
+            controller.syncRuntime(api = api, profile = macA, connected = true, inFront = true, locked = false)
 
             // 2) One-shot pill direct-focus handshake (`requestFocusActivityLog` / `consumeActivityLogFocusRequest`)
             assertEquals(0L, controller.activityLogFocusRequestSeq)

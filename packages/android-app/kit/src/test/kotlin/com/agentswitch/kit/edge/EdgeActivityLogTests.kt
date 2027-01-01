@@ -185,4 +185,40 @@ class EdgeActivityLogTests {
             allowFirstDispatchToFinish.countDown()
         }
     }
+
+    @Test
+    fun inFlightTrackingDecoupledFrom30EntryWindowPreservesSlowJobOrSuppressesAfterClear() {
+        val log = EdgeActivityLogController()
+
+        // 1) Slow job pushed past the 30-item window WITHOUT Clear still finalizes at top with original startedAtMs & command (#8477 ②)
+        log.onStarted("slow-1", EdgeCapabilities.MOBILE_NET_HTTP, "Mac mini", atMs = 1_000L, commandSummary = "GET https://1.1.1.1/cdn-cgi/trace")
+        for (i in 1..30) {
+            val id = "fast-$i"
+            log.onStarted(id, EdgeCapabilities.MOBILE_NET_PATH, "Mac mini", atMs = 2_000L + i * 10L, commandSummary = "PATH")
+            log.onFinished(id, EdgeCapabilities.MOBILE_NET_PATH, EdgeActivityOutcome.SUCCEEDED, atMs = 2_005L + i * 10L)
+        }
+        assertEquals(30, log.currentEntries.size)
+        assertTrue(log.currentEntries.none { it.commandSummary == "GET https://1.1.1.1/cdn-cgi/trace" })
+
+        log.onFinished("slow-1", EdgeCapabilities.MOBILE_NET_HTTP, EdgeActivityOutcome.SUCCEEDED, atMs = 5_000L)
+        assertEquals(30, log.currentEntries.size)
+        val slowDone = log.currentEntries.first()
+        assertEquals("GET https://1.1.1.1/cdn-cgi/trace", slowDone.commandSummary)
+        assertEquals(1_000L, slowDone.startedAtMs)
+        assertEquals(4_000L, slowDone.durationMs)
+        assertEquals(EdgeActivityLogStatus.SUCCEEDED, slowDone.status)
+
+        // 2) Slow job pushed past the 30-item window WITH Clear MUST NOT resurrect on late finish (#8477 ②)
+        log.reset()
+        log.onStarted("slow-2", EdgeCapabilities.MOBILE_NET_HTTP, "Mac mini", atMs = 10_000L, commandSummary = "GET https://1.1.1.1/slow")
+        for (i in 1..30) {
+            val id = "fast2-$i"
+            log.onStarted(id, EdgeCapabilities.MOBILE_NET_PATH, "Mac mini", atMs = 11_000L + i * 10L, commandSummary = "PATH")
+            log.onFinished(id, EdgeCapabilities.MOBILE_NET_PATH, EdgeActivityOutcome.SUCCEEDED, atMs = 11_005L + i * 10L)
+        }
+        log.clear()
+        assertTrue(log.currentEntries.isEmpty())
+        log.onFinished("slow-2", EdgeCapabilities.MOBILE_NET_HTTP, EdgeActivityOutcome.BLOCKED, EdgeErrorCode.EDGE_SSRF_BLOCKED.wire, atMs = 15_000L)
+        assertTrue(log.currentEntries.isEmpty(), "evicted in-flight job after clear() must never resurrect")
+    }
 }

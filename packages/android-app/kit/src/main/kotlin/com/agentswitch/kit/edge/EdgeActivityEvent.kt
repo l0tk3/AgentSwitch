@@ -24,6 +24,7 @@ sealed interface EdgeActivityEvent {
     val atMs: Long
     val nodeFingerprint: String?
     val pairingEpoch: String?
+    val commandSummary: String?
 
     data class Started(
         override val jobId: String,
@@ -31,6 +32,7 @@ sealed interface EdgeActivityEvent {
         override val atMs: Long,
         override val nodeFingerprint: String? = null,
         override val pairingEpoch: String? = null,
+        override val commandSummary: String? = null,
     ) : EdgeActivityEvent
 
     data class Finished(
@@ -43,6 +45,7 @@ sealed interface EdgeActivityEvent {
         override val pairingEpoch: String? = null,
         /** True ONLY for same-generation confirmed pre-probe denials where `Started` was never emitted (#8374). */
         val preProbeDeny: Boolean = false,
+        override val commandSummary: String? = null,
     ) : EdgeActivityEvent
 }
 
@@ -53,19 +56,34 @@ enum class EdgePillPhase {
     BLOCKED,
 }
 
+/** One desensitized call item rendered inside the in-place expanded Edge activity card (`#8474`). */
+data class EdgeActivityPillItem(
+    val id: Long,
+    val capabilityShort: String,
+    val commandSummary: String,
+    val status: EdgeActivityLogStatus,
+    val startedAtMs: Long,
+    val durationMs: Long? = null,
+    val blockTag: String? = null,
+)
+
 /**
- * Pure in-memory, desensitized snapshot rendered by the floating Edge activity pill (`#8342`).
- * Contains ONLY node display name, short capability label, coalesced count, elapsed/duration ms, and fixed safe tag.
+ * Pure in-memory, desensitized snapshot rendered by the floating Edge activity pill & in-place expanded card (`#8342`, `#8474`).
+ * Contains ONLY node display name, short capability label, structured desensitized command summary, coalesced count,
+ * elapsed/duration ms, fixed safe tag, expanded flag, and current burst items.
  */
 data class EdgeActivityPillState(
     val phase: EdgePillPhase,
     val nodeName: String,
     val capabilityShort: String,
+    val commandSummary: String = capabilityShort,
     val batchCount: Int = 1,
     val startedAtMs: Long,
     val durationMs: Long? = null,
     val blockTag: String? = null,
     val isFailure: Boolean = false,
+    val expanded: Boolean = false,
+    val batchItems: List<EdgeActivityPillItem> = emptyList(),
 )
 
 /**
@@ -83,14 +101,18 @@ class EdgeActivityPillController(
 ) {
     private data class ActiveJob(
         val capabilityId: String,
+        val capabilityShort: String,
+        val commandSummary: String,
         val startedAtMs: Long,
+        val itemId: Long,
     )
 
     private data class BurstOutcomeRecord(
         val outcome: EdgeActivityOutcome,
         val errorCode: String?,
         val capabilityShort: String,
-        val durationMs: Long,
+        val commandSummary: String,
+        val durationMs: Long?,
     )
 
     private val lock = Any()
@@ -98,16 +120,21 @@ class EdgeActivityPillController(
     // Lock order is strictly `dispatchLock -> lock` (never reversed), preventing stale overwrites after `reset()`/`dismiss()`.
     private val dispatchLock = Any()
     private val activeJobs = LinkedHashMap<String, ActiveJob>()
+    // Current burst items rendered in the expanded compact card (newest-first, bounded to MAX_BATCH_ITEMS, #8474).
+    private val burstItems = ArrayDeque<EdgeActivityPillItem>()
     // Jobs explicitly dismissed by the user while still running so their late `Finished` never resurrects the pill (#8360).
     private val dismissedJobIds = LinkedHashSet<String>()
     // Jobs already finished so out-of-order/late `Started` events never resurrect or wedge the pill in RUNNING (#8367).
     private val finishedJobIds = LinkedHashSet<String>()
+    private var nextItemId: Long = 1L
     private var currentState: EdgeActivityPillState? = null
+    private var pendingTerminalState: EdgeActivityPillState? = null
+    private var isExpanded: Boolean = false
     private var stateVersion: Long = 0L
     private var lastDispatchedVersion: Long = 0L
     private var burstCount: Int = 0
     private var burstStartedAtMs: Long = 0L
-    // Preserves the highest-severity terminal outcome WITH its own capability & duration across concurrent bursts (#8364).
+    // Preserves the highest-severity terminal outcome WITH its own capability, command & duration across concurrent bursts (#8364, #8477).
     private var burstBestOutcome: BurstOutcomeRecord? = null
     private var latestNodeName: String = "Mac"
     private var generation: Long = 0L
@@ -143,6 +170,7 @@ class EdgeActivityPillController(
                 capabilityId = event.capabilityId,
                 nodeName = nodeName,
                 atMs = event.atMs,
+                commandSummary = event.commandSummary,
             )
             is EdgeActivityEvent.Finished -> onFinished(
                 jobId = event.jobId,
@@ -152,6 +180,7 @@ class EdgeActivityPillController(
                 nodeName = nodeName,
                 atMs = event.atMs,
                 allowUntracked = event.preProbeDeny,
+                commandSummary = event.commandSummary,
             )
         }
     }
@@ -161,6 +190,7 @@ class EdgeActivityPillController(
         capabilityId: String,
         nodeName: String?,
         atMs: Long = nowMs(),
+        commandSummary: String? = null,
     ) {
         val next: EdgeActivityPillState
         val timerToCancel: Job?
@@ -171,10 +201,12 @@ class EdgeActivityPillController(
             }
             timerToCancel = pendingTimerJob
             pendingTimerJob = null
+            pendingTerminalState = null
             generation += 1L
             val safeNode = sanitizeNodeName(nodeName)
             latestNodeName = safeNode
             val capShort = shortCapabilityLabel(capabilityId)
+            val safeSummary = EdgeActivityCommandSummary.sanitizeForDisplay(capabilityId, commandSummary)
 
             val prev = currentState
             if (prev == null || prev.phase == EdgePillPhase.BLOCKED) {
@@ -182,6 +214,8 @@ class EdgeActivityPillController(
                 burstCount = 1
                 burstStartedAtMs = atMs
                 burstBestOutcome = null
+                burstItems.clear()
+                if (prev == null) isExpanded = false
             } else {
                 burstCount += 1
                 if (prev.phase != EdgePillPhase.RUNNING) {
@@ -190,16 +224,38 @@ class EdgeActivityPillController(
                     burstBestOutcome = null
                 }
             }
-            activeJobs[jobId] = ActiveJob(capabilityId = capabilityId, startedAtMs = atMs)
+            val itemId = nextItemId++
+            burstItems.addFirst(
+                EdgeActivityPillItem(
+                    id = itemId,
+                    capabilityShort = capShort,
+                    commandSummary = safeSummary,
+                    status = EdgeActivityLogStatus.RUNNING,
+                    startedAtMs = atMs,
+                    durationMs = null,
+                    blockTag = null,
+                ),
+            )
+            trimBurstItemsLocked()
+            activeJobs[jobId] = ActiveJob(
+                capabilityId = capabilityId,
+                capabilityShort = capShort,
+                commandSummary = safeSummary,
+                startedAtMs = atMs,
+                itemId = itemId,
+            )
             next = EdgeActivityPillState(
                 phase = EdgePillPhase.RUNNING,
                 nodeName = safeNode,
                 capabilityShort = capShort,
+                commandSummary = safeSummary,
                 batchCount = burstCount,
                 startedAtMs = burstStartedAtMs,
                 durationMs = null,
                 blockTag = null,
                 isFailure = false,
+                expanded = isExpanded,
+                batchItems = burstItems.toList(),
             )
             setStateLocked(next)
         }
@@ -215,6 +271,7 @@ class EdgeActivityPillController(
         nodeName: String? = null,
         atMs: Long = nowMs(),
         allowUntracked: Boolean = false,
+        commandSummary: String? = null,
     ) {
         var shouldDispatch = false
         val timerToCancel: Job?
@@ -246,6 +303,8 @@ class EdgeActivityPillController(
                     burstCount = 1
                     burstStartedAtMs = atMs
                     burstBestOutcome = null
+                    burstItems.clear()
+                    if (prev == null) isExpanded = false
                 } else {
                     burstCount += 1
                 }
@@ -254,11 +313,45 @@ class EdgeActivityPillController(
             if (nodeName != null) {
                 latestNodeName = sanitizeNodeName(nodeName)
             }
-            val jobCapShort = shortCapabilityLabel(capabilityId)
-            val jobStart = active?.startedAtMs ?: burstStartedAtMs
-            val jobDurMs = (atMs - jobStart).coerceAtLeast(0L)
+            val jobCapShort = active?.capabilityShort ?: shortCapabilityLabel(capabilityId)
+            val jobSummary = active?.commandSummary ?: if (allowUntracked) {
+                // Pre-probe denial without validated Started falls back strictly to fixed short label (#8477).
+                jobCapShort
+            } else {
+                EdgeActivityCommandSummary.sanitizeForDisplay(capabilityId, commandSummary)
+            }
+            val jobDurMs: Long? = if (active != null) (atMs - active.startedAtMs).coerceAtLeast(0L) else null
+            val jobLogStatus = EdgeActivityLogController.toLogStatus(outcome)
+            val jobTag = safeBlockTag(outcome, errorCode)
+
+            // Update or record per-job desensitized command entry for the expanded card (#8474, #8477).
+            if (active != null) {
+                val idx = burstItems.indexOfFirst { it.id == active.itemId }
+                if (idx >= 0) {
+                    val cur = burstItems[idx]
+                    burstItems[idx] = cur.copy(
+                        status = jobLogStatus,
+                        durationMs = jobDurMs,
+                        blockTag = jobTag,
+                    )
+                }
+            } else {
+                burstItems.addFirst(
+                    EdgeActivityPillItem(
+                        id = nextItemId++,
+                        capabilityShort = jobCapShort,
+                        commandSummary = jobSummary,
+                        status = jobLogStatus,
+                        startedAtMs = atMs,
+                        durationMs = null,
+                        blockTag = jobTag,
+                    ),
+                )
+                trimBurstItemsLocked()
+            }
+
             // Enforce strict severity precedence (BLOCKED > FAILED > SUCCEEDED > CANCELED) while preserving the
-            // matching job's own capability label & duration so concurrent completions never misattribute errors (#8364).
+            // matching job's own capability label, command summary & duration (#8364, #8477).
             val newSev = outcomeSeverity(outcome)
             val curBest = burstBestOutcome
             val curSev = curBest?.let { outcomeSeverity(it.outcome) } ?: -1
@@ -274,6 +367,7 @@ class EdgeActivityPillController(
                     outcome = outcome,
                     errorCode = errorCode,
                     capabilityShort = jobCapShort,
+                    commandSummary = jobSummary,
                     durationMs = jobDurMs,
                 )
             }
@@ -284,12 +378,15 @@ class EdgeActivityPillController(
                 val updated = EdgeActivityPillState(
                     phase = EdgePillPhase.RUNNING,
                     nodeName = latestNodeName,
-                    capabilityShort = shortCapabilityLabel(latestActive.capabilityId),
+                    capabilityShort = latestActive.capabilityShort,
+                    commandSummary = latestActive.commandSummary,
                     batchCount = maxOf(1, burstCount),
                     startedAtMs = burstStartedAtMs,
                     durationMs = null,
                     blockTag = null,
                     isFailure = false,
+                    expanded = isExpanded,
+                    batchItems = burstItems.toList(),
                 )
                 setStateLocked(updated)
                 shouldDispatch = true
@@ -297,17 +394,21 @@ class EdgeActivityPillController(
             } else {
                 timerToCancel = pendingTimerJob
                 pendingTimerJob = null
+                pendingTerminalState = null
                 generation += 1L
                 val myGen = generation
                 val winner = burstBestOutcome ?: BurstOutcomeRecord(
                     outcome = outcome,
                     errorCode = errorCode,
                     capabilityShort = jobCapShort,
+                    commandSummary = jobSummary,
                     durationMs = jobDurMs,
                 )
                 if (winner.outcome == EdgeActivityOutcome.CANCELED) {
                     // Entire burst was canceled without any succeeded/failed/blocked job -> clear cleanly instead of flashing DONE.
                     shouldDispatch = currentState != null
+                    isExpanded = false
+                    burstItems.clear()
                     if (shouldDispatch) setStateLocked(null)
                     burstCount = 0
                     burstStartedAtMs = 0L
@@ -324,28 +425,45 @@ class EdgeActivityPillController(
                         phase = terminalPhase,
                         nodeName = latestNodeName,
                         capabilityShort = winner.capabilityShort,
+                        commandSummary = winner.commandSummary,
                         batchCount = maxOf(1, burstCount),
                         startedAtMs = burstStartedAtMs,
                         durationMs = winner.durationMs,
                         blockTag = terminalTag,
                         isFailure = winner.outcome == EdgeActivityOutcome.FAILED,
+                        expanded = isExpanded,
+                        batchItems = burstItems.toList(),
                     )
-                    val elapsedSinceBurstStart = (atMs - burstStartedAtMs).coerceAtLeast(0L)
-                    val floorWaitMs = if (active != null && prev?.phase == EdgePillPhase.RUNNING) {
-                        (MIN_RUNNING_VISIBLE_MS - elapsedSinceBurstStart).coerceIn(0L, MIN_RUNNING_VISIBLE_MS)
-                    } else {
-                        0L
-                    }
-                    val holdMs = if (terminalPhase == EdgePillPhase.BLOCKED) BLOCKED_HOLD_MS else DONE_HOLD_MS
-
-                    if (floorWaitMs == 0L) {
+                    if (isExpanded) {
+                        // Expanded card pauses auto-dismiss timers and updates live to terminal state (#8474, #8477).
                         setStateLocked(terminalState)
                         shouldDispatch = true
+                    } else {
+                        val elapsedSinceBurstStart = (atMs - burstStartedAtMs).coerceAtLeast(0L)
+                        val floorWaitMs = if (active != null && prev?.phase == EdgePillPhase.RUNNING) {
+                            (MIN_RUNNING_VISIBLE_MS - elapsedSinceBurstStart).coerceIn(0L, MIN_RUNNING_VISIBLE_MS)
+                        } else {
+                            0L
+                        }
+                        val holdMs = if (terminalPhase == EdgePillPhase.BLOCKED) BLOCKED_HOLD_MS else DONE_HOLD_MS
+
+                        if (floorWaitMs == 0L) {
+                            setStateLocked(terminalState)
+                            shouldDispatch = true
+                        } else {
+                            // Keep RUNNING visible for floor remainder, but refresh batchItems snapshot & remember pendingTerminalState
+                            // so tapping to expand during the floor immediately reveals the finished command & pauses fade-out (#8474).
+                            pendingTerminalState = terminalState
+                            prev?.let { cur ->
+                                setStateLocked(cur.copy(batchItems = burstItems.toList()))
+                                shouldDispatch = true
+                            }
+                        }
+                        scheduleFloorMs = floorWaitMs
+                        scheduleTerminal = terminalState
+                        scheduleHoldMs = holdMs
+                        scheduleGen = myGen
                     }
-                    scheduleFloorMs = floorWaitMs
-                    scheduleTerminal = terminalState
-                    scheduleHoldMs = holdMs
-                    scheduleGen = myGen
                 }
             }
         }
@@ -355,27 +473,95 @@ class EdgeActivityPillController(
 
         val terminal = scheduleTerminal ?: return
         val floorMs = scheduleFloorMs ?: 0L
-        val myGen = scheduleGen
+        launchAutoDismissTimer(floorMs = floorMs, terminal = terminal, holdMs = scheduleHoldMs, myGen = scheduleGen)
+    }
+
+    /**
+     * Expand or collapse the in-place floating pill card (`#8474`, `#8477`).
+     * - Expanding pauses auto-dismiss timers (and promotes any floor-waiting terminal state immediately).
+     * - Collapsing while jobs still run returns to the compact running pill; collapsing after completion resumes the
+     *   standard hold timer (`2.0s` green / `3.5s` red) before auto-clearing.
+     */
+    fun setExpanded(expanded: Boolean) {
+        val timerToCancel: Job?
+        var shouldDispatch = false
+        var resumeHoldMs: Long = 0L
+        var resumeGen: Long = 0L
+        var resumeTerminal: EdgeActivityPillState? = null
+
+        synchronized(lock) {
+            val cur = currentState ?: return
+            if (isExpanded == expanded) return
+            isExpanded = expanded
+            timerToCancel = pendingTimerJob
+            pendingTimerJob = null
+            generation += 1L
+            val myGen = generation
+
+            if (expanded) {
+                val base = pendingTerminalState ?: cur
+                pendingTerminalState = null
+                setStateLocked(base.copy(expanded = true, batchItems = burstItems.toList()))
+                shouldDispatch = true
+            } else {
+                val collapsed = cur.copy(expanded = false, batchItems = burstItems.toList())
+                setStateLocked(collapsed)
+                shouldDispatch = true
+                if (activeJobs.isEmpty() && collapsed.phase != EdgePillPhase.RUNNING) {
+                    resumeHoldMs = if (collapsed.phase == EdgePillPhase.BLOCKED) BLOCKED_HOLD_MS else DONE_HOLD_MS
+                    resumeGen = myGen
+                    resumeTerminal = collapsed
+                }
+            }
+        }
+        timerToCancel?.cancel()
+        if (shouldDispatch) dispatchLatest()
+        val term = resumeTerminal ?: return
+        launchAutoDismissTimer(floorMs = 0L, terminal = term, holdMs = resumeHoldMs, myGen = resumeGen)
+    }
+
+    /**
+     * Convenience action for tapping outside or tapping the expanded card header (`#8474`):
+     * collapses back to the compact pill if jobs are still running, or closes immediately if already finished.
+     */
+    fun collapseOrDismiss() {
+        val isStillRunning = synchronized(lock) { activeJobs.isNotEmpty() && currentState?.phase == EdgePillPhase.RUNNING }
+        if (isStillRunning) {
+            setExpanded(false)
+        } else {
+            dismiss()
+        }
+    }
+
+    private fun launchAutoDismissTimer(
+        floorMs: Long,
+        terminal: EdgeActivityPillState,
+        holdMs: Long,
+        myGen: Long,
+    ) {
         val timerJob = scope.launch {
             try {
                 if (floorMs > 0L) {
                     delayFn(floorMs)
                     val emitTerminal = synchronized(lock) {
-                        if (generation != myGen || activeJobs.isNotEmpty()) {
+                        if (generation != myGen || activeJobs.isNotEmpty() || isExpanded) {
                             false
                         } else {
-                            setStateLocked(terminal)
+                            pendingTerminalState = null
+                            setStateLocked(terminal.copy(expanded = false, batchItems = burstItems.toList()))
                             true
                         }
                     }
                     if (!emitTerminal) return@launch
                     dispatchLatest()
                 }
-                delayFn(scheduleHoldMs)
+                delayFn(holdMs)
                 val emitClear = synchronized(lock) {
-                    if (generation != myGen || activeJobs.isNotEmpty()) {
+                    if (generation != myGen || activeJobs.isNotEmpty() || isExpanded) {
                         false
                     } else {
+                        pendingTerminalState = null
+                        burstItems.clear()
                         setStateLocked(null)
                         burstCount = 0
                         burstBestOutcome = null
@@ -389,7 +575,7 @@ class EdgeActivityPillController(
             }
         }
         synchronized(lock) {
-            if (generation == myGen) {
+            if (generation == myGen && !isExpanded) {
                 pendingTimerJob = timerJob
             } else {
                 timerJob.cancel()
@@ -405,11 +591,14 @@ class EdgeActivityPillController(
             generation += 1L
             timerToCancel = pendingTimerJob
             pendingTimerJob = null
+            pendingTerminalState = null
+            isExpanded = false
             wasVisible = currentState != null
             for (jobId in activeJobs.keys) {
                 rememberTrackedId(dismissedJobIds, jobId)
             }
             activeJobs.clear()
+            burstItems.clear()
             if (wasVisible) setStateLocked(null)
             burstCount = 0
             burstStartedAtMs = 0L
@@ -427,8 +616,11 @@ class EdgeActivityPillController(
             generation += 1L
             timerToCancel = pendingTimerJob
             pendingTimerJob = null
+            pendingTerminalState = null
+            isExpanded = false
             wasVisible = currentState != null
             activeJobs.clear()
+            burstItems.clear()
             dismissedJobIds.clear()
             finishedJobIds.clear()
             if (wasVisible) setStateLocked(null)
@@ -438,6 +630,12 @@ class EdgeActivityPillController(
         }
         timerToCancel?.cancel()
         if (wasVisible) dispatchLatest()
+    }
+
+    private fun trimBurstItemsLocked() {
+        while (burstItems.size > MAX_BATCH_ITEMS) {
+            burstItems.removeLast()
+        }
     }
 
     private fun rememberTrackedId(set: LinkedHashSet<String>, id: String) {
@@ -457,6 +655,7 @@ class EdgeActivityPillController(
         const val MIN_RUNNING_VISIBLE_MS: Long = 1_200L
         const val DONE_HOLD_MS: Long = 2_000L
         const val BLOCKED_HOLD_MS: Long = 3_500L
+        const val MAX_BATCH_ITEMS: Int = 8
         private const val MAX_TRACKED_JOB_IDS: Int = 256
 
         private fun outcomeSeverity(outcome: EdgeActivityOutcome): Int = when (outcome) {

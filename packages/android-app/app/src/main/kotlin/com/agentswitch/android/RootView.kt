@@ -220,9 +220,21 @@ fun RootView(model: AppModel, settings: AppSettings) {
                         Pages(nav)
                         // A tapped link's page, over where the link was (LinkOpener).
                         model.linkedPage?.let { tab -> key(tab.id) { LinkedPage(tab) } }
-                        // Top floating Edge overlays: active jump tunnel banner + Plan A Edge activity pill stacked
-                        // safely below status bar with zero layout shift and zero mutual overlap (#7942 ②, #8342).
+                        // Top floating Edge overlays: active jump tunnel banner + Plan A Edge activity pill (in-place
+                        // expandable command card) stacked safely below status bar with zero layout shift (#7942 ②, #8342, #8474).
                         if (model.isPaired && !lock.locked) {
+                            if (model.edge.activityPill?.expanded == true) {
+                                // Click-outside scrim ONLY while expanded: collapses/closes without disturbing underlying view (#8474).
+                                Box(
+                                    Modifier
+                                        .fillMaxSize()
+                                        .clickable(
+                                            interactionSource = remember { MutableInteractionSource() },
+                                            indication = null,
+                                            onClick = { model.edge.collapseOrDismissActivityPill() },
+                                        ),
+                                )
+                            }
                             Column(
                                 Modifier
                                     .fillMaxWidth()
@@ -241,7 +253,14 @@ fun RootView(model: AppModel, settings: AppSettings) {
                                 }
                                 com.agentswitch.android.edge.EdgeActivityPill(
                                     state = model.edge.activityPill,
-                                    onClick = {
+                                    onToggleExpand = {
+                                        if (model.edge.activityPill?.expanded == true) {
+                                            model.edge.collapseOrDismissActivityPill()
+                                        } else {
+                                            model.edge.setActivityPillExpanded(true)
+                                        }
+                                    },
+                                    onOpenAllLogs = {
                                         model.edge.dismissActivityPill()
                                         model.edge.requestFocusActivityLog()
                                         if (nav.top?.key != "edge-tools") {

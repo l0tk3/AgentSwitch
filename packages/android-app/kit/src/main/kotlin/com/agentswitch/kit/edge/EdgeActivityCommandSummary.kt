@@ -1,0 +1,318 @@
+package com.agentswitch.kit.edge
+
+import java.net.URI
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.intOrNull
+
+/**
+ * Pure, strictly allowlisted structured command summary builder for Edge Tools UI (`#8474`, `#8477`).
+ *
+ * Security invariants:
+ * - Strictly allowlists ONLY the 7 fixed [EdgeCapabilities] IDs; any unknown/malformed capability falls back to `"edge"`.
+ * - Rebuilds URLs from parsed scheme + host + optional non-default port + sanitized path, discarding userinfo, query,
+ *   fragment, encoded delimiters (`%3f`/`%23`/`%40`/`%0a`/`%0d`/etc.), headers, body, and credentials.
+ * - Unparseable inputs or unvalidated pre-probe rejections fall back strictly to the fixed short capability label.
+ * - Single-line, zero control characters, UTF-8 code-point-safe truncation (`<= 80` code points).
+ */
+object EdgeActivityCommandSummary {
+    private const val MAX_SUMMARY_CODE_POINTS = 80
+    private const val MAX_PATH_CHARS = 44
+    private const val MAX_HOST_CHARS = 63
+
+    private val ALLOWED_HTTP_METHODS = setOf("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS")
+    private val ALLOWED_DNS_TYPES = setOf(
+        "A", "AAAA", "CNAME", "TXT", "MX", "NS", "SRV", "PTR", "SOA", "CAA", "HTTPS", "SVCB",
+    )
+    private val HOSTNAME_RE = Regex("^[a-zA-Z0-9]([a-zA-Z0-9.-]{0,61}[a-zA-Z0-9])?$")
+    private val DNS_NAME_RE = Regex("^[a-zA-Z0-9_]([a-zA-Z0-9._-]{0,61}[a-zA-Z0-9_])?$")
+
+    /**
+     * Build a structured desensitized command summary from validated job inputs.
+     * For unvalidated pre-probe rejections (`validated = false`), ALWAYS returns the fixed short capability label (#8477).
+     */
+    fun build(
+        capabilityId: String,
+        targetOrigin: String? = null,
+        method: String? = null,
+        relativePath: String? = null,
+        params: JsonObject? = null,
+        validated: Boolean = true,
+    ): String {
+        val cap = capabilityId.trim()
+        val fallback = EdgeActivityPillController.shortCapabilityLabel(cap)
+        if (fallback == "edge") return "edge"
+        if (!validated) return fallback
+
+        return when (cap) {
+            EdgeCapabilities.MOBILE_NET_PATH -> "PATH"
+            EdgeCapabilities.MOBILE_NET_HTTP -> buildHttpSummary(targetOrigin, method, relativePath) ?: fallback
+            EdgeCapabilities.MOBILE_NET_DIAG -> buildDiagSummary(targetOrigin) ?: fallback
+            EdgeCapabilities.MOBILE_NET_DNS -> buildDnsSummary(params) ?: fallback
+            EdgeCapabilities.MOBILE_NET_TCP -> buildTcpSummary(targetOrigin, params) ?: fallback
+            EdgeCapabilities.MOBILE_NET_UDP -> buildUdpSummary(targetOrigin) ?: fallback
+            EdgeCapabilities.MOBILE_NET_TCP_BATCH -> buildTcpBatchSummary(params) ?: fallback
+            else -> "edge"
+        }.let(::clampSingleLine)
+    }
+
+    /**
+     * Defense-in-depth sanitizer applied inside both [EdgeActivityPillController] and [EdgeActivityLogController] so
+     * even directly injected `EdgeActivityEvent.commandSummary` strings can never bypass the 7-item allowlist or leak
+     * userinfo, query params, fragments, encoded delimiters, newlines, or control chars (#8477).
+     */
+    fun sanitizeForDisplay(capabilityId: String, rawSummary: String?): String {
+        val cap = capabilityId.trim()
+        val fallback = EdgeActivityPillController.shortCapabilityLabel(cap)
+        if (fallback == "edge") return "edge"
+        if (cap == EdgeCapabilities.MOBILE_NET_PATH) return "PATH"
+        val raw = rawSummary?.trim() ?: return fallback
+        if (raw.isEmpty()) return fallback
+        if (containsUnsafeChars(raw)) {
+            return when (cap) {
+                EdgeCapabilities.MOBILE_NET_HTTP -> reparseHttpSummary(raw) ?: fallback
+                EdgeCapabilities.MOBILE_NET_DIAG -> reparseDiagSummary(raw) ?: fallback
+                else -> fallback
+            }
+        }
+        return when (cap) {
+            EdgeCapabilities.MOBILE_NET_HTTP -> reparseHttpSummary(raw) ?: fallback
+            EdgeCapabilities.MOBILE_NET_DIAG -> reparseDiagSummary(raw) ?: fallback
+            EdgeCapabilities.MOBILE_NET_DNS -> {
+                if (!raw.startsWith("DNS ")) return fallback
+                val parts = raw.split(" @ ")
+                if (parts.size > 2) return fallback
+                if (parts.size == 2) {
+                    val normIp = EdgeSsrfGuard.normalizeIp(parts[1].trim())?.ip ?: return fallback
+                    if ('@' in parts[0]) return fallback
+                    clampSingleLine("${parts[0].trim()} @ $normIp")
+                } else {
+                    if ('@' in raw) return fallback
+                    clampSingleLine(raw)
+                }
+            }
+            EdgeCapabilities.MOBILE_NET_TCP -> {
+                if ('@' in raw) return fallback
+                val prefix = when {
+                    raw.startsWith("TCP+TLS ") -> "TCP+TLS"
+                    raw.startsWith("TCP ") -> "TCP"
+                    else -> return fallback
+                }
+                val hp = sanitizeHostPort(raw.substringAfter(' ')) ?: return fallback
+                clampSingleLine("$prefix $hp")
+            }
+            EdgeCapabilities.MOBILE_NET_UDP -> {
+                if ('@' in raw || !raw.startsWith("UDP ")) return fallback
+                val hp = sanitizeHostPort(raw.substringAfter(' ')) ?: return fallback
+                clampSingleLine("UDP $hp")
+            }
+            EdgeCapabilities.MOBILE_NET_TCP_BATCH -> {
+                if ('@' in raw || !raw.startsWith("TCP_BATCH ")) return fallback
+                val rest = raw.substringAfter(' ').trim()
+                val firstToken = rest.substringBefore(' ')
+                val hp = sanitizeHostPort(firstToken) ?: return fallback
+                val suffix = rest.substringAfter(' ', "").trim()
+                if (suffix.isEmpty()) {
+                    clampSingleLine("TCP_BATCH $hp")
+                } else {
+                    val m = Regex("^\\(\\+([1-9][0-9]{0,3})\\)$").matchEntire(suffix) ?: return fallback
+                    clampSingleLine("TCP_BATCH $hp (+${m.groupValues[1]})")
+                }
+            }
+            else -> "edge"
+        }
+    }
+
+    private fun buildHttpSummary(targetOrigin: String?, method: String?, relativePath: String?): String? {
+        val verb = (method?.trim()?.uppercase()?.ifEmpty { "GET" }) ?: "GET"
+        if (verb !in ALLOWED_HTTP_METHODS) return null
+        val origin = sanitizeHttpOrigin(targetOrigin) ?: return null
+        val path = sanitizeHttpPath(relativePath)
+        return "$verb $origin$path"
+    }
+
+    private fun reparseHttpSummary(raw: String): String? {
+        val firstLine = raw.substringBefore('\n').substringBefore('\r').trim()
+        val sp = firstLine.indexOf(' ')
+        if (sp <= 0) return null
+        val verb = firstLine.substring(0, sp).trim().uppercase()
+        if (verb !in ALLOWED_HTTP_METHODS) return null
+        val urlPart = firstLine.substring(sp + 1).trim()
+        val rebuilt = parseAndRebuildHttpUrl(urlPart) ?: return null
+        return "$verb $rebuilt"
+    }
+
+    private fun buildDiagSummary(targetOrigin: String?): String? {
+        val origin = sanitizeHttpOrigin(targetOrigin) ?: return null
+        return "DIAG $origin"
+    }
+
+    private fun reparseDiagSummary(raw: String): String? {
+        val firstLine = raw.substringBefore('\n').substringBefore('\r').trim()
+        if (!firstLine.startsWith("DIAG ")) return null
+        val origin = sanitizeHttpOrigin(firstLine.substring(5).trim()) ?: return null
+        return "DIAG $origin"
+    }
+
+    private fun buildDnsSummary(params: JsonObject?): String? {
+        if (params == null) return null
+        val rawName = stringParam(params, "name") ?: return null
+        val name = sanitizeDnsName(rawName) ?: return null
+        val types = (params["recordTypes"] as? JsonArray)
+            ?.mapNotNull { el ->
+                val s = (el as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()?.uppercase()
+                s?.takeIf { it in ALLOWED_DNS_TYPES }
+            }
+            ?.distinct()
+            ?.take(3)
+            ?.takeIf { it.isNotEmpty() }
+            ?.joinToString(",")
+            ?: "A"
+        val server = stringParam(params, "server")?.let { EdgeSsrfGuard.normalizeIp(it.trim())?.ip }
+        return if (server != null) "DNS $types $name @ $server" else "DNS $types $name"
+    }
+
+    private fun buildTcpSummary(targetOrigin: String?, params: JsonObject?): String? {
+        val hp = sanitizeHostPort(targetOrigin) ?: return null
+        val tls = (params?.get("tls") as? JsonPrimitive)?.booleanOrNull == true
+        val prefix = if (tls) "TCP+TLS" else "TCP"
+        return "$prefix $hp"
+    }
+
+    private fun buildUdpSummary(targetOrigin: String?): String? {
+        val hp = sanitizeHostPort(targetOrigin) ?: return null
+        return "UDP $hp"
+    }
+
+    private fun buildTcpBatchSummary(params: JsonObject?): String? {
+        val arr = params?.get("targets") as? JsonArray ?: return null
+        var validCount = 0
+        var firstHostPort: String? = null
+        for (el in arr) {
+            val obj = el as? JsonObject ?: continue
+            val ip = stringParam(obj, "ip")?.let { EdgeSsrfGuard.normalizeIp(it.trim()) } ?: continue
+            val port = (obj["port"] as? JsonPrimitive)?.takeIf { !it.isString }?.intOrNull ?: continue
+            if (port !in 1..65535) continue
+            validCount += 1
+            if (firstHostPort == null) {
+                firstHostPort = formatHostPort(ip.ip, port, ip.family == 6)
+            }
+        }
+        val first = firstHostPort ?: return null
+        return if (validCount == 1) "TCP_BATCH $first" else "TCP_BATCH $first (+${validCount - 1})"
+    }
+
+    /** Parse an HTTP(S) URL or origin and rebuild strictly as `scheme://host[:nonDefaultPort]` (discarding userinfo/query/fragment/path). */
+    internal fun sanitizeHttpOrigin(raw: String?): String? {
+        val trimmed = raw?.trim() ?: return null
+        if (trimmed.isEmpty() || trimmed.any { it.isISOControl() || it.isWhitespace() }) return null
+        val uri = runCatching { URI(trimmed) }.getOrNull() ?: return null
+        val scheme = uri.scheme?.lowercase() ?: return null
+        if (scheme != "http" && scheme != "https") return null
+        val rawHost = uri.host?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val (safeHost, isIpv6) = validateHost(rawHost) ?: return null
+        val port = uri.port
+        if (port != -1 && port !in 1..65535) return null
+        val includePort = port != -1 && !((scheme == "http" && port == 80) || (scheme == "https" && port == 443))
+        val hostLit = if (isIpv6) "[$safeHost]" else safeHost
+        return if (includePort) "$scheme://$hostLit:$port" else "$scheme://$hostLit"
+    }
+
+    private fun parseAndRebuildHttpUrl(rawUrl: String): String? {
+        val clean = rawUrl.trim()
+        if (clean.isEmpty() || clean.any { it.isISOControl() || it.isWhitespace() }) return null
+        val uri = runCatching { URI(clean) }.getOrNull() ?: return null
+        val origin = sanitizeHttpOrigin(clean) ?: return null
+        val path = sanitizeHttpPath(uri.rawPath)
+        return "$origin$path"
+    }
+
+    /**
+     * Strictly sanitize an HTTP relative path:
+     * - Strips raw `?`, `#`, `;`, `@`, whitespace, control chars, AND `%` (which automatically strips encoded
+     *   delimiters like `%3F`, `%23`, `%40`, `%0D`, `%0A`, `%00`).
+     * - Preserves only `[a-zA-Z0-9._~/-]`, normalized with a single leading `/` and capped at [MAX_PATH_CHARS].
+     */
+    internal fun sanitizeHttpPath(rawPath: String?): String {
+        if (rawPath.isNullOrBlank()) return "/"
+        val s = rawPath.trim()
+        val cut = StringBuilder()
+        for (ch in s) {
+            if (ch == '?' || ch == '#' || ch == ';' || ch == '@' || ch == '%' || ch.isISOControl() || ch.isWhitespace()) {
+                break
+            }
+            if (ch in 'a'..'z' || ch in 'A'..'Z' || ch in '0'..'9' || ch == '/' || ch == '.' || ch == '_' || ch == '-' || ch == '~') {
+                cut.append(ch)
+            } else {
+                break
+            }
+        }
+        val cleaned = cut.toString().replace(Regex("/{2,}"), "/")
+        if (cleaned.isEmpty()) return "/"
+        val normalized = if (cleaned.startsWith("/")) cleaned else "/$cleaned"
+        return if (normalized.length <= MAX_PATH_CHARS) normalized else "${normalized.substring(0, MAX_PATH_CHARS - 1)}…"
+    }
+
+    internal fun sanitizeHostPort(raw: String?): String? {
+        val s = raw?.trim() ?: return null
+        if (s.isEmpty() || s.any { it.isISOControl() || it.isWhitespace() }) return null
+        if ("://" in s || '?' in s || '#' in s || '/' in s || '@' in s || '%' in s) return null
+        val hostRaw: String
+        val portStr: String
+        if (s.startsWith("[")) {
+            val close = s.indexOf(']')
+            if (close <= 1 || close + 2 >= s.length || s[close + 1] != ':') return null
+            hostRaw = s.substring(1, close)
+            portStr = s.substring(close + 2)
+        } else {
+            val colon = s.lastIndexOf(':')
+            if (colon <= 0 || colon != s.indexOf(':') || colon + 1 >= s.length) return null
+            hostRaw = s.substring(0, colon)
+            portStr = s.substring(colon + 1)
+        }
+        val port = portStr.toIntOrNull()?.takeIf { it in 1..65535 } ?: return null
+        val (safeHost, isIpv6) = validateHost(hostRaw) ?: return null
+        return formatHostPort(safeHost, port, isIpv6)
+    }
+
+    private fun sanitizeDnsName(raw: String): String? {
+        val trimmed = raw.trim().removeSuffix(".")
+        if (trimmed.isEmpty() || trimmed.length > MAX_HOST_CHARS) return null
+        if (trimmed.any { it.isISOControl() || it.isWhitespace() }) return null
+        if (!DNS_NAME_RE.matches(trimmed)) return null
+        return trimmed.lowercase()
+    }
+
+    private fun validateHost(rawHost: String): Pair<String, Boolean>? {
+        val unbracketed = if (rawHost.startsWith("[") && rawHost.endsWith("]") && rawHost.length > 2) {
+            rawHost.substring(1, rawHost.length - 1)
+        } else {
+            rawHost
+        }
+        if (unbracketed.isEmpty() || unbracketed.any { it.isISOControl() || it.isWhitespace() }) return null
+        if ('%' in unbracketed || '@' in unbracketed || '?' in unbracketed || '#' in unbracketed || '/' in unbracketed) return null
+        EdgeSsrfGuard.normalizeIp(unbracketed)?.let { norm ->
+            return norm.ip to (norm.family == 6)
+        }
+        if (unbracketed.length > MAX_HOST_CHARS || !HOSTNAME_RE.matches(unbracketed)) return null
+        return unbracketed.lowercase() to false
+    }
+
+    private fun formatHostPort(host: String, port: Int, isIpv6: Boolean): String =
+        if (isIpv6) "[$host]:$port" else "$host:$port"
+
+    private fun containsUnsafeChars(s: String): Boolean =
+        s.any { it == '?' || it == '#' || it == '%' || it == ';' || it.isISOControl() }
+
+    private fun stringParam(obj: JsonObject, key: String): String? =
+        (obj[key] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()?.takeIf { it.isNotEmpty() }
+
+    private fun clampSingleLine(raw: String): String {
+        val cleaned = raw.filter { !it.isISOControl() }.trim()
+        if (cleaned.codePointCount(0, cleaned.length) <= MAX_SUMMARY_CODE_POINTS) return cleaned
+        val endIdx = cleaned.offsetByCodePoints(0, MAX_SUMMARY_CODE_POINTS - 1)
+        return "${cleaned.substring(0, endIdx)}…"
+    }
+}
