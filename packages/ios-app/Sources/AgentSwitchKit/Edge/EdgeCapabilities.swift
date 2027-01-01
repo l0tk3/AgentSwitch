@@ -14,6 +14,20 @@ public struct EdgeNetworkPathSnapshot: Sendable, Equatable {
     public let backhaulReady: EdgeBackhaulState
     public let localNetworkPermission: EdgeLocalNetworkAvailability
     public let wifi: EdgeWifiInterfaceInfo?
+    public let hotspot: EdgeHotspotInterfaceInfo?
+    public let vpnLockdown: Bool
+
+    public var isVpnLockdown: Bool {
+        vpnLockdown || wifi?.vpnLockdown == true
+    }
+
+    /// True when the observed path exposes only `.other` (VPN) with NO non-VPN Wi-Fi/Cellular/Wired interface (`#8535 ②`, `#8537 ②`).
+    public var isVpnOnlyUpstream: Bool {
+        interfaceTypes.contains("other")
+            && !interfaceTypes.contains("wifi")
+            && !interfaceTypes.contains("cellular")
+            && !interfaceTypes.contains("wired")
+    }
 
     public init(
         status: String,
@@ -26,7 +40,9 @@ public struct EdgeNetworkPathSnapshot: Sendable, Equatable {
         observedAtMs: Int64,
         backhaulReady: EdgeBackhaulState,
         localNetworkPermission: EdgeLocalNetworkAvailability = .undetermined,
-        wifi: EdgeWifiInterfaceInfo? = nil
+        wifi: EdgeWifiInterfaceInfo? = nil,
+        hotspot: EdgeHotspotInterfaceInfo? = nil,
+        vpnLockdown: Bool = false
     ) {
         self.status = status
         self.interfaceTypes = interfaceTypes
@@ -39,6 +55,8 @@ public struct EdgeNetworkPathSnapshot: Sendable, Equatable {
         self.backhaulReady = backhaulReady
         self.localNetworkPermission = localNetworkPermission
         self.wifi = wifi
+        self.hotspot = hotspot
+        self.vpnLockdown = vpnLockdown
     }
 }
 
@@ -77,6 +95,7 @@ public enum EdgeMobileCapabilities {
     public static let udpId = "mobile.net.udp"
     public static let diagId = "mobile.net.diag"
     public static let httpId = "mobile.net.http"
+    public static let tcpBatchMaxPublicTargets = 32
 
     /// Capabilities strictly limited to `authModes: ["none"]` with no persistent TTL grants (§1.3).
     public static func isRawL4NoCredentialOnly(_ capabilityId: String) -> Bool {
@@ -135,6 +154,7 @@ public enum EdgeMobileCapabilities {
                         "backhaulReady": .object(["type": .string("string")]),
                         "localNetworkPermission": .object(["type": .string("string")]),
                         "wifi": .object(["type": .array([.string("object"), .string("null")])]),
+                        "hotspot": .object(["type": .array([.string("object"), .string("null")])]),
                     ]),
                 ],
                 approvalTemplate: EdgeApprovalTemplate(
@@ -523,6 +543,9 @@ public final class DefaultEdgeCapabilityExecutor: EdgeCapabilityExecuting {
     private let forbiddenPorts: @Sendable () -> Set<Int>
     private let lookupAll: EdgeSSRFPolicy.LookupAllFn
     private let localInterfaceIps: EdgeSSRFPolicy.LocalIpsFn
+    private let allowPublicEgressProvider: @Sendable () -> Bool
+    private let publicEgressController: EdgePublicEgressController?
+    private let systemDnsServers: @Sendable () -> [String]
     private let testAllowLoopbackHosts: Set<String>
     private let testDnsPort: Int
 
@@ -533,6 +556,9 @@ public final class DefaultEdgeCapabilityExecutor: EdgeCapabilityExecuting {
         forbiddenPorts: @escaping @Sendable () -> Set<Int> = { [4714] },
         lookupAll: @escaping EdgeSSRFPolicy.LookupAllFn = EdgeSSRF.systemLookupAll,
         localInterfaceIps: @escaping EdgeSSRFPolicy.LocalIpsFn = EdgeSSRF.collectLocalInterfaceIps,
+        allowPublicEgressProvider: @escaping @Sendable () -> Bool = { false },
+        publicEgressController: EdgePublicEgressController? = nil,
+        systemDnsServers: @escaping @Sendable () -> [String] = EdgeSSRF.collectSystemDnsServers,
         testAllowLoopbackHosts: Set<String> = [],
         testDnsPort: Int = 53
     ) {
@@ -542,6 +568,9 @@ public final class DefaultEdgeCapabilityExecutor: EdgeCapabilityExecuting {
         self.forbiddenPorts = forbiddenPorts
         self.lookupAll = lookupAll
         self.localInterfaceIps = localInterfaceIps
+        self.allowPublicEgressProvider = allowPublicEgressProvider
+        self.publicEgressController = publicEgressController
+        self.systemDnsServers = systemDnsServers
         self.testAllowLoopbackHosts = testAllowLoopbackHosts
         self.testDnsPort = testDnsPort
     }
@@ -593,6 +622,7 @@ public final class DefaultEdgeCapabilityExecutor: EdgeCapabilityExecuting {
             "backhaulReady": .string(snap.backhaulReady.rawValue),
             "localNetworkPermission": .string(snap.localNetworkPermission.rawValue),
             "wifi": snap.wifi?.jsonValue ?? .null,
+            "hotspot": snap.hotspot?.jsonValue ?? .null,
         ]
         return EdgeExecutionOutput(result: out, targetReachable: nil)
     }
@@ -628,15 +658,6 @@ public final class DefaultEdgeCapabilityExecutor: EdgeCapabilityExecuting {
         }
 
         let snap = pathProvider()
-        guard let wifi = snap.wifi, wifi.available else {
-            throw EdgeFailure(.edgeWifiUnavailable, localDetail: "active Wi-Fi interface required for mobile.net.tcp_batch")
-        }
-        let hasPrivateSubnet = (wifi.ipv4.map(EdgeSSRF.isPrivateRfc1918OrUlaIp) == true && (wifi.prefixLength ?? 0) >= 8)
-            || wifi.ipv6.contains(where: EdgeSSRF.isPrivateRfc1918OrUlaIp)
-        guard hasPrivateSubnet || !testAllowLoopbackHosts.isEmpty else {
-            throw EdgeFailure(.edgeWifiUnavailable, localDetail: "active Wi-Fi private RFC-1918 or IPv6 ULA subnet required")
-        }
-
         let timeoutMs = ctx.params["timeoutMs"]?.intValue ?? 800
         let concurrency = ctx.params["concurrency"]?.intValue ?? 16
         let grabBannerBytes = ctx.params["grabBannerBytes"]?.intValue ?? 0
@@ -646,7 +667,12 @@ public final class DefaultEdgeCapabilityExecutor: EdgeCapabilityExecuting {
         let policyDeniedBox = LockedBox<Bool>(false)
         let out = try await fieldClient.tcpBatch(
             targets: targets,
-            wifi: wifi,
+            wifi: snap.wifi,
+            hotspot: snap.hotspot,
+            vpnLockdown: snap.isVpnLockdown,
+            isVpnOnlyUpstream: snap.isVpnOnlyUpstream,
+            allowPublicTargets: publicEgressController?.snapshot.enabled ?? allowPublicEgressProvider(),
+            publicEgressController: publicEgressController,
             networkEpoch: snap.networkEpoch ?? ctx.networkEpoch,
             localIps: localInterfaceIps(),
             forbiddenPorts: forbiddenPorts(),
@@ -732,22 +758,42 @@ public final class DefaultEdgeCapabilityExecutor: EdgeCapabilityExecuting {
             }
         }
 
+        let snap = pathProvider()
+        let allLocalIps = EdgeSSRF.collectAllLocalIps(base: localInterfaceIps(), wifi: snap.wifi, hotspot: snap.hotspot)
         let overallDeadline = ContinuousClock.now + .milliseconds(max(1, Int((min(ctx.timeoutSec, 15.0) * 1000).rounded())))
         let policy = EdgeSSRFPolicy(
             forbiddenPorts: forbiddenPorts,
             allowApprovedPrivate: ctx.allowApprovedPrivate,
             allowHttp: true,
             lookupAll: lookupAll,
-            localInterfaceIps: localInterfaceIps,
+            localInterfaceIps: { allLocalIps },
             testAllowLoopbackHosts: testAllowLoopbackHosts
         )
         let plan = try await EdgeSSRF.resolveAndVerifyHostPort(rawTarget, policy: policy, deadline: overallDeadline)
+        for addr in plan.allResolved {
+            if !testAllowLoopbackHosts.contains("\(addr.address):\(plan.target.port)"),
+               EdgeSSRF.isDirectedBroadcastOrNetworkOnAnyLan(addr.address, wifi: snap.wifi, hotspot: snap.hotspot) {
+                throw EdgeFailure(.edgeSSRFBlocked, localDetail: "broadcast or network TCP destination is forbidden")
+            }
+        }
         onStep(.dnsResolved)
 
-        if EdgeSSRF.isPrivateRfc1918OrUlaIp(plan.pinnedIp) {
-            guard pathProvider().wifi?.available == true else {
-                throw EdgeFailure(.edgeWifiUnavailable, localDetail: "active Wi-Fi interface required for private LAN TCP target")
+        let dialBinding: EdgeFieldDialBinding
+        if EdgeSSRF.isPrivateRfc1918OrUlaIp(plan.pinnedIp)
+            && !testAllowLoopbackHosts.contains("\(plan.pinnedIp):\(plan.target.port)") {
+            dialBinding = try EdgeSSRF.selectPrivateLanBinding(
+                targetIp: plan.pinnedIp,
+                family: plan.family,
+                wifi: snap.wifi,
+                hotspot: snap.hotspot,
+                allowWifiGatewayRoute: true
+            ).binding
+        } else {
+            if !testAllowLoopbackHosts.contains("\(plan.pinnedIp):\(plan.target.port)")
+                && (snap.isVpnLockdown || snap.isVpnOnlyUpstream) {
+                throw EdgeFailure(.edgeVpnLockdown, localDetail: "VPN lockdown or VPN-only upstream blocks public TCP destination")
             }
+            dialBinding = .defaultRoute
         }
 
         let rem = EdgeFieldClient.remainingSeconds(until: overallDeadline)
@@ -772,6 +818,7 @@ public final class DefaultEdgeCapabilityExecutor: EdgeCapabilityExecuting {
             connectTimeoutMs: connectTimeoutMs,
             exchanges: steps,
             totalBudgetSec: rem,
+            binding: dialBinding,
             preWriteCheck: preWrite,
             onStep: onStep,
             onPolicyDenied: { policyDeniedBox.withLock { $0 = true } }
@@ -821,13 +868,14 @@ public final class DefaultEdgeCapabilityExecutor: EdgeCapabilityExecuting {
         let timeoutMs = ctx.params["timeoutMs"]?.intValue ?? 2000
 
         let snap = pathProvider()
-        let localIps = localInterfaceIps()
+        let allLocalIps = EdgeSSRF.collectAllLocalIps(base: localInterfaceIps(), wifi: snap.wifi, hotspot: snap.hotspot)
         let blockedPorts = forbiddenPorts()
         guard !blockedPorts.contains(testDnsPort) else {
             throw EdgeFailure(.edgeSSRFBlocked, localDetail: "DNS port is forbidden")
         }
 
         let serverIp: String
+        let dialBinding: EdgeFieldDialBinding
         if let rawServer = ctx.params["server"]?.stringValue {
             guard rawServer.count >= 3 && rawServer.count <= 64,
                   !rawServer.contains("%"),
@@ -835,9 +883,16 @@ public final class DefaultEdgeCapabilityExecutor: EdgeCapabilityExecuting {
                   let norm = EdgeSSRF.normalizeIp(rawServer) else {
                 throw EdgeFailure(.edgeSSRFBlocked, localDetail: "DNS server must be a literal IP address")
             }
+            if rawServer.contains(":") && norm.family != 6 {
+                throw EdgeFailure(.edgeSSRFBlocked, localDetail: "IPv4-mapped IPv6 DNS server is forbidden")
+            }
             let loopbackKey = "\(norm.ip):\(testDnsPort)"
             if !testAllowLoopbackHosts.contains(loopbackKey) {
-                let cls = EdgeSSRF.classifyIp(norm.ip, localIps: localIps)
+                if EdgeSSRF.isFakeIp(norm.ip) || EdgeSSRF.isCgnat(norm.ip)
+                    || EdgeSSRF.isDirectedBroadcastOrNetworkOnAnyLan(norm.ip, wifi: snap.wifi, hotspot: snap.hotspot) {
+                    throw EdgeFailure(.edgeSSRFBlocked, localDetail: "DNS server IP is forbidden")
+                }
+                let cls = EdgeSSRF.classifyIp(norm.ip, localIps: allLocalIps)
                 guard cls != .forbidden else {
                     throw EdgeFailure(.edgeSSRFBlocked, localDetail: "DNS server IP is forbidden")
                 }
@@ -846,23 +901,30 @@ public final class DefaultEdgeCapabilityExecutor: EdgeCapabilityExecuting {
                 }
             }
             serverIp = norm.ip
+            if EdgeSSRF.isPrivateRfc1918OrUlaIp(serverIp) && !testAllowLoopbackHosts.contains(loopbackKey) {
+                dialBinding = try EdgeSSRF.selectPrivateLanBinding(
+                    targetIp: serverIp,
+                    family: norm.family,
+                    wifi: snap.wifi,
+                    hotspot: snap.hotspot,
+                    allowWifiGatewayRoute: true
+                ).binding
+            } else {
+                if !testAllowLoopbackHosts.contains(loopbackKey)
+                    && (snap.isVpnLockdown || snap.isVpnOnlyUpstream) {
+                    throw EdgeFailure(.edgeVpnLockdown, localDetail: "VPN lockdown or VPN-only upstream blocks public DNS server")
+                }
+                dialBinding = .defaultRoute
+            }
         } else {
-            // Default to active physical Wi-Fi non-Fake-IP DNS server (§2.4)
-            guard let wifi = snap.wifi, wifi.available,
-                  let candidate = wifi.dnsServers.first(where: { ip in
-                      guard let norm = EdgeSSRF.normalizeIp(ip), !EdgeSSRF.isFakeIp(norm.ip) else { return false }
-                      return EdgeSSRF.classifyIp(norm.ip, localIps: localIps) != .forbidden
-                  }),
-                  let norm = EdgeSSRF.normalizeIp(candidate) else {
-                throw EdgeFailure(.edgeBadRequest, localDetail: "no physical Wi-Fi DNS server available; pass server explicitly from mobile.net.path")
-            }
-            serverIp = norm.ip
-        }
-
-        if EdgeSSRF.isPrivateRfc1918OrUlaIp(serverIp) {
-            guard snap.wifi?.available == true else {
-                throw EdgeFailure(.edgeWifiUnavailable, localDetail: "active Wi-Fi interface required for private DNS server")
-            }
+            // Default: try active Wi-Fi DNS first, then fall back to strictly filtered OS system DNS (#8485, #8517 ③, #8533 ②)
+            let chosen = try selectDefaultDnsServer(
+                snap: snap,
+                localIps: allLocalIps,
+                allowApprovedPrivate: ctx.allowApprovedPrivate
+            )
+            serverIp = chosen.serverIp
+            dialBinding = chosen.binding
         }
 
         onStep(.executing)
@@ -873,9 +935,76 @@ public final class DefaultEdgeCapabilityExecutor: EdgeCapabilityExecuting {
             serverPort: testDnsPort,
             transport: transport,
             perQueryTimeoutMs: timeoutMs,
-            totalBudgetSec: min(ctx.timeoutSec, 10.0)
+            totalBudgetSec: min(ctx.timeoutSec, 10.0),
+            binding: dialBinding
         )
         return EdgeExecutionOutput(result: out, targetReachable: nil)
+    }
+
+    private func selectDefaultDnsServer(
+        snap: EdgeNetworkPathSnapshot,
+        localIps: Set<String>,
+        allowApprovedPrivate: Bool
+    ) throws -> (serverIp: String, binding: EdgeFieldDialBinding) {
+        if snap.isVpnLockdown {
+            throw EdgeFailure(.edgeVpnLockdown, localDetail: "VPN lockdown blocks direct DNS fallback")
+        }
+
+        func tryPick(
+            from rawList: [String],
+            allowWifiGatewayRoute: Bool,
+            preserveWifiLockdown: Bool
+        ) throws -> (serverIp: String, binding: EdgeFieldDialBinding)? {
+            let filtered = EdgeSSRF.filterSystemDnsServers(
+                rawList,
+                localIps: localIps,
+                wifi: snap.wifi,
+                hotspot: snap.hotspot
+            )
+            for ip in filtered {
+                guard let norm = EdgeSSRF.normalizeIp(ip) else { continue }
+                if EdgeSSRF.isPrivateRfc1918OrUlaIp(norm.ip) {
+                    guard allowApprovedPrivate else { continue }
+                    do {
+                        let routed = try EdgeSSRF.selectPrivateLanBinding(
+                            targetIp: norm.ip,
+                            family: norm.family,
+                            wifi: snap.wifi,
+                            hotspot: snap.hotspot,
+                            allowWifiGatewayRoute: allowWifiGatewayRoute
+                        )
+                        return (norm.ip, routed.binding)
+                    } catch let err as EdgeFailure where err.code == .edgeVpnLockdown && preserveWifiLockdown {
+                        throw err
+                    } catch {
+                        continue
+                    }
+                } else {
+                    if snap.isVpnLockdown || snap.isVpnOnlyUpstream {
+                        if preserveWifiLockdown {
+                            throw EdgeFailure(.edgeVpnLockdown, localDetail: "VPN lockdown or VPN-only upstream blocks public DNS fallback")
+                        }
+                        continue
+                    }
+                    return (norm.ip, .defaultRoute)
+                }
+            }
+            return nil
+        }
+
+        if let wifi = snap.wifi, wifi.available {
+            if let picked = try tryPick(from: wifi.dnsServers, allowWifiGatewayRoute: true, preserveWifiLockdown: true) {
+                return picked
+            }
+        }
+        // System DNS fallback without Wi-Fi (or empty Wi-Fi DNS list):
+        // Never leak VPN-only DNS; private candidates must lie strictly inside active Wi-Fi or Hotspot subnet (never VPN `utun*`, #8535 ③, #8537 ④).
+        if !snap.isVpnOnlyUpstream {
+            if let picked = try tryPick(from: systemDnsServers(), allowWifiGatewayRoute: false, preserveWifiLockdown: false) {
+                return picked
+            }
+        }
+        throw EdgeFailure(.edgeBadRequest, localDetail: "no usable DNS server available; pass server explicitly from mobile.net.path")
     }
 
     private func executeUdp(
@@ -902,32 +1031,44 @@ public final class DefaultEdgeCapabilityExecutor: EdgeCapabilityExecuting {
         let readTimeoutMs = ctx.params["readTimeoutMs"]?.intValue ?? 1500
         let maxResponseBytes = ctx.params["maxResponseBytes"]?.intValue ?? 4096
 
+        let snap = pathProvider()
+        let allLocalIps = EdgeSSRF.collectAllLocalIps(base: localInterfaceIps(), wifi: snap.wifi, hotspot: snap.hotspot)
         let overallDeadline = ContinuousClock.now + .milliseconds(max(1, Int((min(ctx.timeoutSec, 10.0) * 1000).rounded())))
         let policy = EdgeSSRFPolicy(
             forbiddenPorts: forbiddenPorts,
             allowApprovedPrivate: ctx.allowApprovedPrivate,
             allowHttp: true,
             lookupAll: lookupAll,
-            localInterfaceIps: localInterfaceIps,
+            localInterfaceIps: { allLocalIps },
             testAllowLoopbackHosts: testAllowLoopbackHosts
         )
         let plan = try await EdgeSSRF.resolveAndVerifyHostPort(rawTarget, policy: policy, deadline: overallDeadline)
         onStep(.dnsResolved)
 
-        let snap = pathProvider()
-        let localIps = localInterfaceIps()
         for addr in plan.allResolved {
             let loopbackKey = "\(addr.address):\(plan.target.port)"
             if !testAllowLoopbackHosts.contains(loopbackKey) {
-                if EdgeSSRF.isBroadcastOrDisallowedUdpIp(addr.address, wifi: snap.wifi, localIps: localIps) {
+                if EdgeSSRF.isBroadcastOrDisallowedUdpIp(addr.address, wifi: snap.wifi, hotspot: snap.hotspot, localIps: allLocalIps) {
                     throw EdgeFailure(.edgeSSRFBlocked, localDetail: "UDP broadcast, multicast, or disallowed destination blocked")
                 }
             }
         }
-        if EdgeSSRF.isPrivateRfc1918OrUlaIp(plan.pinnedIp) {
-            guard snap.wifi?.available == true else {
-                throw EdgeFailure(.edgeWifiUnavailable, localDetail: "active Wi-Fi interface required for private LAN UDP target")
+        let dialBinding: EdgeFieldDialBinding
+        if EdgeSSRF.isPrivateRfc1918OrUlaIp(plan.pinnedIp)
+            && !testAllowLoopbackHosts.contains("\(plan.pinnedIp):\(plan.target.port)") {
+            dialBinding = try EdgeSSRF.selectPrivateLanBinding(
+                targetIp: plan.pinnedIp,
+                family: plan.family,
+                wifi: snap.wifi,
+                hotspot: snap.hotspot,
+                allowWifiGatewayRoute: true
+            ).binding
+        } else {
+            if !testAllowLoopbackHosts.contains("\(plan.pinnedIp):\(plan.target.port)")
+                && (snap.isVpnLockdown || snap.isVpnOnlyUpstream) {
+                throw EdgeFailure(.edgeVpnLockdown, localDetail: "VPN lockdown or VPN-only upstream blocks public UDP destination")
             }
+            dialBinding = .defaultRoute
         }
 
         let rem = EdgeFieldClient.remainingSeconds(until: overallDeadline)
@@ -950,6 +1091,7 @@ public final class DefaultEdgeCapabilityExecutor: EdgeCapabilityExecuting {
             readTimeoutMs: readTimeoutMs,
             maxResponseBytes: maxResponseBytes,
             totalBudgetSec: rem,
+            binding: dialBinding,
             preWriteCheck: preWrite,
             onStep: onStep,
             onPolicyDenied: { policyDeniedBox.withLock { $0 = true } }
@@ -976,12 +1118,14 @@ public final class DefaultEdgeCapabilityExecutor: EdgeCapabilityExecuting {
         guard timeout > 0 else {
             throw EdgeFailure(.edgeExpired, localDetail: "diag timeout exhausted")
         }
+        let snap = pathProvider()
+        let allLocalIps = EdgeSSRF.collectAllLocalIps(base: localInterfaceIps(), wifi: snap.wifi, hotspot: snap.hotspot)
         let policy = EdgeSSRFPolicy(
             forbiddenPorts: forbiddenPorts,
             allowApprovedPrivate: ctx.allowApprovedPrivate,
             allowHttp: true,
             lookupAll: lookupAll,
-            localInterfaceIps: localInterfaceIps,
+            localInterfaceIps: { allLocalIps },
             testAllowLoopbackHosts: testAllowLoopbackHosts
         )
         let diag: EdgeFieldDiagResult
@@ -990,6 +1134,11 @@ public final class DefaultEdgeCapabilityExecutor: EdgeCapabilityExecuting {
                 origin: origin,
                 expectedTlsIdentity: ctx.targetIdentity,
                 policy: policy,
+                wifi: snap.wifi,
+                hotspot: snap.hotspot,
+                enforceExplicitLanPresence: true,
+                vpnLockdown: snap.isVpnLockdown,
+                isVpnOnlyUpstream: snap.isVpnOnlyUpstream,
                 timeoutSec: timeout,
                 onStep: onStep
             )
@@ -1045,13 +1194,15 @@ public final class DefaultEdgeCapabilityExecutor: EdgeCapabilityExecuting {
         let overallDeadline = ContinuousClock.now + .milliseconds(max(1, Int((min(ctx.timeoutSec, 30) * 1000).rounded())))
 
         // Plaintext HTTP allowed ONLY for unauthenticated single-shot requests (§2.2)
+        let snap = pathProvider()
+        let allLocalIps = EdgeSSRF.collectAllLocalIps(base: localInterfaceIps(), wifi: snap.wifi, hotspot: snap.hotspot)
         let allowHttp = ctx.credentialRef == "none"
         let policy = EdgeSSRFPolicy(
             forbiddenPorts: forbiddenPorts,
             allowApprovedPrivate: ctx.allowApprovedPrivate,
             allowHttp: allowHttp,
             lookupAll: lookupAll,
-            localInterfaceIps: localInterfaceIps,
+            localInterfaceIps: { allLocalIps },
             testAllowLoopbackHosts: testAllowLoopbackHosts
         )
         let plan: EdgeVerifiedDialPlan
@@ -1060,6 +1211,29 @@ public final class DefaultEdgeCapabilityExecutor: EdgeCapabilityExecuting {
         } catch let err as EdgeFailure where err.targetUnreachable {
             let online = pathProvider().status == "satisfied"
             throw EdgeFailure(err.code, localDetail: err.localDetail, responseReceived: err.responseReceived, targetUnreachable: online)
+        }
+        for addr in plan.allResolved {
+            if !testAllowLoopbackHosts.contains("\(addr.address):\(plan.target.port)"),
+               EdgeSSRF.isDirectedBroadcastOrNetworkOnAnyLan(addr.address, wifi: snap.wifi, hotspot: snap.hotspot) {
+                throw EdgeFailure(.edgeSSRFBlocked, localDetail: "broadcast or network HTTP destination is forbidden")
+            }
+        }
+        let dialBinding: EdgeFieldDialBinding
+        if EdgeSSRF.isPrivateRfc1918OrUlaIp(plan.pinnedIp)
+            && !testAllowLoopbackHosts.contains("\(plan.pinnedIp):\(plan.target.port)") {
+            dialBinding = try EdgeSSRF.selectPrivateLanBinding(
+                targetIp: plan.pinnedIp,
+                family: plan.family,
+                wifi: snap.wifi,
+                hotspot: snap.hotspot,
+                allowWifiGatewayRoute: true
+            ).binding
+        } else {
+            if !testAllowLoopbackHosts.contains("\(plan.pinnedIp):\(plan.target.port)")
+                && (snap.isVpnLockdown || snap.isVpnOnlyUpstream) {
+                throw EdgeFailure(.edgeVpnLockdown, localDetail: "VPN lockdown or VPN-only upstream blocks public HTTP destination")
+            }
+            dialBinding = .defaultRoute
         }
         let remAfterDns = overallDeadline - ContinuousClock.now
         let remSecAfterDns = Double(remAfterDns.components.seconds) + Double(remAfterDns.components.attoseconds) / 1e18
@@ -1135,6 +1309,7 @@ public final class DefaultEdgeCapabilityExecutor: EdgeCapabilityExecuting {
                 headers: reqHeaders,
                 body: bodyData,
                 expectedTlsIdentity: expectedPin,
+                binding: dialBinding,
                 beforeWrite: beforeWrite,
                 onBeforeSend: ctx.onBeforeSend,
                 timeoutSec: remSecAfterDns,

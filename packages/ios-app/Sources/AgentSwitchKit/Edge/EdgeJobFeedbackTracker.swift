@@ -70,7 +70,7 @@ public struct EdgeJobActivityEvent: Sendable, Equatable {
         case .edgeDenied, .edgeForbidden: return "策略拦截"
         case .edgeWithheld: return "结果超限"
         case .edgeVpnLockdown: return "VPN 限制"
-        case .edgeWifiUnavailable: return "无 Wi-Fi"
+        case .edgeWifiUnavailable: return "无局域网"
         case .edgeDisabled: return "已停用"
         case .edgeExpired: return "超时"
         default: return nil
@@ -86,7 +86,7 @@ public struct EdgeJobActivityEvent: Sendable, Equatable {
         case .edgeDenied, .edgeForbidden: return "请求未通过端侧安全策略或已被拒绝"
         case .edgeWithheld: return "返回结果超出端侧安全限额，已中止回传"
         case .edgeVpnLockdown: return "当前 VPN 策略限制局域网直连访问"
-        case .edgeWifiUnavailable: return "当前无可用 Wi-Fi 局域网连接"
+        case .edgeWifiUnavailable: return "当前无可用 Wi-Fi 或个人热点局域网连接"
         case .edgeDisabled: return "该节点的 Edge Tools 已停用"
         case .edgeExpired: return "任务执行或审批超时"
         default: return nil

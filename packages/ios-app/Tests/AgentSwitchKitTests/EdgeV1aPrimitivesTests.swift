@@ -175,8 +175,15 @@ final class EdgeV1aPrimitivesTests: XCTestCase {
         XCTAssertEqual(info?.vpnActive, true)
         XCTAssertEqual(info?.vpnLockdown, false)
 
-        // No Wi-Fi path -> nil
-        XCTAssertNil(EdgeSSRF.extractWifiInterfaceInfo(from: records, hasWifiPath: false, hasOtherInterface: false))
+        // Under 5G default route (`hasWifiPath: false`), active private `en0` LAN is preserved (#8485, #8533)
+        let coexisting = EdgeSSRF.extractWifiInterfaceInfo(from: records, hasWifiPath: false, hasOtherInterface: false)
+        XCTAssertEqual(coexisting?.interfaceName, "en0")
+        XCTAssertEqual(coexisting?.cidr, "192.168.31.0/24")
+        // Non-`en0` or down `en0` with `hasWifiPath: false` -> nil
+        let downEn0Records = records.map {
+            EdgeRawInterfaceRecord(name: $0.name, isUp: $0.name == "en0" ? false : $0.isUp, isRunning: $0.isRunning, isLoopback: $0.isLoopback, family: $0.family, address: $0.address, prefixLength: $0.prefixLength)
+        }
+        XCTAssertNil(EdgeSSRF.extractWifiInterfaceInfo(from: downEn0Records, hasWifiPath: false, hasOtherInterface: false))
 
         // Execute mobile.net.path and verify non-PII JSON keys
         let snap = makePathSnapshot(wifi: info, permission: .granted)
@@ -507,10 +514,10 @@ final class EdgeV1aPrimitivesTests: XCTestCase {
         let tcAnswers = try XCTUnwrap(tcQueries[0].objectValue?["answers"]?.arrayValue)
         XCTAssertEqual(tcAnswers.first?.objectValue?["value"], .string("192.168.31.99"))
 
-        // 3) Missing server when Wi-Fi has no DNS servers -> edge_bad_request
+        // 3) Missing server when neither Wi-Fi nor system DNS has a usable server -> edge_bad_request
         let noDnsWifi = EdgeWifiInterfaceInfo(available: true, interfaceName: "en0", ipv4: "192.168.31.42", prefixLength: 24, cidr: "192.168.31.0/24", dnsServers: [])
         let noDnsSnap = makePathSnapshot(wifi: noDnsWifi)
-        let noDnsExec = DefaultEdgeCapabilityExecutor(pathProvider: { noDnsSnap })
+        let noDnsExec = DefaultEdgeCapabilityExecutor(pathProvider: { noDnsSnap }, systemDnsServers: { [] })
         do {
             _ = try await noDnsExec.execute(
                 EdgeExecutionContext(

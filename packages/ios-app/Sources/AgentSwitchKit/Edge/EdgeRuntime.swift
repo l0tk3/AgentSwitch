@@ -80,6 +80,7 @@ public actor EdgeRuntime {
     private let autoApproveNoCredential: Bool
     private let deviceInfo: EdgeDeviceInfo?
     private let forbiddenPorts: @Sendable () -> Set<Int>
+    private let pathProvider: (@Sendable () -> EdgeNetworkPathSnapshot)?
     private let targetIdentityProber: (@Sendable (_ origin: String, _ allowApprovedPrivate: Bool, _ timeoutSec: Double) async throws -> String?)?
     private let nowMs: @Sendable () -> Int64
     private let onVerifyPairingEpoch: (@Sendable (String) -> Bool)?
@@ -310,6 +311,7 @@ public actor EdgeRuntime {
         autoApproveNoCredential: Bool = true,
         deviceInfo: EdgeDeviceInfo? = nil,
         forbiddenPorts: @escaping @Sendable () -> Set<Int> = { [4713, 4714] },
+        pathProvider: (@Sendable () -> EdgeNetworkPathSnapshot)? = nil,
         targetIdentityProber: (@Sendable (_ origin: String, _ allowApprovedPrivate: Bool, _ timeoutSec: Double) async throws -> String?)? = nil,
         nowMs: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) },
         onVerifyPairingEpoch: (@Sendable (String) -> Bool)? = nil,
@@ -329,6 +331,7 @@ public actor EdgeRuntime {
         self.autoApproveNoCredential = autoApproveNoCredential
         self.deviceInfo = deviceInfo
         self.forbiddenPorts = forbiddenPorts
+        self.pathProvider = pathProvider
         self.targetIdentityProber = targetIdentityProber
         self.nowMs = nowMs
         self.onVerifyPairingEpoch = onVerifyPairingEpoch
@@ -1024,12 +1027,22 @@ public actor EdgeRuntime {
         if let prober = targetIdentityProber {
             return try await prober(origin, allowApprovedPrivate, timeoutSec)
         }
+        let snap = pathProvider?()
         let policy = EdgeSSRFPolicy(
             forbiddenPorts: forbiddenPorts,
             allowApprovedPrivate: allowApprovedPrivate,
             allowHttp: false
         )
-        let diag = try await EdgeFieldClient().diagnose(origin: origin, policy: policy, timeoutSec: timeoutSec)
+        let diag = try await EdgeFieldClient().diagnose(
+            origin: origin,
+            policy: policy,
+            wifi: snap?.wifi,
+            hotspot: snap?.hotspot,
+            enforceExplicitLanPresence: snap != nil,
+            vpnLockdown: snap?.isVpnLockdown ?? false,
+            isVpnOnlyUpstream: snap?.isVpnOnlyUpstream ?? false,
+            timeoutSec: timeoutSec
+        )
         return diag.tlsIdentity
     }
 

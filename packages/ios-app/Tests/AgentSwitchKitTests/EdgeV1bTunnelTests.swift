@@ -120,19 +120,19 @@ final class EdgeV1bTunnelTests: XCTestCase {
         let localIps: Set<String> = ["10.20.30.42", "fd12:3456:789a:0001:0000:0000:0000:0042"]
         let blockedPorts: Set<Int> = [4713, 4714, 9443]
 
-        // Allowed host inside clamped /24
+        // Allowed host inside clamped /24 (explicitly pinned to Wi-Fi local IP)
         let okV4 = await EdgeTunnelACL.resolveAndVerifyOpen(
             EdgeTunnelOpenPayload(host: "10.20.30.10", port: 22, hostType: "ipv4"),
             wifi: wideWifi, explicitDnsServer: nil, localIps: localIps, forbiddenPorts: blockedPorts
         )
-        XCTAssertEqual(okV4, .success(EdgeTunnelDialTarget(pinnedIp: "10.20.30.10", family: 4, port: 22)))
+        XCTAssertEqual(okV4, .success(EdgeTunnelDialTarget(pinnedIp: "10.20.30.10", family: 4, port: 22, dialBinding: .wifi(localIp: "10.20.30.42"))))
 
-        // Allowed IPv6 ULA in same /64
+        // Allowed IPv6 ULA in same /64 (explicitly pinned to Wi-Fi local ULA IP)
         let okV6 = await EdgeTunnelACL.resolveAndVerifyOpen(
             EdgeTunnelOpenPayload(host: "fd12:3456:789a:1::10", port: 22, hostType: "ipv6"),
             wifi: wideWifi, explicitDnsServer: nil, localIps: localIps, forbiddenPorts: blockedPorts
         )
-        XCTAssertEqual(okV6, .success(EdgeTunnelDialTarget(pinnedIp: "fd12:3456:789a:0001:0000:0000:0000:0010", family: 6, port: 22)))
+        XCTAssertEqual(okV6, .success(EdgeTunnelDialTarget(pinnedIp: "fd12:3456:789a:0001:0000:0000:0000:0010", family: 6, port: 22, dialBinding: .wifi(localIp: "fd12:3456:789a:0001:0000:0000:0000:0042"))))
 
         // Hard-blocked destinations
         let deniedCases: [(String, Int, String)] = [
@@ -234,7 +234,7 @@ final class EdgeV1bTunnelTests: XCTestCase {
                 return [EdgeResolvedAddress(address: "192.168.31.55", family: 4)]
             }
         )
-        XCTAssertEqual(cleanRes, .success(EdgeTunnelDialTarget(pinnedIp: "192.168.31.55", family: 4, port: 22)))
+        XCTAssertEqual(cleanRes, .success(EdgeTunnelDialTarget(pinnedIp: "192.168.31.55", family: 4, port: 22, dialBinding: .wifi(localIp: "192.168.31.42"))))
     }
 
     // MARK: - 3. Default OFF, Explicit Foreground Approval, Stop Never Reopens, Non-Disclosure (§1.1, §1.2)

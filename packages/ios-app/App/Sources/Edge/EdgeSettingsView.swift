@@ -84,9 +84,9 @@ struct EdgeSettingsView: View {
                     }
                 }
             } header: {
-                SectionLabel("Jump Tunnel Egress")
+                SectionLabel("Public & Cellular Egress")
             } footer: {
-                Text("默认关闭（仅限当前 Wi-Fi 局域网段）。开启后可在每次前台授权时放行蜂窝或公网出口；始终拦截回环、本机 IP、云元数据、Fake-IP 与配对控制口。关闭后立即撤销所有公网/蜂窝隧道，不影响仅局域网隧道。")
+                Text("默认关闭（仅限当前 Wi-Fi 或个人热点局域网段）。开启后放行蜂窝/公网批量探测（单批最多 32 个公网目标），并可在每次前台授权时放行蜂窝或公网跳板出口；始终拦截回环、本机/热点网关 IP、定向广播、云元数据、CGNAT、Fake-IP 与配对控制口。关闭后立即撤销所有公网/蜂窝隧道并停止公网批量探测，不影响局域网隧道。")
             }
 
             if !edge.tunnelSnapshot.activeTunnels.isEmpty {
@@ -582,7 +582,7 @@ private struct EdgeNodeToggleRow: View {
     }
 }
 
-/// Persisted Layer-1 opt-in toggle for cellular / public jump tunnel egress using `@State` sync (zero custom `Binding`, `#8076`).
+/// Persisted Layer-1 opt-in toggle for cellular / public probing & jump tunnel egress using `@State` sync (zero custom `Binding`, `#8076`, `#8485`).
 private struct EdgePublicEgressToggleRow: View {
     let isEnabled: Bool
     let onToggle: (Bool) -> Void
@@ -593,11 +593,11 @@ private struct EdgePublicEgressToggleRow: View {
     var body: some View {
         HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 3) {
-                Text("允许跳板隧道访问公网 / 蜂窝网络")
+                Text("允许通过蜂窝 / 公网执行探测与跳板隧道")
                     .font(look.isClassic ? .subheadline.weight(.medium) : .system(size: 13.5, weight: .medium, design: .monospaced))
                     .foregroundStyle(Theme.ink)
                     .fixedSize(horizontal: false, vertical: true)
-                Text(isEnabled ? "已开启 · 每次仍需前台确认" : "默认关闭 · 仅限当前 Wi-Fi 局域网段")
+                Text(isEnabled ? "已开启 · 放行公网探测，隧道仍需每次前台确认" : "默认关闭 · 仅限当前 Wi-Fi / 个人热点局域网段")
                     .mono(11.5)
                     .foregroundStyle(isEnabled ? Theme.waiting : Theme.inkDim)
             }

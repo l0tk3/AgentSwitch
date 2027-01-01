@@ -793,7 +793,10 @@ extension EdgeFieldClient {
     internal func probeLeafTlsIdentity(
         ip: String,
         port: Int,
-        requireWifi: Bool,
+        binding: EdgeFieldDialBinding,
+        isPublic: Bool = false,
+        expectedPublicEpoch: Int = 0,
+        publicEgressController: EdgePublicEgressController? = nil,
         deadline: ContinuousClock.Instant
     ) async throws -> String? {
         guard let nwPort = NWEndpoint.Port(rawValue: UInt16(port)) else { return nil }
@@ -812,23 +815,130 @@ extension EdgeFieldClient {
             completion(true)
         }, queue)
 
-        let params = Self.makeFieldTLSParameters(tlsOptions: tlsOptions, requireWifi: requireWifi)
+        let params = try Self.makeFieldTLSParameters(tlsOptions: tlsOptions, binding: binding)
         let conn = NWConnection(host: NWEndpoint.Host(ip), port: nwPort, using: params)
         defer { conn.cancel() }
 
-        let outcome = try await Self.waitForConnectOutcome(conn: conn, queue: queue, deadline: deadline)
-        guard case .ready = outcome else { return nil }
+        let revokedBox = LockedBox(false)
+        let unregister: @Sendable () -> Void
+        if isPublic, let ctrl = publicEgressController {
+            unregister = ctrl.registerPublicCancelHandler(expectedEpoch: expectedPublicEpoch) {
+                revokedBox.withLock { $0 = true }
+                conn.cancel()
+            }
+        } else {
+            unregister = {}
+        }
+        defer { unregister() }
+        if revokedBox.withLock({ $0 }) { return nil }
+
+        let outcome: ConnectOutcome
+        do {
+            outcome = try await Self.waitForConnectOutcome(conn: conn, queue: queue, deadline: deadline)
+        } catch is CancellationError {
+            if isPublic && !Task.isCancelled && revokedBox.withLock({ $0 }) { return nil }
+            throw CancellationError()
+        }
+        guard !revokedBox.withLock({ $0 }),
+              (!isPublic || publicEgressController.map({ $0.snapshot.enabled && $0.snapshot.epoch == expectedPublicEpoch }) ?? true),
+              case .ready = outcome else { return nil }
         guard (try? EdgeSSRF.verifyConnectedPeer(connection: conn, expectedIp: ip, expectedPort: port)) != nil else {
             return nil
         }
         return observed.withLock { $0 }
     }
 
-    // MARK: - 1. `mobile.net.tcp_batch` (§2.2)
+    // MARK: - 1. `mobile.net.tcp_batch` (§2.2, `#8485`, `#8517 ②`, `#8533 ②`)
+
+    internal enum TcpBatchTargetRoute: Sendable, Equatable {
+        case dial(EdgeFieldDialBinding)
+        case blocked
+    }
+
+    internal static func classifyTcpBatchTarget(
+        _ target: EdgeTcpBatchTarget,
+        wifi: EdgeWifiInterfaceInfo?,
+        hotspot: EdgeHotspotInterfaceInfo?,
+        localIps: Set<String>,
+        forbiddenPorts: Set<Int>,
+        allowPublicTargets: Bool,
+        testAllowLoopbackHosts: Set<String>
+    ) -> (route: TcpBatchTargetRoute, isPublic: Bool, hitWifiVpnLockdown: Bool) {
+        guard (1...65_535).contains(target.port), !forbiddenPorts.contains(target.port) else {
+            return (.blocked, false, false)
+        }
+        let rawIp = target.ip
+        guard !rawIp.contains("%"), !EdgeSSRF.hasAmbiguousIpSpelling(rawIp), let norm = EdgeSSRF.normalizeIp(rawIp) else {
+            return (.blocked, false, false)
+        }
+        if rawIp.contains(":") && norm.family != 6 {
+            return (.blocked, false, false)
+        }
+        if testAllowLoopbackHosts.contains("\(norm.ip):\(target.port)") {
+            return (.dial(.defaultRoute), false, false)
+        }
+        if localIps.contains(norm.ip) || EdgeSSRF.isFakeIp(norm.ip) || EdgeSSRF.isCgnat(norm.ip) {
+            return (.blocked, false, false)
+        }
+        switch EdgeSSRF.classifyIp(norm.ip, localIps: localIps) {
+        case .forbidden:
+            return (.blocked, false, false)
+        case .privateLAN:
+            guard EdgeSSRF.isPrivateRfc1918OrUlaIp(norm.ip),
+                  !EdgeSSRF.isDirectedBroadcastOrNetworkOnAnyLan(norm.ip, wifi: wifi, hotspot: hotspot) else {
+                return (.blocked, false, false)
+            }
+            if let wifi, wifi.available,
+               EdgeSSRF.isAllowedTcpBatchLanIp(norm.ip, lanIpv4: wifi.ipv4, lanPrefixLength: wifi.prefixLength, lanIpv6s: wifi.ipv6, localIps: localIps) {
+                if wifi.vpnLockdown {
+                    return (.blocked, false, true)
+                }
+                let localIp = EdgeSSRF.matchingLocalIp(targetIp: norm.ip, family: norm.family, lanIpv4: wifi.ipv4, lanIpv6s: wifi.ipv6)
+                return (.dial(.wifi(localIp: localIp)), false, false)
+            }
+            if let hotspot, hotspot.available,
+               EdgeSSRF.isAllowedTcpBatchLanIp(norm.ip, lanIpv4: hotspot.ipv4, lanPrefixLength: hotspot.prefixLength, lanIpv6s: hotspot.ipv6, localIps: localIps),
+               let hsLocalIp = EdgeSSRF.matchingLocalIp(targetIp: norm.ip, family: norm.family, lanIpv4: hotspot.ipv4, lanIpv6s: hotspot.ipv6) {
+                return (.dial(.hotspot(localIp: hsLocalIp)), false, false)
+            }
+            return (.blocked, false, false)
+        case .public:
+            if norm.ip == "255.255.255.255" {
+                return (.blocked, false, false)
+            }
+            if allowPublicTargets {
+                return (.dial(.defaultRoute), true, false)
+            }
+            return (.blocked, true, false)
+        }
+    }
+
+    private static func resolveLanCidrString(ipv4: String?, prefixLength: Int?, cidr: String?, ipv6: [String]) -> String? {
+        if let v4 = ipv4, let pfx = prefixLength, (1...30).contains(pfx),
+           EdgeSSRF.isPrivateRfc1918OrUlaIp(v4), !EdgeSSRF.isFakeIp(v4), !EdgeSSRF.isCgnat(v4) {
+            if let cidr, !cidr.isEmpty { return cidr }
+            if let range = EdgeSSRF.ipv4SubnetRange(ip: v4, prefixLength: pfx) {
+                return "\(EdgeSSRF.uint32ToIpv4(range.network))/\(pfx)"
+            }
+        }
+        if let v6 = ipv6.first(where: EdgeSSRF.isPrivateRfc1918OrUlaIp),
+           let norm = EdgeSSRF.normalizeIp(v6), norm.family == 6 {
+            let groups = norm.ip.split(separator: ":")
+            if groups.count == 8 {
+                return "\(groups[0..<4].joined(separator: ":"))::/64"
+            }
+        }
+        return cidr
+    }
 
     public func tcpBatch(
         targets: [EdgeTcpBatchTarget],
-        wifi: EdgeWifiInterfaceInfo,
+        wifi: EdgeWifiInterfaceInfo?,
+        hotspot: EdgeHotspotInterfaceInfo? = nil,
+        vpnLockdown: Bool = false,
+        isVpnOnlyUpstream: Bool = false,
+        allowPublicTargets: Bool = false,
+        publicEgressController: EdgePublicEgressController? = nil,
         networkEpoch: String?,
         localIps: Set<String>,
         forbiddenPorts: Set<Int>,
@@ -847,21 +957,44 @@ extension EdgeFieldClient {
         let clampedConcurrency = min(max(concurrency, 1), 20)
         let clampedBanner = min(max(grabBannerBytes, 0), 512)
 
+        let egressAtStart = publicEgressController?.snapshot ?? EdgePublicEgressSnapshot(enabled: allowPublicTargets, epoch: 0)
+        let effectiveAllowPublic = egressAtStart.enabled
+        let expectedPublicEpoch = egressAtStart.epoch
+        let isPublicStillAuthorized: @Sendable () -> Bool = {
+            guard effectiveAllowPublic else { return false }
+            guard let ctrl = publicEgressController else { return true }
+            let cur = ctrl.snapshot
+            return cur.enabled && cur.epoch == expectedPublicEpoch
+        }
+
+        let activeWifi = wifi?.available == true ? wifi : nil
+        let activeHotspot = hotspot?.available == true ? hotspot : nil
+        let effectiveVpnLockdown = vpnLockdown || (activeWifi?.vpnLockdown == true)
+        let allLocalIps = EdgeSSRF.collectAllLocalIps(base: localIps, wifi: activeWifi, hotspot: activeHotspot)
+        let hasPrivateWifi = activeWifi != nil && !effectiveVpnLockdown && EdgeSSRF.hasValidPrivateWifi(activeWifi)
+        let hasPrivateHotspot = EdgeSSRF.hasValidPrivateHotspot(activeHotspot)
+        let hasAnyLan = hasPrivateWifi || hasPrivateHotspot
+
         var orderedResults = [EdgeTcpBatchItemResult?](repeating: nil, count: targets.count)
-        var dialIndices: [Int] = []
-        dialIndices.reserveCapacity(targets.count)
+        var dialItems: [(index: Int, binding: EdgeFieldDialBinding, isPublic: Bool)] = []
+        dialItems.reserveCapacity(targets.count)
+        var publicTargetCount = 0
+        var wifiVpnLockdownNeeded = false
 
         for (idx, t) in targets.enumerated() {
-            let norm = EdgeSSRF.normalizeIp(t.ip)
-            let loopbackAllowed = norm.map { testAllowLoopbackHosts.contains("\($0.ip):\(t.port)") } ?? false
-            let allowed = loopbackAllowed || EdgeSSRF.isAllowedTcpBatchTarget(
-                ip: t.ip,
-                port: t.port,
-                wifi: wifi,
-                localIps: localIps,
-                forbiddenPorts: forbiddenPorts
+            let classified = Self.classifyTcpBatchTarget(
+                t,
+                wifi: activeWifi,
+                hotspot: activeHotspot,
+                localIps: allLocalIps,
+                forbiddenPorts: forbiddenPorts,
+                allowPublicTargets: effectiveAllowPublic,
+                testAllowLoopbackHosts: testAllowLoopbackHosts
             )
-            if !allowed {
+            if classified.isPublic { publicTargetCount += 1 }
+            if classified.hitWifiVpnLockdown { wifiVpnLockdownNeeded = true }
+            switch classified.route {
+            case .blocked:
                 orderedResults[idx] = EdgeTcpBatchItemResult(
                     ip: t.ip,
                     port: t.port,
@@ -870,9 +1003,42 @@ extension EdgeFieldClient {
                     bannerBase64: nil,
                     tlsIdentity: nil
                 )
-            } else {
-                dialIndices.append(idx)
+            case .dial(let binding):
+                dialItems.append((idx, binding, classified.isPublic))
             }
+        }
+
+        if testAllowLoopbackHosts.isEmpty {
+            // VPN lockdown MUST refuse Wi-Fi AND public targets even when hotspot + public switch are ON (#8535 ④, #8536 ②, #8537 ②).
+            // VPN-only upstream (+ hotspot) MUST NOT expose VPN as a public egress route (#8535 ②, #8537 ②).
+            if wifiVpnLockdownNeeded
+                || (effectiveVpnLockdown && ((effectiveAllowPublic && publicTargetCount > 0) || !hasPrivateHotspot))
+                || (isVpnOnlyUpstream && effectiveAllowPublic && publicTargetCount > 0) {
+                throw EdgeFailure(.edgeVpnLockdown, localDetail: "VPN lockdown or VPN-only upstream blocks non-hotspot probing")
+            }
+            if effectiveAllowPublic && publicTargetCount > EdgeMobileCapabilities.tcpBatchMaxPublicTargets {
+                throw EdgeFailure(
+                    .edgeBadRequest,
+                    localDetail: "public targets in mobile.net.tcp_batch cannot exceed \(EdgeMobileCapabilities.tcpBatchMaxPublicTargets)"
+                )
+            }
+            if !hasAnyLan && (!effectiveAllowPublic || publicTargetCount == 0) {
+                throw EdgeFailure(
+                    .edgeWifiUnavailable,
+                    localDetail: "active Wi-Fi or personal hotspot LAN required for mobile.net.tcp_batch"
+                )
+            }
+        }
+
+        let effectiveCidr: String?
+        if hasPrivateWifi, let activeWifi {
+            effectiveCidr = Self.resolveLanCidrString(ipv4: activeWifi.ipv4, prefixLength: activeWifi.prefixLength, cidr: activeWifi.cidr, ipv6: activeWifi.ipv6)
+        } else if hasPrivateHotspot, let activeHotspot {
+            effectiveCidr = Self.resolveLanCidrString(ipv4: activeHotspot.ipv4, prefixLength: activeHotspot.prefixLength, cidr: activeHotspot.cidr, ipv6: activeHotspot.ipv6)
+        } else if !testAllowLoopbackHosts.isEmpty {
+            effectiveCidr = wifi?.cidr ?? hotspot?.cidr ?? "127.0.0.0/24"
+        } else {
+            effectiveCidr = "public"
         }
 
         var budgetExceeded = false
@@ -881,21 +1047,54 @@ extension EdgeFieldClient {
             var inFlight = 0
 
             func launchNext() {
-                while inFlight < clampedConcurrency && nextCursor < dialIndices.count {
+                while inFlight < clampedConcurrency && nextCursor < dialItems.count {
                     if Task.isCancelled || ContinuousClock.now >= overallDeadline {
                         if !Task.isCancelled { budgetExceeded = true }
                         return
                     }
-                    let idx = dialIndices[nextCursor]
+                    let work = dialItems[nextCursor]
                     nextCursor += 1
+                    let target = targets[work.index]
+                    let binding = work.binding
+                    let idx = work.index
+                    let isPublic = work.isPublic
+
+                    // Re-verify `publicEgressEpoch` BEFORE dequeuing/launching every queued public target (#8536 ①, #8538 ①).
+                    // OFF -> ON increments epoch so old batches NEVER resume public probing; private LAN targets are untouched.
+                    if isPublic && !isPublicStillAuthorized() {
+                        orderedResults[idx] = EdgeTcpBatchItemResult(
+                            ip: target.ip,
+                            port: target.port,
+                            status: "blocked",
+                            rttMs: nil,
+                            bannerBase64: nil,
+                            tlsIdentity: nil
+                        )
+                        continue
+                    }
+
                     inFlight += 1
-                    let target = targets[idx]
                     group.addTask { [self] in
                         if Task.isCancelled || ContinuousClock.now >= overallDeadline {
                             return nil
                         }
+                        if isPublic && !isPublicStillAuthorized() {
+                            return (idx, EdgeTcpBatchItemResult(
+                                ip: target.ip,
+                                port: target.port,
+                                status: "blocked",
+                                rttMs: nil,
+                                bannerBase64: nil,
+                                tlsIdentity: nil
+                            ))
+                        }
                         let res = try await self.probeOneBatchTarget(
                             target: target,
+                            binding: binding,
+                            isPublic: isPublic,
+                            expectedPublicEpoch: expectedPublicEpoch,
+                            publicEgressController: publicEgressController,
+                            isPublicStillAuthorized: isPublicStillAuthorized,
                             perTargetTimeoutMs: clampedTimeoutMs,
                             grabBannerBytes: clampedBanner,
                             probeTls: probeTls,
@@ -932,7 +1131,7 @@ extension EdgeFieldClient {
                         throw CancellationError()
                     }
                 }
-                if ContinuousClock.now >= overallDeadline && nextCursor < dialIndices.count {
+                if ContinuousClock.now >= overallDeadline && nextCursor < dialItems.count {
                     budgetExceeded = true
                     group.cancelAll()
                     while (try? await group.next()) != nil {}
@@ -950,7 +1149,7 @@ extension EdgeFieldClient {
         let truncated = budgetExceeded || completedResults.count < targets.count
         var out: [String: EdgeJSONValue] = [
             "networkEpoch": networkEpoch.map { .string($0) } ?? .null,
-            "wifiCidr": wifi.cidr.map { .string($0) } ?? .null,
+            "wifiCidr": effectiveCidr.map { .string($0) } ?? .null,
             "durationMs": .int(Int64(Self.elapsedMs(since: start))),
             "completedCount": .int(Int64(completedResults.count)),
             "totalCount": .int(Int64(targets.count)),
@@ -965,6 +1164,11 @@ extension EdgeFieldClient {
 
     private func probeOneBatchTarget(
         target: EdgeTcpBatchTarget,
+        binding: EdgeFieldDialBinding,
+        isPublic: Bool,
+        expectedPublicEpoch: Int,
+        publicEgressController: EdgePublicEgressController?,
+        isPublicStillAuthorized: @escaping @Sendable () -> Bool,
         perTargetTimeoutMs: Int,
         grabBannerBytes: Int,
         probeTls: Bool,
@@ -975,16 +1179,100 @@ extension EdgeFieldClient {
               let nwPort = NWEndpoint.Port(rawValue: UInt16(target.port)) else {
             return EdgeTcpBatchItemResult(ip: target.ip, port: target.port, status: "blocked", rttMs: nil, bannerBase64: nil, tlsIdentity: nil)
         }
+        if isPublic && !isPublicStillAuthorized() {
+            return EdgeTcpBatchItemResult(ip: norm.ip, port: target.port, status: "blocked", rttMs: nil, bannerBase64: nil, tlsIdentity: nil)
+        }
         let dialStart = ContinuousClock.now
         let perTargetDeadline = min(overallDeadline, dialStart + .milliseconds(perTargetTimeoutMs))
-        let requireWifi = EdgeSSRF.isPrivateRfc1918OrUlaIp(norm.ip)
+
+        // Test-only virtual socket probe hook (zero real network traffic, still enforces register-before-launch epoch cancel & late-callback recheck, #8536 ①, #8543)
+        if let override = testTcpBatchProbeOverride {
+            if isPublic, let ctrl = publicEgressController {
+                let stateBox = LockedBox<(revoked: Bool, task: Task<EdgeTcpBatchItemResult, Error>?)>((false, nil))
+                let unregister = ctrl.registerPublicCancelHandler(expectedEpoch: expectedPublicEpoch) {
+                    let t: Task<EdgeTcpBatchItemResult, Error>? = stateBox.withLock { s in
+                        s.revoked = true
+                        return s.task
+                    }
+                    t?.cancel()
+                }
+                defer { unregister() }
+                if stateBox.withLock({ $0.revoked }) || !isPublicStillAuthorized() {
+                    return EdgeTcpBatchItemResult(ip: norm.ip, port: target.port, status: "blocked", rttMs: nil, bannerBase64: nil, tlsIdentity: nil)
+                }
+                let probeTask = Task<EdgeTcpBatchItemResult, Error> {
+                    try await override(target, binding, perTargetDeadline)
+                }
+                let alreadyRevoked: Bool = stateBox.withLock { s in
+                    if s.revoked { return true }
+                    s.task = probeTask
+                    return false
+                }
+                if alreadyRevoked {
+                    probeTask.cancel()
+                    return EdgeTcpBatchItemResult(ip: norm.ip, port: target.port, status: "blocked", rttMs: nil, bannerBase64: nil, tlsIdentity: nil)
+                }
+                do {
+                    let result = try await probeTask.value
+                    if stateBox.withLock({ $0.revoked }) || !isPublicStillAuthorized() {
+                        return EdgeTcpBatchItemResult(ip: norm.ip, port: target.port, status: "blocked", rttMs: nil, bannerBase64: nil, tlsIdentity: nil)
+                    }
+                    return result
+                } catch is CancellationError {
+                    if !Task.isCancelled && (stateBox.withLock({ $0.revoked }) || !isPublicStillAuthorized()) {
+                        return EdgeTcpBatchItemResult(ip: norm.ip, port: target.port, status: "blocked", rttMs: nil, bannerBase64: nil, tlsIdentity: nil)
+                    }
+                    throw CancellationError()
+                }
+            } else {
+                let result = try await override(target, binding, perTargetDeadline)
+                if isPublic && !isPublicStillAuthorized() {
+                    return EdgeTcpBatchItemResult(ip: norm.ip, port: target.port, status: "blocked", rttMs: nil, bannerBase64: nil, tlsIdentity: nil)
+                }
+                return result
+            }
+        }
 
         let queue = DispatchQueue(label: "com.agentswitch.edge.batch.tcp")
-        let params = Self.makeFieldTCPParameters(requireWifi: requireWifi)
+        let params: NWParameters
+        do {
+            params = try Self.makeFieldTCPParameters(binding: binding)
+        } catch {
+            return EdgeTcpBatchItemResult(ip: norm.ip, port: target.port, status: "unreachable", rttMs: Self.elapsedMs(since: dialStart), bannerBase64: nil, tlsIdentity: nil)
+        }
         let conn = NWConnection(host: NWEndpoint.Host(norm.ip), port: nwPort, using: params)
         defer { conn.cancel() }
 
-        let outcome = try await Self.waitForConnectOutcome(conn: conn, queue: queue, deadline: perTargetDeadline)
+        let revokedBox = LockedBox(false)
+        let unregisterCancel: @Sendable () -> Void
+        if isPublic, let ctrl = publicEgressController {
+            unregisterCancel = ctrl.registerPublicCancelHandler(expectedEpoch: expectedPublicEpoch) {
+                revokedBox.withLock { $0 = true }
+                conn.cancel()
+            }
+        } else {
+            unregisterCancel = {}
+        }
+        defer { unregisterCancel() }
+
+        if isPublic && (revokedBox.withLock({ $0 }) || !isPublicStillAuthorized()) {
+            return EdgeTcpBatchItemResult(ip: norm.ip, port: target.port, status: "blocked", rttMs: nil, bannerBase64: nil, tlsIdentity: nil)
+        }
+
+        let outcome: ConnectOutcome
+        do {
+            outcome = try await Self.waitForConnectOutcome(conn: conn, queue: queue, deadline: perTargetDeadline)
+        } catch is CancellationError {
+            if isPublic && !Task.isCancelled && (revokedBox.withLock({ $0 }) || !isPublicStillAuthorized()) {
+                return EdgeTcpBatchItemResult(ip: norm.ip, port: target.port, status: "blocked", rttMs: nil, bannerBase64: nil, tlsIdentity: nil)
+            }
+            throw CancellationError()
+        }
+        // Late callback re-verification (#8536 ①, #8538 ①): never surface open/banner/TLS after OFF or OFF->ON
+        if isPublic && (revokedBox.withLock({ $0 }) || !isPublicStillAuthorized()) {
+            return EdgeTcpBatchItemResult(ip: norm.ip, port: target.port, status: "blocked", rttMs: nil, bannerBase64: nil, tlsIdentity: nil)
+        }
+
         let rttMs = Self.elapsedMs(since: dialStart)
         switch outcome {
         case .failed(let status, let policyDenied, _):
@@ -1000,6 +1288,9 @@ extension EdgeFieldClient {
 
         var bannerBase64: String? = nil
         if grabBannerBytes > 0 && ContinuousClock.now < perTargetDeadline {
+            if isPublic && !isPublicStillAuthorized() {
+                return EdgeTcpBatchItemResult(ip: norm.ip, port: target.port, status: "blocked", rttMs: nil, bannerBase64: nil, tlsIdentity: nil)
+            }
             let bannerDeadline = min(perTargetDeadline, ContinuousClock.now + .milliseconds(300))
             let (chunk, _, _) = try await Self.receiveChunk(conn: conn, maxLength: grabBannerBytes, deadline: bannerDeadline)
             if !chunk.isEmpty {
@@ -1010,12 +1301,22 @@ extension EdgeFieldClient {
 
         var tlsIdentity: String? = nil
         if probeTls && ContinuousClock.now < perTargetDeadline {
+            if isPublic && !isPublicStillAuthorized() {
+                return EdgeTcpBatchItemResult(ip: norm.ip, port: target.port, status: "blocked", rttMs: nil, bannerBase64: nil, tlsIdentity: nil)
+            }
             tlsIdentity = try await probeLeafTlsIdentity(
                 ip: norm.ip,
                 port: target.port,
-                requireWifi: requireWifi,
+                binding: binding,
+                isPublic: isPublic,
+                expectedPublicEpoch: expectedPublicEpoch,
+                publicEgressController: publicEgressController,
                 deadline: perTargetDeadline
             )
+        }
+
+        if isPublic && (revokedBox.withLock({ $0 }) || !isPublicStillAuthorized()) {
+            return EdgeTcpBatchItemResult(ip: norm.ip, port: target.port, status: "blocked", rttMs: nil, bannerBase64: nil, tlsIdentity: nil)
         }
 
         return EdgeTcpBatchItemResult(
@@ -1038,6 +1339,7 @@ extension EdgeFieldClient {
         connectTimeoutMs: Int,
         exchanges: [EdgeTcpExchangeStep],
         totalBudgetSec: TimeInterval,
+        binding: EdgeFieldDialBinding? = nil,
         preWriteCheck: (@Sendable () async throws -> Void)? = nil,
         onStep: (@Sendable (EdgeProgressStep) -> Void)? = nil,
         onPolicyDenied: (@Sendable () -> Void)? = nil
@@ -1056,7 +1358,7 @@ extension EdgeFieldClient {
             throw EdgeFailure(.edgeSSRFBlocked, localDetail: "invalid port")
         }
 
-        let requireWifi = EdgeSSRF.isPrivateRfc1918OrUlaIp(plan.pinnedIp)
+        let effectiveBinding: EdgeFieldDialBinding = binding ?? (EdgeSSRF.isPrivateRfc1918OrUlaIp(plan.pinnedIp) ? .wifi() : .defaultRoute)
         let queue = DispatchQueue(label: "com.agentswitch.edge.tcp.exchange")
         let observedIdentity = LockedBox<String?>(nil)
         let trustFailure = LockedBox<EdgeFailure?>(nil)
@@ -1064,9 +1366,9 @@ extension EdgeFieldClient {
         let params: NWParameters
         if useTLS {
             let sniHost = (sni?.isEmpty == false ? sni! : plan.target.host)
-            // On private LAN destinations where caller explicitly pins leaf `tls_sha256:`, trust exact pin match
-            // so self-signed LAN routers/NAS/printers work while public or unpinned targets still require full CA trust (#7874 I3).
-            let allowPinnedLanSelfSigned = testAllowSelfSignedTls || (requireWifi && (normalizedPin?.hasPrefix("tls_sha256:") == true))
+            // On private LAN destinations (Wi-Fi or Hotspot) where caller explicitly pins leaf `tls_sha256:`, trust exact pin match
+            // so self-signed LAN routers/NAS/printers/hotspot devices work while public or unpinned targets still require full CA trust (#7874 I3, #8485).
+            let allowPinnedLanSelfSigned = testAllowSelfSignedTls || (effectiveBinding.isPrivateLan && (normalizedPin?.hasPrefix("tls_sha256:") == true))
             let tlsOptions = Self.makeTLSOptions(
                 sniHost: sniHost,
                 expectedPin: normalizedPin,
@@ -1075,9 +1377,9 @@ extension EdgeFieldClient {
                 trustFailure: trustFailure,
                 verifyQueue: queue
             )
-            params = Self.makeFieldTLSParameters(tlsOptions: tlsOptions, requireWifi: requireWifi)
+            params = try Self.makeFieldTLSParameters(tlsOptions: tlsOptions, binding: effectiveBinding)
         } else {
-            params = Self.makeFieldTCPParameters(requireWifi: requireWifi)
+            params = try Self.makeFieldTCPParameters(binding: effectiveBinding)
         }
 
         let conn = NWConnection(host: NWEndpoint.Host(plan.pinnedIp), port: nwPort, using: params)
@@ -1193,12 +1495,13 @@ extension EdgeFieldClient {
         serverPort: Int = 53,
         transport: String,
         perQueryTimeoutMs: Int,
-        totalBudgetSec: TimeInterval
+        totalBudgetSec: TimeInterval,
+        binding: EdgeFieldDialBinding? = nil
     ) async throws -> [String: EdgeJSONValue] {
         let start = ContinuousClock.now
         let overallDeadline = start + .milliseconds(max(1, Int((min(totalBudgetSec, 10.0) * 1000).rounded())))
         let clampedTimeoutMs = min(max(perQueryTimeoutMs, 200), 5000)
-        let requireWifi = EdgeSSRF.isPrivateRfc1918OrUlaIp(serverIp)
+        let effectiveBinding: EdgeFieldDialBinding = binding ?? (EdgeSSRF.isPrivateRfc1918OrUlaIp(serverIp) ? .wifi() : .defaultRoute)
         var effectiveTransport = transport
         var results: [EdgeDNSQueryResult] = []
 
@@ -1212,18 +1515,18 @@ extension EdgeFieldClient {
             let packet = try EdgeDNSCodec.encodeQuery(name: name, type: qtype, transactionId: txId)
 
             if transport == "tcp" {
-                let respData = try await sendDNSTcp(packet: packet, serverIp: serverIp, serverPort: serverPort, requireWifi: requireWifi, deadline: queryDeadline)
+                let respData = try await sendDNSTcp(packet: packet, serverIp: serverIp, serverPort: serverPort, binding: effectiveBinding, deadline: queryDeadline)
                 let decoded = try EdgeDNSCodec.decodeResponse(respData, expectedTransactionId: txId, requestedType: qtype)
                 results.append(decoded)
             } else {
-                let respData = try await sendDNSUdp(packet: packet, serverIp: serverIp, serverPort: serverPort, requireWifi: requireWifi, deadline: queryDeadline)
+                let respData = try await sendDNSUdp(packet: packet, serverIp: serverIp, serverPort: serverPort, binding: effectiveBinding, deadline: queryDeadline)
                 let decoded = try EdgeDNSCodec.decodeResponse(respData, expectedTransactionId: txId, requestedType: qtype)
                 if decoded.truncated {
                     // RFC 1035 TC=1 automatic TCP fallback (§2.4)
                     effectiveTransport = "tcp"
                     let tcpTxId = UInt16.random(in: 1...UInt16.max)
                     let tcpPacket = try EdgeDNSCodec.encodeQuery(name: name, type: qtype, transactionId: tcpTxId)
-                    let tcpResp = try await sendDNSTcp(packet: tcpPacket, serverIp: serverIp, serverPort: serverPort, requireWifi: requireWifi, deadline: queryDeadline)
+                    let tcpResp = try await sendDNSTcp(packet: tcpPacket, serverIp: serverIp, serverPort: serverPort, binding: effectiveBinding, deadline: queryDeadline)
                     let tcpDecoded = try EdgeDNSCodec.decodeResponse(tcpResp, expectedTransactionId: tcpTxId, requestedType: qtype)
                     results.append(tcpDecoded)
                 } else {
@@ -1245,14 +1548,14 @@ extension EdgeFieldClient {
         packet: Data,
         serverIp: String,
         serverPort: Int,
-        requireWifi: Bool,
+        binding: EdgeFieldDialBinding,
         deadline: ContinuousClock.Instant
     ) async throws -> Data {
         guard let nwPort = NWEndpoint.Port(rawValue: UInt16(serverPort)) else {
             throw EdgeFailure(.edgeSSRFBlocked, localDetail: "invalid DNS port")
         }
         let queue = DispatchQueue(label: "com.agentswitch.edge.dns.udp")
-        let params = Self.makeFieldUDPParameters(requireWifi: requireWifi)
+        let params = try Self.makeFieldUDPParameters(binding: binding)
         let conn = NWConnection(host: NWEndpoint.Host(serverIp), port: nwPort, using: params)
         defer { conn.cancel() }
 
@@ -1285,14 +1588,14 @@ extension EdgeFieldClient {
         packet: Data,
         serverIp: String,
         serverPort: Int,
-        requireWifi: Bool,
+        binding: EdgeFieldDialBinding,
         deadline: ContinuousClock.Instant
     ) async throws -> Data {
         guard let nwPort = NWEndpoint.Port(rawValue: UInt16(serverPort)) else {
             throw EdgeFailure(.edgeSSRFBlocked, localDetail: "invalid DNS port")
         }
         let queue = DispatchQueue(label: "com.agentswitch.edge.dns.tcp")
-        let params = Self.makeFieldTCPParameters(requireWifi: requireWifi)
+        let params = try Self.makeFieldTCPParameters(binding: binding)
         let conn = NWConnection(host: NWEndpoint.Host(serverIp), port: nwPort, using: params)
         defer { conn.cancel() }
 
@@ -1351,6 +1654,7 @@ extension EdgeFieldClient {
         readTimeoutMs: Int,
         maxResponseBytes: Int,
         totalBudgetSec: TimeInterval,
+        binding: EdgeFieldDialBinding? = nil,
         preWriteCheck: (@Sendable () async throws -> Void)? = nil,
         onStep: (@Sendable (EdgeProgressStep) -> Void)? = nil,
         onPolicyDenied: (@Sendable () -> Void)? = nil
@@ -1366,10 +1670,10 @@ extension EdgeFieldClient {
         let overallDeadline = start + .milliseconds(max(1, Int((min(totalBudgetSec, 10.0) * 1000).rounded())))
         let clampedReadMs = min(max(readTimeoutMs, 100), 5000)
         let clampedMaxResp = min(max(maxResponseBytes, 0), 8192)
-        let requireWifi = EdgeSSRF.isPrivateRfc1918OrUlaIp(plan.pinnedIp)
+        let effectiveBinding: EdgeFieldDialBinding = binding ?? (EdgeSSRF.isPrivateRfc1918OrUlaIp(plan.pinnedIp) ? .wifi() : .defaultRoute)
 
         let queue = DispatchQueue(label: "com.agentswitch.edge.udp.exchange")
-        let params = Self.makeFieldUDPParameters(requireWifi: requireWifi)
+        let params = try Self.makeFieldUDPParameters(binding: effectiveBinding)
         let conn = NWConnection(host: NWEndpoint.Host(plan.pinnedIp), port: nwPort, using: params)
         defer { conn.cancel() }
 

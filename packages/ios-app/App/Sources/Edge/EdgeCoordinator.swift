@@ -73,7 +73,11 @@ final class EdgeCoordinator {
     }
 
     var currentAllowedTunnelSubnet: String? {
-        EdgeTunnelACL.computeAllowedSubnet(wifi: pathSnapshot.wifi)
+        EdgeTunnelACL.computeAllowedLanTarget(wifi: pathSnapshot.wifi, hotspot: pathSnapshot.hotspot)?.subnet
+    }
+
+    var currentAllowedTunnelLanKind: EdgeTunnelLanKind {
+        EdgeTunnelACL.computeAllowedLanTarget(wifi: pathSnapshot.wifi, hotspot: pathSnapshot.hotspot)?.kind ?? .none
     }
 
     /// True ONLY when `NWPathMonitor` explicitly reports `.cellular` without `.wifi` (`#8081 ②`).
@@ -89,10 +93,18 @@ final class EdgeCoordinator {
         return currentAllowedTunnelSubnet != nil ? .lanOnly : .publicOnly
     }
 
+    func pendingTunnelLanKind(for tunnelId: String) -> EdgeTunnelLanKind {
+        if let known = tunnelSnapshot.pendingLanKinds[tunnelId] {
+            return known
+        }
+        return currentAllowedTunnelLanKind
+    }
+
     func setAllowPublicTunnelEgress(_ enabled: Bool) {
         #if DEBUG
         if isDemoMode {
             allowPublicTunnelEgress = enabled
+            publicEgressController.setEnabled(enabled)
             if !enabled,
                let shown = presentedTunnelApproval,
                pendingTunnelEgressMode(for: shown.tunnelId) != .lanOnly {
@@ -103,6 +115,8 @@ final class EdgeCoordinator {
         #endif
         UserDefaults.standard.set(enabled, forKey: Self.allowPublicTunnelEgressKey)
         allowPublicTunnelEgress = enabled
+        // Synchronously bumps `publicEgressEpoch` and immediately cancels all in-flight/queued public `tcp_batch` probes (#8536 ①, #8538 ①)
+        publicEgressController.setEnabled(enabled)
         if !enabled,
            let shown = presentedTunnelApproval,
            pendingTunnelEgressMode(for: shown.tunnelId) != .lanOnly {
@@ -166,8 +180,12 @@ final class EdgeCoordinator {
     @ObservationIgnored private var probeTask: Task<Void, Never>?
     @ObservationIgnored private var probeGen = 0
     @ObservationIgnored private var monitor: NWPathMonitor?
+    @ObservationIgnored private var wifiMonitor: NWPathMonitor?
+    @ObservationIgnored private var interfacePollTask: Task<Void, Never>?
+    @ObservationIgnored private var topologyTracker = EdgeNetworkTopologyTracker()
     @ObservationIgnored private let pathBox: OSAllocatedUnfairLock<EdgeNetworkPathSnapshot>
     @ObservationIgnored private let portsBox: OSAllocatedUnfairLock<Set<Int>>
+    @ObservationIgnored private let publicEgressController: EdgePublicEgressController
     @ObservationIgnored private var boundKey: String?
     @ObservationIgnored private var boundFingerprint: String?
     @ObservationIgnored private var boundDeviceId: String?
@@ -195,7 +213,9 @@ final class EdgeCoordinator {
     init(allowList: EdgeNodeAllowList = EdgeNodeAllowList()) {
         self.allowList = allowList
         self.nodePermissions = allowList.allEntries()
-        self.allowPublicTunnelEgress = UserDefaults.standard.bool(forKey: Self.allowPublicTunnelEgressKey)
+        let initialPublicEgress = UserDefaults.standard.bool(forKey: Self.allowPublicTunnelEgressKey)
+        self.allowPublicTunnelEgress = initialPublicEgress
+        self.publicEgressController = EdgePublicEgressController(enabled: initialPublicEgress)
         self.idleTimerController = EdgeTunnelIdleTimerController { disabled in
             MainActor.assumeIsolated {
                 UIApplication.shared.isIdleTimerDisabled = disabled
@@ -458,11 +478,14 @@ final class EdgeCoordinator {
 
         let box = pathBox
         let pBox = portsBox
+        let egressCtrl = publicEgressController
         let allowListRef = allowList
         let devId = profile.deviceId
         let executor = DefaultEdgeCapabilityExecutor(
             pathProvider: { box.withLock { $0 } },
-            forbiddenPorts: { pBox.withLock { $0 } }
+            forbiddenPorts: { pBox.withLock { $0 } },
+            allowPublicEgressProvider: { egressCtrl.snapshot.enabled },
+            publicEgressController: egressCtrl
         )
         let tm = EdgeTunnelManager(
             deviceId: devId,
@@ -471,9 +494,18 @@ final class EdgeCoordinator {
             localNetwork: localNetwork.state,
             networkEpoch: pathSnapshot.networkEpoch,
             wifiInfo: pathSnapshot.wifi,
+            hotspotInfo: pathSnapshot.hotspot,
+            vpnLockdown: pathSnapshot.isVpnLockdown,
+            vpnOnlyUpstream: pathSnapshot.isVpnOnlyUpstream,
             pairingEpoch: snapshot.pairingEpoch,
             allowPublicEgress: allowPublicTunnelEgress,
             forbiddenPorts: { pBox.withLock { $0 } },
+            liveInterfaceObserver: { EdgeSSRF.collectLocalInterfaces(hasWifiPath: false, hasOtherInterface: false) },
+            onLiveTopologyDrift: { [weak self] in
+                Task { @MainActor [weak self] in
+                    self?.refreshLocalInterfacesIfChanged()
+                }
+            },
             onSnapshot: { [weak self] nextTunnelSnap in
                 Task { @MainActor [weak self] in
                     guard let self, self.bindingGen == gen else { return }
@@ -505,6 +537,7 @@ final class EdgeCoordinator {
             autoApproveNoCredential: true,
             deviceInfo: EdgeDeviceInfo.current(),
             forbiddenPorts: { pBox.withLock { $0 } },
+            pathProvider: { box.withLock { $0 } },
             onVerifyPairingEpoch: { [weak self] observedEpoch in
                 let outcome = allowListRef.reconcilePairingEpoch(
                     observedEpoch,
@@ -541,7 +574,8 @@ final class EdgeCoordinator {
                         await mgr.updateNetwork(
                             localNetwork: .denied,
                             networkEpoch: self.pathSnapshot.networkEpoch,
-                            wifiInfo: self.pathSnapshot.wifi
+                            wifiInfo: self.pathSnapshot.wifi,
+                            hotspotInfo: self.pathSnapshot.hotspot
                         )
                     }
                 }
@@ -577,6 +611,8 @@ final class EdgeCoordinator {
         reconcileIdleTimer()
         let activeUI = foreground && !appLocked && isDeviceUnlocked
         if !activeUI {
+            interfacePollTask?.cancel()
+            interfacePollTask = nil
             probeGen += 1
             probeTask?.cancel()
             probeTask = nil
@@ -585,6 +621,8 @@ final class EdgeCoordinator {
             remoteLocalPollTask = nil
             clearJobFeedbackState()
         } else {
+            ensureInterfacePollLoopRunning()
+            refreshLocalInterfacesIfChanged()
             if isActiveNodeEnabled, let rt = runtime, streamTask == nil {
                 startStreamLoop(runtime: rt, gen: bindingGen)
             }
@@ -656,7 +694,8 @@ final class EdgeCoordinator {
             await mgr.updateNetwork(
                 localNetwork: localNetwork.state,
                 networkEpoch: pathSnapshot.networkEpoch,
-                wifiInfo: pathSnapshot.wifi
+                wifiInfo: pathSnapshot.wifi,
+                hotspotInfo: pathSnapshot.hotspot
             )
         }
         if let rt = runtime {
@@ -678,7 +717,9 @@ final class EdgeCoordinator {
             observedAtMs: cur.observedAtMs,
             backhaulReady: cur.backhaulReady,
             localNetworkPermission: localNetwork.state,
-            wifi: cur.wifi
+            wifi: cur.wifi,
+            hotspot: cur.hotspot,
+            vpnLockdown: cur.vpnLockdown
         )
         pathSnapshot = updated
         pathBox.withLock { $0 = updated }
@@ -1069,12 +1110,22 @@ final class EdgeCoordinator {
                 }
             }
             do {
+                let snapNow = self.pathSnapshot
                 let policy = EdgeSSRFPolicy(
                     forbiddenPorts: { pBox.withLock { $0 } },
                     allowApprovedPrivate: allowApprovedPrivate,
                     allowHttp: false
                 )
-                let diag = try await EdgeFieldClient().diagnose(origin: origin, policy: policy, timeoutSec: remSec)
+                let diag = try await EdgeFieldClient().diagnose(
+                    origin: origin,
+                    policy: policy,
+                    wifi: snapNow.wifi,
+                    hotspot: snapNow.hotspot,
+                    enforceExplicitLanPresence: true,
+                    vpnLockdown: snapNow.isVpnLockdown,
+                    isVpnOnlyUpstream: snapNow.isVpnOnlyUpstream,
+                    timeoutSec: remSec
+                )
                 let nowAfter = Int64(Date().timeIntervalSince1970 * 1000)
                 guard !Task.isCancelled,
                       self.probeGen == myProbeGen,
@@ -1219,7 +1270,8 @@ final class EdgeCoordinator {
             await mgr.updateNetwork(
                 localNetwork: .denied,
                 networkEpoch: pathSnapshot.networkEpoch,
-                wifiInfo: pathSnapshot.wifi
+                wifiInfo: pathSnapshot.wifi,
+                hotspotInfo: pathSnapshot.hotspot
             )
         }
         if let rt = runtime {
@@ -1563,7 +1615,9 @@ final class EdgeCoordinator {
             observedAtMs: cur.observedAtMs,
             backhaulReady: next.backhaulReady,
             localNetworkPermission: cur.localNetworkPermission,
-            wifi: cur.wifi
+            wifi: cur.wifi,
+            hotspot: cur.hotspot,
+            vpnLockdown: cur.vpnLockdown
         )
         pathSnapshot = updated
         pathBox.withLock { $0 = updated }
@@ -1618,9 +1672,10 @@ final class EdgeCoordinator {
             return
         }
 
-        // Brief <=25s background grace ONLY when truly `.active` tunnels exist, device & App Lock are unlocked,
+        // Brief <=25s background grace ONLY when truly `.active` non-hotspot tunnels exist, device & App Lock are unlocked,
         // Edge is enabled, and `beginBackgroundTask` succeeds (#8010 §2.1, #8029 ①).
-        let hasLiveActiveTunnels = tunnelSnapshot.activeTunnels.contains { $0.state == .active }
+        // Personal Hotspot tunnels ALWAYS revoke immediately on backgrounding with zero grace (#8517 ④, #8533 ②).
+        let hasLiveActiveTunnels = tunnelSnapshot.activeTunnels.contains { $0.state == .active && $0.lanKind != .hotspot }
         if !g.isForeground && g.edgeEnabled && g.isDeviceUnlocked && g.isAppUnlocked
             && !snapshot.disabledByMac && hasLiveActiveTunnels {
             let deadlineMono: Int64?
@@ -1709,9 +1764,10 @@ final class EdgeCoordinator {
     }
 
     private func rotateNetworkEpoch(satisfied: Bool) {
-        let newEpoch: String? = satisfied ? freshNetworkEpoch() : nil
-        probedCertByJob.removeAll()
         let cur = pathSnapshot
+        let hasLan = cur.wifi?.available == true || cur.hotspot?.available == true
+        let newEpoch: String? = (satisfied || hasLan) ? freshNetworkEpoch() : nil
+        probedCertByJob.removeAll()
         let updated = EdgeNetworkPathSnapshot(
             status: cur.status,
             interfaceTypes: cur.interfaceTypes,
@@ -1723,13 +1779,16 @@ final class EdgeCoordinator {
             observedAtMs: Int64(Date().timeIntervalSince1970 * 1000),
             backhaulReady: snapshot.backhaulReady,
             localNetworkPermission: cur.localNetworkPermission,
-            wifi: cur.wifi
+            wifi: cur.wifi,
+            hotspot: cur.hotspot,
+            vpnLockdown: cur.vpnLockdown
         )
         pathSnapshot = updated
         pathBox.withLock { $0 = updated }
         if let mgr = tunnelManager {
             let wifi = updated.wifi
-            Task { await mgr.updateNetwork(networkEpoch: newEpoch, wifiInfo: wifi) }
+            let hotspot = updated.hotspot
+            Task { await mgr.updateNetwork(networkEpoch: newEpoch, wifiInfo: wifi, hotspotInfo: hotspot) }
         }
         if let rt = runtime {
             Task { await rt.updateNetwork(networkEpoch: newEpoch) }
@@ -1741,7 +1800,7 @@ final class EdgeCoordinator {
         monitor = mon
         let queue = DispatchQueue(label: "com.agentswitch.edge.path")
         mon.pathUpdateHandler = { [weak self] path in
-            let types: [String] = [
+            let rawTypes: [String] = [
                 path.usesInterfaceType(.wifi) ? "wifi" : nil,
                 path.usesInterfaceType(.cellular) ? "cellular" : nil,
                 path.usesInterfaceType(.wiredEthernet) ? "wired" : nil,
@@ -1753,65 +1812,117 @@ final class EdgeCoordinator {
             case .requiresConnection: "requires_connection"
             @unknown default: "unsatisfied"
             }
-            // Fresh random epoch on EVERY NWPath transition (WiFi A -> WiFi B, drop/reconnect, restart) (#6725 ③)
-            let newEpoch: String? = path.status == .satisfied
-                ? "net-\(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16).lowercased())"
-                : nil
-            let wifiInfo = EdgeSSRF.collectWifiInterfaceInfo(
-                hasWifiPath: path.usesInterfaceType(.wifi),
-                hasOtherInterface: path.usesInterfaceType(.other)
-            )
-            let snap = EdgeNetworkPathSnapshot(
-                status: status,
-                interfaceTypes: types,
-                isExpensive: path.isExpensive,
-                isConstrained: path.isConstrained,
-                supportsIPv4: path.supportsIPv4,
-                supportsIPv6: path.supportsIPv6,
-                networkEpoch: newEpoch,
-                observedAtMs: Int64(Date().timeIntervalSince1970 * 1000),
-                backhaulReady: .unknown,
-                wifi: wifiInfo
-            )
+            let hasWifiPath = path.usesInterfaceType(.wifi)
+            let hasOtherPath = path.usesInterfaceType(.other)
+            let isExpensive = path.isExpensive
+            let isConstrained = path.isConstrained
+            let supportsIPv4 = path.supportsIPv4
+            let supportsIPv6 = path.supportsIPv6
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 #if DEBUG
                 if self.isDemoMode { return }
                 #endif
-                // Invalidate any cached certificate previews & cancel in-flight cert probe whenever network path updates (#6725 ③, #6849)
-                self.probedCertByJob.removeAll()
-                self.probeGen += 1
-                self.probeTask?.cancel()
-                self.probeTask = nil
-                self.probingCertJobId = nil
-                let updated = EdgeNetworkPathSnapshot(
-                    status: snap.status,
-                    interfaceTypes: snap.interfaceTypes,
-                    isExpensive: snap.isExpensive,
-                    isConstrained: snap.isConstrained,
-                    supportsIPv4: snap.supportsIPv4,
-                    supportsIPv6: snap.supportsIPv6,
-                    networkEpoch: snap.networkEpoch,
-                    observedAtMs: snap.observedAtMs,
+                let localIfaces = EdgeSSRF.collectLocalInterfaces(
+                    hasWifiPath: hasWifiPath,
+                    hasOtherInterface: hasOtherPath
+                )
+                let updated = self.topologyTracker.applyPathTransition(
+                    status: status,
+                    rawTypes: rawTypes,
+                    hasWifiPath: hasWifiPath,
+                    hasOtherPath: hasOtherPath,
+                    isExpensive: isExpensive,
+                    isConstrained: isConstrained,
+                    supportsIPv4: supportsIPv4,
+                    supportsIPv6: supportsIPv6,
+                    wifi: localIfaces.wifi,
+                    hotspot: localIfaces.hotspot,
                     backhaulReady: self.snapshot.backhaulReady,
                     localNetworkPermission: self.localNetwork.state,
-                    wifi: snap.wifi
+                    nowMs: Int64(Date().timeIntervalSince1970 * 1000),
+                    makeEpoch: { self.freshNetworkEpoch() }
                 )
-                self.pathSnapshot = updated
-                self.pathBox.withLock { $0 = updated }
-                if let mgr = self.tunnelManager {
-                    await mgr.updateNetwork(
-                        localNetwork: self.localNetwork.state,
-                        networkEpoch: updated.networkEpoch,
-                        wifiInfo: updated.wifi
-                    )
-                }
-                if let rt = self.runtime {
-                    await rt.updateNetwork(networkEpoch: updated.networkEpoch)
-                }
+                await self.commitObservedTopology(updated)
             }
         }
         mon.start(queue: queue)
+
+        // Independent Wi-Fi monitor catches no-internet field Wi-Fi (`en0`) attach/detach even when 5G holds the default route (#8485, #8533).
+        let wMon = NWPathMonitor(requiredInterfaceType: .wifi)
+        wifiMonitor = wMon
+        wMon.pathUpdateHandler = { [weak self] _ in
+            Task { @MainActor [weak self] in
+                await self?.pollObservedNetworkTopology()
+            }
+        }
+        wMon.start(queue: queue)
+        ensureInterfacePollLoopRunning()
+    }
+
+    private func ensureInterfacePollLoopRunning() {
+        guard interfacePollTask == nil else { return }
+        interfacePollTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(1500))
+                guard !Task.isCancelled, let self else { break }
+                guard self.isForeground && self.isAppUnlocked && self.isDeviceUnlocked else { break }
+                await self.pollObservedNetworkTopology()
+            }
+            self?.interfacePollTask = nil
+        }
+    }
+
+    private func refreshLocalInterfacesIfChanged() {
+        Task { @MainActor [weak self] in
+            await self?.pollObservedNetworkTopology()
+        }
+    }
+
+    private func pollObservedNetworkTopology() async {
+        #if DEBUG
+        if isDemoMode { return }
+        #endif
+        let localIfaces = EdgeSSRF.collectLocalInterfaces(
+            hasWifiPath: topologyTracker.lastHasWifiPath,
+            hasOtherInterface: topologyTracker.lastHasOtherPath
+        )
+        guard let updated = topologyTracker.pollLocalInterfaces(
+            wifi: localIfaces.wifi,
+            hotspot: localIfaces.hotspot,
+            backhaulReady: snapshot.backhaulReady,
+            localNetworkPermission: localNetwork.state,
+            nowMs: Int64(Date().timeIntervalSince1970 * 1000),
+            makeEpoch: { self.freshNetworkEpoch() }
+        ) else {
+            return
+        }
+        await commitObservedTopology(updated)
+    }
+
+    private func commitObservedTopology(_ updated: EdgeNetworkPathSnapshot) async {
+        // Invalidate any cached certificate previews & cancel in-flight cert probe whenever network topology updates (#6725 ③, #6849)
+        probedCertByJob.removeAll()
+        probeGen += 1
+        probeTask?.cancel()
+        probeTask = nil
+        probingCertJobId = nil
+
+        pathSnapshot = updated
+        pathBox.withLock { $0 = updated }
+        if let mgr = tunnelManager {
+            await mgr.updateNetwork(
+                localNetwork: localNetwork.state,
+                networkEpoch: updated.networkEpoch,
+                wifiInfo: updated.wifi,
+                hotspotInfo: updated.hotspot,
+                vpnLockdown: updated.isVpnLockdown,
+                vpnOnlyUpstream: updated.isVpnOnlyUpstream
+            )
+        }
+        if let rt = runtime {
+            await rt.updateNetwork(networkEpoch: updated.networkEpoch)
+        }
     }
 
     private func observeDeviceLock() {
@@ -1820,6 +1931,8 @@ final class EdgeCoordinator {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.isDeviceUnlocked = false
+                self.interfacePollTask?.cancel()
+                self.interfacePollTask = nil
                 self.clearJobFeedbackState()
                 self.keepAwakeTunnelIds.removeAll()
                 self.reconcileIdleTimer()
@@ -1846,6 +1959,10 @@ final class EdgeCoordinator {
                 guard let self else { return }
                 self.isDeviceUnlocked = true
                 self.syncGate()
+                if self.isForeground && self.isAppUnlocked {
+                    self.ensureInterfacePollLoopRunning()
+                    self.refreshLocalInterfacesIfChanged()
+                }
                 if self.isForeground && self.isAppUnlocked, let api = self.remoteLocalAPI, self.remoteLocalPollTask == nil {
                     self.startRemoteLocalPollLoop(api: api, gen: self.remoteLocalGen)
                 }

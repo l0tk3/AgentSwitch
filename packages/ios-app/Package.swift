@@ -16,7 +16,11 @@ let package = Package(
         // Pure logic: pairing links, API models and client, SSE, endpoint selection. Unit-tested.
         .target(name: "AgentSwitchLive"),
         .target(name: "AgentSwitchLiveUI", dependencies: ["AgentSwitchLive"]),
-        .target(name: "AgentSwitchKit", dependencies: ["AgentSwitchLive"]),
+        .target(
+            name: "AgentSwitchResolv",
+            linkerSettings: [.linkedLibrary("resolv")]
+        ),
+        .target(name: "AgentSwitchKit", dependencies: ["AgentSwitchLive", "AgentSwitchResolv"]),
         .testTarget(
             name: "AgentSwitchKitTests",
             dependencies: ["AgentSwitchKit", "AgentSwitchLive", "AgentSwitchLiveUI"],

@@ -41,6 +41,7 @@ public actor EdgeTunnelManager {
         let instanceId = UUID()
         let request: EdgeTunnelOpenRequest
         let allowedSubnet: String?
+        let lanKind: EdgeTunnelLanKind
         var egressMode: EdgeTunnelEgressMode
         let effectiveDnsServer: String?
         let pairingEpoch: String
@@ -76,6 +77,7 @@ public actor EdgeTunnelManager {
         init(
             request: EdgeTunnelOpenRequest,
             allowedSubnet: String?,
+            lanKind: EdgeTunnelLanKind,
             egressMode: EdgeTunnelEgressMode,
             effectiveDnsServer: String?,
             pairingEpoch: String,
@@ -90,6 +92,7 @@ public actor EdgeTunnelManager {
         ) {
             self.request = request
             self.allowedSubnet = allowedSubnet
+            self.lanKind = lanKind
             self.egressMode = egressMode
             self.effectiveDnsServer = effectiveDnsServer
             self.pairingEpoch = pairingEpoch
@@ -120,6 +123,7 @@ public actor EdgeTunnelManager {
                 requesterLabel: request.requesterLabel,
                 allowedSubnet: allowedSubnet,
                 egressMode: egressMode,
+                lanKind: lanKind,
                 pairingEpoch: pairingEpoch,
                 networkEpoch: networkEpoch,
                 ttlSec: ttlSec,
@@ -142,6 +146,8 @@ public actor EdgeTunnelManager {
     private let localInterfaceIps: @Sendable () -> Set<String>
     private let dnsResolver: EdgeTunnelDNSResolver?
     private let systemDnsResolver: EdgeTunnelSystemDNSResolver?
+    private let liveInterfaceObserver: (@Sendable () -> (wifi: EdgeWifiInterfaceInfo?, hotspot: EdgeHotspotInterfaceInfo?))?
+    private let onLiveTopologyDrift: (@Sendable () -> Void)?
     private let testAllowLoopbackHosts: Set<String>
     private let sweepIntervalNs: UInt64
     private let onSnapshot: (@Sendable (EdgeTunnelSnapshot) -> Void)?
@@ -151,7 +157,9 @@ public actor EdgeTunnelManager {
     private var localNetwork: EdgeLocalNetworkAvailability
     private var networkEpoch: String?
     private var wifiInfo: EdgeWifiInterfaceInfo?
+    private var hotspotInfo: EdgeHotspotInterfaceInfo?
     private var vpnLockdownActive: Bool = false
+    private var vpnOnlyUpstreamActive: Bool = false
     private var pairingEpoch: String?
     private var allowPublicEgress: Bool = false
     private var disabledByMac: Bool = false
@@ -189,7 +197,9 @@ public actor EdgeTunnelManager {
         localNetwork: EdgeLocalNetworkAvailability = .undetermined,
         networkEpoch: String? = nil,
         wifiInfo: EdgeWifiInterfaceInfo? = nil,
+        hotspotInfo: EdgeHotspotInterfaceInfo? = nil,
         vpnLockdown: Bool = false,
+        vpnOnlyUpstream: Bool = false,
         pairingEpoch: String? = nil,
         allowPublicEgress: Bool = false,
         dialer: any EdgeTunnelDialer = NWEdgeTunnelDialer(),
@@ -197,6 +207,8 @@ public actor EdgeTunnelManager {
         localInterfaceIps: @escaping @Sendable () -> Set<String> = EdgeSSRF.collectLocalInterfaceIps,
         dnsResolver: EdgeTunnelDNSResolver? = nil,
         systemDnsResolver: EdgeTunnelSystemDNSResolver? = nil,
+        liveInterfaceObserver: (@Sendable () -> (wifi: EdgeWifiInterfaceInfo?, hotspot: EdgeHotspotInterfaceInfo?))? = nil,
+        onLiveTopologyDrift: (@Sendable () -> Void)? = nil,
         testAllowLoopbackHosts: Set<String> = [],
         bootMonoMs: @escaping EdgeTunnelClock.BootMonoMsProvider = EdgeTunnelClock.bootMonoMs,
         wallNowMs: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) },
@@ -210,7 +222,9 @@ public actor EdgeTunnelManager {
         self.localNetwork = localNetwork
         self.networkEpoch = networkEpoch
         self.wifiInfo = wifiInfo
+        self.hotspotInfo = hotspotInfo
         self.vpnLockdownActive = vpnLockdown
+        self.vpnOnlyUpstreamActive = vpnOnlyUpstream
         self.pairingEpoch = pairingEpoch
         self.allowPublicEgress = allowPublicEgress
         self.dialer = dialer
@@ -218,6 +232,8 @@ public actor EdgeTunnelManager {
         self.localInterfaceIps = localInterfaceIps
         self.dnsResolver = dnsResolver
         self.systemDnsResolver = systemDnsResolver
+        self.liveInterfaceObserver = liveInterfaceObserver
+        self.onLiveTopologyDrift = onLiveTopologyDrift
         self.testAllowLoopbackHosts = testAllowLoopbackHosts
         self.bootMonoMsProvider = bootMonoMs
         self.wallNowMsProvider = wallNowMs
@@ -254,6 +270,33 @@ public actor EdgeTunnelManager {
             backgroundGraceDeadlineMonoMs = nil
             backgroundGraceEndsAtWallMs = nil
             return now
+        }
+
+        // Live OS interface check for hotspot tunnels so turning off Personal Hotspot revokes immediately
+        // even when `NWPathMonitor` omits a transition on the 5G default route (#8517 ④, #8533 ②).
+        if let observer = liveInterfaceObserver,
+           tunnels.values.contains(where: { $0.lanKind == .hotspot }) {
+            let live = observer()
+            let liveHotspot = live.hotspot
+            let liveHotspotSubnet = EdgeTunnelACL.computeAllowedHotspotSubnet(hotspot: liveHotspot)
+            let droppedHotspotIds = tunnels.values
+                .filter { $0.lanKind == .hotspot && (liveHotspot?.available != true || liveHotspotSubnet != $0.allowedSubnet) }
+                .map { $0.request.tunnelId }
+            if !droppedHotspotIds.isEmpty {
+                self.hotspotInfo = liveHotspot
+                networkRevocationEpoch += 1
+                for id in droppedHotspotIds {
+                    closeTunnelInternal(tunnelId: id, reason: "wifi_unavailable", notifyRemote: true, emitSnapshotAfter: false)
+                }
+                stopSweepTimerIfIdle()
+                emitSnapshot()
+                onLiveTopologyDrift?()
+                if tunnels.isEmpty {
+                    backgroundGraceDeadlineMonoMs = nil
+                    backgroundGraceEndsAtWallMs = nil
+                    return now
+                }
+            }
         }
 
         // Enforce <=25s brief-background grace window inline BEFORE any WS frame, OPEN, DATA, WINDOW, or dial (#8010 §2.1).
@@ -323,8 +366,10 @@ public actor EdgeTunnelManager {
             .sorted { $0.createdBootMonoMs < $1.createdBootMonoMs }
         let pending = pendingRecords.map(\.request)
         var pendingModes: [String: EdgeTunnelEgressMode] = [:]
+        var pendingLanKinds: [String: EdgeTunnelLanKind] = [:]
         for rec in pendingRecords {
             pendingModes[rec.request.tunnelId] = rec.egressMode
+            pendingLanKinds[rec.request.tunnelId] = rec.lanKind
         }
         // Only truly `.active` tunnels appear in `activeTunnels` (never `.accepted`/`.opening` before WS 101 completes, #8029 ①).
         // `stopAllTunnels()` / `revokeAll()` still cover ALL non-terminal records in `self.tunnels`.
@@ -335,6 +380,7 @@ public actor EdgeTunnelManager {
         return EdgeTunnelSnapshot(
             pendingRequests: pending,
             pendingModes: pendingModes,
+            pendingLanKinds: pendingLanKinds,
             activeTunnels: active,
             lastCloseReason: lastCloseReason,
             lastClosedTunnelId: lastClosedTunnelId,
@@ -360,7 +406,7 @@ public actor EdgeTunnelManager {
             return false
         }
         if rec.egressMode.allowsPublic {
-            guard allowPublicEgress && publicEgressEpoch == rec.publicEgressEpochAtApprove else {
+            guard allowPublicEgress && !vpnOnlyUpstreamActive && publicEgressEpoch == rec.publicEgressEpochAtApprove else {
                 return false
             }
         }
@@ -443,13 +489,15 @@ public actor EdgeTunnelManager {
         }
 
         if !next.isForeground {
-            // Pending / accepted / opening requests NEVER survive backgrounding (#8010 §0 #1, §2.1)
+            // Pending / accepted / opening requests AND ALL Personal Hotspot tunnels NEVER survive backgrounding (#8010 §0 #1, #8517 ④, #8533 ②)
             approvalGateEpoch += 1
-            let nonActiveIds = tunnels.values
-                .filter { $0.state != .active }
+            let immediateBgRevokeIds = tunnels.values
+                .filter { $0.state != .active || $0.lanKind == .hotspot }
                 .map { $0.request.tunnelId }
-            for id in nonActiveIds {
-                closeTunnelInternal(tunnelId: id, reason: "app_backgrounded", notifyRemote: true)
+            if !immediateBgRevokeIds.isEmpty {
+                for id in immediateBgRevokeIds {
+                    closeTunnelInternal(tunnelId: id, reason: "app_backgrounded", notifyRemote: true)
+                }
             }
 
             let activeRecords = tunnels.values.filter { $0.state == .active }
@@ -547,50 +595,78 @@ public actor EdgeTunnelManager {
         localNetwork: EdgeLocalNetworkAvailability? = nil,
         networkEpoch nextEpoch: String?,
         wifiInfo nextWifi: EdgeWifiInterfaceInfo?,
-        vpnLockdown nextVpnLockdown: Bool? = nil
+        hotspotInfo nextHotspot: EdgeHotspotInterfaceInfo? = nil,
+        vpnLockdown nextVpnLockdown: Bool? = nil,
+        vpnOnlyUpstream nextVpnOnlyUpstream: Bool? = nil
     ) {
         _ = assertFresh()
         var revokeAllReason: String?
-        var revokeLanOnlyReason: String?
+        var revokeWifiLan = false
+        var revokeHotspotLan = false
+        var revokePublicForVpnOnly = false
+        var revokeAllLanReason: String?
         if let localNetwork {
             self.localNetwork = localNetwork
             if localNetwork == .denied {
-                revokeLanOnlyReason = "permission_denied"
+                revokeAllLanReason = "permission_denied"
             }
         }
         if let nextVpnLockdown {
             self.vpnLockdownActive = nextVpnLockdown
         }
-        let prevSubnet = EdgeTunnelACL.computeAllowedSubnet(wifi: self.wifiInfo)
-        let nextSubnet = EdgeTunnelACL.computeAllowedSubnet(wifi: nextWifi)
+        if let nextVpnOnlyUpstream {
+            self.vpnOnlyUpstreamActive = nextVpnOnlyUpstream
+            if nextVpnOnlyUpstream {
+                revokePublicForVpnOnly = true
+            }
+        }
+        let prevWifiSubnet = EdgeTunnelACL.computeAllowedSubnet(wifi: self.wifiInfo)
+        let nextWifiSubnet = EdgeTunnelACL.computeAllowedSubnet(wifi: nextWifi)
+        let prevHotspotSubnet = EdgeTunnelACL.computeAllowedHotspotSubnet(hotspot: self.hotspotInfo)
+        let nextHotspotSubnet = EdgeTunnelACL.computeAllowedHotspotSubnet(hotspot: nextHotspot)
         let effectiveVpnLockdown = self.vpnLockdownActive || nextWifi?.vpnLockdown == true
         if self.networkEpoch != nextEpoch {
-            // Any networkEpoch change (Wi-Fi <-> Cellular or cellular/Wi-Fi bounce) ALWAYS revokes all tunnels (§2.2)
+            // Any networkEpoch change (Wi-Fi <-> Cellular, hotspot toggle/subnet change, or bounce) ALWAYS revokes all tunnels (§2.2, #8517 ①)
             revokeAllReason = "network_changed"
         } else if effectiveVpnLockdown {
             if !tunnels.isEmpty {
                 revokeAllReason = "vpn_lockdown"
             }
-        } else if prevSubnet != nextSubnet || nextWifi?.available != true {
-            if tunnels.values.contains(where: { $0.egressMode.allowsLan }) {
-                revokeLanOnlyReason = "wifi_unavailable"
+        } else {
+            if prevWifiSubnet != nextWifiSubnet || nextWifi?.available != true {
+                revokeWifiLan = true
+            }
+            if prevHotspotSubnet != nextHotspotSubnet || nextHotspot?.available != true {
+                revokeHotspotLan = true
             }
         }
         self.networkEpoch = nextEpoch
         self.wifiInfo = nextWifi
+        self.hotspotInfo = nextHotspot
         if let reason = revokeAllReason {
             networkRevocationEpoch += 1
             backgroundGraceDeadlineMonoMs = nil
             backgroundGraceEndsAtWallMs = nil
             revokeAll(reason: reason, notifyRemote: true)
-        } else if let lanReason = revokeLanOnlyReason {
-            let lanIds = tunnels.values
-                .filter { $0.egressMode.allowsLan }
-                .map { $0.request.tunnelId }
-            if !lanIds.isEmpty {
+        } else {
+            var idsToClose: [(id: String, reason: String)] = []
+            for rec in tunnels.values {
+                if revokePublicForVpnOnly && rec.egressMode.allowsPublic {
+                    idsToClose.append((rec.request.tunnelId, "vpn_lockdown"))
+                } else if rec.egressMode.allowsLan {
+                    if let lanReason = revokeAllLanReason {
+                        idsToClose.append((rec.request.tunnelId, lanReason))
+                    } else if rec.lanKind == .wifi && revokeWifiLan {
+                        idsToClose.append((rec.request.tunnelId, "wifi_unavailable"))
+                    } else if rec.lanKind == .hotspot && revokeHotspotLan {
+                        idsToClose.append((rec.request.tunnelId, "wifi_unavailable"))
+                    }
+                }
+            }
+            if !idsToClose.isEmpty {
                 networkRevocationEpoch += 1
-                for id in lanIds {
-                    closeTunnelInternal(tunnelId: id, reason: lanReason, notifyRemote: true, emitSnapshotAfter: false)
+                for item in idsToClose {
+                    closeTunnelInternal(tunnelId: item.id, reason: item.reason, notifyRemote: true, emitSnapshotAfter: false)
                 }
                 stopSweepTimerIfIdle()
                 emitSnapshot()
@@ -676,11 +752,13 @@ public actor EdgeTunnelManager {
         }
 
         let allowedSubnet: String?
+        let lanKind: EdgeTunnelLanKind
         let initialEgressMode: EdgeTunnelEgressMode
         let validatedDns: String?
 
-        if let wifi = wifiInfo, wifi.available, let computedSubnet = EdgeTunnelACL.computeAllowedSubnet(wifi: wifi) {
-            // Active private Wi-Fi path: defaults strictly to `.lanOnly` (user may opt into `.lanAndPublic` per-request if master switch ON)
+        if let lanTarget = EdgeTunnelACL.computeAllowedLanTarget(wifi: wifiInfo, hotspot: hotspotInfo) {
+            // Active private Wi-Fi or Personal Hotspot path: defaults strictly to `.lanOnly`
+            // (user may opt into `.lanAndPublic` per-request if master switch ON, #8485, #8533)
             guard localNetwork != .denied else {
                 fireAndForgetDeny(req: req, errorCode: .edgePermissionDenied)
                 return
@@ -689,29 +767,46 @@ public actor EdgeTunnelManager {
                 let trimmedDns = rawDns.trimmingCharacters(in: .whitespacesAndNewlines)
                 if testAllowLoopbackHosts.contains("\(trimmedDns):53") {
                     validatedDns = trimmedDns
-                } else if let valid = EdgeTunnelACL.validateDnsServerIp(trimmedDns, wifi: wifi, localIps: localInterfaceIps()) {
-                    validatedDns = valid
                 } else {
-                    fireAndForgetDeny(req: req, errorCode: .edgeSSRFBlocked)
-                    return
+                    let valid: String?
+                    switch lanTarget.kind {
+                    case .wifi:
+                        valid = wifiInfo.flatMap { EdgeTunnelACL.validateDnsServerIp(trimmedDns, wifi: $0, localIps: localInterfaceIps()) }
+                    case .hotspot:
+                        valid = hotspotInfo.flatMap { EdgeTunnelACL.validateHotspotDnsServerIp(trimmedDns, hotspot: $0, localIps: localInterfaceIps()) }
+                    case .none:
+                        valid = nil
+                    }
+                    guard let valid else {
+                        fireAndForgetDeny(req: req, errorCode: .edgeSSRFBlocked)
+                        return
+                    }
+                    validatedDns = valid
                 }
             } else {
                 validatedDns = nil
             }
-            allowedSubnet = computedSubnet
+            allowedSubnet = lanTarget.subnet
+            lanKind = lanTarget.kind
             initialEgressMode = .lanOnly
         } else {
-            // Non-Wi-Fi / Cellular path (#8076 §0.2, §2.2)
+            // Non-Wi-Fi / Non-Hotspot (Cellular) path (#8076 §0.2, §2.2)
+            // Never expose a VPN-only upstream as public egress (#8535 ②, #8537 ②)
+            guard !vpnOnlyUpstreamActive else {
+                fireAndForgetDeny(req: req, errorCode: .edgeVpnLockdown)
+                return
+            }
             guard allowPublicEgress else {
                 fireAndForgetDeny(req: req, errorCode: .edgeWifiUnavailable)
                 return
             }
-            // Reject explicit private LAN DNS server when no active Wi-Fi is present (§0.3, §2.2, #8083 #3/#4)
+            // Reject explicit private LAN DNS server when no active Wi-Fi/hotspot LAN is present (§0.3, §2.2, #8083 #3/#4)
             if let rawDns = req.dnsServer, !rawDns.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 fireAndForgetDeny(req: req, errorCode: .edgeBadRequest)
                 return
             }
             allowedSubnet = nil
+            lanKind = .none
             initialEgressMode = .publicOnly
             validatedDns = nil
         }
@@ -725,6 +820,7 @@ public actor EdgeTunnelManager {
         let record = TunnelRecord(
             request: req,
             allowedSubnet: allowedSubnet,
+            lanKind: lanKind,
             egressMode: initialEgressMode,
             effectiveDnsServer: validatedDns,
             pairingEpoch: curPairing,
@@ -779,7 +875,7 @@ public actor EdgeTunnelManager {
             throw EdgeFailure(.edgeDenied, localDetail: "tunnel already stopped")
         }
         guard let rec = tunnels[tunnelId], rec.state == .pendingApproval else {
-            if localNetwork == .denied && wifiInfo?.available == true {
+            if localNetwork == .denied && (wifiInfo?.available == true || hotspotInfo?.available == true) {
                 throw EdgeFailure(.edgePermissionDenied, localDetail: "local network permission denied")
             }
             throw EdgeFailure(.edgeExpired, localDetail: "tunnel approval request no longer pending")
@@ -803,11 +899,12 @@ public actor EdgeTunnelManager {
         switch rec.egressMode {
         case .publicOnly:
             guard allowPublicEgress,
+                  !vpnOnlyUpstreamActive,
                   rec.publicEgressEpochAtCreate == publicEgressEpoch,
                   (expectedPublicEgressEpoch == nil || expectedPublicEgressEpoch == publicEgressEpoch),
-                  EdgeTunnelACL.computeAllowedSubnet(wifi: wifiInfo) == nil else {
-                closeTunnelInternal(tunnelId: tunnelId, reason: "egress_disabled", notifyRemote: false)
-                throw EdgeFailure(.edgeStaleEpoch, localDetail: "public egress setting or network changed before approval")
+                  EdgeTunnelACL.computeAllowedLanTarget(wifi: wifiInfo, hotspot: hotspotInfo) == nil else {
+                closeTunnelInternal(tunnelId: tunnelId, reason: vpnOnlyUpstreamActive ? "vpn_lockdown" : "egress_disabled", notifyRemote: false)
+                throw EdgeFailure(vpnOnlyUpstreamActive ? .edgeVpnLockdown : .edgeStaleEpoch, localDetail: "public egress setting or network changed before approval")
             }
             targetMode = .publicOnly
 
@@ -815,13 +912,27 @@ public actor EdgeTunnelManager {
             guard localNetwork != .denied else {
                 throw EdgeFailure(.edgePermissionDenied, localDetail: "local network permission denied")
             }
-            guard let wifi = wifiInfo, wifi.available, !wifi.vpnLockdown,
-                  let computed = EdgeTunnelACL.computeAllowedSubnet(wifi: wifi),
-                  computed == rec.allowedSubnet else {
+            let lanStillMatches: Bool
+            switch rec.lanKind {
+            case .wifi:
+                lanStillMatches = wifiInfo?.available == true
+                    && wifiInfo?.vpnLockdown != true
+                    && EdgeTunnelACL.computeAllowedSubnet(wifi: wifiInfo) == rec.allowedSubnet
+            case .hotspot:
+                lanStillMatches = hotspotInfo?.available == true
+                    && !isVpnLockdown
+                    && EdgeTunnelACL.computeAllowedHotspotSubnet(hotspot: hotspotInfo) == rec.allowedSubnet
+            case .none:
+                lanStillMatches = false
+            }
+            guard lanStillMatches else {
                 closeTunnelInternal(tunnelId: tunnelId, reason: "revoked_before_accept", notifyRemote: false)
-                throw EdgeFailure(.edgeStaleEpoch, localDetail: "Wi-Fi subnet changed before approval")
+                throw EdgeFailure(.edgeStaleEpoch, localDetail: "LAN subnet changed before approval")
             }
             if optInPublic {
+                guard !vpnOnlyUpstreamActive else {
+                    throw EdgeFailure(.edgeVpnLockdown, localDetail: "VPN 独占通道不可作为公网跳板出口")
+                }
                 // Fail closed if master switch was turned OFF or cycled OFF->ON since checkbox was ticked (#8081 ①, #8083 #5)
                 guard allowPublicEgress,
                       (expectedPublicEgressEpoch == nil || expectedPublicEgressEpoch == publicEgressEpoch) else {
@@ -1203,8 +1314,10 @@ public actor EdgeTunnelManager {
             return
         }
 
-        // Snapshot current Wi-Fi, egress mode, ports, local IPs, and revocation epochs for independent phone-side ACL & dial
+        // Snapshot current Wi-Fi, Hotspot, LAN kind, egress mode, ports, local IPs, and revocation epochs for independent phone-side ACL & dial
         let wifiSnap = self.wifiInfo
+        let hotspotSnap = self.hotspotInfo
+        let lanKindSnap = rec.lanKind
         let egressModeSnap = rec.egressMode
         let vpnLockdownSnap = self.isVpnLockdown
         let dnsServer = rec.effectiveDnsServer
@@ -1225,6 +1338,8 @@ public actor EdgeTunnelManager {
             let aclResult = await EdgeTunnelACL.resolveAndVerifyOpen(
                 openPayload,
                 wifi: wifiSnap,
+                hotspot: hotspotSnap,
+                lanKind: lanKindSnap,
                 egressMode: egressModeSnap,
                 vpnLockdown: vpnLockdownSnap,
                 explicitDnsServer: dnsServer,

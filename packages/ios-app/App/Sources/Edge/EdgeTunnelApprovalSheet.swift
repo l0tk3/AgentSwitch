@@ -27,9 +27,13 @@ struct EdgeTunnelApprovalSheet: View {
     private var edge: EdgeCoordinator { model.edge }
     private var busy: Bool { edge.busyTunnelId == request.tunnelId }
     private var pendingMode: EdgeTunnelEgressMode { edge.pendingTunnelEgressMode(for: request.tunnelId) }
+    private var pendingLanKind: EdgeTunnelLanKind { edge.pendingTunnelLanKind(for: request.tunnelId) }
+    private var isHotspotLan: Bool { !isPublicOnlyRequest && pendingLanKind == .hotspot }
     private var isPublicOnlyRequest: Bool { pendingMode == .publicOnly }
     private var allowedSubnet: String? { edge.currentAllowedTunnelSubnet }
-    private var vpnLockdown: Bool { edge.pathSnapshot.wifi?.vpnLockdown == true }
+    private var vpnLockdown: Bool { edge.pathSnapshot.isVpnLockdown }
+    private var vpnOnlyUpstream: Bool { edge.pathSnapshot.isVpnOnlyUpstream }
+    private var canOptIntoPublicOnLan: Bool { !isPublicOnlyRequest && edge.allowPublicTunnelEgress && !vpnOnlyUpstream }
     private var needsLocalNetAuth: Bool { !isPublicOnlyRequest && edge.localNetwork.state == .undetermined }
     private var localNetDenied: Bool { !isPublicOnlyRequest && edge.localNetwork.state == .denied }
     private var wifiUnavailable: Bool { !isPublicOnlyRequest && (allowedSubnet == nil || vpnLockdown) }
@@ -43,7 +47,7 @@ struct EdgeTunnelApprovalSheet: View {
 
     private var effectiveMode: EdgeTunnelEgressMode {
         if isPublicOnlyRequest { return .publicOnly }
-        if edge.allowPublicTunnelEgress && allowPublicForThisTunnel { return .lanAndPublic }
+        if canOptIntoPublicOnLan && allowPublicForThisTunnel { return .lanAndPublic }
         return .lanOnly
     }
 
@@ -51,7 +55,7 @@ struct EdgeTunnelApprovalSheet: View {
         busy || lock.locked || !edge.currentGate.canAcceptNewJob
             || edge.snapshot.disabledByMac
             || edge.snapshot.pairingEpoch != request.pairingEpoch
-            || vpnLockdown || missingNetworkEpoch
+            || vpnLockdown || (isPublicOnlyRequest && vpnOnlyUpstream) || missingNetworkEpoch
             || localNetDenied || wifiUnavailable
             || publicEgressDisabledForPublicOnly || publicOnlyHasInvalidDns
             || isExpired || invalidDuration
@@ -146,16 +150,22 @@ struct EdgeTunnelApprovalSheet: View {
                         .foregroundStyle(Theme.secondaryInk)
                         .fixedSize(horizontal: false, vertical: true)
                 } else if effectiveMode == .lanAndPublic {
-                    Text("当前授权范围：Wi-Fi 局域网段 + 公网出口（公网流量经本机发出，可能产生流量费用）")
+                    Text(isHotspotLan
+                         ? "当前授权范围：个人热点局域网段 + 公网出口（公网流量经本机蜂窝发出，可能产生流量费用）"
+                         : "当前授权范围：Wi-Fi 局域网段 + 公网出口（公网流量经本机发出，可能产生流量费用）")
                         .font(look.isClassic ? .footnote.weight(.semibold) : .system(size: 12.5, weight: .semibold, design: .monospaced))
                         .foregroundStyle(Theme.waiting)
                         .fixedSize(horizontal: false, vertical: true)
-                    Text("本次允许访问下方 Wi-Fi 局域网段及公网目标，始终拦截跨网段私网、回环、本机 IP、云元数据与 Fake-IP。持续最长 \(formatDuration(request.ttlSec))，锁屏、切网或点停止立即关闭。")
+                    Text(isHotspotLan
+                         ? "本次允许访问下方个人热点局域网段及公网目标，始终拦截热点本机网关、定向广播、跨网段私网、回环、云元数据与 Fake-IP。持续最长 \(formatDuration(request.ttlSec))，锁屏、切网、退后台、关闭个人热点或点停止立即关闭。"
+                         : "本次允许访问下方 Wi-Fi 局域网段及公网目标，始终拦截跨网段私网、回环、本机 IP、云元数据与 Fake-IP。持续最长 \(formatDuration(request.ttlSec))，锁屏、切网或点停止立即关闭。")
                         .font(.footnote)
                         .foregroundStyle(Theme.secondaryInk)
                         .fixedSize(horizontal: false, vertical: true)
                 } else {
-                    Text("当前授权范围：仅限下方 Wi-Fi 局域网段（不含公网出口）。持续最长 \(formatDuration(request.ttlSec))，空闲 \(formatDuration(request.idleTimeoutSec)) 自动断开；锁屏、切网、退后台超宽限或点停止立即关闭。")
+                    Text(isHotspotLan
+                         ? "当前授权范围：仅限下方个人热点局域网段（不含公网出口）。持续最长 \(formatDuration(request.ttlSec))，空闲 \(formatDuration(request.idleTimeoutSec)) 自动断开；锁屏、切网、退后台、关闭个人热点或点停止立即关闭。"
+                         : "当前授权范围：仅限下方 Wi-Fi 局域网段（不含公网出口）。持续最长 \(formatDuration(request.ttlSec))，空闲 \(formatDuration(request.idleTimeoutSec)) 自动断开；锁屏、切网、退后台超宽限或点停止立即关闭。")
                         .font(.footnote)
                         .foregroundStyle(Theme.secondaryInk)
                         .fixedSize(horizontal: false, vertical: true)
@@ -186,8 +196,8 @@ struct EdgeTunnelApprovalSheet: View {
             )
             if !isPublicOnlyRequest {
                 detailRow(
-                    "Allowed Wi-Fi Subnet",
-                    value: allowedSubnet ?? "Unavailable (Private Wi-Fi Required)",
+                    isHotspotLan ? "Allowed Hotspot Subnet" : "Allowed Wi-Fi Subnet",
+                    value: allowedSubnet ?? "Unavailable (Wi-Fi or Hotspot LAN Required)",
                     mono: true,
                     tone: allowedSubnet == nil ? Theme.failed : Theme.ink
                 )
@@ -198,7 +208,7 @@ struct EdgeTunnelApprovalSheet: View {
                 detailRow("LAN DNS Server", value: dns, mono: true)
             }
             detailRow("Network Epoch", value: edge.pathSnapshot.networkEpoch ?? "Unknown", mono: true)
-            if !isPublicOnlyRequest && edge.allowPublicTunnelEgress {
+            if canOptIntoPublicOnLan {
                 Toggle("本次同时放行公网出口", isOn: $allowPublicForThisTunnel)
                     .tint(look.isClassic ? Theme.signal : Theme.ink)
             }
@@ -248,21 +258,21 @@ struct EdgeTunnelApprovalSheet: View {
                     .foregroundStyle(Theme.failed)
                     .fixedSize(horizontal: false, vertical: true)
             } else if wifiUnavailable {
-                Text("An active private Wi-Fi network without VPN lockdown is required to open a LAN jump tunnel.")
+                Text("An active private Wi-Fi or personal hotspot LAN without VPN lockdown is required to open a LAN jump tunnel.")
                     .font(.footnote)
                     .foregroundStyle(Theme.failed)
                     .fixedSize(horizontal: false, vertical: true)
             }
 
             if publicEgressDisabledForPublicOnly {
-                Text("「允许跳板隧道访问公网 / 蜂窝网络」已在设置中关闭，无法批准公网出口请求。")
+                Text("「允许通过蜂窝 / 公网执行探测与跳板隧道」已在设置中关闭，无法批准公网出口请求。")
                     .font(.footnote)
                     .foregroundStyle(Theme.failed)
                     .fixedSize(horizontal: false, vertical: true)
             }
 
             if publicOnlyHasInvalidDns {
-                Text("非 Wi-Fi 公网出口模式不支持自定义私网 DNS 服务器，此请求无法批准。")
+                Text("无局域网公网出口模式不支持自定义私网 DNS 服务器，此请求无法批准。")
                     .font(.footnote)
                     .foregroundStyle(Theme.failed)
                     .fixedSize(horizontal: false, vertical: true)
@@ -308,7 +318,7 @@ struct EdgeTunnelApprovalSheet: View {
             .disabled(busy)
 
             Button {
-                let optInPublic = !isPublicOnlyRequest && allowPublicForThisTunnel
+                let optInPublic = canOptIntoPublicOnLan && allowPublicForThisTunnel
                 let expectedEpoch = isPublicOnlyRequest ? edge.tunnelSnapshot.publicEgressEpoch : (optInPublic ? publicOptInEpoch : nil)
                 Task {
                     await edge.approveTunnel(

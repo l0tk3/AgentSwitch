@@ -57,6 +57,13 @@ public enum EdgeTunnelState: String, Codable, Sendable, Equatable, Hashable {
     public var isTerminal: Bool { self == .closed }
 }
 
+/// Physical LAN transport kind anchoring a jump tunnel's `allowedSubnet` (`#8485`, `#8533`).
+public enum EdgeTunnelLanKind: String, Codable, Sendable, Equatable, Hashable {
+    case none
+    case wifi
+    case hotspot
+}
+
 /// Authorized outbound egress scope for a reverse jump-host tunnel (`#8076`).
 /// Defaults strictly to `.lanOnly` for 100% backward compatibility with `v1.8.8`.
 public enum EdgeTunnelEgressMode: String, Codable, Sendable, Equatable, Hashable {
@@ -227,6 +234,7 @@ public struct EdgeTunnelSummary: Sendable, Equatable, Identifiable {
     public let requesterLabel: String
     public let allowedSubnet: String?
     public let egressMode: EdgeTunnelEgressMode
+    public let lanKind: EdgeTunnelLanKind
     public let pairingEpoch: String
     public let networkEpoch: String
     public let ttlSec: Int
@@ -244,6 +252,7 @@ public struct EdgeTunnelSummary: Sendable, Equatable, Identifiable {
         requesterLabel: String,
         allowedSubnet: String?,
         egressMode: EdgeTunnelEgressMode = .lanOnly,
+        lanKind: EdgeTunnelLanKind? = nil,
         pairingEpoch: String,
         networkEpoch: String,
         ttlSec: Int,
@@ -260,6 +269,7 @@ public struct EdgeTunnelSummary: Sendable, Equatable, Identifiable {
         self.requesterLabel = requesterLabel
         self.allowedSubnet = allowedSubnet
         self.egressMode = egressMode
+        self.lanKind = lanKind ?? (egressMode == .publicOnly ? .none : .wifi)
         self.pairingEpoch = pairingEpoch
         self.networkEpoch = networkEpoch
         self.ttlSec = ttlSec
@@ -276,6 +286,7 @@ public struct EdgeTunnelSummary: Sendable, Equatable, Identifiable {
 public struct EdgeTunnelSnapshot: Sendable, Equatable {
     public let pendingRequests: [EdgeTunnelOpenRequest]
     public let pendingModes: [String: EdgeTunnelEgressMode]
+    public let pendingLanKinds: [String: EdgeTunnelLanKind]
     public let activeTunnels: [EdgeTunnelSummary]
     public let lastCloseReason: String?
     public let lastClosedTunnelId: String?
@@ -288,6 +299,7 @@ public struct EdgeTunnelSnapshot: Sendable, Equatable {
     public init(
         pendingRequests: [EdgeTunnelOpenRequest] = [],
         pendingModes: [String: EdgeTunnelEgressMode] = [:],
+        pendingLanKinds: [String: EdgeTunnelLanKind] = [:],
         activeTunnels: [EdgeTunnelSummary] = [],
         lastCloseReason: String? = nil,
         lastClosedTunnelId: String? = nil,
@@ -299,6 +311,7 @@ public struct EdgeTunnelSnapshot: Sendable, Equatable {
     ) {
         self.pendingRequests = pendingRequests
         self.pendingModes = pendingModes
+        self.pendingLanKinds = pendingLanKinds
         self.activeTunnels = activeTunnels
         self.lastCloseReason = lastCloseReason
         self.lastClosedTunnelId = lastClosedTunnelId
@@ -849,6 +862,7 @@ public struct EdgeTunnelDialTarget: Sendable, Equatable {
     public let isTestLoopback: Bool
     public let requireWifi: Bool
     public let isPublicTarget: Bool
+    public let dialBinding: EdgeFieldDialBinding
 
     public init(
         pinnedIp: String,
@@ -856,14 +870,28 @@ public struct EdgeTunnelDialTarget: Sendable, Equatable {
         port: Int,
         isTestLoopback: Bool = false,
         requireWifi: Bool = true,
-        isPublicTarget: Bool = false
+        isPublicTarget: Bool = false,
+        dialBinding: EdgeFieldDialBinding? = nil
     ) {
         self.pinnedIp = pinnedIp
         self.family = family
         self.port = port
         self.isTestLoopback = isTestLoopback
-        self.requireWifi = requireWifi
         self.isPublicTarget = isPublicTarget
+        let resolvedBinding: EdgeFieldDialBinding
+        if let dialBinding {
+            resolvedBinding = dialBinding
+        } else if requireWifi && !isTestLoopback {
+            resolvedBinding = .wifi()
+        } else {
+            resolvedBinding = .defaultRoute
+        }
+        self.dialBinding = resolvedBinding
+        if case .wifi = resolvedBinding {
+            self.requireWifi = true
+        } else {
+            self.requireWifi = false
+        }
     }
 }
 
@@ -873,12 +901,37 @@ public enum EdgeTunnelACL {
     /// - IPv6 ULA (`fc00::/7`, excluding `fd00:ec2::254`): `/64` prefix when no private IPv4 is present.
     public static func computeAllowedSubnet(wifi: EdgeWifiInterfaceInfo?) -> String? {
         guard let wifi, wifi.available, !wifi.vpnLockdown else { return nil }
-        if let ip4 = wifi.ipv4,
+        return computeClampedLanSubnet(ipv4: wifi.ipv4, prefixLength: wifi.prefixLength, ipv6: wifi.ipv6)
+    }
+
+    /// Computes the exact active Personal Hotspot subnet displayed to the user & enforced on every `OPEN` (`#8485`, `#8517 ④`, `#8533 ②`).
+    public static func computeAllowedHotspotSubnet(hotspot: EdgeHotspotInterfaceInfo?) -> String? {
+        guard let hotspot, hotspot.available else { return nil }
+        return computeClampedLanSubnet(ipv4: hotspot.ipv4, prefixLength: hotspot.prefixLength, ipv6: hotspot.ipv6)
+    }
+
+    /// Selects the active private LAN kind & clamped CIDR (prefers physical Wi-Fi, else Personal Hotspot).
+    public static func computeAllowedLanTarget(
+        wifi: EdgeWifiInterfaceInfo?,
+        hotspot: EdgeHotspotInterfaceInfo?
+    ) -> (kind: EdgeTunnelLanKind, subnet: String)? {
+        if let wifiSubnet = computeAllowedSubnet(wifi: wifi) {
+            return (.wifi, wifiSubnet)
+        }
+        if let hotspotSubnet = computeAllowedHotspotSubnet(hotspot: hotspot) {
+            return (.hotspot, hotspotSubnet)
+        }
+        return nil
+    }
+
+    private static func computeClampedLanSubnet(ipv4: String?, prefixLength: Int?, ipv6: [String]) -> String? {
+        if let ip4 = ipv4,
            let norm = EdgeSSRF.normalizeIp(ip4),
            norm.family == 4,
            !EdgeSSRF.isFakeIp(norm.ip),
+           !EdgeSSRF.isCgnat(norm.ip),
            EdgeSSRF.isPrivateRfc1918OrUlaIp(norm.ip) {
-            let rawPrefix = wifi.prefixLength ?? 24
+            let rawPrefix = prefixLength ?? 24
             // Never widen /31 or /32 point-to-point/host masks into a /30 LAN subnet (#7939 I4)
             if rawPrefix >= 1 && rawPrefix <= 30 {
                 let effPrefix = max(rawPrefix, 24)
@@ -887,7 +940,7 @@ public enum EdgeTunnelACL {
                 }
             }
         }
-        for rawV6 in wifi.ipv6 {
+        for rawV6 in ipv6 {
             if let norm = EdgeSSRF.normalizeIp(rawV6),
                norm.family == 6,
                EdgeSSRF.isPrivateRfc1918OrUlaIp(norm.ip) {
@@ -901,68 +954,54 @@ public enum EdgeTunnelACL {
         return nil
     }
 
-    /// Returns true strictly when `rawIp` is a valid non-self, non-network, non-broadcast, non-Fake-IP,
-    /// non-loopback, non-metadata, non-multicast, non-public target inside the phone's active private Wi-Fi subnet (§1.5).
-    public static func isAllowedIp(
+    private static func isAllowedPrivateLanIp(
         _ rawIp: String,
-        wifi: EdgeWifiInterfaceInfo,
+        lanIpv4: String?,
+        lanPrefixLength: Int?,
+        lanIpv6s: [String],
+        wifiForBroadcast: EdgeWifiInterfaceInfo?,
+        hotspotForBroadcast: EdgeHotspotInterfaceInfo?,
         localIps: Set<String>
     ) -> Bool {
-        guard wifi.available, !wifi.vpnLockdown else { return false }
         guard let norm = EdgeSSRF.normalizeIp(rawIp) else { return false }
-        if EdgeSSRF.isFakeIp(norm.ip) { return false }
-        if EdgeSSRF.isBroadcastOrDisallowedUdpIp(norm.ip, wifi: wifi, localIps: localIps) { return false }
-
-        // Combine caller-supplied local IPs with active Wi-Fi interface IPs so phone's own IP is ALWAYS blocked
-        var ownIps = localIps
-        if let v4 = wifi.ipv4, let n4 = EdgeSSRF.normalizeIp(v4) { ownIps.insert(n4.ip) }
-        for v6 in wifi.ipv6 {
-            if let n6 = EdgeSSRF.normalizeIp(v6) { ownIps.insert(n6.ip) }
-        }
+        if EdgeSSRF.isFakeIp(norm.ip) || EdgeSSRF.isCgnat(norm.ip) { return false }
+        let ownIps = EdgeSSRF.collectAllLocalIps(base: localIps, wifi: wifiForBroadcast, hotspot: hotspotForBroadcast)
         if ownIps.contains(norm.ip) { return false }
-
-        // Must classify strictly as private LAN (blocks loopback, link-local, metadata, multicast, transition/reserved, public)
+        if EdgeSSRF.isBroadcastOrDisallowedUdpIp(norm.ip, wifi: wifiForBroadcast, hotspot: hotspotForBroadcast, localIps: ownIps) {
+            return false
+        }
         guard EdgeSSRF.classifyIp(norm.ip, localIps: ownIps) == .privateLAN else { return false }
         guard EdgeSSRF.isPrivateRfc1918OrUlaIp(norm.ip) else { return false }
 
         if norm.family == 4 {
-            guard let wifiIp4 = wifi.ipv4,
-                  let wifiNorm4 = EdgeSSRF.normalizeIp(wifiIp4),
-                  wifiNorm4.family == 4,
-                  EdgeSSRF.isPrivateRfc1918OrUlaIp(wifiNorm4.ip),
-                  !EdgeSSRF.isFakeIp(wifiNorm4.ip),
+            guard let lanV4 = lanIpv4,
+                  let lanNorm4 = EdgeSSRF.normalizeIp(lanV4),
+                  lanNorm4.family == 4,
+                  EdgeSSRF.isPrivateRfc1918OrUlaIp(lanNorm4.ip),
+                  !EdgeSSRF.isFakeIp(lanNorm4.ip),
+                  !EdgeSSRF.isCgnat(lanNorm4.ip),
                   let targetInt = EdgeSSRF.ipv4ToUInt32(norm.ip) else {
                 return false
             }
-            let rawPrefix = wifi.prefixLength ?? 24
+            let rawPrefix = lanPrefixLength ?? 24
             // Strictly reject /31, /32, or invalid masks — NEVER widen to /30 (#7939 I4)
-            guard rawPrefix >= 1 && rawPrefix <= 30 else {
-                return false
-            }
+            guard rawPrefix >= 1 && rawPrefix <= 30 else { return false }
             let effectivePrefix = max(rawPrefix, 24)
-            guard let clamped = EdgeSSRF.ipv4SubnetRange(ip: wifiNorm4.ip, prefixLength: effectivePrefix) else {
+            guard let clamped = EdgeSSRF.ipv4SubnetRange(ip: lanNorm4.ip, prefixLength: effectivePrefix) else {
                 return false
             }
-            // Must fall strictly inside clamped subnet AND exclude network & directed broadcast
-            guard targetInt > clamped.network && targetInt < clamped.broadcast else {
-                return false
-            }
-            // Also exclude actual wider subnet's network & broadcast if rawPrefix < effectivePrefix
+            guard targetInt > clamped.network && targetInt < clamped.broadcast else { return false }
             if rawPrefix < effectivePrefix,
-               let actual = EdgeSSRF.ipv4SubnetRange(ip: wifiNorm4.ip, prefixLength: rawPrefix) {
-                guard targetInt > actual.network && targetInt < actual.broadcast else {
-                    return false
-                }
+               let actual = EdgeSSRF.ipv4SubnetRange(ip: lanNorm4.ip, prefixLength: rawPrefix) {
+                guard targetInt > actual.network && targetInt < actual.broadcast else { return false }
             }
             return true
         } else {
-            // IPv6 ULA: must share the /64 prefix of one of the phone's active Wi-Fi ULA addresses
-            // and reject subnet-router anycast (::0)
             let targetGroups = norm.ip.split(separator: ":").compactMap { UInt16($0, radix: 16) }
             guard targetGroups.count == 8 else { return false }
             if targetGroups[4..<8].allSatisfy({ $0 == 0 }) { return false }
-            for rawWifiV6 in wifi.ipv6 {
-                guard let wNorm = EdgeSSRF.normalizeIp(rawWifiV6),
+            for rawV6 in lanIpv6s {
+                guard let wNorm = EdgeSSRF.normalizeIp(rawV6),
                       wNorm.family == 6,
                       EdgeSSRF.isPrivateRfc1918OrUlaIp(wNorm.ip) else { continue }
                 let wGroups = wNorm.ip.split(separator: ":").compactMap { UInt16($0, radix: 16) }
@@ -974,6 +1013,44 @@ public enum EdgeTunnelACL {
         }
     }
 
+    /// Returns true strictly when `rawIp` is a valid non-self, non-network, non-broadcast, non-Fake-IP,
+    /// non-loopback, non-metadata, non-multicast, non-public target inside the phone's active private Wi-Fi subnet (§1.5).
+    public static func isAllowedIp(
+        _ rawIp: String,
+        wifi: EdgeWifiInterfaceInfo,
+        localIps: Set<String>
+    ) -> Bool {
+        guard wifi.available, !wifi.vpnLockdown else { return false }
+        return isAllowedPrivateLanIp(
+            rawIp,
+            lanIpv4: wifi.ipv4,
+            lanPrefixLength: wifi.prefixLength,
+            lanIpv6s: wifi.ipv6,
+            wifiForBroadcast: wifi,
+            hotspotForBroadcast: nil,
+            localIps: localIps
+        )
+    }
+
+    /// Returns true strictly when `rawIp` is a valid non-self (non-gateway), non-network, non-broadcast,
+    /// non-Fake-IP, non-CGNAT, non-loopback, non-metadata, non-multicast target inside the active Personal Hotspot subnet (`#8485`, `#8517 ④`).
+    public static func isAllowedHotspotIp(
+        _ rawIp: String,
+        hotspot: EdgeHotspotInterfaceInfo,
+        localIps: Set<String>
+    ) -> Bool {
+        guard hotspot.available else { return false }
+        return isAllowedPrivateLanIp(
+            rawIp,
+            lanIpv4: hotspot.ipv4,
+            lanPrefixLength: hotspot.prefixLength,
+            lanIpv6s: hotspot.ipv6,
+            wifiForBroadcast: nil,
+            hotspotForBroadcast: hotspot,
+            localIps: localIps
+        )
+    }
+
     /// Validates optional `dnsServer` from `tunnel_open_requested` (or `wifi.gateway` fallback):
     /// MUST be a strict literal IP (no hostname, no zone ID, no IPv4-mapped IPv6) inside the phone's active private Wi-Fi subnet.
     public static func validateDnsServerIp(
@@ -981,10 +1058,26 @@ public enum EdgeTunnelACL {
         wifi: EdgeWifiInterfaceInfo,
         localIps: Set<String>
     ) -> String? {
+        guard let norm = parseStrictLiteralDnsIp(raw) else { return nil }
+        guard isAllowedIp(norm.ip, wifi: wifi, localIps: localIps) else { return nil }
+        return norm.ip
+    }
+
+    /// Validates optional `dnsServer` inside the active Personal Hotspot subnet (blocks phone's own hotspot gateway IP & broadcasts).
+    public static func validateHotspotDnsServerIp(
+        _ raw: String,
+        hotspot: EdgeHotspotInterfaceInfo,
+        localIps: Set<String>
+    ) -> String? {
+        guard let norm = parseStrictLiteralDnsIp(raw) else { return nil }
+        guard isAllowedHotspotIp(norm.ip, hotspot: hotspot, localIps: localIps) else { return nil }
+        return norm.ip
+    }
+
+    private static func parseStrictLiteralDnsIp(_ raw: String) -> (ip: String, family: Int)? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !trimmed.contains("%"), !trimmed.contains("[") else { return nil }
         if EdgeSSRF.hasAmbiguousIpSpelling(trimmed) { return nil }
-        // Reject IPv4-mapped IPv6 spellings explicitly
         var a4 = in_addr()
         var a6 = in6_addr()
         let isV4 = inet_pton(AF_INET, trimmed, &a4) == 1
@@ -992,8 +1085,7 @@ public enum EdgeTunnelACL {
         guard isV4 || isV6 else { return nil }
         guard let norm = EdgeSSRF.normalizeIp(trimmed) else { return nil }
         if isV6 && norm.family != 6 { return nil } // rejects ::ffff:...
-        guard isAllowedIp(norm.ip, wifi: wifi, localIps: localIps) else { return nil }
-        return norm.ip
+        return norm
     }
 
     /// Validates strict ASCII DNS hostname (matches Daemon & `EdgeSSRF.parseHostPort`, rejects IP literals and numeric TLD).
@@ -1060,6 +1152,8 @@ public enum EdgeTunnelACL {
     public static func resolveAndVerifyOpen(
         _ open: EdgeTunnelOpenPayload,
         wifi: EdgeWifiInterfaceInfo?,
+        hotspot: EdgeHotspotInterfaceInfo? = nil,
+        lanKind: EdgeTunnelLanKind? = nil,
         egressMode: EdgeTunnelEgressMode = .lanOnly,
         vpnLockdown: Bool = false,
         explicitDnsServer: String?,
@@ -1075,11 +1169,29 @@ public enum EdgeTunnelACL {
         guard !forbiddenPorts.contains(open.port) else {
             return .failure(.aclDenied)
         }
+        let effectiveLanKind: EdgeTunnelLanKind
+        if let lanKind {
+            effectiveLanKind = lanKind
+        } else if egressMode == .publicOnly {
+            effectiveLanKind = .none
+        } else if wifi?.available == true {
+            effectiveLanKind = .wifi
+        } else if hotspot?.available == true {
+            effectiveLanKind = .hotspot
+        } else {
+            effectiveLanKind = .none
+        }
+
         if vpnLockdown || wifi?.vpnLockdown == true {
             return .failure(.vpnLockdown)
         }
         if egressMode.allowsLan {
-            guard let wifi, wifi.available else {
+            switch effectiveLanKind {
+            case .wifi:
+                guard let wifi, wifi.available else { return .failure(.wifiUnavailable) }
+            case .hotspot:
+                guard let hotspot, hotspot.available else { return .failure(.wifiUnavailable) }
+            case .none:
                 return .failure(.wifiUnavailable)
             }
         }
@@ -1102,12 +1214,40 @@ public enum EdgeTunnelACL {
             return .failure(.aclDenied)
         }
 
-        // Build complete local interface IP set (caller's full getifaddrs set + active Wi-Fi IPs) (#8083 #2)
-        var ownIps = localIps
-        if let wifi {
-            if let v4 = wifi.ipv4, let n4 = EdgeSSRF.normalizeIp(v4) { ownIps.insert(n4.ip) }
-            for v6 in wifi.ipv6 {
-                if let n6 = EdgeSSRF.normalizeIp(v6) { ownIps.insert(n6.ip) }
+        // Build complete local interface IP set (caller's full getifaddrs set + active Wi-Fi + Hotspot gateway IPs) (#8083 #2, #8485)
+        let ownIps = EdgeSSRF.collectAllLocalIps(base: localIps, wifi: wifi, hotspot: hotspot)
+
+        func classifyAllowedLanTarget(normIp: String, family: Int) -> EdgeTunnelDialTarget? {
+            switch effectiveLanKind {
+            case .wifi:
+                guard let wifi, isAllowedIp(normIp, wifi: wifi, localIps: ownIps) else { return nil }
+                let localIp = EdgeSSRF.matchingLocalIp(targetIp: normIp, family: family, lanIpv4: wifi.ipv4, lanIpv6s: wifi.ipv6)
+                return EdgeTunnelDialTarget(
+                    pinnedIp: normIp,
+                    family: family,
+                    port: open.port,
+                    isTestLoopback: false,
+                    requireWifi: true,
+                    isPublicTarget: false,
+                    dialBinding: .wifi(localIp: localIp)
+                )
+            case .hotspot:
+                guard let hotspot,
+                      isAllowedHotspotIp(normIp, hotspot: hotspot, localIps: ownIps),
+                      let hsLocalIp = EdgeSSRF.matchingLocalIp(targetIp: normIp, family: family, lanIpv4: hotspot.ipv4, lanIpv6s: hotspot.ipv6) else {
+                    return nil
+                }
+                return EdgeTunnelDialTarget(
+                    pinnedIp: normIp,
+                    family: family,
+                    port: open.port,
+                    isTestLoopback: false,
+                    requireWifi: false,
+                    isPublicTarget: false,
+                    dialBinding: .hotspot(localIp: hsLocalIp)
+                )
+            case .none:
+                return nil
             }
         }
 
@@ -1119,20 +1259,13 @@ public enum EdgeTunnelACL {
                     port: open.port,
                     isTestLoopback: true,
                     requireWifi: false,
-                    isPublicTarget: egressMode == .publicOnly
+                    isPublicTarget: egressMode == .publicOnly,
+                    dialBinding: .defaultRoute
                 )
             }
             switch egressMode {
             case .lanOnly:
-                guard let wifi, isAllowedIp(normIp, wifi: wifi, localIps: ownIps) else { return nil }
-                return EdgeTunnelDialTarget(
-                    pinnedIp: normIp,
-                    family: family,
-                    port: open.port,
-                    isTestLoopback: false,
-                    requireWifi: true,
-                    isPublicTarget: false
-                )
+                return classifyAllowedLanTarget(normIp: normIp, family: family)
             case .publicOnly:
                 guard isAllowedPublicIp(normIp, localIps: ownIps) else { return nil }
                 return EdgeTunnelDialTarget(
@@ -1141,18 +1274,12 @@ public enum EdgeTunnelACL {
                     port: open.port,
                     isTestLoopback: false,
                     requireWifi: false,
-                    isPublicTarget: true
+                    isPublicTarget: true,
+                    dialBinding: .defaultRoute
                 )
             case .lanAndPublic:
-                if let wifi, isAllowedIp(normIp, wifi: wifi, localIps: ownIps) {
-                    return EdgeTunnelDialTarget(
-                        pinnedIp: normIp,
-                        family: family,
-                        port: open.port,
-                        isTestLoopback: false,
-                        requireWifi: true,
-                        isPublicTarget: false
-                    )
+                if let lanTarget = classifyAllowedLanTarget(normIp: normIp, family: family) {
+                    return lanTarget
                 }
                 if isAllowedPublicIp(normIp, localIps: ownIps) {
                     return EdgeTunnelDialTarget(
@@ -1161,7 +1288,8 @@ public enum EdgeTunnelACL {
                         port: open.port,
                         isTestLoopback: false,
                         requireWifi: false,
-                        isPublicTarget: true
+                        isPublicTarget: true,
+                        dialBinding: .defaultRoute
                     )
                 }
                 return nil
@@ -1215,27 +1343,60 @@ public enum EdgeTunnelACL {
             do {
                 switch egressMode {
                 case .lanOnly:
-                    // Strictly Wi-Fi RFC 1035 ONLY (NEVER fall back to `getaddrinfo()`!)
-                    guard let wifi else { return .failure(.wifiUnavailable) }
-                    let chosenDnsServer: String?
-                    if let explicit = explicitDnsServer {
+                    switch effectiveLanKind {
+                    case .wifi:
+                        // Strictly Wi-Fi RFC 1035 ONLY (NEVER fall back to `getaddrinfo()`!)
+                        guard let wifi else { return .failure(.wifiUnavailable) }
+                        let chosenDnsServer: String?
+                        if let explicit = explicitDnsServer {
+                            if testAllowLoopbackHosts.contains("\(explicit):53") {
+                                chosenDnsServer = explicit
+                            } else {
+                                chosenDnsServer = validateDnsServerIp(explicit, wifi: wifi, localIps: ownIps)
+                            }
+                        } else if let gw = wifi.gateway {
+                            chosenDnsServer = validateDnsServerIp(gw, wifi: wifi, localIps: ownIps)
+                        } else {
+                            chosenDnsServer = nil
+                        }
+                        guard let dnsServerIp = chosenDnsServer else {
+                            return .failure(.dnsFailed)
+                        }
+                        if let dnsResolver {
+                            resolved = try await dnsResolver(hostname, dnsServerIp)
+                        } else {
+                            let fam = EdgeSSRF.normalizeIp(dnsServerIp)?.family ?? 4
+                            let localIp = EdgeSSRF.matchingLocalIp(targetIp: dnsServerIp, family: fam, lanIpv4: wifi.ipv4, lanIpv6s: wifi.ipv6)
+                            resolved = try await Self.defaultLanRfc1035Resolve(hostname: hostname, serverIp: dnsServerIp, binding: .wifi(localIp: localIp))
+                        }
+
+                    case .hotspot:
+                        // Strictly Hotspot RFC 1035 ONLY against an explicit validated hotspot DNS peer (NEVER `getaddrinfo()` or `.wifi`!)
+                        guard let hotspot else { return .failure(.wifiUnavailable) }
+                        guard let explicit = explicitDnsServer else {
+                            return .failure(.dnsFailed)
+                        }
+                        let chosenDnsServer: String?
                         if testAllowLoopbackHosts.contains("\(explicit):53") {
                             chosenDnsServer = explicit
                         } else {
-                            chosenDnsServer = validateDnsServerIp(explicit, wifi: wifi, localIps: ownIps)
+                            chosenDnsServer = validateHotspotDnsServerIp(explicit, hotspot: hotspot, localIps: ownIps)
                         }
-                    } else if let gw = wifi.gateway {
-                        chosenDnsServer = validateDnsServerIp(gw, wifi: wifi, localIps: ownIps)
-                    } else {
-                        chosenDnsServer = nil
-                    }
-                    guard let dnsServerIp = chosenDnsServer else {
-                        return .failure(.dnsFailed)
-                    }
-                    if let dnsResolver {
-                        resolved = try await dnsResolver(hostname, dnsServerIp)
-                    } else {
-                        resolved = try await Self.defaultWifiRfc1035Resolve(hostname: hostname, serverIp: dnsServerIp)
+                        guard let dnsServerIp = chosenDnsServer else {
+                            return .failure(.dnsFailed)
+                        }
+                        if let dnsResolver {
+                            resolved = try await dnsResolver(hostname, dnsServerIp)
+                        } else {
+                            let fam = EdgeSSRF.normalizeIp(dnsServerIp)?.family ?? 4
+                            guard let hsLocalIp = EdgeSSRF.matchingLocalIp(targetIp: dnsServerIp, family: fam, lanIpv4: hotspot.ipv4, lanIpv6s: hotspot.ipv6) else {
+                                return .failure(.wifiUnavailable)
+                            }
+                            resolved = try await Self.defaultLanRfc1035Resolve(hostname: hostname, serverIp: dnsServerIp, binding: .hotspot(localIp: hsLocalIp))
+                        }
+
+                    case .none:
+                        return .failure(.wifiUnavailable)
                     }
 
                 case .publicOnly:
@@ -1243,34 +1404,68 @@ public enum EdgeTunnelACL {
                     resolved = try await sysResolve(hostname)
 
                 case .lanAndPublic:
-                    guard let wifi else { return .failure(.wifiUnavailable) }
-                    // Prefer Wi-Fi RFC 1035 DNS first (bypasses Fake-IP VPN!) if configured/available, else system DNS (§2.2)
-                    let chosenWifiDns: String?
-                    if let explicit = explicitDnsServer {
-                        if testAllowLoopbackHosts.contains("\(explicit):53") {
-                            chosenWifiDns = explicit
+                    switch effectiveLanKind {
+                    case .wifi:
+                        guard let wifi else { return .failure(.wifiUnavailable) }
+                        // Prefer Wi-Fi RFC 1035 DNS first (bypasses Fake-IP VPN!) if configured/available, else system DNS (§2.2)
+                        let chosenWifiDns: String?
+                        if let explicit = explicitDnsServer {
+                            if testAllowLoopbackHosts.contains("\(explicit):53") {
+                                chosenWifiDns = explicit
+                            } else {
+                                chosenWifiDns = validateDnsServerIp(explicit, wifi: wifi, localIps: ownIps)
+                            }
+                            if chosenWifiDns == nil {
+                                return .failure(.dnsFailed)
+                            }
+                        } else if let lanDns = wifi.dnsServers.compactMap({ validateDnsServerIp($0, wifi: wifi, localIps: ownIps) }).first {
+                            chosenWifiDns = lanDns
+                        } else if let gw = wifi.gateway, let validGw = validateDnsServerIp(gw, wifi: wifi, localIps: ownIps) {
+                            chosenWifiDns = validGw
                         } else {
-                            chosenWifiDns = validateDnsServerIp(explicit, wifi: wifi, localIps: ownIps)
+                            chosenWifiDns = nil
                         }
-                        if chosenWifiDns == nil {
-                            return .failure(.dnsFailed)
-                        }
-                    } else if let lanDns = wifi.dnsServers.compactMap({ validateDnsServerIp($0, wifi: wifi, localIps: ownIps) }).first {
-                        chosenWifiDns = lanDns
-                    } else if let gw = wifi.gateway, let validGw = validateDnsServerIp(gw, wifi: wifi, localIps: ownIps) {
-                        chosenWifiDns = validGw
-                    } else {
-                        chosenWifiDns = nil
-                    }
-                    if let dnsServerIp = chosenWifiDns {
-                        if let dnsResolver {
-                            resolved = try await dnsResolver(hostname, dnsServerIp)
+                        if let dnsServerIp = chosenWifiDns {
+                            if let dnsResolver {
+                                resolved = try await dnsResolver(hostname, dnsServerIp)
+                            } else {
+                                let fam = EdgeSSRF.normalizeIp(dnsServerIp)?.family ?? 4
+                                let localIp = EdgeSSRF.matchingLocalIp(targetIp: dnsServerIp, family: fam, lanIpv4: wifi.ipv4, lanIpv6s: wifi.ipv6)
+                                resolved = try await Self.defaultLanRfc1035Resolve(hostname: hostname, serverIp: dnsServerIp, binding: .wifi(localIp: localIp))
+                            }
                         } else {
-                            resolved = try await Self.defaultWifiRfc1035Resolve(hostname: hostname, serverIp: dnsServerIp)
+                            let sysResolve = systemDnsResolver ?? EdgeSSRF.systemLookupAll
+                            resolved = try await sysResolve(hostname)
                         }
-                    } else {
-                        let sysResolve = systemDnsResolver ?? EdgeSSRF.systemLookupAll
-                        resolved = try await sysResolve(hostname)
+
+                    case .hotspot:
+                        guard let hotspot else { return .failure(.wifiUnavailable) }
+                        if let explicit = explicitDnsServer {
+                            let chosenHsDns: String?
+                            if testAllowLoopbackHosts.contains("\(explicit):53") {
+                                chosenHsDns = explicit
+                            } else {
+                                chosenHsDns = validateHotspotDnsServerIp(explicit, hotspot: hotspot, localIps: ownIps)
+                            }
+                            guard let dnsServerIp = chosenHsDns else {
+                                return .failure(.dnsFailed)
+                            }
+                            if let dnsResolver {
+                                resolved = try await dnsResolver(hostname, dnsServerIp)
+                            } else {
+                                let fam = EdgeSSRF.normalizeIp(dnsServerIp)?.family ?? 4
+                                guard let hsLocalIp = EdgeSSRF.matchingLocalIp(targetIp: dnsServerIp, family: fam, lanIpv4: hotspot.ipv4, lanIpv6s: hotspot.ipv6) else {
+                                    return .failure(.wifiUnavailable)
+                                }
+                                resolved = try await Self.defaultLanRfc1035Resolve(hostname: hostname, serverIp: dnsServerIp, binding: .hotspot(localIp: hsLocalIp))
+                            }
+                        } else {
+                            let sysResolve = systemDnsResolver ?? EdgeSSRF.systemLookupAll
+                            resolved = try await sysResolve(hostname)
+                        }
+
+                    case .none:
+                        return .failure(.wifiUnavailable)
                     }
                 }
             } catch is CancellationError {
@@ -1311,6 +1506,15 @@ public enum EdgeTunnelACL {
 
     /// Default iOS RFC 1035 A + AAAA resolution strictly over `.wifi` against `serverIp:53` (NEVER calls `getaddrinfo()`).
     public static func defaultWifiRfc1035Resolve(hostname: String, serverIp: String) async throws -> [EdgeResolvedAddress] {
+        try await defaultLanRfc1035Resolve(hostname: hostname, serverIp: serverIp, binding: .wifi())
+    }
+
+    /// Direct RFC 1035 A + AAAA resolution over an explicit LAN binding (`.wifi` or `.hotspot`) against `serverIp:53`.
+    public static func defaultLanRfc1035Resolve(
+        hostname: String,
+        serverIp: String,
+        binding: EdgeFieldDialBinding
+    ) async throws -> [EdgeResolvedAddress] {
         let client = EdgeFieldClient()
         let out = try await client.dnsQuery(
             name: hostname,
@@ -1319,7 +1523,8 @@ public enum EdgeTunnelACL {
             serverPort: 53,
             transport: "udp",
             perQueryTimeoutMs: 3_000,
-            totalBudgetSec: 5.0
+            totalBudgetSec: 5.0,
+            binding: binding
         )
         var resolved: [EdgeResolvedAddress] = []
         var seen = Set<String>()

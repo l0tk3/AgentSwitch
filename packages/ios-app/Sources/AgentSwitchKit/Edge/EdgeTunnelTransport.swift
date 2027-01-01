@@ -237,8 +237,9 @@ public protocol EdgeTunnelDialer: Sendable {
     ) async -> Result<any EdgeTunnelStreamConnection, EdgeTunnelOpenErrCode>
 }
 
-/// Production `NWConnection` dialer enforcing physical Wi-Fi binding (`requiredInterfaceType = .wifi`) for private
-/// LAN targets, system default route (`preferNoProxies = true`) for authorized public targets (`#8076`),
+/// Production `NWConnection` dialer enforcing explicit interface binding (`.wifi(localIp:)` for Wi-Fi LAN,
+/// `.hotspot(localIp:)` with `requiredLocalEndpoint` + prohibited `.cellular` for Personal Hotspot LAN, and
+/// `.defaultRoute` with `preferNoProxies = true` for authorized public targets, `#8076`, `#8485`, `#8533`),
 /// post-connect `EdgeSSRF.verifyConnectedPeer` for ALL targets (`#8083 #3`), and `SHUT_WR` half-close.
 public final class NWEdgeTunnelDialer: EdgeTunnelDialer, Sendable {
     public init() {}
@@ -251,8 +252,13 @@ public final class NWEdgeTunnelDialer: EdgeTunnelDialer, Sendable {
         guard let nwPort = NWEndpoint.Port(rawValue: UInt16(target.port)) else {
             return .failure(.aclDenied)
         }
-        let requireWifi = target.requireWifi && !target.isTestLoopback
-        let params = EdgeFieldClient.makeFieldTCPParameters(requireWifi: requireWifi)
+        let effectiveBinding: EdgeFieldDialBinding = target.isTestLoopback ? .defaultRoute : target.dialBinding
+        let params: NWParameters
+        do {
+            params = try EdgeFieldClient.makeFieldTCPParameters(binding: effectiveBinding)
+        } catch {
+            return .failure(.wifiUnavailable)
+        }
         let queue = DispatchQueue(label: "com.agentswitch.edge.tunnel.stream")
         let conn = NWConnection(host: NWEndpoint.Host(target.pinnedIp), port: nwPort, using: params)
         let deadline = ContinuousClock.now + .milliseconds(max(100, Int((min(timeoutSec, EdgeTunnelConstants.openConnectTimeoutSec) * 1000).rounded())))

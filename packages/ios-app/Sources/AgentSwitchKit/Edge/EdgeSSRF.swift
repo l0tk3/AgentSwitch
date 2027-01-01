@@ -1,3 +1,4 @@
+import AgentSwitchResolv
 import CryptoKit
 import Darwin
 import Foundation
@@ -111,15 +112,304 @@ public struct EdgeWifiInterfaceInfo: Sendable, Equatable {
     }
 }
 
+/// Strictly non-PII active personal hotspot / tethering interface summary (`#8485`, `#8533`).
+/// NEVER collects SSID, BSSID, MAC addresses, client lists, or Location permission.
+public struct EdgeHotspotInterfaceInfo: Sendable, Equatable {
+    public let available: Bool
+    public let interfaceName: String
+    public let ipv4: String?
+    public let prefixLength: Int?
+    public let cidr: String?
+    public let ipv6: [String]
+
+    public init(
+        available: Bool,
+        interfaceName: String,
+        ipv4: String?,
+        prefixLength: Int?,
+        cidr: String?,
+        ipv6: [String] = []
+    ) {
+        self.available = available
+        self.interfaceName = interfaceName
+        self.ipv4 = ipv4
+        self.prefixLength = prefixLength
+        self.cidr = cidr
+        self.ipv6 = ipv6
+    }
+
+    public var jsonValue: EdgeJSONValue {
+        .object([
+            "available": .bool(available),
+            "interfaceName": .string(interfaceName),
+            "ipv4": ipv4.map { .string($0) } ?? .null,
+            "prefixLength": prefixLength.map { .int(Int64($0)) } ?? .null,
+            "cidr": cidr.map { .string($0) } ?? .null,
+            "ipv6": .array(ipv6.map { .string($0) }),
+        ])
+    }
+}
+
+/// Physical local network kind selected for a private RFC-1918 / IPv6 ULA destination (`#8485`, `#8533`).
+public enum EdgePrivateLanKind: String, Sendable, Equatable {
+    case wifi
+    case hotspot
+}
+
+/// Epoch-versioned snapshot of the Layer-1 public/cellular egress master switch (`#8081 ①`, `#8536 ①`, `#8538 ①`).
+public struct EdgePublicEgressSnapshot: Sendable, Equatable {
+    public let enabled: Bool
+    public let epoch: Int
+
+    public init(enabled: Bool, epoch: Int = 0) {
+        self.enabled = enabled
+        self.epoch = epoch
+    }
+}
+
+/// Thread-safe, epoch-versioned Layer-1 public/cellular egress controller shared by `EdgeCoordinator`,
+/// `DefaultEdgeCapabilityExecutor` (`mobile.net.tcp_batch`), and `EdgeTunnelManager` (`#8536 ①`, `#8537 ③`, `#8538 ①`).
+/// Turning `true -> false` atomically increments `epoch` and invokes all active public-probe cancel handlers
+/// outside the lock; a subsequent `false -> true` leaves `epoch` bumped so prior batches NEVER revive, while
+/// private Wi-Fi/hotspot LAN probes remain completely unaffected.
+public final class EdgePublicEgressController: Sendable {
+    private struct State {
+        var enabled: Bool
+        var epoch: Int
+        var nextHandleId: UInt64 = 1
+        var cancelers: [UInt64: @Sendable () -> Void] = [:]
+    }
+
+    private let box: LockedBox<State>
+
+    public init(enabled: Bool = false, initialEpoch: Int = 0) {
+        self.box = LockedBox(State(enabled: enabled, epoch: initialEpoch))
+    }
+
+    public var snapshot: EdgePublicEgressSnapshot {
+        box.withLock { EdgePublicEgressSnapshot(enabled: $0.enabled, epoch: $0.epoch) }
+    }
+
+    @discardableResult
+    public func setEnabled(_ next: Bool) -> EdgePublicEgressSnapshot {
+        let (snap, toCancel): (EdgePublicEgressSnapshot, [@Sendable () -> Void]) = box.withLock { s in
+            let wasEnabled = s.enabled
+            s.enabled = next
+            if wasEnabled && !next {
+                s.epoch += 1
+                let callbacks = Array(s.cancelers.values)
+                s.cancelers.removeAll()
+                return (EdgePublicEgressSnapshot(enabled: s.enabled, epoch: s.epoch), callbacks)
+            }
+            return (EdgePublicEgressSnapshot(enabled: s.enabled, epoch: s.epoch), [])
+        }
+        for cancel in toCancel {
+            cancel()
+        }
+        return snap
+    }
+
+    /// Registers a cancel handler bound strictly to `expectedEpoch`.
+    /// If public egress is already OFF or `epoch != expectedEpoch`, fires `onRevoke` immediately and returns a no-op.
+    public func registerPublicCancelHandler(
+        expectedEpoch: Int,
+        onRevoke: @escaping @Sendable () -> Void
+    ) -> @Sendable () -> Void {
+        let (id, alreadyRevoked): (UInt64?, Bool) = box.withLock { s in
+            guard s.enabled && s.epoch == expectedEpoch else {
+                return (nil, true)
+            }
+            let myId = s.nextHandleId
+            s.nextHandleId &+= 1
+            s.cancelers[myId] = onRevoke
+            return (myId, false)
+        }
+        if alreadyRevoked {
+            onRevoke()
+            return {}
+        }
+        guard let id else { return {} }
+        return { [weak self] in
+            self?.box.withLock { _ = $0.cancelers.removeValue(forKey: id) }
+        }
+    }
+}
+
+/// Pure, testable network topology & `networkEpoch` transition tracker (`#6725 ③`, `#8517 ①`, `#8537 ⑤`, `#8538 ②`):
+/// Detects hotspot enable/disable/subnet drift and offline `en0` attach/detach even when iOS delivers zero
+/// `NWPathMonitor` callbacks or broadcasts, with zero stale-cache throttling on drops.
+public struct EdgeNetworkTopologyTracker: Sendable {
+    public private(set) var lastStatus: String = "unsatisfied"
+    public private(set) var lastRawTypes: [String] = []
+    public private(set) var lastHasWifiPath: Bool = false
+    public private(set) var lastHasOtherPath: Bool = false
+    public private(set) var lastIsExpensive: Bool = false
+    public private(set) var lastIsConstrained: Bool = false
+    public private(set) var lastSupportsIPv4: Bool = false
+    public private(set) var lastSupportsIPv6: Bool = false
+    public private(set) var lastTopologySignature: String = ""
+
+    public init() {}
+
+    public mutating func applyPathTransition(
+        status: String,
+        rawTypes: [String],
+        hasWifiPath: Bool,
+        hasOtherPath: Bool,
+        isExpensive: Bool,
+        isConstrained: Bool,
+        supportsIPv4: Bool,
+        supportsIPv6: Bool,
+        wifi: EdgeWifiInterfaceInfo?,
+        hotspot: EdgeHotspotInterfaceInfo?,
+        backhaulReady: EdgeBackhaulState,
+        localNetworkPermission: EdgeLocalNetworkAvailability,
+        vpnLockdown: Bool = false,
+        nowMs: Int64,
+        makeEpoch: () -> String
+    ) -> EdgeNetworkPathSnapshot {
+        lastStatus = status
+        lastRawTypes = rawTypes
+        lastHasWifiPath = hasWifiPath
+        lastHasOtherPath = hasOtherPath
+        lastIsExpensive = isExpensive
+        lastIsConstrained = isConstrained
+        lastSupportsIPv4 = supportsIPv4
+        lastSupportsIPv6 = supportsIPv6
+        return reconcile(
+            wifi: wifi,
+            hotspot: hotspot,
+            backhaulReady: backhaulReady,
+            localNetworkPermission: localNetworkPermission,
+            vpnLockdown: vpnLockdown,
+            nowMs: nowMs,
+            forceEpochRotation: true,
+            makeEpoch: makeEpoch
+        )!
+    }
+
+    /// Re-evaluates local `wifi` and `hotspot` interfaces without requiring an `NWPathMonitor` callback.
+    /// Returns a new snapshot with a freshly rolled `networkEpoch` ONLY when the topology signature changed.
+    public mutating func pollLocalInterfaces(
+        wifi: EdgeWifiInterfaceInfo?,
+        hotspot: EdgeHotspotInterfaceInfo?,
+        backhaulReady: EdgeBackhaulState,
+        localNetworkPermission: EdgeLocalNetworkAvailability,
+        vpnLockdown: Bool = false,
+        nowMs: Int64,
+        makeEpoch: () -> String
+    ) -> EdgeNetworkPathSnapshot? {
+        reconcile(
+            wifi: wifi,
+            hotspot: hotspot,
+            backhaulReady: backhaulReady,
+            localNetworkPermission: localNetworkPermission,
+            vpnLockdown: vpnLockdown,
+            nowMs: nowMs,
+            forceEpochRotation: false,
+            makeEpoch: makeEpoch
+        )
+    }
+
+    private mutating func reconcile(
+        wifi: EdgeWifiInterfaceInfo?,
+        hotspot: EdgeHotspotInterfaceInfo?,
+        backhaulReady: EdgeBackhaulState,
+        localNetworkPermission: EdgeLocalNetworkAvailability,
+        vpnLockdown: Bool,
+        nowMs: Int64,
+        forceEpochRotation: Bool,
+        makeEpoch: () -> String
+    ) -> EdgeNetworkPathSnapshot? {
+        var types = lastRawTypes
+        if wifi?.available == true && !types.contains("wifi") {
+            types.append("wifi")
+        }
+        if hotspot?.available == true && !types.contains("hotspot") {
+            types.append("hotspot")
+        }
+        let signature = EdgeSSRF.networkTopologySignature(
+            status: lastStatus,
+            interfaceTypes: types,
+            wifi: wifi,
+            hotspot: hotspot
+        ) + "#lock=\(vpnLockdown ? 1 : 0)"
+        guard forceEpochRotation || signature != lastTopologySignature else {
+            return nil
+        }
+        lastTopologySignature = signature
+
+        let hasSatisfiedOrLan = (lastStatus == "satisfied")
+            || (wifi?.available == true)
+            || (hotspot?.available == true)
+        let newEpoch: String? = hasSatisfiedOrLan ? makeEpoch() : nil
+        return EdgeNetworkPathSnapshot(
+            status: lastStatus,
+            interfaceTypes: types,
+            isExpensive: lastIsExpensive,
+            isConstrained: lastIsConstrained,
+            supportsIPv4: lastSupportsIPv4 || wifi?.ipv4 != nil || hotspot?.ipv4 != nil,
+            supportsIPv6: lastSupportsIPv6 || !(wifi?.ipv6.isEmpty ?? true) || !(hotspot?.ipv6.isEmpty ?? true),
+            networkEpoch: newEpoch,
+            observedAtMs: nowMs,
+            backhaulReady: backhaulReady,
+            localNetworkPermission: localNetworkPermission,
+            wifi: wifi,
+            hotspot: hotspot,
+            vpnLockdown: vpnLockdown
+        )
+    }
+}
+
+/// Explicit field-network interface binding for `NWParameters` (`#7589`, `#7846 §2.6`, `#8485`, `#8533`):
+/// - `.defaultRoute`: default route (`preferNoProxies = true`, `includePeerToPeer = false`) for public targets & test loopback.
+/// - `.wifi(localIp:)`: physical Wi-Fi LAN (`requiredInterfaceType = .wifi`, `prohibitedInterfaceTypes = [.cellular]`,
+///   and optional `requiredLocalEndpoint` pinned to `en0`'s IP so offline field Wi-Fi works even under 5G default route).
+/// - `.hotspot(localIp:)`: personal hotspot LAN (`requiredLocalEndpoint` pinned to `bridge*`'s own local IP AND
+///   `prohibitedInterfaceTypes = [.cellular]`, NEVER forcing `.wifi` and NEVER falling back to `.cellular`).
+public enum EdgeFieldDialBinding: Sendable, Equatable {
+    case defaultRoute
+    case wifi(localIp: String? = nil)
+    case hotspot(localIp: String)
+
+    public var isPrivateLan: Bool {
+        switch self {
+        case .defaultRoute: false
+        case .wifi, .hotspot: true
+        }
+    }
+}
+
 /// Internal testable representation of a `getifaddrs` entry (no private APIs, no MAC/SSID).
 internal struct EdgeRawInterfaceRecord: Sendable, Equatable {
     let name: String
     let isUp: Bool
     let isRunning: Bool
     let isLoopback: Bool
+    let isPointToPoint: Bool
     let family: Int // 4 or 6
     let address: String
     let prefixLength: Int?
+
+    init(
+        name: String,
+        isUp: Bool,
+        isRunning: Bool,
+        isLoopback: Bool,
+        isPointToPoint: Bool = false,
+        family: Int,
+        address: String,
+        prefixLength: Int?
+    ) {
+        self.name = name
+        self.isUp = isUp
+        self.isRunning = isRunning
+        self.isLoopback = isLoopback
+        self.isPointToPoint = isPointToPoint
+        self.family = family
+        self.address = address
+        self.prefixLength = prefixLength
+    }
 }
 
 /// Canonical parsed `host_port` target (§1.2: `192.168.31.10:22`, `[fd00::10]:22`, `printer.local:9100`).
@@ -689,8 +979,16 @@ public enum EdgeSSRF {
         return inCidr4(n, "198.18.0.0", 15)
     }
 
+    /// Returns true if `rawIp` falls inside Carrier-Grade NAT (`100.64.0.0/10`, RFC 6598).
+    public static func isCgnat(_ rawIp: String) -> Bool {
+        guard let norm = normalizeIp(rawIp), norm.family == 4, let n = ipv4ToUInt32(norm.ip) else {
+            return false
+        }
+        return inCidr4(n, "100.64.0.0", 10)
+    }
+
     /// Returns true strictly for RFC-1918 IPv4 (`10/8`, `172.16/12`, `192.168/16`) or IPv6 ULA (`fc00::/7`) LAN addresses
-    /// that must bind physical Wi-Fi to bypass VPN/Fake-IP (§2.2, §2.3, §2.6).
+    /// that must bind physical Wi-Fi or personal hotspot to bypass VPN/Fake-IP/cellular (§2.2, §2.3, §2.6, #8485).
     public static func isPrivateRfc1918OrUlaIp(_ rawIp: String) -> Bool {
         guard let norm = normalizeIp(rawIp) else { return false }
         if norm.family == 4 {
@@ -705,13 +1003,11 @@ public enum EdgeSSRF {
         return !isAwsImds6 && (groups[0] & 0xfe00) == 0xfc00
     }
 
-    /// Public POSIX `getifaddrs()` reader for active Wi-Fi (`en0`) subnet & VPN tunnel presence (§2.1).
-    /// Zero private APIs; NEVER reads SSID, BSSID, MAC addresses, or Location.
-    public static func collectWifiInterfaceInfo(hasWifiPath: Bool, hasOtherInterface: Bool) -> EdgeWifiInterfaceInfo? {
-        guard hasWifiPath else { return nil }
+    /// Shared public POSIX `getifaddrs()` snapshotter (zero private APIs, zero MAC/SSID/Location).
+    internal static func collectRawInterfaceRecords() -> [EdgeRawInterfaceRecord] {
         var records: [EdgeRawInterfaceRecord] = []
         var ptr: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&ptr) == 0, let first = ptr else { return nil }
+        guard getifaddrs(&ptr) == 0, let first = ptr else { return records }
         defer { freeifaddrs(first) }
 
         var cur: UnsafeMutablePointer<ifaddrs>? = first
@@ -720,6 +1016,7 @@ public enum EdgeSSRF {
             let isUp = (flags & IFF_UP) != 0
             let isRunning = (flags & IFF_RUNNING) != 0
             let isLoopback = (flags & IFF_LOOPBACK) != 0
+            let isPointToPoint = (flags & IFF_POINTOPOINT) != 0
             let name = String(cString: iface.pointee.ifa_name)
             if let sa = iface.pointee.ifa_addr {
                 let family = Int32(sa.pointee.sa_family)
@@ -739,6 +1036,7 @@ public enum EdgeSSRF {
                             isUp: isUp,
                             isRunning: isRunning,
                             isLoopback: isLoopback,
+                            isPointToPoint: isPointToPoint,
                             family: family == AF_INET ? 4 : 6,
                             address: rawAddr,
                             prefixLength: prefixLen
@@ -748,7 +1046,34 @@ public enum EdgeSSRF {
             }
             cur = iface.pointee.ifa_next
         }
+        return records
+    }
+
+    /// Public POSIX `getifaddrs()` reader for active Wi-Fi (`en0`) subnet & VPN tunnel presence (§2.1, `#8485`).
+    /// Preserves active `en0` private RFC-1918/ULA LAN even when 5G cellular holds the default internet route (`hasWifiPath == false`).
+    /// Zero private APIs; NEVER reads SSID, BSSID, MAC addresses, or Location.
+    public static func collectWifiInterfaceInfo(hasWifiPath: Bool, hasOtherInterface: Bool) -> EdgeWifiInterfaceInfo? {
+        let records = collectRawInterfaceRecords()
         return extractWifiInterfaceInfo(from: records, hasWifiPath: hasWifiPath, hasOtherInterface: hasOtherInterface)
+    }
+
+    /// Public POSIX `getifaddrs()` reader for active iOS Personal Hotspot (`bridge*`, e.g. `bridge100`) (`#8485`, `#8533`).
+    /// Excludes VPN/tun/wg/ppp/loopback/point-to-point/cellular interfaces and requires a valid private RFC-1918 (`1...30`)
+    /// or IPv6 ULA prefix. Zero PII (never SSID/BSSID/MAC/client list).
+    public static func collectHotspotInterfaceInfo() -> EdgeHotspotInterfaceInfo? {
+        let records = collectRawInterfaceRecords()
+        return extractHotspotInterfaceInfo(from: records)
+    }
+
+    /// Reads both Wi-Fi (`en0`) and Personal Hotspot (`bridge*`) from a single atomic `getifaddrs()` snapshot (`#8485`, `#8533`).
+    public static func collectLocalInterfaces(
+        hasWifiPath: Bool,
+        hasOtherInterface: Bool
+    ) -> (wifi: EdgeWifiInterfaceInfo?, hotspot: EdgeHotspotInterfaceInfo?) {
+        let records = collectRawInterfaceRecords()
+        let wifi = extractWifiInterfaceInfo(from: records, hasWifiPath: hasWifiPath, hasOtherInterface: hasOtherInterface)
+        let hotspot = extractHotspotInterfaceInfo(from: records)
+        return (wifi, hotspot)
     }
 
     private static func netmaskPrefixLength(_ sa: UnsafePointer<sockaddr>, family: Int32) -> Int? {
@@ -810,17 +1135,19 @@ public enum EdgeSSRF {
         hasWifiPath: Bool,
         hasOtherInterface: Bool,
         gateway: String? = nil,
-        dnsServers: [String] = []
+        dnsServers: [String] = [],
+        allowCoexistingEn0: Bool = true
     ) -> EdgeWifiInterfaceInfo? {
-        guard hasWifiPath else { return nil }
         let active = records.filter { $0.isUp && $0.isRunning && !$0.isLoopback }
+        let nonP2PActive = active.filter { !$0.isPointToPoint }
 
-        // Detect VPN tunnel interfaces (`utun*`, `ipsec*`, `ppp*`) with non-link-local / non-loopback address
+        // Detect VPN tunnel interfaces (`utun*`, `ipsec*`, `ppp*`, `tun*`, `wg*`) with non-link-local / non-loopback address
         var vpnDetected = hasOtherInterface
         if !vpnDetected {
             for r in active {
                 let lower = r.name.lowercased()
-                guard lower.hasPrefix("utun") || lower.hasPrefix("ipsec") || lower.hasPrefix("ppp") else { continue }
+                guard lower.hasPrefix("utun") || lower.hasPrefix("ipsec") || lower.hasPrefix("ppp")
+                    || lower.hasPrefix("tun") || lower.hasPrefix("wg") else { continue }
                 guard let norm = normalizeIp(r.address) else { continue }
                 if norm.family == 4 {
                     if let n = ipv4ToUInt32(norm.ip), !inCidr4(n, "127.0.0.0", 8), !inCidr4(n, "169.254.0.0", 16) {
@@ -841,18 +1168,29 @@ public enum EdgeSSRF {
             }
         }
 
-        // Prefer `en0` (iOS physical Wi-Fi); allow other `en*` only if `en0` has no valid non-Fake-IP addresses
-        let en0Records = active.filter { $0.name == "en0" }
+        // Prefer `en0` (iOS physical Wi-Fi).
+        // When `hasWifiPath == false` (e.g. 5G cellular default route coexisting with a no-internet field Wi-Fi router, #8485, #8533),
+        // ONLY inspect active non-P2P `en0` and require a strictly private RFC-1918 IPv4 (`1...30`) or IPv6 ULA address.
+        let en0Records = nonP2PActive.filter { $0.name == "en0" }
         let candidateIfaceName: String
         let wifiRecords: [EdgeRawInterfaceRecord]
-        if !en0Records.isEmpty {
+        let requirePrivateLanOnly: Bool
+        if hasWifiPath {
+            if !en0Records.isEmpty {
+                candidateIfaceName = "en0"
+                wifiRecords = en0Records
+            } else if let fallback = nonP2PActive.first(where: { $0.name.hasPrefix("en") }) {
+                candidateIfaceName = fallback.name
+                wifiRecords = nonP2PActive.filter { $0.name == fallback.name }
+            } else {
+                return nil
+            }
+            requirePrivateLanOnly = false
+        } else {
+            guard allowCoexistingEn0, !en0Records.isEmpty else { return nil }
             candidateIfaceName = "en0"
             wifiRecords = en0Records
-        } else if let fallback = active.first(where: { $0.name.hasPrefix("en") }) {
-            candidateIfaceName = fallback.name
-            wifiRecords = active.filter { $0.name == fallback.name }
-        } else {
-            return nil
+            requirePrivateLanOnly = true
         }
 
         var chosenIpv4: String?
@@ -865,9 +1203,16 @@ public enum EdgeSSRF {
             guard let norm = normalizeIp(r.address) else { continue }
             if norm.family == 4 {
                 guard let n = ipv4ToUInt32(norm.ip) else { continue }
-                // Exclude loopback, link-local, and Fake-IP 198.18.0.0/15 (§2.1)
-                if inCidr4(n, "127.0.0.0", 8) || inCidr4(n, "169.254.0.0", 16) || inCidr4(n, "198.18.0.0", 15) {
+                // Exclude loopback, link-local, Fake-IP 198.18.0.0/15, and CGNAT 100.64.0.0/10 (§2.1, #8485)
+                if inCidr4(n, "127.0.0.0", 8) || inCidr4(n, "169.254.0.0", 16)
+                    || inCidr4(n, "198.18.0.0", 15) || inCidr4(n, "100.64.0.0", 10) {
                     continue
+                }
+                if requirePrivateLanOnly {
+                    guard isPrivateRfc1918OrUlaIp(norm.ip),
+                          let pfx = r.prefixLength, (1...30).contains(pfx) else {
+                        continue
+                    }
                 }
                 if chosenIpv4 == nil {
                     chosenIpv4 = norm.ip
@@ -885,19 +1230,20 @@ public enum EdgeSSRF {
                 let isLinkLocal = (groups[0] & 0xffc0) == 0xfe80
                 let isMulticast = (groups[0] & 0xff00) == 0xff00
                 if isAllZero || isLoopback || isLinkLocal || isMulticast { continue }
+                if requirePrivateLanOnly && !isPrivateRfc1918OrUlaIp(norm.ip) { continue }
                 if seenV6.insert(norm.ip).inserted {
                     ipv6List.append(norm.ip)
                 }
             }
         }
 
-        // Filter Fake-IP from DNS servers and gateway (§2.1)
+        // Filter Fake-IP and CGNAT from DNS servers and gateway (§2.1, #8485)
         let cleanDns = dnsServers.compactMap { raw -> String? in
-            guard let norm = normalizeIp(raw), !isFakeIp(norm.ip) else { return nil }
+            guard let norm = normalizeIp(raw), !isFakeIp(norm.ip), !isCgnat(norm.ip) else { return nil }
             return norm.ip
         }
         let cleanGateway: String? = gateway.flatMap { raw in
-            guard let norm = normalizeIp(raw), !isFakeIp(norm.ip) else { return nil }
+            guard let norm = normalizeIp(raw), !isFakeIp(norm.ip), !isCgnat(norm.ip) else { return nil }
             return norm.ip
         }
 
@@ -914,6 +1260,99 @@ public enum EdgeSSRF {
             vpnActive: vpnDetected,
             vpnLockdown: false
         )
+    }
+
+    /// Pure non-PII iOS Personal Hotspot (`bridge*`, e.g. `bridge100`) extractor (`#8485`, `#8517 ①`, `#8533 ①`):
+    /// - Strictly whitelists active non-loopback, non-point-to-point `bridge*` interfaces (excludes `utun*`, `tun*`,
+    ///   `wg*`, `ppp*`, `ipsec*`, `lo*`, `en*`, `pdp_ip*`, `awdl*`, `llw*`).
+    /// - Requires at least one valid private RFC-1918 IPv4 with `prefixLength in 1...30` (rejecting Fake-IP, CGNAT,
+    ///   loopback, link-local, public, and `/31`+`/32`) OR a valid IPv6 ULA (`fc00::/7`, excluding AWS IMDS).
+    /// - Prefers `bridge100`, then lexicographical `bridge*` order. ZERO PII.
+    internal static func extractHotspotInterfaceInfo(
+        from records: [EdgeRawInterfaceRecord]
+    ) -> EdgeHotspotInterfaceInfo? {
+        let activeBridge = records.filter { r in
+            guard r.isUp && r.isRunning && !r.isLoopback && !r.isPointToPoint else { return false }
+            let lower = r.name.lowercased()
+            return lower.hasPrefix("bridge")
+        }
+        guard !activeBridge.isEmpty else { return nil }
+
+        let grouped = Dictionary(grouping: activeBridge, by: \.name)
+        let orderedNames = grouped.keys.sorted { lhs, rhs in
+            if lhs == "bridge100" && rhs != "bridge100" { return true }
+            if rhs == "bridge100" && lhs != "bridge100" { return false }
+            return lhs < rhs
+        }
+
+        for ifaceName in orderedNames {
+            guard let ifaceRecords = grouped[ifaceName] else { continue }
+            var chosenIpv4: String?
+            var chosenPrefix: Int?
+            var chosenCidr: String?
+            var ipv6List: [String] = []
+            var seenV6 = Set<String>()
+
+            for r in ifaceRecords {
+                guard let norm = normalizeIp(r.address) else { continue }
+                if norm.family == 4 {
+                    guard isPrivateRfc1918OrUlaIp(norm.ip),
+                          !isFakeIp(norm.ip),
+                          !isCgnat(norm.ip),
+                          let pfx = r.prefixLength,
+                          (1...30).contains(pfx),
+                          let range = ipv4SubnetRange(ip: norm.ip, prefixLength: pfx) else {
+                        continue
+                    }
+                    if chosenIpv4 == nil {
+                        chosenIpv4 = norm.ip
+                        chosenPrefix = pfx
+                        chosenCidr = "\(uint32ToIpv4(range.network))/\(pfx)"
+                    }
+                } else {
+                    guard isPrivateRfc1918OrUlaIp(norm.ip) else { continue }
+                    if seenV6.insert(norm.ip).inserted {
+                        ipv6List.append(norm.ip)
+                    }
+                }
+            }
+
+            if chosenIpv4 != nil || !ipv6List.isEmpty {
+                return EdgeHotspotInterfaceInfo(
+                    available: true,
+                    interfaceName: ifaceName,
+                    ipv4: chosenIpv4,
+                    prefixLength: chosenPrefix,
+                    cidr: chosenCidr,
+                    ipv6: ipv6List.sorted()
+                )
+            }
+        }
+        return nil
+    }
+
+    /// Deterministic non-PII topology signature covering path status, interfaces, Wi-Fi subnet, and Hotspot subnet.
+    /// Any change (hotspot ON/OFF/subnet change, offline `en0` attach/detach/IP change, path transition) MUST rotate `networkEpoch` (`#8517 ①`, `#8533 ①`).
+    public static func networkTopologySignature(
+        status: String,
+        interfaceTypes: [String],
+        wifi: EdgeWifiInterfaceInfo?,
+        hotspot: EdgeHotspotInterfaceInfo?
+    ) -> String {
+        let typesStr = interfaceTypes.sorted().joined(separator: ",")
+        let wifiStr: String
+        if let wifi, wifi.available {
+            wifiStr = "\(wifi.interfaceName)|\(wifi.ipv4 ?? "")/\(wifi.prefixLength.map(String.init) ?? "")|\(wifi.ipv6.sorted().joined(separator: ","))|\(wifi.vpnActive ? 1 : 0)|\(wifi.vpnLockdown ? 1 : 0)"
+        } else {
+            wifiStr = "none"
+        }
+        let hsStr: String
+        if let hotspot, hotspot.available {
+            hsStr = "\(hotspot.interfaceName)|\(hotspot.ipv4 ?? "")/\(hotspot.prefixLength.map(String.init) ?? "")|\(hotspot.ipv6.sorted().joined(separator: ","))"
+        } else {
+            hsStr = "none"
+        }
+        return "\(status)#\(typesStr)#wifi=\(wifiStr)#hs=\(hsStr)"
     }
 
     /// Strict canonical `host_port` parser (§1.2):
@@ -1088,12 +1527,158 @@ public enum EdgeSSRF {
         return EdgeVerifiedHostPortPlan(target: parsed, pinnedIp: pinned.address, family: pinned.family, allResolved: verified)
     }
 
-    /// Strict per-target hard ACL for `mobile.net.tcp_batch` (§2.2):
-    /// - Literal IP ONLY (no DNS).
-    /// - Must lie inside phone's active Wi-Fi private RFC-1918 subnet (clamped to `/24` around phone's IPv4 if prefix `< 24`)
-    ///   or IPv6 ULA `/64` prefix.
-    /// - Rejects own IPs, IPv4 network & directed broadcast, loopback, link-local/metadata, multicast, `198.18.0.0/15`,
-    ///   public IPs, and forbidden AgentSwitch control ports.
+    /// Merges OS local interface IPs with Wi-Fi and Personal Hotspot local gateway IPs so self-connection is impossible (`#8485`, `#8533`).
+    public static func collectAllLocalIps(
+        base: Set<String>,
+        wifi: EdgeWifiInterfaceInfo? = nil,
+        hotspot: EdgeHotspotInterfaceInfo? = nil
+    ) -> Set<String> {
+        var out = base
+        if let wifi {
+            if let v4 = wifi.ipv4, let n4 = normalizeIp(v4) { out.insert(n4.ip) }
+            for v6 in wifi.ipv6 {
+                if let n6 = normalizeIp(v6) { out.insert(n6.ip) }
+            }
+        }
+        if let hotspot {
+            if let v4 = hotspot.ipv4, let n4 = normalizeIp(v4) { out.insert(n4.ip) }
+            for v6 in hotspot.ipv6 {
+                if let n6 = normalizeIp(v6) { out.insert(n6.ip) }
+            }
+        }
+        return out
+    }
+
+    public static func hasValidPrivateWifi(_ wifi: EdgeWifiInterfaceInfo?) -> Bool {
+        guard let wifi, wifi.available else { return false }
+        let hasV4 = wifi.ipv4.flatMap { ip in
+            guard let pfx = wifi.prefixLength, (1...30).contains(pfx),
+                  isPrivateRfc1918OrUlaIp(ip), !isFakeIp(ip), !isCgnat(ip) else { return false }
+            return true
+        } ?? false
+        let hasV6 = wifi.ipv6.contains(where: isPrivateRfc1918OrUlaIp)
+        return hasV4 || hasV6
+    }
+
+    public static func hasValidPrivateHotspot(_ hotspot: EdgeHotspotInterfaceInfo?) -> Bool {
+        guard let hotspot, hotspot.available else { return false }
+        let hasV4 = hotspot.ipv4.flatMap { ip in
+            guard let pfx = hotspot.prefixLength, (1...30).contains(pfx),
+                  isPrivateRfc1918OrUlaIp(ip), !isFakeIp(ip), !isCgnat(ip) else { return false }
+            return true
+        } ?? false
+        let hasV6 = hotspot.ipv6.contains(where: isPrivateRfc1918OrUlaIp)
+        return hasV4 || hasV6
+    }
+
+    /// True if `rawIp` is `0.0.0.0`, `255.255.255.255`, or the network/directed-broadcast address of active Wi-Fi or Hotspot IPv4 subnet (`#8485`, `#8533`).
+    public static func isDirectedBroadcastOrNetworkOnAnyLan(
+        _ rawIp: String,
+        wifi: EdgeWifiInterfaceInfo?,
+        hotspot: EdgeHotspotInterfaceInfo?
+    ) -> Bool {
+        guard let norm = normalizeIp(rawIp), norm.family == 4, let targetU32 = ipv4ToUInt32(norm.ip) else {
+            return false
+        }
+        if targetU32 == UInt32.max || targetU32 == 0 { return true }
+        if let wifi, let v4 = wifi.ipv4, let pfx = wifi.prefixLength, (1...30).contains(pfx),
+           let range = ipv4SubnetRange(ip: v4, prefixLength: pfx),
+           (targetU32 == range.network || targetU32 == range.broadcast) {
+            return true
+        }
+        if let hotspot, let v4 = hotspot.ipv4, let pfx = hotspot.prefixLength, (1...30).contains(pfx),
+           let range = ipv4SubnetRange(ip: v4, prefixLength: pfx),
+           (targetU32 == range.network || targetU32 == range.broadcast) {
+            return true
+        }
+        return false
+    }
+
+    /// True when `rawIp` lies strictly inside the actual private IPv4 subnet (`prefixLength in 1...30`) or IPv6 ULA `/64`,
+    /// excluding own IP, network address, directed broadcast, subnet-router anycast, Fake-IP, and CGNAT (`#8485`).
+    public static func isInActualPrivateSubnet(
+        _ rawIp: String,
+        lanIpv4: String?,
+        lanPrefixLength: Int?,
+        lanIpv6s: [String]
+    ) -> Bool {
+        guard let norm = normalizeIp(rawIp),
+              isPrivateRfc1918OrUlaIp(norm.ip),
+              !isFakeIp(norm.ip),
+              !isCgnat(norm.ip) else {
+            return false
+        }
+        if norm.family == 4 {
+            guard let lanV4 = lanIpv4,
+                  let pfx = lanPrefixLength,
+                  (1...30).contains(pfx),
+                  let lanNorm = normalizeIp(lanV4),
+                  lanNorm.family == 4,
+                  isPrivateRfc1918OrUlaIp(lanNorm.ip),
+                  !isFakeIp(lanNorm.ip),
+                  !isCgnat(lanNorm.ip),
+                  let targetU32 = ipv4ToUInt32(norm.ip),
+                  let lanU32 = ipv4ToUInt32(lanNorm.ip),
+                  targetU32 != lanU32,
+                  let range = ipv4SubnetRange(ip: lanNorm.ip, prefixLength: pfx) else {
+                return false
+            }
+            return targetU32 > range.network && targetU32 < range.broadcast
+        } else {
+            let targetGroups = norm.ip.split(separator: ":").compactMap { UInt16($0, radix: 16) }
+            guard targetGroups.count == 8, !targetGroups[4..<8].allSatisfy({ $0 == 0 }) else { return false }
+            for v6 in lanIpv6s where isPrivateRfc1918OrUlaIp(v6) {
+                guard let v6Norm = normalizeIp(v6), v6Norm.family == 6, v6Norm.ip != norm.ip else { continue }
+                let lanGroups = v6Norm.ip.split(separator: ":").compactMap { UInt16($0, radix: 16) }
+                if lanGroups.count == 8 && targetGroups[0..<4] == lanGroups[0..<4] {
+                    return true
+                }
+            }
+            return false
+        }
+    }
+
+    /// True when `rawIp` is allowed in the clamped private scan subnet (`/24` around phone IPv4 when prefix `< 24`,
+    /// or actual `/24../30` such as hotspot `/28`, or IPv6 ULA `/64`), excluding own IP, network, directed broadcast,
+    /// CGNAT, Fake-IP, and any forbidden address (`#8485`, `#8533`).
+    public static func isAllowedTcpBatchLanIp(
+        _ rawIp: String,
+        lanIpv4: String?,
+        lanPrefixLength: Int?,
+        lanIpv6s: [String],
+        localIps: Set<String>
+    ) -> Bool {
+        guard !rawIp.contains("%"), !hasAmbiguousIpSpelling(rawIp), let norm = normalizeIp(rawIp) else {
+            return false
+        }
+        if localIps.contains(norm.ip) || isFakeIp(norm.ip) || isCgnat(norm.ip)
+            || !isPrivateRfc1918OrUlaIp(norm.ip) || classifyIp(norm.ip, localIps: localIps) != .privateLAN {
+            return false
+        }
+        if norm.family == 4 {
+            guard let lanV4 = lanIpv4,
+                  let pfx = lanPrefixLength,
+                  (8...30).contains(pfx),
+                  isPrivateRfc1918OrUlaIp(lanV4),
+                  !isFakeIp(lanV4),
+                  !isCgnat(lanV4),
+                  let lanNorm = normalizeIp(lanV4),
+                  let targetU32 = ipv4ToUInt32(norm.ip),
+                  let lanU32 = ipv4ToUInt32(lanNorm.ip),
+                  targetU32 != lanU32,
+                  let fullRange = ipv4SubnetRange(ip: lanNorm.ip, prefixLength: pfx),
+                  targetU32 > fullRange.network && targetU32 < fullRange.broadcast else {
+                return false
+            }
+            let effectivePrefix = max(pfx, 24)
+            guard let effRange = ipv4SubnetRange(ip: lanNorm.ip, prefixLength: effectivePrefix) else { return false }
+            return targetU32 > effRange.network && targetU32 < effRange.broadcast
+        } else {
+            return isInActualPrivateSubnet(norm.ip, lanIpv4: nil, lanPrefixLength: nil, lanIpv6s: lanIpv6s)
+        }
+    }
+
+    /// Strict per-target hard ACL for `mobile.net.tcp_batch` on Wi-Fi (§2.2).
     public static func isAllowedTcpBatchTarget(
         ip rawIp: String,
         port: Int,
@@ -1104,72 +1689,187 @@ public enum EdgeSSRF {
         guard wifi.available, (1...65535).contains(port), !forbiddenPorts.contains(port) else {
             return false
         }
-        guard !rawIp.contains("%"), !hasAmbiguousIpSpelling(rawIp), let norm = normalizeIp(rawIp) else {
-            return false
-        }
-        // Reject any local interface IP or non-private/forbidden IP
-        if localIps.contains(norm.ip) || !isPrivateRfc1918OrUlaIp(norm.ip) || classifyIp(norm.ip, localIps: localIps) != .privateLAN {
-            return false
-        }
-        if norm.family == 4 {
-            guard let wifiV4 = wifi.ipv4,
-                  let wifiPrefix = wifi.prefixLength,
-                  wifiPrefix >= 8 && wifiPrefix <= 30,
-                  isPrivateRfc1918OrUlaIp(wifiV4),
-                  let wifiNorm = normalizeIp(wifiV4),
-                  let targetU32 = ipv4ToUInt32(norm.ip),
-                  let wifiU32 = ipv4ToUInt32(wifiNorm.ip) else {
-                return false
-            }
-            if targetU32 == wifiU32 { return false }
-            // Check against full Wi-Fi subnet network & directed broadcast
-            guard let fullRange = ipv4SubnetRange(ip: wifiNorm.ip, prefixLength: wifiPrefix) else { return false }
-            if targetU32 == fullRange.network || targetU32 == fullRange.broadcast { return false }
-            // If Wi-Fi prefix < 24, restrict strictly to the /24 containing phone's own IPv4 (§2.2)
-            let effectivePrefix = max(wifiPrefix, 24)
-            guard let effRange = ipv4SubnetRange(ip: wifiNorm.ip, prefixLength: effectivePrefix) else { return false }
-            guard targetU32 > effRange.network && targetU32 < effRange.broadcast else { return false }
-            return true
-        } else {
-            // IPv6 ULA: must match /64 prefix of one of phone's active Wi-Fi ULA IPv6 addresses and not equal phone's own IPv6
-            let targetGroups = norm.ip.split(separator: ":").compactMap { UInt16($0, radix: 16) }
-            guard targetGroups.count == 8 else { return false }
-            for v6 in wifi.ipv6 where isPrivateRfc1918OrUlaIp(v6) {
-                guard let v6Norm = normalizeIp(v6), v6Norm.family == 6 else { continue }
-                if v6Norm.ip == norm.ip { return false }
-                let wifiGroups = v6Norm.ip.split(separator: ":").compactMap { UInt16($0, radix: 16) }
-                guard wifiGroups.count == 8 else { continue }
-                if targetGroups[0..<4] == wifiGroups[0..<4] {
-                    // Reject subnet-router anycast (all-zero interface ID)
-                    if targetGroups[4..<8].allSatisfy({ $0 == 0 }) { return false }
-                    return true
-                }
-            }
-            return false
-        }
+        let allLocal = collectAllLocalIps(base: localIps, wifi: wifi, hotspot: nil)
+        return isAllowedTcpBatchLanIp(
+            rawIp,
+            lanIpv4: wifi.ipv4,
+            lanPrefixLength: wifi.prefixLength,
+            lanIpv6s: wifi.ipv6,
+            localIps: allLocal
+        )
     }
 
-    /// Strict unicast-only check for `mobile.net.udp` (§2.5): blocks broadcast (`255.255.255.255`),
-    /// active Wi-Fi IPv4 directed broadcast & network address, multicast, loopback, own IP, link-local/metadata, `198.18.0.0/15`.
+    /// Strict per-target hard ACL for `mobile.net.tcp_batch` on Personal Hotspot (`#8485`, `#8533`).
+    public static func isAllowedTcpBatchHotspotTarget(
+        ip rawIp: String,
+        port: Int,
+        hotspot: EdgeHotspotInterfaceInfo,
+        localIps: Set<String>,
+        forbiddenPorts: Set<Int>
+    ) -> Bool {
+        guard hotspot.available, (1...65535).contains(port), !forbiddenPorts.contains(port) else {
+            return false
+        }
+        let allLocal = collectAllLocalIps(base: localIps, wifi: nil, hotspot: hotspot)
+        return isAllowedTcpBatchLanIp(
+            rawIp,
+            lanIpv4: hotspot.ipv4,
+            lanPrefixLength: hotspot.prefixLength,
+            lanIpv6s: hotspot.ipv6,
+            localIps: allLocal
+        )
+    }
+
+    /// Strict unicast-only check for `mobile.net.udp` (§2.5, `#8485`): blocks broadcast (`255.255.255.255`),
+    /// active Wi-Fi & Hotspot IPv4 directed broadcast & network address, multicast, loopback, own/gateway IP,
+    /// link-local/metadata, `198.18.0.0/15`.
     public static func isBroadcastOrDisallowedUdpIp(
         _ rawIp: String,
         wifi: EdgeWifiInterfaceInfo?,
+        hotspot: EdgeHotspotInterfaceInfo? = nil,
         localIps: Set<String>
     ) -> Bool {
         guard let norm = normalizeIp(rawIp) else { return true }
-        if classifyIp(norm.ip, localIps: localIps) == .forbidden { return true }
+        let allLocal = collectAllLocalIps(base: localIps, wifi: wifi, hotspot: hotspot)
+        if classifyIp(norm.ip, localIps: allLocal) == .forbidden { return true }
+        if isDirectedBroadcastOrNetworkOnAnyLan(norm.ip, wifi: wifi, hotspot: hotspot) {
+            return true
+        }
+        return false
+    }
+
+    /// Builds a strict literal-IP `NWEndpoint` (`port: .any`) for `NWParameters.requiredLocalEndpoint`.
+    /// Rejects hostnames, zone IDs, ambiguous IPv4 spellings, and IPv4-mapped IPv6.
+    internal static func makeLocalEndpoint(ip rawIp: String, expectedFamily: Int? = nil) -> NWEndpoint? {
+        let trimmed = rawIp.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains("%"), !trimmed.contains("["), !hasAmbiguousIpSpelling(trimmed),
+              let norm = normalizeIp(trimmed) else {
+            return nil
+        }
+        if trimmed.contains(":") && norm.family != 6 { return nil }
+        if let expectedFamily, norm.family != expectedFamily { return nil }
         if norm.family == 4 {
-            guard let targetU32 = ipv4ToUInt32(norm.ip) else { return true }
-            if targetU32 == UInt32.max || targetU32 == 0 { return true }
-            if let wifi, let wifiV4 = wifi.ipv4, let wifiPrefix = wifi.prefixLength,
-               wifiPrefix >= 8 && wifiPrefix <= 30,
-               let range = ipv4SubnetRange(ip: wifiV4, prefixLength: wifiPrefix) {
-                if targetU32 == range.broadcast || targetU32 == range.network {
-                    return true
+            guard let v4 = IPv4Address(norm.ip) else { return nil }
+            return .hostPort(host: .ipv4(v4), port: .any)
+        } else {
+            guard let v6 = IPv6Address(norm.ip) else { return nil }
+            return .hostPort(host: .ipv6(v6), port: .any)
+        }
+    }
+
+    /// Picks the matching-family local source IP on a Wi-Fi or Hotspot interface for explicit `requiredLocalEndpoint` binding.
+    internal static func matchingLocalIp(
+        targetIp: String?,
+        family: Int,
+        lanIpv4: String?,
+        lanIpv6s: [String]
+    ) -> String? {
+        if family == 4 {
+            guard let v4 = lanIpv4, let norm = normalizeIp(v4), norm.family == 4 else { return nil }
+            return norm.ip
+        }
+        let targetGroups = targetIp.flatMap { normalizeIp($0)?.ip.split(separator: ":").compactMap { UInt16($0, radix: 16) } }
+        var firstUla: String?
+        for rawV6 in lanIpv6s where isPrivateRfc1918OrUlaIp(rawV6) {
+            guard let norm = normalizeIp(rawV6), norm.family == 6 else { continue }
+            if firstUla == nil { firstUla = norm.ip }
+            if let tg = targetGroups, tg.count == 8 {
+                let lg = norm.ip.split(separator: ":").compactMap { UInt16($0, radix: 16) }
+                if lg.count == 8 && lg[0..<4] == tg[0..<4] {
+                    return norm.ip
                 }
             }
         }
-        return false
+        return firstUla
+    }
+
+    /// Selects the exact physical LAN binding (`.wifi` vs `.hotspot`) for a private RFC-1918 / IPv6 ULA target (`#8485`, `#8533`):
+    /// 1. Matches target against physical Wi-Fi's actual private subnet FIRST (supports dual STA+AP and 5G + offline `en0`).
+    /// 2. Matches target against active Personal Hotspot's actual private subnet NEXT (binds `requiredLocalEndpoint` + prohibits `.cellular`).
+    /// 3. Falls back to routed Wi-Fi ONLY if `allowWifiGatewayRoute == true` and physical Wi-Fi is active.
+    /// 4. Fails closed with `.edgeWifiUnavailable` (NEVER silently falls back to `.cellular` or `.defaultRoute`).
+    public static func selectPrivateLanBinding(
+        targetIp rawIp: String,
+        family: Int,
+        wifi: EdgeWifiInterfaceInfo?,
+        hotspot: EdgeHotspotInterfaceInfo?,
+        allowWifiGatewayRoute: Bool = true
+    ) throws -> (kind: EdgePrivateLanKind, binding: EdgeFieldDialBinding) {
+        let activeWifi = wifi?.available == true ? wifi : nil
+        let activeHotspot = hotspot?.available == true ? hotspot : nil
+
+        if let activeWifi,
+           isInActualPrivateSubnet(rawIp, lanIpv4: activeWifi.ipv4, lanPrefixLength: activeWifi.prefixLength, lanIpv6s: activeWifi.ipv6) {
+            if activeWifi.vpnLockdown {
+                throw EdgeFailure(.edgeVpnLockdown, localDetail: "VPN lockdown blocks physical Wi-Fi binding")
+            }
+            let localIp = matchingLocalIp(targetIp: rawIp, family: family, lanIpv4: activeWifi.ipv4, lanIpv6s: activeWifi.ipv6)
+            return (.wifi, .wifi(localIp: localIp))
+        }
+
+        if let activeHotspot,
+           isInActualPrivateSubnet(rawIp, lanIpv4: activeHotspot.ipv4, lanPrefixLength: activeHotspot.prefixLength, lanIpv6s: activeHotspot.ipv6) {
+            guard let localIp = matchingLocalIp(targetIp: rawIp, family: family, lanIpv4: activeHotspot.ipv4, lanIpv6s: activeHotspot.ipv6) else {
+                throw EdgeFailure(.edgeWifiUnavailable, localDetail: "hotspot interface lacks matching IP family local address")
+            }
+            return (.hotspot, .hotspot(localIp: localIp))
+        }
+
+        if allowWifiGatewayRoute, let activeWifi {
+            if activeWifi.vpnLockdown {
+                throw EdgeFailure(.edgeVpnLockdown, localDetail: "VPN lockdown blocks physical Wi-Fi binding")
+            }
+            let localIp = matchingLocalIp(targetIp: rawIp, family: family, lanIpv4: activeWifi.ipv4, lanIpv6s: activeWifi.ipv6)
+            return (.wifi, .wifi(localIp: localIp))
+        }
+
+        throw EdgeFailure(.edgeWifiUnavailable, localDetail: "active Wi-Fi or personal hotspot LAN required for private destination")
+    }
+
+    /// Reads OS resolver DNS servers via public `<resolv.h>` (`res_ninit` / `res_getservers`), returning raw literal IP strings.
+    /// Callers MUST filter via `filterSystemDnsServers` before use (`#8485`, `#8517 ③`, `#8533 ②`).
+    public static func collectSystemDnsServers() -> [String] {
+        var buf = [CChar](repeating: 0, count: 2048)
+        let count = as_copy_system_dns_servers(&buf, buf.count)
+        guard count > 0 else { return [] }
+        let raw = String(decoding: buf.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
+        return raw.split(separator: "\n").map(String.init)
+    }
+
+    /// Strictly filters system DNS server candidates (`#8485`, `#8517 ③`, `#8533 ②`):
+    /// Rejects loopback (`127/8`, `::1`), unspecified (`0/8`, `::`), link-local (`169.254/16`, `fe80::/10`),
+    /// cloud metadata (`169.254.169.254`, `100.100.100.200`, `fd00:ec2::254`), CGNAT (`100.64.0.0/10`),
+    /// Fake-IP (`198.18.0.0/15`), multicast/reserved/transition, own local/Wi-Fi/hotspot IPs, and directed broadcasts.
+    public static func filterSystemDnsServers(
+        _ rawServers: [String],
+        localIps: Set<String>,
+        wifi: EdgeWifiInterfaceInfo? = nil,
+        hotspot: EdgeHotspotInterfaceInfo? = nil
+    ) -> [String] {
+        let allLocal = collectAllLocalIps(base: localIps, wifi: wifi, hotspot: hotspot)
+        var out: [String] = []
+        var seen = Set<String>()
+        for raw in rawServers {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty,
+                  trimmed.count >= 3 && trimmed.count <= 64,
+                  !trimmed.contains("%"),
+                  !trimmed.contains("["),
+                  !hasAmbiguousIpSpelling(trimmed),
+                  let norm = normalizeIp(trimmed) else {
+                continue
+            }
+            if trimmed.contains(":") && norm.family != 6 { continue }
+            if allLocal.contains(norm.ip) { continue }
+            if isFakeIp(norm.ip) || isCgnat(norm.ip) { continue }
+            if isDirectedBroadcastOrNetworkOnAnyLan(norm.ip, wifi: wifi, hotspot: hotspot) { continue }
+            let cls = classifyIp(norm.ip, localIps: allLocal)
+            guard cls != .forbidden else { continue }
+            if seen.insert(norm.ip).inserted {
+                out.append(norm.ip)
+            }
+        }
+        return out
     }
 }
 
@@ -1203,10 +1903,21 @@ public struct EdgeFieldDiagResult: Sendable, Equatable {
 /// - Invokes deferred `beforeWrite` ONLY AFTER peer IP/port + TLS verification succeed (deferred credential unseal, #6725 ②).
 /// - Blocks ALL 3xx redirects (`edge_redirect_blocked`), forces `Accept-Encoding: identity`, rejects non-identity `Content-Encoding` (`edge_withheld`), and enforces `maxResponseBytes` incrementally.
 public final class EdgeFieldClient: Sendable {
-    public let testAllowSelfSignedTls: Bool
+    public typealias TcpBatchProbeOverride = @Sendable (
+        _ target: EdgeTcpBatchTarget,
+        _ binding: EdgeFieldDialBinding,
+        _ deadline: ContinuousClock.Instant
+    ) async throws -> EdgeTcpBatchItemResult
 
-    public init(testAllowSelfSignedTls: Bool = false) {
+    public let testAllowSelfSignedTls: Bool
+    internal let testTcpBatchProbeOverride: TcpBatchProbeOverride?
+
+    public init(
+        testAllowSelfSignedTls: Bool = false,
+        testTcpBatchProbeOverride: TcpBatchProbeOverride? = nil
+    ) {
         self.testAllowSelfSignedTls = testAllowSelfSignedTls
+        self.testTcpBatchProbeOverride = testTcpBatchProbeOverride
     }
 
     /// Ephemeral, non-background, proxy-free configuration spec (kept for policy assertions).
@@ -1233,6 +1944,7 @@ public final class EdgeFieldClient: Sendable {
         headers: [String: String] = [:],
         body: Data? = nil,
         expectedTlsIdentity: String? = nil,
+        binding: EdgeFieldDialBinding? = nil,
         beforeWrite: (@Sendable () async throws -> String?)? = nil,
         onBeforeSend: (@Sendable () async throws -> Void)? = nil,
         timeoutSec: TimeInterval = 15,
@@ -1257,7 +1969,7 @@ public final class EdgeFieldClient: Sendable {
         let observedIdentity = LockedBox<String?>(nil)
         let trustFailure = LockedBox<EdgeFailure?>(nil)
 
-        let requireWifi = EdgeSSRF.isPrivateRfc1918OrUlaIp(plan.pinnedIp)
+        let effectiveBinding: EdgeFieldDialBinding = binding ?? (EdgeSSRF.isPrivateRfc1918OrUlaIp(plan.pinnedIp) ? .wifi() : .defaultRoute)
         let params: NWParameters
         if isTLS {
             let tlsOptions = Self.makeTLSOptions(
@@ -1268,9 +1980,9 @@ public final class EdgeFieldClient: Sendable {
                 trustFailure: trustFailure,
                 verifyQueue: queue
             )
-            params = Self.makeFieldTLSParameters(tlsOptions: tlsOptions, requireWifi: requireWifi)
+            params = try Self.makeFieldTLSParameters(tlsOptions: tlsOptions, binding: effectiveBinding)
         } else {
-            params = Self.makeFieldTCPParameters(requireWifi: requireWifi)
+            params = try Self.makeFieldTCPParameters(binding: effectiveBinding)
         }
 
         // Dial strictly the verified pinned IP (ZERO second DNS lookup!)
@@ -1361,18 +2073,63 @@ public final class EdgeFieldClient: Sendable {
         origin: String,
         expectedTlsIdentity: String? = nil,
         policy: EdgeSSRFPolicy = EdgeSSRFPolicy(),
+        wifi: EdgeWifiInterfaceInfo? = nil,
+        hotspot: EdgeHotspotInterfaceInfo? = nil,
+        binding: EdgeFieldDialBinding? = nil,
+        enforceExplicitLanPresence: Bool = false,
+        vpnLockdown: Bool = false,
+        isVpnOnlyUpstream: Bool = false,
         timeoutSec: TimeInterval = 15,
         onStep: (@Sendable (EdgeProgressStep) -> Void)? = nil
     ) async throws -> EdgeFieldDiagResult {
         // Shared absolute deadline covering DNS + TCP + TLS (#6800 ⑤, #6837 ③)
         let deadline = ContinuousClock.now + .milliseconds(max(1, Int((timeoutSec * 1000).rounded())))
         let dnsStart = ContinuousClock.now
-        let plan = try await EdgeSSRF.resolveAndVerifyTarget(origin: origin, relativePath: "/", policy: policy, deadline: deadline)
+        let baseLocalIpsFn = policy.localInterfaceIps
+        let effectivePolicy = EdgeSSRFPolicy(
+            forbiddenPorts: policy.forbiddenPorts,
+            allowApprovedPrivate: policy.allowApprovedPrivate,
+            allowHttp: policy.allowHttp,
+            lookupAll: policy.lookupAll,
+            localInterfaceIps: { EdgeSSRF.collectAllLocalIps(base: baseLocalIpsFn(), wifi: wifi, hotspot: hotspot) },
+            testAllowLoopbackHosts: policy.testAllowLoopbackHosts
+        )
+        let plan = try await EdgeSSRF.resolveAndVerifyTarget(origin: origin, relativePath: "/", policy: effectivePolicy, deadline: deadline)
+        for addr in plan.allResolved {
+            if !effectivePolicy.testAllowLoopbackHosts.contains("\(addr.address):\(plan.target.port)"),
+               EdgeSSRF.isDirectedBroadcastOrNetworkOnAnyLan(addr.address, wifi: wifi, hotspot: hotspot) {
+                throw EdgeFailure(.edgeSSRFBlocked, localDetail: "broadcast or network destination is forbidden")
+            }
+        }
         guard ContinuousClock.now < deadline else {
             throw EdgeFailure(.edgeExpired, localDetail: "diagnostic deadline expired during DNS", targetUnreachable: true)
         }
         let dnsMs = Self.elapsedMs(since: dnsStart)
         onStep?(.dnsResolved)
+
+        let effectiveBinding: EdgeFieldDialBinding
+        if let binding {
+            effectiveBinding = binding
+        } else if EdgeSSRF.isPrivateRfc1918OrUlaIp(plan.pinnedIp)
+                    && !effectivePolicy.testAllowLoopbackHosts.contains("\(plan.pinnedIp):\(plan.target.port)") {
+            if enforceExplicitLanPresence || wifi != nil || hotspot != nil {
+                effectiveBinding = try EdgeSSRF.selectPrivateLanBinding(
+                    targetIp: plan.pinnedIp,
+                    family: plan.family,
+                    wifi: wifi,
+                    hotspot: hotspot,
+                    allowWifiGatewayRoute: true
+                ).binding
+            } else {
+                effectiveBinding = .wifi()
+            }
+        } else {
+            if !effectivePolicy.testAllowLoopbackHosts.contains("\(plan.pinnedIp):\(plan.target.port)")
+                && (vpnLockdown || wifi?.vpnLockdown == true || isVpnOnlyUpstream) {
+                throw EdgeFailure(.edgeVpnLockdown, localDetail: "VPN lockdown or VPN-only upstream blocks public diagnostic destination")
+            }
+            effectiveBinding = .defaultRoute
+        }
 
         let tcpStart = ContinuousClock.now
         let isTLS = plan.target.scheme == "https"
@@ -1384,6 +2141,7 @@ public final class EdgeFieldClient: Sendable {
             sniHost: plan.target.hostname,
             useTLS: isTLS,
             expectedPin: normalizedPin,
+            binding: effectiveBinding,
             deadline: deadline,
             tcpStart: tcpStart,
             onStep: onStep
@@ -1406,6 +2164,7 @@ public final class EdgeFieldClient: Sendable {
         sniHost: String,
         useTLS: Bool,
         expectedPin: String?,
+        binding: EdgeFieldDialBinding,
         deadline: ContinuousClock.Instant,
         tcpStart: ContinuousClock.Instant,
         onStep: (@Sendable (EdgeProgressStep) -> Void)?
@@ -1415,10 +2174,8 @@ public final class EdgeFieldClient: Sendable {
         }
         let host = NWEndpoint.Host(ip)
 
-        let requireWifi = EdgeSSRF.isPrivateRfc1918OrUlaIp(ip)
-
         // Phase 1: TCP connect to pinned IP + verify peer endpoint
-        let tcpParams = Self.makeFieldTCPParameters(requireWifi: requireWifi)
+        let tcpParams = try Self.makeFieldTCPParameters(binding: binding)
         let tcpQueue = DispatchQueue(label: "com.agentswitch.edge.diag.tcp")
         let tcpConn = NWConnection(host: host, port: nwPort, using: tcpParams)
         let tcpTrustErr = LockedBox<EdgeFailure?>(nil)
@@ -1445,7 +2202,7 @@ public final class EdgeFieldClient: Sendable {
             trustFailure: tlsTrustErr,
             verifyQueue: tlsQueue
         )
-        let tlsParams = Self.makeFieldTLSParameters(tlsOptions: tlsOptions, requireWifi: requireWifi)
+        let tlsParams = try Self.makeFieldTLSParameters(tlsOptions: tlsOptions, binding: binding)
         let tlsConn = NWConnection(host: host, port: nwPort, using: tlsParams)
         defer { tlsConn.cancel() }
 
@@ -1462,39 +2219,71 @@ public final class EdgeFieldClient: Sendable {
 
     // MARK: - Field Connection Parameters & TLS Verification / Raw HTTP/1.1 Framing
 
-    /// Direct field-network TCP parameters: bypass system HTTP/SOCKS proxies, disable peer-to-peer,
-    /// and optionally bind physical Wi-Fi for private LAN targets (#7589, #7846 §2.6).
+    private static func applyFieldBinding(_ binding: EdgeFieldDialBinding, to params: NWParameters) throws {
+        params.includePeerToPeer = false
+        params.preferNoProxies = true
+        switch binding {
+        case .defaultRoute:
+            break
+        case .wifi(let localIp):
+            params.requiredInterfaceType = .wifi
+            params.prohibitedInterfaceTypes = [.cellular]
+            if let localIp {
+                guard let endpoint = EdgeSSRF.makeLocalEndpoint(ip: localIp) else {
+                    throw EdgeFailure(.edgeWifiUnavailable, localDetail: "invalid Wi-Fi local endpoint")
+                }
+                params.requiredLocalEndpoint = endpoint
+            }
+        case .hotspot(let localIp):
+            // Personal hotspot (`bridge*`) MUST bind its own local endpoint + prohibit `.cellular`,
+            // NEVER force `.wifi` (since `bridge100` is NOT `.wifi`) and NEVER fall back to default/cellular (#8485, #8533).
+            guard let endpoint = EdgeSSRF.makeLocalEndpoint(ip: localIp) else {
+                throw EdgeFailure(.edgeWifiUnavailable, localDetail: "hotspot interface lacks valid local endpoint")
+            }
+            params.requiredLocalEndpoint = endpoint
+            params.prohibitedInterfaceTypes = [.cellular]
+        }
+    }
+
+    /// Direct field-network TCP parameters with explicit route binding (`.defaultRoute` / `.wifi` / `.hotspot`) (#7589, #7846 §2.6, #8485, #8533).
+    public static func makeFieldTCPParameters(binding: EdgeFieldDialBinding) throws -> NWParameters {
+        let params = NWParameters.tcp
+        try applyFieldBinding(binding, to: params)
+        return params
+    }
+
+    /// Direct field-network TLS parameters with explicit route binding (`.defaultRoute` / `.wifi` / `.hotspot`) (#7589, #7846 §2.6, #8485, #8533).
+    public static func makeFieldTLSParameters(tlsOptions: NWProtocolTLS.Options, binding: EdgeFieldDialBinding) throws -> NWParameters {
+        let params = NWParameters(tls: tlsOptions, tcp: NWProtocolTCP.Options())
+        try applyFieldBinding(binding, to: params)
+        return params
+    }
+
+    /// Direct field-network UDP parameters with explicit route binding (`.defaultRoute` / `.wifi` / `.hotspot`) (#7846 §2.4, §2.5, #8485, #8533).
+    public static func makeFieldUDPParameters(binding: EdgeFieldDialBinding) throws -> NWParameters {
+        let params = NWParameters.udp
+        try applyFieldBinding(binding, to: params)
+        return params
+    }
+
+    /// Backward-compatible wrapper delegating to `makeFieldTCPParameters(binding:)`.
     internal static func makeFieldTCPParameters(requireWifi: Bool = false) -> NWParameters {
         let params = NWParameters.tcp
-        params.includePeerToPeer = false
-        params.preferNoProxies = true
-        if requireWifi {
-            params.requiredInterfaceType = .wifi
-        }
+        try? applyFieldBinding(requireWifi ? .wifi() : .defaultRoute, to: params)
         return params
     }
 
-    /// Direct field-network TLS parameters: bypass system HTTP/SOCKS proxies, disable peer-to-peer,
-    /// and optionally bind physical Wi-Fi for private LAN targets (#7589, #7846 §2.6).
+    /// Backward-compatible wrapper delegating to `makeFieldTLSParameters(tlsOptions:binding:)`.
     internal static func makeFieldTLSParameters(tlsOptions: NWProtocolTLS.Options, requireWifi: Bool = false) -> NWParameters {
         let params = NWParameters(tls: tlsOptions, tcp: NWProtocolTCP.Options())
-        params.includePeerToPeer = false
-        params.preferNoProxies = true
-        if requireWifi {
-            params.requiredInterfaceType = .wifi
-        }
+        try? applyFieldBinding(requireWifi ? .wifi() : .defaultRoute, to: params)
         return params
     }
 
-    /// Direct field-network UDP parameters: bypass system HTTP/SOCKS proxies, disable peer-to-peer,
-    /// and optionally bind physical Wi-Fi for private LAN targets (#7846 §2.4, §2.5).
+    /// Backward-compatible wrapper delegating to `makeFieldUDPParameters(binding:)`.
     internal static func makeFieldUDPParameters(requireWifi: Bool = false) -> NWParameters {
         let params = NWParameters.udp
-        params.includePeerToPeer = false
-        params.preferNoProxies = true
-        if requireWifi {
-            params.requiredInterfaceType = .wifi
-        }
+        try? applyFieldBinding(requireWifi ? .wifi() : .defaultRoute, to: params)
         return params
     }
 
