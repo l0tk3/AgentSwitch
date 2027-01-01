@@ -442,7 +442,6 @@ class EdgeActivityPillTests {
             put("name", kotlinx.serialization.json.JsonPrimitive("example.com."))
             put("recordTypes", kotlinx.serialization.json.buildJsonArray {
                 add(kotlinx.serialization.json.JsonPrimitive("a"))
-                add(kotlinx.serialization.json.JsonPrimitive("INVALID_TYPE"))
             })
             put("server", kotlinx.serialization.json.JsonPrimitive("223.5.5.5"))
         }
@@ -450,6 +449,54 @@ class EdgeActivityPillTests {
             "DNS A example.com @ 223.5.5.5",
             EdgeActivityCommandSummary.build(EdgeCapabilities.MOBILE_NET_DNS, params = dnsParams),
         )
+        // Missing DNS recordTypes matches executeNetDns default [A, AAAA]; malformed/unsupported types fall back to "net.dns" (#8489)
+        val dnsDefaultParams = kotlinx.serialization.json.buildJsonObject {
+            put("name", kotlinx.serialization.json.JsonPrimitive("example.com"))
+        }
+        assertEquals(
+            "DNS A,AAAA example.com",
+            EdgeActivityCommandSummary.build(EdgeCapabilities.MOBILE_NET_DNS, params = dnsDefaultParams),
+        )
+        for (badDns in listOf(
+            kotlinx.serialization.json.buildJsonObject {
+                put("name", kotlinx.serialization.json.JsonPrimitive("example.com"))
+                put("recordTypes", kotlinx.serialization.json.JsonPrimitive("A"))
+            },
+            kotlinx.serialization.json.buildJsonObject {
+                put("name", kotlinx.serialization.json.JsonPrimitive("example.com"))
+                put("recordTypes", kotlinx.serialization.json.buildJsonArray {})
+            },
+            kotlinx.serialization.json.buildJsonObject {
+                put("name", kotlinx.serialization.json.JsonPrimitive("example.com"))
+                put("recordTypes", kotlinx.serialization.json.buildJsonArray {
+                    add(kotlinx.serialization.json.JsonPrimitive("A"))
+                    add(kotlinx.serialization.json.JsonPrimitive("MX"))
+                })
+            },
+            kotlinx.serialization.json.buildJsonObject {
+                put("name", kotlinx.serialization.json.JsonPrimitive("example.com"))
+                put("recordTypes", kotlinx.serialization.json.buildJsonArray {
+                    add(kotlinx.serialization.json.JsonPrimitive("A"))
+                    add(kotlinx.serialization.json.JsonPrimitive("INVALID"))
+                })
+            },
+        )) {
+            assertEquals("net.dns", EdgeActivityCommandSummary.build(EdgeCapabilities.MOBILE_NET_DNS, params = badDns))
+        }
+        // Any malformed tcp_batch target falls back the whole batch to "tcp_batch" (never displays valid subset, #8489)
+        val badBatchParams = kotlinx.serialization.json.buildJsonObject {
+            put("targets", kotlinx.serialization.json.buildJsonArray {
+                add(kotlinx.serialization.json.buildJsonObject {
+                    put("ip", kotlinx.serialization.json.JsonPrimitive("1.1.1.1"))
+                    put("port", kotlinx.serialization.json.JsonPrimitive(443))
+                })
+                add(kotlinx.serialization.json.buildJsonObject {
+                    put("ip", kotlinx.serialization.json.JsonPrimitive("bad-address"))
+                    put("port", kotlinx.serialization.json.JsonPrimitive(80))
+                })
+            })
+        }
+        assertEquals("tcp_batch", EdgeActivityCommandSummary.build(EdgeCapabilities.MOBILE_NET_TCP_BATCH, params = badBatchParams))
         assertEquals(
             "TCP 192.168.1.10:22",
             EdgeActivityCommandSummary.build(EdgeCapabilities.MOBILE_NET_TCP, targetOrigin = "192.168.1.10:22"),

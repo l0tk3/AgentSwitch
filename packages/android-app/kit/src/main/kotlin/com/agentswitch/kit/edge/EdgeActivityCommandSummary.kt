@@ -23,9 +23,11 @@ object EdgeActivityCommandSummary {
     private const val MAX_HOST_CHARS = 63
 
     private val ALLOWED_HTTP_METHODS = setOf("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS")
-    private val ALLOWED_DNS_TYPES = setOf(
-        "A", "AAAA", "CNAME", "TXT", "MX", "NS", "SRV", "PTR", "SOA", "CAA", "HTTPS", "SVCB",
-    )
+    private val ALLOWED_DNS_KEYS = setOf("name", "recordTypes", "server", "transport", "timeoutMs")
+    private val ALLOWED_TCP_BATCH_KEYS = setOf("targets", "timeoutMs", "concurrency", "grabBannerBytes", "probeTls")
+    private val ALLOWED_TCP_BATCH_TARGET_KEYS = setOf("ip", "port")
+    private val ALLOWED_TCP_KEYS = setOf("tls", "sni", "expectedTlsIdentity", "connectTimeoutMs", "exchanges")
+    private val ALLOWED_UDP_KEYS = setOf("payloadBase64", "readTimeoutMs", "maxResponseBytes")
     private val HOSTNAME_RE = Regex("^[a-zA-Z0-9]([a-zA-Z0-9.-]{0,61}[a-zA-Z0-9])?$")
     private val DNS_NAME_RE = Regex("^[a-zA-Z0-9_]([a-zA-Z0-9._-]{0,61}[a-zA-Z0-9_])?$")
 
@@ -52,7 +54,7 @@ object EdgeActivityCommandSummary {
             EdgeCapabilities.MOBILE_NET_DIAG -> buildDiagSummary(targetOrigin) ?: fallback
             EdgeCapabilities.MOBILE_NET_DNS -> buildDnsSummary(params) ?: fallback
             EdgeCapabilities.MOBILE_NET_TCP -> buildTcpSummary(targetOrigin, params) ?: fallback
-            EdgeCapabilities.MOBILE_NET_UDP -> buildUdpSummary(targetOrigin) ?: fallback
+            EdgeCapabilities.MOBILE_NET_UDP -> buildUdpSummary(targetOrigin, params) ?: fallback
             EdgeCapabilities.MOBILE_NET_TCP_BATCH -> buildTcpBatchSummary(params) ?: fallback
             else -> "edge"
         }.let(::clampSingleLine)
@@ -160,12 +162,11 @@ object EdgeActivityCommandSummary {
         val tokens = left.split(' ').filter { it.isNotEmpty() }
         if (tokens.size != 2) return null
         val rawTypes = tokens[0].split(',')
-        if (rawTypes.isEmpty() || rawTypes.size > 3) return null
+        if (rawTypes.isEmpty() || rawTypes.size > 6) return null
         val validTypes = ArrayList<String>(rawTypes.size)
         for (t in rawTypes) {
-            val upper = t.trim().uppercase()
-            if (upper !in ALLOWED_DNS_TYPES) return null
-            if (upper !in validTypes) validTypes.add(upper)
+            val rt = EdgeDnsCodec.RecordType.fromWire(t) ?: return null
+            if (rt.wire !in validTypes) validTypes.add(rt.wire)
         }
         val validName = sanitizeDnsName(tokens[1]) ?: return null
         val typesStr = validTypes.joinToString(",")
@@ -174,50 +175,112 @@ object EdgeActivityCommandSummary {
 
     private fun buildDnsSummary(params: JsonObject?): String? {
         if (params == null) return null
+        if (params.keys.any { it !in ALLOWED_DNS_KEYS }) return null
         val rawName = stringParam(params, "name") ?: return null
-        val name = sanitizeDnsName(rawName) ?: return null
-        val types = (params["recordTypes"] as? JsonArray)
-            ?.mapNotNull { el ->
-                val s = (el as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()?.uppercase()
-                s?.takeIf { it in ALLOWED_DNS_TYPES }
+        if (rawName.length > 253) return null
+        val validatedName = runCatching { EdgeDnsCodec.validateQueryName(rawName) }.getOrNull() ?: return null
+        val name = sanitizeDnsName(validatedName) ?: return null
+
+        // Strictly align with EdgeNetPrimitives.executeNetDns: default [A, AAAA]; reject malformed/empty/unsupported recordTypes (#8489).
+        val typesEl = params["recordTypes"]
+        val types: String = if (typesEl == null || typesEl is kotlinx.serialization.json.JsonNull) {
+            "A,AAAA"
+        } else {
+            val arr = typesEl as? JsonArray ?: return null
+            if (arr.isEmpty() || arr.size > 6) return null
+            val parsed = ArrayList<String>(arr.size)
+            for (el in arr) {
+                val s = (el as? JsonPrimitive)?.takeIf { it.isString }?.content ?: return null
+                val rt = EdgeDnsCodec.RecordType.fromWire(s) ?: return null
+                if (rt.wire !in parsed) parsed.add(rt.wire)
             }
-            ?.distinct()
-            ?.take(3)
-            ?.takeIf { it.isNotEmpty() }
-            ?.joinToString(",")
-            ?: "A"
-        val server = stringParam(params, "server")?.let { EdgeSsrfGuard.normalizeIp(it.trim())?.ip }
+            parsed.joinToString(",")
+        }
+
+        val transportEl = params["transport"]
+        if (transportEl != null && transportEl !is kotlinx.serialization.json.JsonNull) {
+            val t = (transportEl as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()?.lowercase() ?: return null
+            if (t != "udp" && t != "tcp") return null
+        }
+
+        val timeoutEl = params["timeoutMs"]
+        if (timeoutEl != null && timeoutEl !is kotlinx.serialization.json.JsonNull) {
+            val ms = (timeoutEl as? JsonPrimitive)?.takeIf { !it.isString }?.intOrNull ?: return null
+            if (ms !in 200..5000) return null
+        }
+
+        val serverEl = params["server"]
+        val server: String? = if (serverEl == null || serverEl is kotlinx.serialization.json.JsonNull) {
+            null
+        } else {
+            val rawServer = (serverEl as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim() ?: return null
+            if (rawServer.length !in 3..64 || '%' in rawServer || EdgeSsrfGuard.hasAmbiguousIpSpelling(rawServer)) return null
+            EdgeSsrfGuard.normalizeIp(rawServer)?.ip ?: return null
+        }
         return if (server != null) "DNS $types $name @ $server" else "DNS $types $name"
     }
 
     private fun buildTcpSummary(targetOrigin: String?, params: JsonObject?): String? {
+        if (params != null && params.keys.any { it !in ALLOWED_TCP_KEYS }) return null
+        val tlsEl = params?.get("tls")
+        val tls = when {
+            tlsEl == null || tlsEl is kotlinx.serialization.json.JsonNull -> false
+            else -> (tlsEl as? JsonPrimitive)?.takeIf { !it.isString }?.booleanOrNull ?: return null
+        }
         val hp = sanitizeHostPort(targetOrigin) ?: return null
-        val tls = (params?.get("tls") as? JsonPrimitive)?.booleanOrNull == true
         val prefix = if (tls) "TCP+TLS" else "TCP"
         return "$prefix $hp"
     }
 
-    private fun buildUdpSummary(targetOrigin: String?): String? {
+    private fun buildUdpSummary(targetOrigin: String?, params: JsonObject?): String? {
+        if (params != null && params.keys.any { it !in ALLOWED_UDP_KEYS }) return null
         val hp = sanitizeHostPort(targetOrigin) ?: return null
         return "UDP $hp"
     }
 
     private fun buildTcpBatchSummary(params: JsonObject?): String? {
-        val arr = params?.get("targets") as? JsonArray ?: return null
-        var validCount = 0
+        if (params == null) return null
+        if (params.keys.any { it !in ALLOWED_TCP_BATCH_KEYS }) return null
+        val arr = params["targets"] as? JsonArray ?: return null
+        if (arr.isEmpty() || arr.size > 256) return null
+
+        // Validate optional top-level params strictly so malformed batch requests fall back cleanly (#8489).
+        val timeoutEl = params["timeoutMs"]
+        if (timeoutEl != null && timeoutEl !is kotlinx.serialization.json.JsonNull) {
+            val v = (timeoutEl as? JsonPrimitive)?.takeIf { !it.isString }?.intOrNull ?: return null
+            if (v !in 150..2000) return null
+        }
+        val concEl = params["concurrency"]
+        if (concEl != null && concEl !is kotlinx.serialization.json.JsonNull) {
+            val v = (concEl as? JsonPrimitive)?.takeIf { !it.isString }?.intOrNull ?: return null
+            if (v !in 1..32) return null
+        }
+        val grabEl = params["grabBannerBytes"]
+        if (grabEl != null && grabEl !is kotlinx.serialization.json.JsonNull) {
+            val v = (grabEl as? JsonPrimitive)?.takeIf { !it.isString }?.intOrNull ?: return null
+            if (v !in 0..512) return null
+        }
+        val probeEl = params["probeTls"]
+        if (probeEl != null && probeEl !is kotlinx.serialization.json.JsonNull) {
+            (probeEl as? JsonPrimitive)?.takeIf { !it.isString }?.booleanOrNull ?: return null
+        }
+
+        // Strict all-or-nothing target validation: ANY malformed entry rejects the whole batch to `"tcp_batch"` (#8489).
         var firstHostPort: String? = null
         for (el in arr) {
-            val obj = el as? JsonObject ?: continue
-            val ip = stringParam(obj, "ip")?.let { EdgeSsrfGuard.normalizeIp(it.trim()) } ?: continue
-            val port = (obj["port"] as? JsonPrimitive)?.takeIf { !it.isString }?.intOrNull ?: continue
-            if (port !in 1..65535) continue
-            validCount += 1
+            val obj = el as? JsonObject ?: return null
+            if (obj.keys.any { it !in ALLOWED_TCP_BATCH_TARGET_KEYS }) return null
+            val rawIp = stringParam(obj, "ip") ?: return null
+            if (rawIp.length !in 3..64 || '%' in rawIp || EdgeSsrfGuard.hasAmbiguousIpSpelling(rawIp)) return null
+            val ip = EdgeSsrfGuard.normalizeIp(rawIp) ?: return null
+            val port = (obj["port"] as? JsonPrimitive)?.takeIf { !it.isString }?.intOrNull ?: return null
+            if (port !in 1..65535) return null
             if (firstHostPort == null) {
                 firstHostPort = formatHostPort(ip.ip, port, ip.family == 6)
             }
         }
         val first = firstHostPort ?: return null
-        return if (validCount == 1) "TCP_BATCH $first" else "TCP_BATCH $first (+${validCount - 1})"
+        return if (arr.size == 1) "TCP_BATCH $first" else "TCP_BATCH $first (+${arr.size - 1})"
     }
 
     /** Parse an HTTP(S) URL or origin and rebuild strictly as `scheme://host[:nonDefaultPort]` (discarding userinfo/query/fragment/path). */
