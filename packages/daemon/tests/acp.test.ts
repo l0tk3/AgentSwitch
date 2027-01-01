@@ -75,13 +75,15 @@ describe("the switch per agent and its adapters", () => {
     expect(a.state().agents).toMatchObject({
       agy: { on: false, ready: true, needs: null }, opencode: { on: false, ready: false, needs: "agent" },
       "claude-code": { on: false, ready: false, needs: "install" }, codex: { ready: false, needs: "install" }, pi: { ready: false, needs: "agent" },
+      grok: { on: false, ready: false, needs: "agent" },
     });
     expect(a.command("agy")).toBeNull();
     expect(a.set("agy", true).agents.agy).toMatchObject({ on: true });
     expect(a.command("agy")).toEqual(["/bin/agy", "acp"]);
     expect(() => a.set("codex", true)).toThrow("先安装");
     expect(() => a.set("opencode", true)).toThrow("没有装");
-    expect(() => a.set("grok", true)).toThrow();
+    expect(() => a.set("grok", true)).toThrow("没有装");
+    expect(() => a.set("unknown-agent", true)).toThrow();
     // One not finished over ACP is not to be turned on, whatever is installed.
     expect(acp(["agy"]).state().agents.agy).toMatchObject({ on: false, ready: false, needs: "later" });
     expect(() => acp(["agy"]).set("agy", true)).toThrow("还没有接完");

@@ -378,6 +378,8 @@ export function agentLauncher(opts: LauncherOptions): Launcher {
     delete env[PI_PROVIDER_VAR];
     delete env[AGY_HOOK_NODE];
     delete env[AGY_HOOK_SCRIPT];
+    delete env[GROK_HOOK_NODE];
+    delete env[GROK_HOOK_SCRIPT];
     // A profile with a proxy of its own (docs/profiles-v0.md §4): what the agent and the commands it runs send
     // leaves through it. What stays on this Mac — the hook, the browser bridge, a local server — does not.
     const proxied = req.gate ? proxyEnv(req.gate.proxy) : req.proxy ? proxyEnv(req.proxy) : null;
@@ -597,14 +599,16 @@ export function agentLauncher(opts: LauncherOptions): Launcher {
         // `GROK_HOME` — set before anything that reads it (its trusted folders below).
         if (req.configHome) env.GROK_HOME = req.configHome;
         // Its hooks are a file in its own folder (grokHooks.ts), the same for every terminal and for none: what makes
-        // them this terminal's is its environment — the three variables above, and the program to run.
-        const hooked = opts.grokHooks?.(req.configHome) ?? false;
-        if (hooked) { env[GROK_HOOK_NODE] = node; env[GROK_HOOK_SCRIPT] = script; }
+        // them this terminal's is its environment — the three variables above, and the program to run. Over ACP, our
+        // per-terminal `--plugin-dir` hook handles PreToolUse alone and the Chatroom Kit goes via ACP `mcpServers`, so
+        // never write `~/.grok/hooks/agentswitch.json` or `[mcp_servers.chatroom]`, nor expose the TUI hook vars.
+        const hooked = overAcp ? true : (opts.grokHooks?.(req.configHome) ?? false);
+        if (!overAcp && hooked) { env[GROK_HOOK_NODE] = node; env[GROK_HOOK_SCRIPT] = script; }
         // It does not look for a new version of its own at start, nor fetch one behind the session (user #460):
         // Settings › Agents says when there is one.
         env.GROK_DISABLE_AUTOUPDATER = "1";
         // The Chatroom Kit: a table of ours in its config.toml, the terminal named by the environment it starts in.
-        opts.grokKit?.(req.configHome);
+        if (!overAcp) opts.grokKit?.(req.configHome);
         if (opts.trustedFolders) pretrust("grok", req.cwd, env, trustFor(req, opts.trustedFolders()));
         const args: string[] = [];
         // The model and the level are configuration of this one start (`GROK_CONFIG`, which Grok lays over its

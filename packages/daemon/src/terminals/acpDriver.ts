@@ -220,7 +220,7 @@ class Agent {
 export function toolOf(call: Json): { tool: string; input: Json } {
   const raw = (call.rawInput && typeof call.rawInput === "object" ? call.rawInput : {}) as Json;
   const locations = Array.isArray(call.locations) ? (call.locations as Json[]) : [];
-  const path = [raw.file_path, raw.path, raw.filePath, raw.abs_path, locations[0]?.path].find((x) => typeof x === "string" && x) as string | undefined;
+  const path = [raw.file_path, raw.target_file, raw.path, raw.filePath, raw.abs_path, raw.target_directory, locations[0]?.path].find((x) => typeof x === "string" && x) as string | undefined;
   const command = [raw.command, raw.cmd, raw.CommandLine].map((x) => (Array.isArray(x) ? x.join(" ") : x)).find((x) => typeof x === "string" && x) as string | undefined;
   const title = plain(call.title, 200);
   switch (call.kind) {
@@ -229,7 +229,17 @@ export function toolOf(call: Json): { tool: string; input: Json } {
     case "edit": case "delete": case "move": return { tool: "Edit", input: { file_path: path ?? title } };
     case "search": return { tool: "Grep", input: { pattern: plain(raw.pattern ?? raw.query ?? title, 200), ...(path ? { path } : {}) } };
     case "fetch": return { tool: "WebFetch", input: { url: plain(raw.url ?? title, 400) } };
-    default: return command ? { tool: "Bash", input: { command } } : { tool: title || "Tool", input: path ? { file_path: path } : raw };
+    default: {
+      const head = title.split(/[\s:(]/, 1)[0] ?? "";
+      if (command || head === "run_terminal_command" || head === "monitor") return { tool: "Bash", input: { command: command ?? title } };
+      if (head === "read_file") return { tool: "Read", input: { file_path: path ?? title } };
+      if (head === "search_replace" || head === "hashline_edit") return { tool: "Edit", input: { file_path: path ?? title } };
+      if (head === "write") return { tool: "Write", input: { file_path: path ?? title } };
+      if (head === "grep") return { tool: "Grep", input: { pattern: plain(raw.pattern ?? raw.query ?? title, 200), ...(path ? { path } : {}) } };
+      if (head === "list_dir") return { tool: "LS", input: path ? { path } : raw };
+      if (head === "web_fetch") return { tool: "WebFetch", input: { url: plain(raw.url ?? title, 400) } };
+      return { tool: title || "Tool", input: path ? { file_path: path } : raw };
+    }
   }
 }
 
@@ -507,12 +517,15 @@ async function main(): Promise<void> {
   } catch (e) {
     loading = false;
     const unsupportedCliDir = agent.stderrTail().some((l) => /flags provided but not defined:.*cli_dir_name/i.test(l));
+    const unsupportedGrokGuard = agent.stderrTail().some((l) => /unexpected argument ['"]?--(?:plugin-dir|no-leader)/i.test(l));
     const msg = unsupportedCliDir
       ? "当前 agy 版本不支持 --cli_dir_name，无法在 ACP 下保护敏感路径，请升级 agy 或关闭 agy 的 ACP 开关"
+      : unsupportedGrokGuard
+      ? "当前 grok 版本不支持 ACP 安全参数（--no-leader / --plugin-dir），无法在 ACP 下保护敏感路径，请升级 grok 或关闭 grok 的 ACP 开关"
       : `ACP: ${plain(e instanceof Error ? e.message : e, 600)}`;
     line(`${RED}${msg}${OFF}`);
     // Not signed in: over ACP there is no sign-in screen of the agent's. Said, so the terminal's end is understood.
-    if (!unsupportedCliDir && /authenticat|sign.?in|log.?in|unauthori/i.test(String(e instanceof Error ? e.message : e))) line("这个 agent 还没有登录。ACP 下没有它自己的登录界面：先在「设置 › Profiles」里为这个配置登录（或关掉它的 ACP 开关开一个终端登录），再开会话。");
+    if (!unsupportedCliDir && !unsupportedGrokGuard && /authenticat|sign.?in|log.?in|unauthori/i.test(String(e instanceof Error ? e.message : e))) line("这个 agent 还没有登录。ACP 下没有它自己的登录界面：先在「设置 › Profiles」里为这个配置登录（或关掉它的 ACP 开关开一个终端登录），再开会话。");
     await tell("AcpTurnEnd", { error: msg, start: true });
     finish(1);
     return;

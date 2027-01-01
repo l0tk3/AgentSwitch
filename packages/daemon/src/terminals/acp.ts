@@ -11,9 +11,10 @@ import { basename, dirname, join, relative, resolve } from "node:path";
 import { KEYED_PROVIDER, keyedModel, OPENCODE_KEY_VAR } from "./keyedProviders.js";
 import type { AcpSpec } from "./acpDriver.js";
 import { agyGeminiDir } from "./agy.js";
+import { GROK_HOOK_NODE, GROK_HOOK_SCRIPT } from "./grokHooks.js";
 import type { LaunchPlan, LaunchRequest, TerminalHarness } from "./host.js";
 
-export const ACP_AGENTS = ["claude-code", "codex", "opencode", "pi", "agy"] as const;
+export const ACP_AGENTS = ["claude-code", "codex", "opencode", "pi", "agy", "grok"] as const;
 export type AcpAgentId = (typeof ACP_AGENTS)[number];
 const isAcpAgent = (x: string): x is AcpAgentId => (ACP_AGENTS as readonly string[]).includes(x);
 
@@ -149,6 +150,7 @@ export class AcpAgents {
     if (!isAcpAgent(agent) || this.on[agent] !== true || !this.stateOf(agent).ready) return null;
     const binary = this.o.binaries[agent];
     if (agent === "agy" || agent === "opencode") return binary ? [binary, "acp"] : null;
+    if (agent === "grok") return binary ? [binary, "agent", "--no-leader", "stdio"] : null;
     const adapter = this.adapter(agent);
     return adapter ? [this.node, adapter.script] : null;
   }
@@ -334,6 +336,44 @@ export function agyAcpCliDir(
 /** A word for sh, in single quotes. */
 const shWord = (s: string): string => `'${s.replace(/'/g, "'\\''")}'`;
 
+/** Per-terminal Grok ACP plugin (`--plugin-dir`): carries ONLY `PreToolUse` calling AgentSwitch's hook client so
+ *  protected paths are enforced in every mode (including `--always-approve`) and `manual` mode can request approval
+ *  without touching `~/.grok/hooks/agentswitch.json` or `config.toml`. Cleaned up when the terminal's state dir goes. */
+export function grokAcpPluginDir(terminalDir: string, node: string, hookScript: string): string {
+  const pluginDir = join(resolve(terminalDir), "grok-acp-plugin");
+  const hooksDir = join(pluginDir, "hooks");
+  mkdirSync(hooksDir, { recursive: true, mode: 0o700 });
+  writeFileSync(join(pluginDir, "plugin.json"), `${JSON.stringify({ name: "agentswitch-guard", version: "1.0.0" }, null, 2)}\n`, { mode: 0o600 });
+  const hook = {
+    hooks: {
+      PreToolUse: [
+        {
+          hooks: [
+            {
+              type: "command",
+              command: `${shWord(node)} ${shWord(hookScript)}`,
+              timeout: 15,
+            },
+          ],
+        },
+      ],
+    },
+  };
+  writeFileSync(join(hooksDir, "hooks.json"), `${JSON.stringify(hook, null, 2)}\n`, { mode: 0o600 });
+  return pluginDir;
+}
+
+/** Parses `GROK_CONFIG` JSON object safely (non-object/malformed falls back to `{}`). */
+function parseGrokConfig(raw: string | undefined): Record<string, unknown> {
+  if (!raw) return {};
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? { ...(parsed as Record<string, unknown>) } : {};
+  } catch {
+    return {};
+  }
+}
+
 /** The `key=value` of each `-c` of a Codex command line. */
 const configValues = (args: readonly string[]): string[] => args.flatMap((a, i) => (a === "-c" && typeof args[i + 1] === "string" ? [args[i + 1]!] : []));
 
@@ -444,12 +484,41 @@ export function acpPlan(req: LaunchRequest, plan: LaunchPlan, command: readonly 
       }
       break;
     }
+    case "grok": {
+      // Grok ACP (`grok agent --no-leader stdio`): `--plugin-dir` (before `stdio`) enforces protected paths in every
+      // mode and manual-mode asks per terminal without mutating `~/.grok/hooks/agentswitch.json` or `config.toml`.
+      if (!ctx.dir) throw new Error("grok ACP 需要终端专属目录来写入受保护路径规则");
+      const pluginDir = grokAcpPluginDir(ctx.dir, ctx.node, ctx.hookScript);
+      const extra = ["--plugin-dir", pluginDir, ...(req.mode === "bypass" ? ["--always-approve"] : [])];
+      const stdioAt = cmd.lastIndexOf("stdio");
+      if (stdioAt >= 0) cmd.splice(stdioAt, 0, ...extra);
+      else cmd.push(...extra);
+      // Silence `~/.grok/hooks/agentswitch.json` inside ACP terminals so TUI hooks never collide with `acpDriver`.
+      delete env[GROK_HOOK_NODE];
+      delete env[GROK_HOOK_SCRIPT];
+      // Explicitly override `always_approve = true` from user `config.toml` or env outside bypass; in bypass clear any
+      // stale `always_approve = false` from env so `--always-approve` takes effect cleanly.
+      const grokCfg = parseGrokConfig(env.GROK_CONFIG);
+      if (req.mode !== "bypass") {
+        grokCfg.always_approve = false;
+        env.GROK_CONFIG = JSON.stringify(grokCfg);
+      } else if ("always_approve" in grokCfg) {
+        delete grokCfg.always_approve;
+        if (Object.keys(grokCfg).length) env.GROK_CONFIG = JSON.stringify(grokCfg);
+        else delete env.GROK_CONFIG;
+      }
+      // Keep the hook token out of Grok's session store: the Chat Room MCP server inherits the terminal env directly.
+      kitEnv = false;
+      break;
+    }
     default: break;
   }
 
   // OpenCode and pi under a key: the model of the provider launch.ts gave them (keyedProviders.ts).
   const model = req.api && (req.harness === "opencode" || req.harness === "pi") ? `${KEYED_PROVIDER}/${keyedModel(req.api, req.model)}`
+    : req.harness === "grok" && req.api ? keyedModel(req.api, req.model)
     : req.model ?? (req.harness === "agy" ? req.api?.model : undefined);
+  const effort = req.harness === "grok" && req.api ? undefined : req.effort;
   const kit = { name: "chatroom", command: ctx.node, args: [ctx.roomKitScript], env: kitEnv ? ["AGENTSWITCH_TERMINAL_ID", "AGENTSWITCH_TERMINAL_URL", "AGENTSWITCH_TERMINAL_HOOK_TOKEN"].map((name) => ({ name, value: env[name] ?? "" })) : [] };
   const spec: AcpSpec = {
     command: cmd,
@@ -459,7 +528,7 @@ export function acpPlan(req: LaunchRequest, plan: LaunchPlan, command: readonly 
     ...(mode ? { mode } : {}),
     // agy has its model from here alone: a key profile's own when none is named, as on its own screen (launch.ts).
     ...(model ? { model } : {}),
-    ...(req.effort ? { effort: req.effort } : {}),
+    ...(effort ? { effort } : {}),
     mcp: [kit],
     ...(sessionExtra ? { sessionExtra } : {}),
     ...(Object.keys(quirks).length ? { quirks } : {}),

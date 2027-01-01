@@ -17,7 +17,7 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import headless from "@xterm/headless";
 import serialize from "@xterm/addon-serialize";
 import * as pty from "node-pty";
-import { grokCall, grokTitle } from "./grokHooks.js";
+import { grokCall, grokTitle, grokTool } from "./grokHooks.js";
 import { AGY_RATING_TITLE, AGY_STATUS_EVENT, AGY_STOP_EVENT, agyRatingOnScreen, agyStatus } from "./agy.js";
 import { attachHeld, endHeld, HoldError, startHeld, type HoldPlace, type Holding } from "./held.js";
 import { keySequence, replyBytes, type KeyContext } from "./keys.js";
@@ -1723,7 +1723,7 @@ export class TerminalHost {
    *  something on its screen waits for an answer, `⚠ Action Required`: that is the terminal waiting for you, and its
    *  going is the answer given there, which no hook says (grokHooks.ts). */
   private titleSet(s: Session, raw: string): void {
-    const grok = s.harness === "grok" ? grokTitle(raw) : null;
+    const grok = s.harness === "grok" && !s.acp ? grokTitle(raw) : null;
     const title = grok ? grok.title.slice(0, MAX_TITLE) : cleanTitle(raw);
     if (title !== s.title) {
       const before = this.nameOf(s);
@@ -2151,6 +2151,23 @@ export class TerminalHost {
     if (!s || !same(token, s.hookToken)) throw new TerminalError("forbidden", "unknown terminal or hook token");
     // pi's extension calls only once pi has bound it, which it does after it sets its submit handler: through.
     if (s.starting) this.started(s);
+    // Grok over ACP uses a per-terminal `--plugin-dir` `PreToolUse` hook solely for the protected-path floor and
+    // manual-mode approval enforcement; turn/session/tool lifecycle belongs exclusively to `acpDriver`, so ignore any
+    // stray non-ACP hooks from user `~/.grok/hooks/*.json` before they can touch `agentSessionId` or `mainStatus`.
+    if (s.harness === "grok" && s.acp) {
+      if (said.event === "PreToolUse") {
+        const rawTool = typeof said.payload.tool_name === "string" ? said.payload.tool_name : typeof said.payload.toolName === "string" ? said.payload.toolName : "";
+        const { tool, input } = grokTool(rawTool, said.payload.tool_input ?? said.payload.toolInput);
+        const hookCwd = typeof said.payload.cwd === "string" && isAbsolute(said.payload.cwd) && said.payload.cwd.length < 4096 ? said.payload.cwd : s.cwd;
+        const refused = this.opts.floor?.(tool, input, hookCwd) ?? null;
+        if (refused) return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: refused } };
+        if (s.mode === "manual" && (tool === "Bash" || tool === "Edit" || tool === "Write" || tool === "WebFetch" || tool === "workflow" || tool === "scheduler_create" || tool === "scheduler_delete")) {
+          return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "ask", permissionDecisionReason: "manual mode requires approval" } };
+        }
+        return null;
+      }
+      if (said.event !== "PostModelSwitch" && !said.event.startsWith("Acp")) return null;
+    }
     // Grok's hooks are Claude Code's, in its own words for its tools and with its sub-agents as sessions of their
     // own: read here in the terms the rest of this reads (grokHooks.ts). Some of what it says the terminal does not follow.
     const call = s.harness === "grok" && !s.acp ? grokCall(said) : s.acp ? acpCall(said) : said;
@@ -3808,7 +3825,7 @@ export class TerminalHost {
    *  come (the tokens on its working line), and the screens are told when the count moved. Its spinner redraws many
    *  times a second; the count is what says the model is still answering. */
   private progressLooks(s: Session): void {
-    if ((s.harness !== "claude-code" && s.harness !== "grok") || s.progressTimer || s.status !== "working") return;
+    if ((s.harness !== "claude-code" && s.harness !== "grok") || s.acp || s.progressTimer || s.status !== "working") return;
     s.progressTimer = setTimeout(() => {
       s.progressTimer = null;
       if (!this.sessions.has(s.id) || s.status !== "working") return;
@@ -3830,7 +3847,7 @@ export class TerminalHost {
   }
 
   private grokMeterLooks(s: Session): void {
-    if (s.harness !== "grok" || s.grokMeterTimer || s.status === "exited") return;
+    if (s.harness !== "grok" || s.acp || s.grokMeterTimer || s.status === "exited") return;
     s.grokMeterTimer = setTimeout(() => {
       s.grokMeterTimer = null;
       if (!this.sessions.has(s.id) || s.status === "exited") return;

@@ -22,9 +22,15 @@ const GROK_TOOLS: Readonly<Record<string, string>> = {
  *  under `file_path` (Grok's `read_file` says `target_file`, its `list_dir` `target_directory`). */
 export function grokTool(name: string, input: unknown): { tool: string; input: Record<string, unknown> } {
   const args = input && typeof input === "object" && !Array.isArray(input) ? { ...(input as Record<string, unknown>) } : {};
+  if (name === "use_tool" && typeof args.tool_name === "string" && args.tool_name && args.tool_name !== "use_tool") {
+    return grokTool(args.tool_name, args.tool_input);
+  }
   const tool = GROK_TOOLS[name] ?? name;
-  if (tool === "Read" && typeof args.file_path !== "string" && typeof args.target_file === "string") args.file_path = args.target_file;
-  if (tool === "LS" && typeof args.path !== "string" && typeof args.target_directory === "string") args.path = args.target_directory;
+  if ((tool === "Read" || tool === "Edit" || tool === "Write") && typeof args.file_path !== "string" && typeof args.target_file === "string") args.file_path = args.target_file;
+  if ((tool === "LS" || tool === "Grep") && typeof args.path !== "string") {
+    const dir = typeof args.target_directory === "string" ? args.target_directory : typeof args.directory === "string" ? args.directory : undefined;
+    if (dir) args.path = dir;
+  }
   // What it sends a sub-agent to do is the sub-agent's name on the screens; Grok's are all of one kind unless it says.
   if (tool === "Task" && typeof args.subagent_type !== "string") args.subagent_type = "general-purpose";
   return { tool, input: args };
