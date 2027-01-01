@@ -3081,5 +3081,130 @@ describe("cross-node room federation & weak-network chaos (#6064)", () => {
       }
       lab.m.hostA.close();
     }
+
+    // 12. #8333 & #8335 regressions:
+    // (a) Old-peer mid-bind session swap (between / during-bind / lost-bind / unowned-swap) & Host-restart persistence:
+    //     old peer ignores `expectedSessionId` and omits `sessionId` from `/bind` reply; Host A MUST persist
+    //     `pendingSessionId`, block delivery & all 7 routes until peer proves new epoch active AND a fresh post-bind
+    //     `GET /terminals` confirms exact `agentSessionId === pendingSessionId`, while stable & lost-bind-stable recover!
+    for (const mode of ["stable", "between", "during-bind", "lost-bind", "lost-bind-stable", "unowned-swap", "host-restart-lost-bind"] as const) {
+      let nowMs = 1_000;
+      const lab = makeFollowLab({ now: () => nowMs });
+      const nodeId = lab.m.pair.peerBOnA.id;
+      const w = { agent: "codex", name: "worker", cwd: "/p", model: null, profile: null };
+      const room = lab.m.a.store.create({ name: `bind8333-${mode}` });
+      lab.terms.set("old", { agent: "codex", state: "idle", sessionId: "s1" });
+      const seat = await lab.m.hostA.seatRemoteMember(room.id, { nodeId, terminal: "old", was: w, sessionId: "s1" });
+      lab.terms.set("other", { agent: "codex", state: "idle", sessionId: "s2" });
+      const other = await lab.m.hostA.seatRemoteMember(room.id, { nodeId, terminal: "other", was: { ...w, name: "other" }, sessionId: "s2" });
+      await lab.m.hostA.unseatRemote(room.id, other.handle);
+      lab.terms.delete("other");
+      lab.terms.set("old", { agent: "codex", state: "exited", sessionId: "s1" });
+      lab.terms.set("mid", { agent: "codex", state: "idle", sessionId: "s3", resumedFrom: "s1", forked: false });
+
+      let swapped = false;
+      let earlyRpcStatus = 0;
+      const origA = lab.m.transportA.json;
+      lab.m.transportA.json = async (p, method, path, body, timeoutMs) => {
+        if (method === "GET" && path === "/terminals") {
+          return {
+            status: 200,
+            body: {
+              terminals: [...lab.terms.entries()].map(([id, t]) => ({
+                id, harness: t.agent ?? "codex", status: t.state, agentSessionId: t.sessionId,
+                resumedFrom: t.resumedFrom ?? null, forked: Boolean(t.forked), name: id, cwd: "/p",
+              })),
+            },
+          };
+        }
+        if (path === "/rooms/federation/bind") {
+          const payload = { ...((body ?? {}) as Record<string, unknown>) };
+          if (payload.terminal === "mid" && !swapped) {
+            swapped = true;
+            // Simulate old peer: ignores `expectedSessionId` and `priorSessionId`, omits `sessionId` in reply!
+            delete payload.expectedSessionId;
+            delete payload.priorSessionId;
+            if (mode === "between" || mode === "during-bind" || mode === "lost-bind" || mode === "host-restart-lost-bind") {
+              lab.terms.set("mid", { agent: "codex", state: "idle", sessionId: "s2", resumedFrom: "s1", forked: false });
+            } else if (mode === "unowned-swap") {
+              lab.terms.set("mid", { agent: "codex", state: "idle", sessionId: "s4", resumedFrom: "s1", forked: false });
+            }
+            const res = await origA(p, method, path, payload, timeoutMs);
+            if (mode === "during-bind") {
+              earlyRpcStatus = lab.m.hostA.handleRpc(lab.m.pair.callerBOnA, {
+                roomId: room.id, member: seat.member, leaseEpoch: 2, opId: "early-op", opSeq: 1, tool: "room_post", args: { text: "early" },
+              }).status;
+            }
+            if (mode === "lost-bind" || mode === "lost-bind-stable" || mode === "host-restart-lost-bind") {
+              throw new Error("dropped_bind_reply");
+            }
+            const stripped = { ...res.body };
+            delete stripped.sessionId;
+            return { ...res, body: stripped };
+          }
+        }
+        return origA(p, method, path, body, timeoutMs);
+      };
+
+      // Tick 1: old peer reports `old` exited (no followCapable)
+      lab.m.hostA.handleReconcile(lab.m.pair.callerBOnA, {
+        hbSeq: 10,
+        states: [{ roomId: room.id, member: seat.member, leaseEpoch: 1, state: "exited" }],
+      });
+      await new Promise<void>((r) => setImmediate(r));
+
+      if (mode === "during-bind") expect(earlyRpcStatus).toBe(409);
+
+      // Verify persisted `pendingSessionId` survives RoomStore reload (Host restart) on lost-bind!
+      if (mode === "host-restart-lost-bind") {
+        const reloaded = new RoomStore(lab.m.a.home).get(room.id).seats.find((s) => s.member === seat.member)!;
+        expect(reloaded.remote?.pendingSessionId).toBe("s3");
+        expect(reloaded.remote?.sessionId).toBeUndefined();
+      }
+
+      // Tick 2: old peer reports epoch 2 active (no followCapable, no sessionId) -> Host verifies via fresh GET /terminals
+      nowMs += 30_000;
+      lab.m.hostA.handleReconcile(lab.m.pair.callerBOnA, {
+        hbSeq: 11,
+        states: [{ roomId: room.id, member: seat.member, leaseEpoch: 2, state: "idle" }],
+      });
+      await new Promise<void>((r) => setImmediate(r));
+
+      const cur = lab.m.a.store.remoteSeats(room.id).find((x) => x.seat.member === seat.member)!.seat;
+      const shouldAllow = mode === "stable" || mode === "lost-bind-stable";
+      lab.m.a.store.post(room.id, { from: "you", text: `@${seat.handle} verify-8333` });
+      await lab.m.hostA.deliverSeatOnce(room.id, seat.member, cur.remote.leaseEpoch);
+      const rpcRes = lab.m.hostA.handleRpc(lab.m.pair.callerBOnA, {
+        roomId: room.id, member: seat.member, leaseEpoch: cur.remote.leaseEpoch, opId: "rpc-8333", opSeq: 2, tool: "room_post", args: { text: "post" },
+      });
+      expect(rpcRes.status).toBe(shouldAllow ? 200 : 409);
+      if (shouldAllow) {
+        expect(cur.remote).toMatchObject({ terminal: "mid", leaseEpoch: 2, sessionId: "s3" });
+        expect(cur.remote.pendingSessionId).toBeUndefined();
+      } else {
+        expect(cur.remote.sessionId).toBeUndefined();
+        expect(cur.remote.pendingSessionId).toBe("s3");
+      }
+      lab.m.hostA.close();
+    }
+
+    // (b) #8335: `onSessionReidentified` freezes ALL pending-approval bindings (both `priorSessionId`-only and observed `sessionId`),
+    //     while still updating confirmed bindings!
+    {
+      const lab = makeFollowLab();
+      const nodeId = lab.m.pair.peerBOnA.id;
+      const w = { agent: "codex", name: "worker", cwd: "/p", model: null, profile: null };
+      const room = lab.m.a.store.create({ name: "reid8335" });
+      lab.terms.set("old", { agent: "codex", state: "idle", sessionId: "s1" });
+      await lab.m.hostA.seatRemoteMember(room.id, { nodeId, terminal: "old", was: w });
+      lab.terms.delete("old");
+      lab.terms.set("new", { agent: "codex", state: "idle", sessionId: null, resumedFrom: "s1", forked: false });
+      await lab.peer.reconcileWithHost(lab.m.pair.peerAOnB);
+      expect(lab.peer.listBindings("new")[0]).toMatchObject({ priorSessionId: "s1", sessionPendingHostApproval: true });
+      lab.peer.onSessionReidentified("codex", "s1", "s-rewritten");
+      lab.restartPeer();
+      expect(lab.peer.listBindings("new")[0]).toMatchObject({ priorSessionId: "s1", sessionPendingHostApproval: true });
+      lab.m.hostA.close();
+    }
   });
 });

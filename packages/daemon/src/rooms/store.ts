@@ -147,6 +147,9 @@ export type SeatRemote = {
   readonly sessionId?: string;
   /** Unpinned follow-only fallback when rebound via `resumedFrom` before the new terminal reports its own `sessionId` (#8309). */
   readonly priorSessionId?: string;
+  /** Expected `sessionId` for a Host-initiated old-peer fallback rebind that must be confirmed after the peer accepts
+   *  the new `leaseEpoch` via a fresh `GET /terminals` check before delivery or RPC is permitted (#8333). */
+  readonly pendingSessionId?: string;
 };
 
 export type SeatImported = { readonly node: string; readonly at: number; readonly avatar?: Avatar };
@@ -1400,7 +1403,7 @@ export class RoomStore {
    *  switches profiles on the peer or remote session following detects a resumed terminal; #6229, #8300): bumps
    *  `leaseEpoch`, cancels prior-lease pending deliveries, carries custom avatar & terminal stage entries, and resets
    *  in-flight `delivered`/`ended` receipts to `sent`. */
-  rebindRemote(id: string, handle: string, o: { readonly terminal: string; readonly was: SeatWas; readonly sessionId?: string | null; readonly priorSessionId?: string | null }): { readonly seat: Seat & { readonly remote: SeatRemote }; readonly prevTerminal: string; readonly prevLeaseEpoch: number } {
+  rebindRemote(id: string, handle: string, o: { readonly terminal: string; readonly was: SeatWas; readonly sessionId?: string | null; readonly priorSessionId?: string | null; readonly pendingSessionId?: string | null }): { readonly seat: Seat & { readonly remote: SeatRemote }; readonly prevTerminal: string; readonly prevLeaseEpoch: number } {
     const room = this.get(id);
     const seat = this.seatOf(room, handle);
     if (seat.kind === "user" || !seat.remote) throw new RoomError(400, "不是远端节点成员");
@@ -1412,13 +1415,15 @@ export class RoomStore {
     const prevLeaseEpoch = seat.remote.leaseEpoch;
     const nextSid = o.sessionId === undefined ? seat.remote.sessionId : (o.sessionId || undefined);
     const nextPrior = nextSid ? undefined : (o.priorSessionId === undefined ? seat.remote.priorSessionId : (o.priorSessionId || undefined));
-    const { sessionId: _prevSid, priorSessionId: _prevPrior, ...baseRemote } = seat.remote;
+    const nextPending = nextSid ? undefined : (o.pendingSessionId === undefined ? seat.remote.pendingSessionId : (o.pendingSessionId || undefined));
+    const { sessionId: _prevSid, priorSessionId: _prevPrior, pendingSessionId: _prevPending, ...baseRemote } = seat.remote;
     const nextRemote: SeatRemote = {
       ...baseRemote,
       terminal: o.terminal,
       leaseEpoch: prevLeaseEpoch + 1,
       ...(nextSid ? { sessionId: nextSid } : {}),
       ...(nextPrior ? { priorSessionId: nextPrior } : {}),
+      ...(nextPending ? { pendingSessionId: nextPending } : {}),
     };
     if (prevTerminal !== o.terminal) {
       const oldAvatar = this.db.avatar(`r:${seat.remote.peerFingerprint}:${prevTerminal}`);
@@ -1457,9 +1462,9 @@ export class RoomStore {
     if (expected && (seat.member !== expected.member || seat.remote.leaseEpoch !== expected.leaseEpoch)) return;
     const nextWas: SeatWas | undefined = seat.was ? { ...seat.was, ...patch } : undefined;
     const wasChanged = Boolean(nextWas && JSON.stringify(seat.was) !== JSON.stringify(nextWas));
-    const sidChanged = Boolean(sessionId && (seat.remote.sessionId !== sessionId || seat.remote.priorSessionId !== undefined));
+    const sidChanged = Boolean(sessionId && (seat.remote.sessionId !== sessionId || seat.remote.priorSessionId !== undefined || seat.remote.pendingSessionId !== undefined));
     if (!wasChanged && !sidChanged) return;
-    const { priorSessionId: _oldPrior, ...baseRemote } = seat.remote;
+    const { priorSessionId: _oldPrior, pendingSessionId: _oldPending, ...baseRemote } = seat.remote;
     const nextSeat: Seat = {
       ...seat,
       ...(wasChanged && nextWas ? { was: nextWas } : {}),
@@ -2618,6 +2623,7 @@ function seatFrom(v: unknown): Seat | null {
       nodeId: rm.nodeId, nodeName: rm.nodeName, terminal: rm.terminal, peerFingerprint: rm.peerFingerprint, leaseEpoch: Math.floor(rm.leaseEpoch),
       ...(str(rm.sessionId) && rm.sessionId ? { sessionId: rm.sessionId } : {}),
       ...(!(str(rm.sessionId) && rm.sessionId) && str(rm.priorSessionId) && rm.priorSessionId ? { priorSessionId: rm.priorSessionId } : {}),
+      ...(!(str(rm.sessionId) && rm.sessionId) && str(rm.pendingSessionId) && rm.pendingSessionId ? { pendingSessionId: rm.pendingSessionId } : {}),
     }
     : undefined;
   return {
