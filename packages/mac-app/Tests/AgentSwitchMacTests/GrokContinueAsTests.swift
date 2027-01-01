@@ -33,6 +33,13 @@ final class GrokContinueAsTests: XCTestCase {
         // #8203: TerminalRewind and AcpRow must remain untouched for grok.
         XCTAssertFalse(TerminalRewind.agents.contains("grok"))
         XCTAssertFalse(AcpRow.agents.contains("grok"))
+
+        // #8221: Last Turn Changes supports claude-code, codex, and grok (agy/opencode/pi excluded).
+        XCTAssertEqual(TerminalRecordPane.changesAgents, ["claude-code", "codex", "grok"])
+        XCTAssertTrue(TerminalRecordPane.changesAgents.contains("grok"))
+        XCTAssertFalse(TerminalRecordPane.changesAgents.contains("agy"))
+        XCTAssertFalse(TerminalRecordPane.changesAgents.contains("opencode"))
+        XCTAssertFalse(TerminalRecordPane.changesAgents.contains("pi"))
     }
 
     func testGrokContinueAsBatchSingleAndRoomLocalAndRemoteSeats() async throws {
@@ -95,6 +102,10 @@ final class GrokContinueAsTests: XCTestCase {
                 return (200, remoteModelsJSON)
             case ("GET", "/rooms/r1/seats/grok-peer/profiles"):
                 return (200, profilesJSON)
+            case ("GET", "/sessions/grok/s-grok/changes"):
+                return (200, #"{"files":[{"path":"src/app.ts","added":4,"removed":1,"hunks":[{"header":"@@ -1,1 +1,4 @@","lines":["+hello"]}]}]}"#)
+            case ("GET", "/sessions/grok/s-grok/subagents/sub-1/changes"):
+                return (200, #"{"files":[{"path":"src/sub.ts","added":2,"removed":0,"hunks":[]}]}"#)
             default:
                 return (200, "{}")
             }
@@ -178,5 +189,11 @@ final class GrokContinueAsTests: XCTestCase {
         }
         let remoteSeat = try XCTUnwrap(rm.room?.seat("grok-peer"))
         XCTAssertEqual(rm.remoteContinueChoices(for: remoteSeat).map(\.id), ["p2"])
+
+        // 5) Grok sessionChanges & subagentChanges routes decode FileDiff cleanly (#8221).
+        let sessionDiffs = try await client.sessionChanges(harness: "grok", id: "s-grok", work: nil)
+        XCTAssertEqual(sessionDiffs.map(\.path), ["src/app.ts"])
+        let subDiffs = try await client.subagentChanges(harness: "grok", id: "s-grok", subId: "sub-1", work: nil)
+        XCTAssertEqual(subDiffs.map(\.path), ["src/sub.ts"])
     }
 }

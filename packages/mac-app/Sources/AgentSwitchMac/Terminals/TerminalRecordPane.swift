@@ -9,6 +9,9 @@ import SwiftUI
 // phone meanwhile. It takes the system's light or dark (the terminal view is always dark).
 
 struct TerminalRecordPane: View {
+    /// Agents whose daemon `changes()` / `subagentChanges()` endpoints expose per-turn file diffs (`#8221`).
+    static let changesAgents: Set<String> = ["claude-code", "codex", "grok"]
+
     let state: TerminalPaneState
     let model: TerminalsModel
     let focused: Bool
@@ -985,7 +988,7 @@ private struct ReadOnlyRecordDock: View {
         }
         .contextMenu {
             Button(record.verbose ? "Transcript: Normal" : "Transcript: Verbose") { record.verbose.toggle() }
-            if record.hasSession, record.agent == "claude-code" || record.agent == "codex" { Button("Changes of the Last Turn", action: lastTurnChanges) }
+            if record.hasSession, TerminalRecordPane.changesAgents.contains(record.agent) { Button("Changes of the Last Turn", action: lastTurnChanges) }
             Button(sideShown ? "Hide Side Pane" : "Show Side Pane") { sideShown.toggle() }
         }
     }
@@ -1170,7 +1173,7 @@ private struct RecordDock: View {
                 Divider()
             }
             Button(record.verbose ? "Transcript: Normal" : "Transcript: Verbose") { record.verbose.toggle() }
-            if record.hasSession, record.agent == "claude-code" || record.agent == "codex" { Button("Changes of the Last Turn", action: lastTurnChanges) }
+            if record.hasSession, TerminalRecordPane.changesAgents.contains(record.agent) { Button("Changes of the Last Turn", action: lastTurnChanges) }
             Button(sideShown ? "Hide Side Pane" : "Show Side Pane") { sideShown.toggle() }
         }
     }
