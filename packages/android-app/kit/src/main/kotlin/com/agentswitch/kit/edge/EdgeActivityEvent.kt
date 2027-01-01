@@ -324,7 +324,7 @@ class EdgeActivityPillController(
             val jobLogStatus = EdgeActivityLogController.toLogStatus(outcome)
             val jobTag = safeBlockTag(outcome, errorCode)
 
-            // Update or record per-job desensitized command entry for the expanded card (#8474, #8477).
+            // Update or record per-job desensitized command entry for the expanded card (#8474, #8477, #8488).
             if (active != null) {
                 val idx = burstItems.indexOfFirst { it.id == active.itemId }
                 if (idx >= 0) {
@@ -334,6 +334,21 @@ class EdgeActivityPillController(
                         durationMs = jobDurMs,
                         blockTag = jobTag,
                     )
+                } else {
+                    // Slow job evicted past the 8-item display window -> re-insert at top on completion so red errors
+                    // are always visible inside the expanded card (#8488 ③).
+                    burstItems.addFirst(
+                        EdgeActivityPillItem(
+                            id = active.itemId,
+                            capabilityShort = jobCapShort,
+                            commandSummary = jobSummary,
+                            status = jobLogStatus,
+                            startedAtMs = active.startedAtMs,
+                            durationMs = jobDurMs,
+                            blockTag = jobTag,
+                        ),
+                    )
+                    trimBurstItemsLocked()
                 }
             } else {
                 burstItems.addFirst(

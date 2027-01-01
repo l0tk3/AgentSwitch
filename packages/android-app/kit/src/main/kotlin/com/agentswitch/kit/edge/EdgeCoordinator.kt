@@ -3073,7 +3073,7 @@ class EdgeCoordinator(
             capabilityId = job.capabilityId,
             targetOrigin = snapshot.targetOrigin ?: job.targetOrigin,
             method = stringParam(params, "method") ?: job.method,
-            relativePath = stringParam(params, "path") ?: job.canonicalActionPath,
+            relativePath = stringParam(params, "path"),
             params = params,
             validated = true,
         )

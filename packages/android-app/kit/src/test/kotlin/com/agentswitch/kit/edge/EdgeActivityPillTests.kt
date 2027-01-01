@@ -526,6 +526,15 @@ class EdgeActivityPillTests {
         assertEquals("edge", EdgeActivityCommandSummary.build("mobile.net.path?key=MARK8477", targetOrigin = "https://1.1.1.1"))
         assertEquals("edge", EdgeActivityCommandSummary.sanitizeForDisplay("mobile.net.path?key=MARK8477", "GET https://1.1.1.1/ok"))
         assertEquals("net.dns", EdgeActivityCommandSummary.sanitizeForDisplay(EdgeCapabilities.MOBILE_NET_DNS, "DNS A a.com?k=SECRET @ 1.1.1.1"))
+        // Strict DNS reparse rejects invalid record types & non-hostname targets (#8488 ②)
+        assertEquals("net.dns", EdgeActivityCommandSummary.sanitizeForDisplay(EdgeCapabilities.MOBILE_NET_DNS, "DNS EVIL https://10.0.0.1/secret_MARK"))
+        assertEquals("net.dns", EdgeActivityCommandSummary.sanitizeForDisplay(EdgeCapabilities.MOBILE_NET_DNS, "DNS A bad/path/SECRET @ 223.5.5.5"))
+        assertEquals("DNS A,AAAA example.com @ 223.5.5.5", EdgeActivityCommandSummary.sanitizeForDisplay(EdgeCapabilities.MOBILE_NET_DNS, "DNS a,aaaa Example.COM @ 223.5.5.5"))
+        // Omitted HTTP params.path defaults cleanly to "/" (never leaks canonicalActionPath like /mobile.net.http, #8488 ①)
+        assertEquals(
+            "GET https://1.1.1.1/",
+            EdgeActivityCommandSummary.build(EdgeCapabilities.MOBILE_NET_HTTP, targetOrigin = "https://1.1.1.1", method = "GET", relativePath = null),
+        )
         assertEquals("GET https://1.1.1.1/trace", EdgeActivityCommandSummary.sanitizeForDisplay(EdgeCapabilities.MOBILE_NET_HTTP, "GET https://u:p@1.1.1.1/trace%3Fsecret=1\nEvil"))
     }
 
@@ -607,6 +616,21 @@ class EdgeActivityPillTests {
             ctrl.setExpanded(true)
             ctrl.reset()
             assertNull(ctrl.state)
+
+            // 5) Slow job evicted past MAX_BATCH_ITEMS (8) re-inserts at top when it finishes BLOCKED so expanded card never shows 8 green rows under red header (#8488 ③)
+            ctrl.onStarted("slow-http", EdgeCapabilities.MOBILE_NET_HTTP, "Mac mini", atMs = 140_000L, commandSummary = "GET https://1.1.1.1/slow")
+            for (i in 1..8) {
+                ctrl.onStarted("fast-$i", EdgeCapabilities.MOBILE_NET_PATH, "Mac mini", atMs = 140_000L + i * 10L, commandSummary = "PATH")
+                ctrl.onFinished("fast-$i", EdgeCapabilities.MOBILE_NET_PATH, EdgeActivityOutcome.SUCCEEDED, atMs = 140_005L + i * 10L)
+            }
+            ctrl.onFinished("slow-http", EdgeCapabilities.MOBILE_NET_HTTP, EdgeActivityOutcome.BLOCKED, EdgeErrorCode.EDGE_SSRF_BLOCKED.wire, atMs = 141_500L)
+            val evictedBad = assertNotNull(ctrl.state)
+            assertEquals(EdgePillPhase.BLOCKED, evictedBad.phase)
+            assertEquals(EdgeActivityPillController.MAX_BATCH_ITEMS, evictedBad.batchItems.size)
+            assertEquals("GET https://1.1.1.1/slow", evictedBad.batchItems.first().commandSummary)
+            assertEquals(EdgeActivityLogStatus.BLOCKED, evictedBad.batchItems.first().status)
+            assertEquals("SSRF", evictedBad.batchItems.first().blockTag)
+            ctrl.reset()
         } finally {
             scope.cancel()
         }

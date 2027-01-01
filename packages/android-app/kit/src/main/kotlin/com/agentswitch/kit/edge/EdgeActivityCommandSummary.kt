@@ -80,19 +80,7 @@ object EdgeActivityCommandSummary {
         return when (cap) {
             EdgeCapabilities.MOBILE_NET_HTTP -> reparseHttpSummary(raw) ?: fallback
             EdgeCapabilities.MOBILE_NET_DIAG -> reparseDiagSummary(raw) ?: fallback
-            EdgeCapabilities.MOBILE_NET_DNS -> {
-                if (!raw.startsWith("DNS ")) return fallback
-                val parts = raw.split(" @ ")
-                if (parts.size > 2) return fallback
-                if (parts.size == 2) {
-                    val normIp = EdgeSsrfGuard.normalizeIp(parts[1].trim())?.ip ?: return fallback
-                    if ('@' in parts[0]) return fallback
-                    clampSingleLine("${parts[0].trim()} @ $normIp")
-                } else {
-                    if ('@' in raw) return fallback
-                    clampSingleLine(raw)
-                }
-            }
+            EdgeCapabilities.MOBILE_NET_DNS -> reparseDnsSummary(raw) ?: fallback
             EdgeCapabilities.MOBILE_NET_TCP -> {
                 if ('@' in raw) return fallback
                 val prefix = when {
@@ -154,6 +142,34 @@ object EdgeActivityCommandSummary {
         if (!firstLine.startsWith("DIAG ")) return null
         val origin = sanitizeHttpOrigin(firstLine.substring(5).trim()) ?: return null
         return "DIAG $origin"
+    }
+
+    private fun reparseDnsSummary(raw: String): String? {
+        val firstLine = raw.substringBefore('\n').substringBefore('\r').trim()
+        if (!firstLine.startsWith("DNS ")) return null
+        val body = firstLine.substring(4).trim()
+        val parts = body.split(" @ ")
+        if (parts.size > 2) return null
+        val normServer = if (parts.size == 2) {
+            EdgeSsrfGuard.normalizeIp(parts[1].trim())?.ip ?: return null
+        } else {
+            null
+        }
+        val left = parts[0].trim()
+        if ('@' in left) return null
+        val tokens = left.split(' ').filter { it.isNotEmpty() }
+        if (tokens.size != 2) return null
+        val rawTypes = tokens[0].split(',')
+        if (rawTypes.isEmpty() || rawTypes.size > 3) return null
+        val validTypes = ArrayList<String>(rawTypes.size)
+        for (t in rawTypes) {
+            val upper = t.trim().uppercase()
+            if (upper !in ALLOWED_DNS_TYPES) return null
+            if (upper !in validTypes) validTypes.add(upper)
+        }
+        val validName = sanitizeDnsName(tokens[1]) ?: return null
+        val typesStr = validTypes.joinToString(",")
+        return if (normServer != null) "DNS $typesStr $validName @ $normServer" else "DNS $typesStr $validName"
     }
 
     private fun buildDnsSummary(params: JsonObject?): String? {
