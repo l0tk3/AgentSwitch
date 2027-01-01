@@ -1158,7 +1158,344 @@ final class EdgeHotspotCellularTests: XCTestCase {
         XCTAssertTrue(lockedTunnels.isEmpty)
     }
 
-    // MARK: - 9. `edge_wifi_unavailable` Display Copy & Wire Code Parity
+    // MARK: - 9. Raw Upstream Provenance Separation (`#8560`, `#8561`, `#8562`) & Banner Revocation
+
+    func testRawUpstreamProvenanceSeparatedFromOfflineEn0AndHotspotAcrossAllPrimitivesAndTunnel() async throws {
+        let offlineEn0 = try XCTUnwrap(EdgeSSRF.extractWifiInterfaceInfo(from: [
+            EdgeRawInterfaceRecord(name: "en0", isUp: true, isRunning: true, isLoopback: false,
+                                   family: 4, address: "192.168.50.12", prefixLength: 24),
+            EdgeRawInterfaceRecord(name: "utun4", isUp: true, isRunning: true, isLoopback: false,
+                                   isPointToPoint: true, family: 4, address: "10.8.0.2", prefixLength: 24),
+        ], hasWifiPath: false, hasOtherInterface: true))
+
+        // Case A: VPN-only raw upstream (`["other"]`) + offline `en0` + `hotspot`
+        var tracker = EdgeNetworkTopologyTracker()
+        let vpnSnap = tracker.applyPathTransition(
+            status: "satisfied",
+            rawTypes: ["other"],
+            hasWifiPath: false,
+            hasOtherPath: true,
+            isExpensive: false,
+            isConstrained: false,
+            supportsIPv4: true,
+            supportsIPv6: false,
+            wifi: offlineEn0,
+            hotspot: sampleHotspot,
+            backhaulReady: .ready,
+            localNetworkPermission: .granted,
+            nowMs: 1_000,
+            makeEpoch: { "net-vpn-offline" }
+        )
+        XCTAssertEqual(vpnSnap.upstreamInterfaceTypes, ["other"])
+        XCTAssertTrue(vpnSnap.interfaceTypes.contains("wifi"))
+        XCTAssertTrue(vpnSnap.interfaceTypes.contains("hotspot"))
+        XCTAssertTrue(vpnSnap.isVpnOnlyUpstream)
+        XCTAssertFalse(vpnSnap.hasVerifiedNonVpnUpstream)
+
+        // Switching raw upstream from `["other"]` to `["wifi", "other"]` with identical offline `en0` MUST rotate epoch
+        let upgradedSnap = tracker.applyPathTransition(
+            status: "satisfied",
+            rawTypes: ["wifi", "other"],
+            hasWifiPath: true,
+            hasOtherPath: true,
+            isExpensive: false,
+            isConstrained: false,
+            supportsIPv4: true,
+            supportsIPv6: false,
+            wifi: offlineEn0,
+            hotspot: sampleHotspot,
+            backhaulReady: .ready,
+            localNetworkPermission: .granted,
+            nowMs: 2_000,
+            makeEpoch: { "net-wifi-upgraded" }
+        )
+        XCTAssertEqual(upgradedSnap.upstreamInterfaceTypes, ["wifi", "other"])
+        XCTAssertFalse(upgradedSnap.isVpnOnlyUpstream)
+        XCTAssertTrue(upgradedSnap.hasVerifiedNonVpnUpstream)
+        XCTAssertNotEqual(upgradedSnap.networkEpoch, vpnSnap.networkEpoch)
+
+        // Under VPN-only upstream + offline `en0` + `hotspot`:
+        // 1) Public `tcp_batch` blocked with `.edgeVpnLockdown` (0 virtual dials)
+        // 2) Public `http`/`diag`/`tcp`/`udp`/`dns` (explicit public server) blocked with `.edgeVpnLockdown`
+        // 3) Default `dns` NEVER invokes `systemDnsServers()`
+        // 4) Private offline `en0` AND private hotspot `tcp_batch` remain usable with explicit bindings
+        let vpnDials = LockedBox<[EdgeFieldDialBinding]>([])
+        let vpnDnsReads = LockedBox<Int>(0)
+        let vpnClient = EdgeFieldClient(testTcpBatchProbeOverride: { target, binding, _ in
+            vpnDials.withLock { $0.append(binding) }
+            return EdgeTcpBatchItemResult(ip: target.ip, port: target.port, status: "open", rttMs: 1, bannerBase64: nil, tlsIdentity: nil)
+        })
+        let vpnExec = DefaultEdgeCapabilityExecutor(
+            pathProvider: { vpnSnap },
+            fieldClient: vpnClient,
+            localInterfaceIps: { [] },
+            publicEgressController: EdgePublicEgressController(enabled: true),
+            systemDnsServers: {
+                vpnDnsReads.withLock { $0 += 1 }
+                return ["1.1.1.1"]
+            }
+        )
+
+        do {
+            _ = try await vpnExec.execute(EdgeExecutionContext(
+                jobId: "vpn-pub-batch", capabilityId: EdgeMobileCapabilities.tcpBatchId,
+                targetOrigin: nil, targetIdentity: nil, credentialRef: "none", credentialVersion: "none",
+                allowApprovedPrivate: true,
+                params: ["targets": .array([.object(["ip": .string("1.1.1.1"), "port": .int(443)])])],
+                networkEpoch: "net-vpn-offline"
+            ), onStep: { _ in })
+            XCTFail("Expected edge_vpn_lockdown for public tcp_batch")
+        } catch let err as EdgeFailure {
+            XCTAssertEqual(err.code, .edgeVpnLockdown)
+        }
+        XCTAssertTrue(vpnDials.withLock { $0.isEmpty })
+
+        for (cap, target, params) in [
+            (EdgeMobileCapabilities.httpId, "https://1.1.1.1:443", ["method": EdgeJSONValue.string("GET"), "path": .string("/")]),
+            (EdgeMobileCapabilities.diagId, "https://1.1.1.1:443", [:]),
+            (EdgeMobileCapabilities.tcpId, "1.1.1.1:443", [:]),
+            (EdgeMobileCapabilities.udpId, "1.1.1.1:53", ["payloadBase64": .string(Data("hi".utf8).base64EncodedString())]),
+            (EdgeMobileCapabilities.dnsId, nil as String?, ["name": .string("example.com"), "server": .string("1.1.1.1")]),
+        ] as [(String, String?, [String: EdgeJSONValue])] {
+            do {
+                _ = try await vpnExec.execute(EdgeExecutionContext(
+                    jobId: "vpn-pub-\(cap)", capabilityId: cap,
+                    targetOrigin: target, targetIdentity: nil, credentialRef: "none", credentialVersion: "none",
+                    allowApprovedPrivate: true, params: params, timeoutSec: 5, networkEpoch: "net-vpn-offline"
+                ), onStep: { _ in })
+                XCTFail("Expected edge_vpn_lockdown for public \(cap)")
+            } catch let err as EdgeFailure {
+                XCTAssertEqual(err.code, .edgeVpnLockdown, "cap=\(cap)")
+            }
+        }
+
+        do {
+            _ = try await vpnExec.execute(EdgeExecutionContext(
+                jobId: "vpn-def-dns", capabilityId: EdgeMobileCapabilities.dnsId,
+                targetOrigin: nil, targetIdentity: nil, credentialRef: "none", credentialVersion: "none",
+                allowApprovedPrivate: true, params: ["name": .string("example.com")], networkEpoch: "net-vpn-offline"
+            ), onStep: { _ in })
+            XCTFail("Expected no usable DNS under VPN-only upstream")
+        } catch {}
+        XCTAssertEqual(vpnDnsReads.withLock { $0 }, 0)
+
+        // Private offline `en0` AND private hotspot probes still dial explicit LAN bindings
+        _ = try await vpnExec.execute(EdgeExecutionContext(
+            jobId: "vpn-priv-batch", capabilityId: EdgeMobileCapabilities.tcpBatchId,
+            targetOrigin: nil, targetIdentity: nil, credentialRef: "none", credentialVersion: "none",
+            allowApprovedPrivate: true,
+            params: ["targets": .array([
+                .object(["ip": .string("192.168.50.20"), "port": .int(443)]),
+                .object(["ip": .string("172.20.10.2"), "port": .int(22)]),
+            ])],
+            networkEpoch: "net-vpn-offline"
+        ), onStep: { _ in })
+        XCTAssertEqual(
+            Set(vpnDials.withLock { $0 }.map { "\($0)" }),
+            Set(["\(EdgeFieldDialBinding.wifi(localIp: "192.168.50.12"))", "\(EdgeFieldDialBinding.hotspot(localIp: "172.20.10.1"))"])
+        )
+
+        // Case B: Unverified / offline-only LAN (`rawTypes: []`, `status: "unsatisfied"`) + offline `en0` + `hotspot`
+        var offlineTracker = EdgeNetworkTopologyTracker()
+        let noUpstreamSnap = offlineTracker.applyPathTransition(
+            status: "unsatisfied",
+            rawTypes: [],
+            hasWifiPath: false,
+            hasOtherPath: false,
+            isExpensive: false,
+            isConstrained: false,
+            supportsIPv4: false,
+            supportsIPv6: false,
+            wifi: offlineEn0,
+            hotspot: sampleHotspot,
+            backhaulReady: .ready,
+            localNetworkPermission: .granted,
+            nowMs: 3_000,
+            makeEpoch: { "net-lan-only" }
+        )
+        XCTAssertEqual(noUpstreamSnap.upstreamInterfaceTypes, [])
+        XCTAssertFalse(noUpstreamSnap.isVpnOnlyUpstream)
+        XCTAssertFalse(noUpstreamSnap.hasVerifiedNonVpnUpstream)
+
+        let offlineDials = LockedBox<[EdgeFieldDialBinding]>([])
+        let offlineDnsReads = LockedBox<Int>(0)
+        let offlineExec = DefaultEdgeCapabilityExecutor(
+            pathProvider: { noUpstreamSnap },
+            fieldClient: EdgeFieldClient(testTcpBatchProbeOverride: { target, binding, _ in
+                offlineDials.withLock { $0.append(binding) }
+                return EdgeTcpBatchItemResult(ip: target.ip, port: target.port, status: "open", rttMs: 1, bannerBase64: nil, tlsIdentity: nil)
+            }),
+            localInterfaceIps: { [] },
+            publicEgressController: EdgePublicEgressController(enabled: true),
+            systemDnsServers: {
+                offlineDnsReads.withLock { $0 += 1 }
+                return ["1.1.1.1"]
+            }
+        )
+
+        for (cap, target, params) in [
+            (EdgeMobileCapabilities.tcpBatchId, nil as String?, ["targets": EdgeJSONValue.array([.object(["ip": .string("1.1.1.1"), "port": .int(443)])])]),
+            (EdgeMobileCapabilities.httpId, "https://1.1.1.1:443", ["method": .string("GET"), "path": .string("/")]),
+            (EdgeMobileCapabilities.diagId, "https://1.1.1.1:443", [:]),
+            (EdgeMobileCapabilities.tcpId, "1.1.1.1:443", [:]),
+            (EdgeMobileCapabilities.udpId, "1.1.1.1:53", ["payloadBase64": .string(Data("hi".utf8).base64EncodedString())]),
+            (EdgeMobileCapabilities.dnsId, nil, ["name": .string("example.com"), "server": .string("1.1.1.1")]),
+        ] as [(String, String?, [String: EdgeJSONValue])] {
+            do {
+                _ = try await offlineExec.execute(EdgeExecutionContext(
+                    jobId: "offline-pub-\(cap)", capabilityId: cap,
+                    targetOrigin: target, targetIdentity: nil, credentialRef: "none", credentialVersion: "none",
+                    allowApprovedPrivate: true, params: params, timeoutSec: 5, networkEpoch: "net-lan-only"
+                ), onStep: { _ in })
+                XCTFail("Expected edge_wifi_unavailable for public \(cap) without verified non-VPN upstream")
+            } catch let err as EdgeFailure {
+                XCTAssertEqual(err.code, .edgeWifiUnavailable, "cap=\(cap)")
+            }
+        }
+        do {
+            _ = try await offlineExec.execute(EdgeExecutionContext(
+                jobId: "offline-def-dns", capabilityId: EdgeMobileCapabilities.dnsId,
+                targetOrigin: nil, targetIdentity: nil, credentialRef: "none", credentialVersion: "none",
+                allowApprovedPrivate: true, params: ["name": .string("example.com")], networkEpoch: "net-lan-only"
+            ), onStep: { _ in })
+            XCTFail("Expected no usable DNS without verified non-VPN upstream")
+        } catch {}
+        XCTAssertEqual(offlineDnsReads.withLock { $0 }, 0)
+        XCTAssertTrue(offlineDials.withLock { $0.isEmpty })
+
+        // Private offline `en0` still works when no public upstream exists
+        _ = try await offlineExec.execute(EdgeExecutionContext(
+            jobId: "offline-priv-en0", capabilityId: EdgeMobileCapabilities.tcpBatchId,
+            targetOrigin: nil, targetIdentity: nil, credentialRef: "none", credentialVersion: "none",
+            allowApprovedPrivate: true,
+            params: ["targets": .array([.object(["ip": .string("192.168.50.20"), "port": .int(80)])])],
+            networkEpoch: "net-lan-only"
+        ), onStep: { _ in })
+        XCTAssertEqual(offlineDials.withLock { $0 }, [.wifi(localIp: "192.168.50.12")])
+
+        // Tunnel manager enforces `hasVerifiedNonVpnUpstream == false`: rejects `lan_and_public` opt-in while allowing `lan_only`
+        let api = HotspotMockTunnelAPI()
+        let mgr = EdgeTunnelManager(
+            deviceId: "dev-offline-en0",
+            api: api,
+            gate: EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true),
+            localNetwork: .granted,
+            networkEpoch: "net-lan-only",
+            wifiInfo: offlineEn0,
+            hotspotInfo: sampleHotspot,
+            vpnLockdown: noUpstreamSnap.isVpnLockdown,
+            vpnOnlyUpstream: noUpstreamSnap.isVpnOnlyUpstream,
+            hasVerifiedNonVpnUpstream: noUpstreamSnap.hasVerifiedNonVpnUpstream,
+            pairingEpoch: "pe-1",
+            allowPublicEgress: true,
+            dialer: HotspotRecordingDialer(),
+            localInterfaceIps: { [] },
+            bootMonoMs: { 10_000 },
+            wallNowMs: { 1_700_000_000_000 }
+        )
+        let req = EdgeTunnelOpenRequest(
+            tunnelId: "t-offline-1", deviceId: "dev-offline-en0", pairingEpoch: "pe-1",
+            networkEpoch: "net-lan-only", requesterName: "Mac", requesterLabel: "term",
+            ttlSec: 300, idleTimeoutSec: 120, expiresAt: 1_700_000_060_000
+        )
+        await mgr.handleOpenRequested(req)
+        do {
+            try await mgr.approve(tunnelId: "t-offline-1", allowPublicEgress: true, expectedPublicEgressEpoch: 0)
+            XCTFail("Expected edge_wifi_unavailable when opting into public egress without verified upstream")
+        } catch let err as EdgeFailure {
+            XCTAssertEqual(err.code, .edgeWifiUnavailable)
+        }
+        try await mgr.approve(tunnelId: "t-offline-1", allowPublicEgress: false)
+        let active = await mgr.currentSnapshot.activeTunnels
+        XCTAssertEqual(active.count, 1)
+        XCTAssertEqual(active.first?.egressMode, .lanOnly)
+    }
+
+    func testTcpBatchBannerRevocationReturnsBlockedWithoutThrowingCancellationError() async throws {
+        // Ephemeral local loopback listener that accepts TCP without writing banner bytes so `receiveChunk` blocks
+        // until `publicEgressController.setEnabled(false)` cancels the connection (`#8562 ②`).
+        let listenerQueue = DispatchQueue(label: "test.banner.revoke.listener")
+        let params = NWParameters.tcp
+        params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
+        let listener = try NWListener(using: params)
+        let acceptedBox = LockedBox<(accepted: Bool, waiter: CheckedContinuation<Void, Never>?, conns: [NWConnection])>((false, nil, []))
+        let readyPort: UInt16 = try await withCheckedThrowingContinuation { cont in
+            let done = LockedBox(false)
+            listener.stateUpdateHandler = { state in
+                switch state {
+                case .ready:
+                    if done.withLock({ let p = $0; $0 = true; return !p }), let port = listener.port?.rawValue {
+                        cont.resume(returning: port)
+                    }
+                case .failed(let err):
+                    if done.withLock({ let p = $0; $0 = true; return !p }) {
+                        cont.resume(throwing: err)
+                    }
+                default:
+                    break
+                }
+            }
+            listener.newConnectionHandler = { conn in
+                conn.start(queue: listenerQueue)
+                let waiter: CheckedContinuation<Void, Never>? = acceptedBox.withLock { s in
+                    s.conns.append(conn)
+                    s.accepted = true
+                    let w = s.waiter
+                    s.waiter = nil
+                    return w
+                }
+                waiter?.resume()
+            }
+            listener.start(queue: listenerQueue)
+        }
+        defer {
+            listener.cancel()
+            acceptedBox.withLock { s in
+                for c in s.conns { c.cancel() }
+                s.conns.removeAll()
+            }
+        }
+
+        let ctrl = EdgePublicEgressController(enabled: true)
+        let epochAtStart = ctrl.snapshot.epoch
+        let client = EdgeFieldClient()
+        let probeTask = Task {
+            try await client.probeOneBatchTarget(
+                target: EdgeTcpBatchTarget(ip: "127.0.0.1", port: Int(readyPort)),
+                binding: .defaultRoute,
+                isPublic: true,
+                expectedPublicEpoch: epochAtStart,
+                publicEgressController: ctrl,
+                isPublicStillAuthorized: {
+                    let s = ctrl.snapshot
+                    return s.enabled && s.epoch == epochAtStart
+                },
+                perTargetTimeoutMs: 2_000,
+                grabBannerBytes: 64,
+                probeTls: false,
+                overallDeadline: ContinuousClock.now + .seconds(5)
+            )
+        }
+
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            let already: Bool = acceptedBox.withLock { s in
+                if s.accepted { return true }
+                s.waiter = cont
+                return false
+            }
+            if already { cont.resume() }
+        }
+        // Let `probeOneBatchTarget` enter `receiveChunk`, then revoke public egress mid-read
+        try await Task.sleep(for: .milliseconds(30))
+        ctrl.setEnabled(false)
+
+        let result = try await probeTask.value
+        XCTAssertEqual(result.status, "blocked", "mid-banner revocation must return blocked instead of throwing CancellationError")
+        XCTAssertNil(result.bannerBase64)
+        XCTAssertNil(result.rttMs)
+    }
+
+    // MARK: - 10. `edge_wifi_unavailable` Display Copy & Wire Code Parity
 
     func testWifiUnavailableCopyUpdatedToNoLanWhileKeepingWireCode() {
         XCTAssertEqual(EdgeErrorCode.edgeWifiUnavailable.rawValue, "edge_wifi_unavailable")

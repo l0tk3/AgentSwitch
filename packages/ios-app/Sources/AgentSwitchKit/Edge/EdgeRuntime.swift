@@ -1041,6 +1041,7 @@ public actor EdgeRuntime {
             enforceExplicitLanPresence: snap != nil,
             vpnLockdown: snap?.isVpnLockdown ?? false,
             isVpnOnlyUpstream: snap?.isVpnOnlyUpstream ?? false,
+            hasVerifiedNonVpnUpstream: snap?.hasVerifiedNonVpnUpstream ?? true,
             timeoutSec: timeoutSec
         )
         return diag.tlsIdentity

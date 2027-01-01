@@ -80,10 +80,11 @@ final class EdgeCoordinator {
         EdgeTunnelACL.computeAllowedLanTarget(wifi: pathSnapshot.wifi, hotspot: pathSnapshot.hotspot)?.kind ?? .none
     }
 
-    /// True ONLY when `NWPathMonitor` explicitly reports `.cellular` without `.wifi` (`#8081 ②`).
-    /// Prevents mislabeling an unconfirmed non-Wi-Fi path as confirmed cellular.
+    /// True ONLY when `NWPathMonitor` explicitly reports `.cellular` without `.wifi` (`#8081 ②`, `#8560`).
+    /// Uses raw upstream interface types so locally discovered offline `en0` does not hide confirmed cellular upstream.
     var isConfirmedCellularPath: Bool {
-        pathSnapshot.interfaceTypes.contains("cellular") && !pathSnapshot.interfaceTypes.contains("wifi")
+        let up = pathSnapshot.effectiveUpstreamInterfaceTypes
+        return up.contains("cellular") && !up.contains("wifi")
     }
 
     func pendingTunnelEgressMode(for tunnelId: String) -> EdgeTunnelEgressMode {
@@ -224,6 +225,7 @@ final class EdgeCoordinator {
         let initialPath = EdgeNetworkPathSnapshot(
             status: "unsatisfied",
             interfaceTypes: [],
+            upstreamInterfaceTypes: [],
             isExpensive: false,
             isConstrained: false,
             supportsIPv4: false,
@@ -497,6 +499,7 @@ final class EdgeCoordinator {
             hotspotInfo: pathSnapshot.hotspot,
             vpnLockdown: pathSnapshot.isVpnLockdown,
             vpnOnlyUpstream: pathSnapshot.isVpnOnlyUpstream,
+            hasVerifiedNonVpnUpstream: pathSnapshot.hasVerifiedNonVpnUpstream,
             pairingEpoch: snapshot.pairingEpoch,
             allowPublicEgress: allowPublicTunnelEgress,
             forbiddenPorts: { pBox.withLock { $0 } },
@@ -695,7 +698,10 @@ final class EdgeCoordinator {
                 localNetwork: localNetwork.state,
                 networkEpoch: pathSnapshot.networkEpoch,
                 wifiInfo: pathSnapshot.wifi,
-                hotspotInfo: pathSnapshot.hotspot
+                hotspotInfo: pathSnapshot.hotspot,
+                vpnLockdown: pathSnapshot.isVpnLockdown,
+                vpnOnlyUpstream: pathSnapshot.isVpnOnlyUpstream,
+                hasVerifiedNonVpnUpstream: pathSnapshot.hasVerifiedNonVpnUpstream
             )
         }
         if let rt = runtime {
@@ -709,6 +715,7 @@ final class EdgeCoordinator {
         let updated = EdgeNetworkPathSnapshot(
             status: cur.status,
             interfaceTypes: cur.interfaceTypes,
+            upstreamInterfaceTypes: cur.upstreamInterfaceTypes,
             isExpensive: cur.isExpensive,
             isConstrained: cur.isConstrained,
             supportsIPv4: cur.supportsIPv4,
@@ -1124,6 +1131,7 @@ final class EdgeCoordinator {
                     enforceExplicitLanPresence: true,
                     vpnLockdown: snapNow.isVpnLockdown,
                     isVpnOnlyUpstream: snapNow.isVpnOnlyUpstream,
+                    hasVerifiedNonVpnUpstream: snapNow.hasVerifiedNonVpnUpstream,
                     timeoutSec: remSec
                 )
                 let nowAfter = Int64(Date().timeIntervalSince1970 * 1000)
@@ -1607,6 +1615,7 @@ final class EdgeCoordinator {
         let updated = EdgeNetworkPathSnapshot(
             status: cur.status,
             interfaceTypes: cur.interfaceTypes,
+            upstreamInterfaceTypes: cur.upstreamInterfaceTypes,
             isExpensive: cur.isExpensive,
             isConstrained: cur.isConstrained,
             supportsIPv4: cur.supportsIPv4,
@@ -1771,6 +1780,7 @@ final class EdgeCoordinator {
         let updated = EdgeNetworkPathSnapshot(
             status: cur.status,
             interfaceTypes: cur.interfaceTypes,
+            upstreamInterfaceTypes: cur.upstreamInterfaceTypes,
             isExpensive: cur.isExpensive,
             isConstrained: cur.isConstrained,
             supportsIPv4: cur.supportsIPv4,
@@ -1788,7 +1798,19 @@ final class EdgeCoordinator {
         if let mgr = tunnelManager {
             let wifi = updated.wifi
             let hotspot = updated.hotspot
-            Task { await mgr.updateNetwork(networkEpoch: newEpoch, wifiInfo: wifi, hotspotInfo: hotspot) }
+            let lock = updated.isVpnLockdown
+            let vpnOnly = updated.isVpnOnlyUpstream
+            let verifiedUp = updated.hasVerifiedNonVpnUpstream
+            Task {
+                await mgr.updateNetwork(
+                    networkEpoch: newEpoch,
+                    wifiInfo: wifi,
+                    hotspotInfo: hotspot,
+                    vpnLockdown: lock,
+                    vpnOnlyUpstream: vpnOnly,
+                    hasVerifiedNonVpnUpstream: verifiedUp
+                )
+            }
         }
         if let rt = runtime {
             Task { await rt.updateNetwork(networkEpoch: newEpoch) }
@@ -1917,7 +1939,8 @@ final class EdgeCoordinator {
                 wifiInfo: updated.wifi,
                 hotspotInfo: updated.hotspot,
                 vpnLockdown: updated.isVpnLockdown,
-                vpnOnlyUpstream: updated.isVpnOnlyUpstream
+                vpnOnlyUpstream: updated.isVpnOnlyUpstream,
+                hasVerifiedNonVpnUpstream: updated.hasVerifiedNonVpnUpstream
             )
         }
         if let rt = runtime {
@@ -2207,6 +2230,7 @@ final class EdgeCoordinator {
         let pathSnap = EdgeNetworkPathSnapshot(
             status: "satisfied",
             interfaceTypes: ["wifi"],
+            upstreamInterfaceTypes: ["wifi"],
             isExpensive: false,
             isConstrained: false,
             supportsIPv4: true,

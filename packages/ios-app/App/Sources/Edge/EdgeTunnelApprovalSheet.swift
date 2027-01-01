@@ -33,7 +33,12 @@ struct EdgeTunnelApprovalSheet: View {
     private var allowedSubnet: String? { edge.currentAllowedTunnelSubnet }
     private var vpnLockdown: Bool { edge.pathSnapshot.isVpnLockdown }
     private var vpnOnlyUpstream: Bool { edge.pathSnapshot.isVpnOnlyUpstream }
-    private var canOptIntoPublicOnLan: Bool { !isPublicOnlyRequest && edge.allowPublicTunnelEgress && !vpnOnlyUpstream }
+    private var hasVerifiedNonVpnUpstream: Bool { edge.pathSnapshot.hasVerifiedNonVpnUpstream }
+    private var canOptIntoPublicOnLan: Bool {
+        !isPublicOnlyRequest && edge.allowPublicTunnelEgress && !vpnOnlyUpstream && hasVerifiedNonVpnUpstream
+    }
+    private var publicOnlyBlockedByVpnUpstream: Bool { isPublicOnlyRequest && vpnOnlyUpstream }
+    private var publicOnlyMissingUpstream: Bool { isPublicOnlyRequest && !vpnOnlyUpstream && !hasVerifiedNonVpnUpstream }
     private var needsLocalNetAuth: Bool { !isPublicOnlyRequest && edge.localNetwork.state == .undetermined }
     private var localNetDenied: Bool { !isPublicOnlyRequest && edge.localNetwork.state == .denied }
     private var wifiUnavailable: Bool { !isPublicOnlyRequest && (allowedSubnet == nil || vpnLockdown) }
@@ -55,7 +60,7 @@ struct EdgeTunnelApprovalSheet: View {
         busy || lock.locked || !edge.currentGate.canAcceptNewJob
             || edge.snapshot.disabledByMac
             || edge.snapshot.pairingEpoch != request.pairingEpoch
-            || vpnLockdown || (isPublicOnlyRequest && vpnOnlyUpstream) || missingNetworkEpoch
+            || vpnLockdown || publicOnlyBlockedByVpnUpstream || publicOnlyMissingUpstream || missingNetworkEpoch
             || localNetDenied || wifiUnavailable
             || publicEgressDisabledForPublicOnly || publicOnlyHasInvalidDns
             || isExpired || invalidDuration
@@ -63,6 +68,7 @@ struct EdgeTunnelApprovalSheet: View {
 
     private var hasGuardNotice: Bool {
         needsLocalNetAuth || localNetDenied || wifiUnavailable || vpnLockdown
+            || publicOnlyBlockedByVpnUpstream || publicOnlyMissingUpstream
             || publicEgressDisabledForPublicOnly || publicOnlyHasInvalidDns
             || missingNetworkEpoch || isExpired || invalidDuration
     }
@@ -259,6 +265,18 @@ struct EdgeTunnelApprovalSheet: View {
                     .fixedSize(horizontal: false, vertical: true)
             } else if wifiUnavailable {
                 Text("An active private Wi-Fi or personal hotspot LAN without VPN lockdown is required to open a LAN jump tunnel.")
+                    .font(.footnote)
+                    .foregroundStyle(Theme.failed)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if publicOnlyBlockedByVpnUpstream {
+                Text("当前仅检测到 VPN 独占上游，不可作为公网跳板出口，无法批准此请求。")
+                    .font(.footnote)
+                    .foregroundStyle(Theme.failed)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if publicOnlyMissingUpstream {
+                Text("当前未检测到可用的非 VPN 公网上游，无法批准公网跳板出口请求。")
                     .font(.footnote)
                     .foregroundStyle(Theme.failed)
                     .fixedSize(horizontal: false, vertical: true)

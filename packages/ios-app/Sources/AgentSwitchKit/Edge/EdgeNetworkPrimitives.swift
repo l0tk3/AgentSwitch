@@ -836,7 +836,8 @@ extension EdgeFieldClient {
         do {
             outcome = try await Self.waitForConnectOutcome(conn: conn, queue: queue, deadline: deadline)
         } catch is CancellationError {
-            if isPublic && !Task.isCancelled && revokedBox.withLock({ $0 }) { return nil }
+            let publicStillValid = !isPublic || (publicEgressController.map { $0.snapshot.enabled && $0.snapshot.epoch == expectedPublicEpoch } ?? true)
+            if isPublic && !Task.isCancelled && (revokedBox.withLock({ $0 }) || !publicStillValid) { return nil }
             throw CancellationError()
         }
         guard !revokedBox.withLock({ $0 }),
@@ -937,6 +938,7 @@ extension EdgeFieldClient {
         hotspot: EdgeHotspotInterfaceInfo? = nil,
         vpnLockdown: Bool = false,
         isVpnOnlyUpstream: Bool = false,
+        hasVerifiedNonVpnUpstream: Bool = true,
         allowPublicTargets: Bool = false,
         publicEgressController: EdgePublicEgressController? = nil,
         networkEpoch: String?,
@@ -1015,6 +1017,9 @@ extension EdgeFieldClient {
                 || (effectiveVpnLockdown && ((effectiveAllowPublic && publicTargetCount > 0) || !hasPrivateHotspot))
                 || (isVpnOnlyUpstream && effectiveAllowPublic && publicTargetCount > 0) {
                 throw EdgeFailure(.edgeVpnLockdown, localDetail: "VPN lockdown or VPN-only upstream blocks non-hotspot probing")
+            }
+            if effectiveAllowPublic && publicTargetCount > 0 && !hasVerifiedNonVpnUpstream {
+                throw EdgeFailure(.edgeWifiUnavailable, localDetail: "no verified non-VPN upstream available for public probing")
             }
             if effectiveAllowPublic && publicTargetCount > EdgeMobileCapabilities.tcpBatchMaxPublicTargets {
                 throw EdgeFailure(
@@ -1162,7 +1167,7 @@ extension EdgeFieldClient {
         return out
     }
 
-    private func probeOneBatchTarget(
+    internal func probeOneBatchTarget(
         target: EdgeTcpBatchTarget,
         binding: EdgeFieldDialBinding,
         isPublic: Bool,
@@ -1288,31 +1293,48 @@ extension EdgeFieldClient {
 
         var bannerBase64: String? = nil
         if grabBannerBytes > 0 && ContinuousClock.now < perTargetDeadline {
-            if isPublic && !isPublicStillAuthorized() {
+            if isPublic && (revokedBox.withLock({ $0 }) || !isPublicStillAuthorized()) {
                 return EdgeTcpBatchItemResult(ip: norm.ip, port: target.port, status: "blocked", rttMs: nil, bannerBase64: nil, tlsIdentity: nil)
             }
             let bannerDeadline = min(perTargetDeadline, ContinuousClock.now + .milliseconds(300))
-            let (chunk, _, _) = try await Self.receiveChunk(conn: conn, maxLength: grabBannerBytes, deadline: bannerDeadline)
-            if !chunk.isEmpty {
-                bannerBase64 = Self.redactAndBase64(chunk, maxBytes: grabBannerBytes)
+            do {
+                let (chunk, _, _) = try await Self.receiveChunk(conn: conn, maxLength: grabBannerBytes, deadline: bannerDeadline)
+                if isPublic && (revokedBox.withLock({ $0 }) || !isPublicStillAuthorized()) {
+                    return EdgeTcpBatchItemResult(ip: norm.ip, port: target.port, status: "blocked", rttMs: nil, bannerBase64: nil, tlsIdentity: nil)
+                }
+                if !chunk.isEmpty {
+                    bannerBase64 = Self.redactAndBase64(chunk, maxBytes: grabBannerBytes)
+                }
+            } catch is CancellationError {
+                if isPublic && !Task.isCancelled && (revokedBox.withLock({ $0 }) || !isPublicStillAuthorized()) {
+                    return EdgeTcpBatchItemResult(ip: norm.ip, port: target.port, status: "blocked", rttMs: nil, bannerBase64: nil, tlsIdentity: nil)
+                }
+                throw CancellationError()
             }
         }
         conn.cancel()
 
         var tlsIdentity: String? = nil
         if probeTls && ContinuousClock.now < perTargetDeadline {
-            if isPublic && !isPublicStillAuthorized() {
+            if isPublic && (revokedBox.withLock({ $0 }) || !isPublicStillAuthorized()) {
                 return EdgeTcpBatchItemResult(ip: norm.ip, port: target.port, status: "blocked", rttMs: nil, bannerBase64: nil, tlsIdentity: nil)
             }
-            tlsIdentity = try await probeLeafTlsIdentity(
-                ip: norm.ip,
-                port: target.port,
-                binding: binding,
-                isPublic: isPublic,
-                expectedPublicEpoch: expectedPublicEpoch,
-                publicEgressController: publicEgressController,
-                deadline: perTargetDeadline
-            )
+            do {
+                tlsIdentity = try await probeLeafTlsIdentity(
+                    ip: norm.ip,
+                    port: target.port,
+                    binding: binding,
+                    isPublic: isPublic,
+                    expectedPublicEpoch: expectedPublicEpoch,
+                    publicEgressController: publicEgressController,
+                    deadline: perTargetDeadline
+                )
+            } catch is CancellationError {
+                if isPublic && !Task.isCancelled && (revokedBox.withLock({ $0 }) || !isPublicStillAuthorized()) {
+                    return EdgeTcpBatchItemResult(ip: norm.ip, port: target.port, status: "blocked", rttMs: nil, bannerBase64: nil, tlsIdentity: nil)
+                }
+                throw CancellationError()
+            }
         }
 
         if isPublic && (revokedBox.withLock({ $0 }) || !isPublicStillAuthorized()) {

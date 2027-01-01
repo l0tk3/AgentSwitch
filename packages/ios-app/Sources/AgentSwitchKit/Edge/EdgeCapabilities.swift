@@ -4,7 +4,10 @@ import Foundation
 /// NEVER exposes SSID, BSSID, MAC addresses, or requests Location permission, and NEVER performs implicit external probing.
 public struct EdgeNetworkPathSnapshot: Sendable, Equatable {
     public let status: String // "satisfied" | "unsatisfied" | "requires_connection"
-    public let interfaceTypes: [String] // e.g. ["wifi"], ["cellular"], ["wired"]
+    public let interfaceTypes: [String] // e.g. ["wifi"], ["cellular"], ["wired"], plus locally discovered LANs
+    /// Raw upstream interface types reported by the OS default route (`NWPath`), kept strictly separate
+    /// from locally discovered offline `en0` or hotspot `bridge*` LAN interfaces (`#8560`, `#8561`, `#8562`).
+    public let upstreamInterfaceTypes: [String]?
     public let isExpensive: Bool
     public let isConstrained: Bool
     public let supportsIPv4: Bool
@@ -21,17 +24,34 @@ public struct EdgeNetworkPathSnapshot: Sendable, Equatable {
         vpnLockdown || wifi?.vpnLockdown == true
     }
 
-    /// True when the observed path exposes only `.other` (VPN) with NO non-VPN Wi-Fi/Cellular/Wired interface (`#8535 ②`, `#8537 ②`).
+    /// Raw upstream provenance when recorded by `EdgeNetworkTopologyTracker`, falling back to `interfaceTypes`
+    /// for direct test snapshots.
+    public var effectiveUpstreamInterfaceTypes: [String] {
+        upstreamInterfaceTypes ?? interfaceTypes
+    }
+
+    /// True ONLY when the OS default route reports `status == "satisfied"` with an explicit non-VPN upstream
+    /// (`wifi`, `cellular`, or `wired`). Locally discovered offline `en0` or hotspot `bridge*` NEVER grants
+    /// public egress or global resolver DNS upstream (`#8560`, `#8561`, `#8562`).
+    public var hasVerifiedNonVpnUpstream: Bool {
+        guard status == "satisfied" else { return false }
+        let up = effectiveUpstreamInterfaceTypes
+        return up.contains("wifi") || up.contains("cellular") || up.contains("wired")
+    }
+
+    /// True when the observed raw upstream path exposes `.other` (VPN) with NO non-VPN Wi-Fi/Cellular/Wired upstream (`#8535 ②`, `#8537 ②`, `#8560`).
     public var isVpnOnlyUpstream: Bool {
-        interfaceTypes.contains("other")
-            && !interfaceTypes.contains("wifi")
-            && !interfaceTypes.contains("cellular")
-            && !interfaceTypes.contains("wired")
+        let up = effectiveUpstreamInterfaceTypes
+        return up.contains("other")
+            && !up.contains("wifi")
+            && !up.contains("cellular")
+            && !up.contains("wired")
     }
 
     public init(
         status: String,
         interfaceTypes: [String],
+        upstreamInterfaceTypes: [String]? = nil,
         isExpensive: Bool,
         isConstrained: Bool,
         supportsIPv4: Bool,
@@ -46,6 +66,7 @@ public struct EdgeNetworkPathSnapshot: Sendable, Equatable {
     ) {
         self.status = status
         self.interfaceTypes = interfaceTypes
+        self.upstreamInterfaceTypes = upstreamInterfaceTypes
         self.isExpensive = isExpensive
         self.isConstrained = isConstrained
         self.supportsIPv4 = supportsIPv4
@@ -671,6 +692,7 @@ public final class DefaultEdgeCapabilityExecutor: EdgeCapabilityExecuting {
             hotspot: snap.hotspot,
             vpnLockdown: snap.isVpnLockdown,
             isVpnOnlyUpstream: snap.isVpnOnlyUpstream,
+            hasVerifiedNonVpnUpstream: snap.hasVerifiedNonVpnUpstream,
             allowPublicTargets: publicEgressController?.snapshot.enabled ?? allowPublicEgressProvider(),
             publicEgressController: publicEgressController,
             networkEpoch: snap.networkEpoch ?? ctx.networkEpoch,
@@ -789,9 +811,13 @@ public final class DefaultEdgeCapabilityExecutor: EdgeCapabilityExecuting {
                 allowWifiGatewayRoute: true
             ).binding
         } else {
-            if !testAllowLoopbackHosts.contains("\(plan.pinnedIp):\(plan.target.port)")
-                && (snap.isVpnLockdown || snap.isVpnOnlyUpstream) {
-                throw EdgeFailure(.edgeVpnLockdown, localDetail: "VPN lockdown or VPN-only upstream blocks public TCP destination")
+            if !testAllowLoopbackHosts.contains("\(plan.pinnedIp):\(plan.target.port)") {
+                if snap.isVpnLockdown || snap.isVpnOnlyUpstream {
+                    throw EdgeFailure(.edgeVpnLockdown, localDetail: "VPN lockdown or VPN-only upstream blocks public TCP destination")
+                }
+                if !snap.hasVerifiedNonVpnUpstream {
+                    throw EdgeFailure(.edgeWifiUnavailable, localDetail: "no verified non-VPN upstream available for public TCP destination")
+                }
             }
             dialBinding = .defaultRoute
         }
@@ -910,9 +936,13 @@ public final class DefaultEdgeCapabilityExecutor: EdgeCapabilityExecuting {
                     allowWifiGatewayRoute: true
                 ).binding
             } else {
-                if !testAllowLoopbackHosts.contains(loopbackKey)
-                    && (snap.isVpnLockdown || snap.isVpnOnlyUpstream) {
-                    throw EdgeFailure(.edgeVpnLockdown, localDetail: "VPN lockdown or VPN-only upstream blocks public DNS server")
+                if !testAllowLoopbackHosts.contains(loopbackKey) {
+                    if snap.isVpnLockdown || snap.isVpnOnlyUpstream {
+                        throw EdgeFailure(.edgeVpnLockdown, localDetail: "VPN lockdown or VPN-only upstream blocks public DNS server")
+                    }
+                    if !snap.hasVerifiedNonVpnUpstream {
+                        throw EdgeFailure(.edgeWifiUnavailable, localDetail: "no verified non-VPN upstream available for public DNS server")
+                    }
                 }
                 dialBinding = .defaultRoute
             }
@@ -986,6 +1016,9 @@ public final class DefaultEdgeCapabilityExecutor: EdgeCapabilityExecuting {
                         }
                         continue
                     }
+                    guard snap.hasVerifiedNonVpnUpstream else {
+                        continue
+                    }
                     return (norm.ip, .defaultRoute)
                 }
             }
@@ -998,8 +1031,9 @@ public final class DefaultEdgeCapabilityExecutor: EdgeCapabilityExecuting {
             }
         }
         // System DNS fallback without Wi-Fi (or empty Wi-Fi DNS list):
-        // Never leak VPN-only DNS; private candidates must lie strictly inside active Wi-Fi or Hotspot subnet (never VPN `utun*`, #8535 ③, #8537 ④).
-        if !snap.isVpnOnlyUpstream {
+        // Require a verified non-VPN upstream (never read global resolver under VPN-only or local-LAN-only offline `en0`/hotspot);
+        // private candidates must lie strictly inside active Wi-Fi or Hotspot subnet (never VPN `utun*`, #8535 ③, #8537 ④, #8560).
+        if snap.hasVerifiedNonVpnUpstream && !snap.isVpnOnlyUpstream {
             if let picked = try tryPick(from: systemDnsServers(), allowWifiGatewayRoute: false, preserveWifiLockdown: false) {
                 return picked
             }
@@ -1064,9 +1098,13 @@ public final class DefaultEdgeCapabilityExecutor: EdgeCapabilityExecuting {
                 allowWifiGatewayRoute: true
             ).binding
         } else {
-            if !testAllowLoopbackHosts.contains("\(plan.pinnedIp):\(plan.target.port)")
-                && (snap.isVpnLockdown || snap.isVpnOnlyUpstream) {
-                throw EdgeFailure(.edgeVpnLockdown, localDetail: "VPN lockdown or VPN-only upstream blocks public UDP destination")
+            if !testAllowLoopbackHosts.contains("\(plan.pinnedIp):\(plan.target.port)") {
+                if snap.isVpnLockdown || snap.isVpnOnlyUpstream {
+                    throw EdgeFailure(.edgeVpnLockdown, localDetail: "VPN lockdown or VPN-only upstream blocks public UDP destination")
+                }
+                if !snap.hasVerifiedNonVpnUpstream {
+                    throw EdgeFailure(.edgeWifiUnavailable, localDetail: "no verified non-VPN upstream available for public UDP destination")
+                }
             }
             dialBinding = .defaultRoute
         }
@@ -1139,6 +1177,7 @@ public final class DefaultEdgeCapabilityExecutor: EdgeCapabilityExecuting {
                 enforceExplicitLanPresence: true,
                 vpnLockdown: snap.isVpnLockdown,
                 isVpnOnlyUpstream: snap.isVpnOnlyUpstream,
+                hasVerifiedNonVpnUpstream: snap.hasVerifiedNonVpnUpstream,
                 timeoutSec: timeout,
                 onStep: onStep
             )
@@ -1229,9 +1268,13 @@ public final class DefaultEdgeCapabilityExecutor: EdgeCapabilityExecuting {
                 allowWifiGatewayRoute: true
             ).binding
         } else {
-            if !testAllowLoopbackHosts.contains("\(plan.pinnedIp):\(plan.target.port)")
-                && (snap.isVpnLockdown || snap.isVpnOnlyUpstream) {
-                throw EdgeFailure(.edgeVpnLockdown, localDetail: "VPN lockdown or VPN-only upstream blocks public HTTP destination")
+            if !testAllowLoopbackHosts.contains("\(plan.pinnedIp):\(plan.target.port)") {
+                if snap.isVpnLockdown || snap.isVpnOnlyUpstream {
+                    throw EdgeFailure(.edgeVpnLockdown, localDetail: "VPN lockdown or VPN-only upstream blocks public HTTP destination")
+                }
+                if !snap.hasVerifiedNonVpnUpstream {
+                    throw EdgeFailure(.edgeWifiUnavailable, localDetail: "no verified non-VPN upstream available for public HTTP destination")
+                }
             }
             dialBinding = .defaultRoute
         }

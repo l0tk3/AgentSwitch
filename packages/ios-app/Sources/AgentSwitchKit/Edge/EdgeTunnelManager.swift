@@ -160,6 +160,7 @@ public actor EdgeTunnelManager {
     private var hotspotInfo: EdgeHotspotInterfaceInfo?
     private var vpnLockdownActive: Bool = false
     private var vpnOnlyUpstreamActive: Bool = false
+    private var hasVerifiedNonVpnUpstreamActive: Bool = true
     private var pairingEpoch: String?
     private var allowPublicEgress: Bool = false
     private var disabledByMac: Bool = false
@@ -200,6 +201,7 @@ public actor EdgeTunnelManager {
         hotspotInfo: EdgeHotspotInterfaceInfo? = nil,
         vpnLockdown: Bool = false,
         vpnOnlyUpstream: Bool = false,
+        hasVerifiedNonVpnUpstream: Bool = true,
         pairingEpoch: String? = nil,
         allowPublicEgress: Bool = false,
         dialer: any EdgeTunnelDialer = NWEdgeTunnelDialer(),
@@ -225,6 +227,7 @@ public actor EdgeTunnelManager {
         self.hotspotInfo = hotspotInfo
         self.vpnLockdownActive = vpnLockdown
         self.vpnOnlyUpstreamActive = vpnOnlyUpstream
+        self.hasVerifiedNonVpnUpstreamActive = hasVerifiedNonVpnUpstream
         self.pairingEpoch = pairingEpoch
         self.allowPublicEgress = allowPublicEgress
         self.dialer = dialer
@@ -406,7 +409,10 @@ public actor EdgeTunnelManager {
             return false
         }
         if rec.egressMode.allowsPublic {
-            guard allowPublicEgress && !vpnOnlyUpstreamActive && publicEgressEpoch == rec.publicEgressEpochAtApprove else {
+            guard allowPublicEgress
+                && !vpnOnlyUpstreamActive
+                && hasVerifiedNonVpnUpstreamActive
+                && publicEgressEpoch == rec.publicEgressEpochAtApprove else {
                 return false
             }
         }
@@ -597,13 +603,15 @@ public actor EdgeTunnelManager {
         wifiInfo nextWifi: EdgeWifiInterfaceInfo?,
         hotspotInfo nextHotspot: EdgeHotspotInterfaceInfo? = nil,
         vpnLockdown nextVpnLockdown: Bool? = nil,
-        vpnOnlyUpstream nextVpnOnlyUpstream: Bool? = nil
+        vpnOnlyUpstream nextVpnOnlyUpstream: Bool? = nil,
+        hasVerifiedNonVpnUpstream nextHasVerifiedNonVpnUpstream: Bool? = nil
     ) {
         _ = assertFresh()
         var revokeAllReason: String?
         var revokeWifiLan = false
         var revokeHotspotLan = false
         var revokePublicForVpnOnly = false
+        var revokePublicForNoUpstream = false
         var revokeAllLanReason: String?
         if let localNetwork {
             self.localNetwork = localNetwork
@@ -618,6 +626,12 @@ public actor EdgeTunnelManager {
             self.vpnOnlyUpstreamActive = nextVpnOnlyUpstream
             if nextVpnOnlyUpstream {
                 revokePublicForVpnOnly = true
+            }
+        }
+        if let nextHasVerifiedNonVpnUpstream {
+            self.hasVerifiedNonVpnUpstreamActive = nextHasVerifiedNonVpnUpstream
+            if !nextHasVerifiedNonVpnUpstream {
+                revokePublicForNoUpstream = true
             }
         }
         let prevWifiSubnet = EdgeTunnelACL.computeAllowedSubnet(wifi: self.wifiInfo)
@@ -651,8 +665,8 @@ public actor EdgeTunnelManager {
         } else {
             var idsToClose: [(id: String, reason: String)] = []
             for rec in tunnels.values {
-                if revokePublicForVpnOnly && rec.egressMode.allowsPublic {
-                    idsToClose.append((rec.request.tunnelId, "vpn_lockdown"))
+                if (revokePublicForVpnOnly || revokePublicForNoUpstream) && rec.egressMode.allowsPublic {
+                    idsToClose.append((rec.request.tunnelId, (vpnOnlyUpstreamActive || revokePublicForVpnOnly) ? "vpn_lockdown" : "network_changed"))
                 } else if rec.egressMode.allowsLan {
                     if let lanReason = revokeAllLanReason {
                         idsToClose.append((rec.request.tunnelId, lanReason))
@@ -791,9 +805,13 @@ public actor EdgeTunnelManager {
             initialEgressMode = .lanOnly
         } else {
             // Non-Wi-Fi / Non-Hotspot (Cellular) path (#8076 §0.2, §2.2)
-            // Never expose a VPN-only upstream as public egress (#8535 ②, #8537 ②)
+            // Never expose a VPN-only or unverified upstream as public egress (#8535 ②, #8537 ②, #8560)
             guard !vpnOnlyUpstreamActive else {
                 fireAndForgetDeny(req: req, errorCode: .edgeVpnLockdown)
+                return
+            }
+            guard hasVerifiedNonVpnUpstreamActive else {
+                fireAndForgetDeny(req: req, errorCode: .edgeWifiUnavailable)
                 return
             }
             guard allowPublicEgress else {
@@ -900,11 +918,14 @@ public actor EdgeTunnelManager {
         case .publicOnly:
             guard allowPublicEgress,
                   !vpnOnlyUpstreamActive,
+                  hasVerifiedNonVpnUpstreamActive,
                   rec.publicEgressEpochAtCreate == publicEgressEpoch,
                   (expectedPublicEgressEpoch == nil || expectedPublicEgressEpoch == publicEgressEpoch),
                   EdgeTunnelACL.computeAllowedLanTarget(wifi: wifiInfo, hotspot: hotspotInfo) == nil else {
-                closeTunnelInternal(tunnelId: tunnelId, reason: vpnOnlyUpstreamActive ? "vpn_lockdown" : "egress_disabled", notifyRemote: false)
-                throw EdgeFailure(vpnOnlyUpstreamActive ? .edgeVpnLockdown : .edgeStaleEpoch, localDetail: "public egress setting or network changed before approval")
+                let reason = vpnOnlyUpstreamActive ? "vpn_lockdown" : (!hasVerifiedNonVpnUpstreamActive ? "network_changed" : "egress_disabled")
+                let code: EdgeErrorCode = vpnOnlyUpstreamActive ? .edgeVpnLockdown : (!hasVerifiedNonVpnUpstreamActive ? .edgeWifiUnavailable : .edgeStaleEpoch)
+                closeTunnelInternal(tunnelId: tunnelId, reason: reason, notifyRemote: false)
+                throw EdgeFailure(code, localDetail: "public egress setting or network changed before approval")
             }
             targetMode = .publicOnly
 
@@ -932,6 +953,9 @@ public actor EdgeTunnelManager {
             if optInPublic {
                 guard !vpnOnlyUpstreamActive else {
                     throw EdgeFailure(.edgeVpnLockdown, localDetail: "VPN 独占通道不可作为公网跳板出口")
+                }
+                guard hasVerifiedNonVpnUpstreamActive else {
+                    throw EdgeFailure(.edgeWifiUnavailable, localDetail: "当前无可用非 VPN 公网上游，不可开启公网跳板出口")
                 }
                 // Fail closed if master switch was turned OFF or cycled OFF->ON since checkbox was ticked (#8081 ①, #8083 #5)
                 guard allowPublicEgress,
@@ -971,7 +995,8 @@ public actor EdgeTunnelManager {
         } catch {
             // Re-run inline freshness & verify this record is still the live one (never emit late notice after revocation, #8105)
             _ = assertFresh()
-            let publicStillValidOnErr = !targetMode.allowsPublic || (allowPublicEgress && publicEgressEpoch == egressEpochAtApprove)
+            let publicStillValidOnErr = !targetMode.allowsPublic
+                || (allowPublicEgress && !vpnOnlyUpstreamActive && hasVerifiedNonVpnUpstreamActive && publicEgressEpoch == egressEpochAtApprove)
             guard tunnels[tunnelId] === rec,
                   !invalidated, !disabledByMac, !isVpnLockdown,
                   publicStillValidOnErr,
@@ -1004,7 +1029,8 @@ public actor EdgeTunnelManager {
         }
 
         // Post-await inline freshness & revocation epoch check BEFORE opening WebSocket (§1.3, §4.2, #8081 ①, #8083 #5)
-        let publicStillValid = !targetMode.allowsPublic || (allowPublicEgress && publicEgressEpoch == egressEpochAtApprove)
+        let publicStillValid = !targetMode.allowsPublic
+            || (allowPublicEgress && !vpnOnlyUpstreamActive && hasVerifiedNonVpnUpstreamActive && publicEgressEpoch == egressEpochAtApprove)
         let lanStillValid = !targetMode.allowsLan || (localNetwork != .denied)
         guard let afterAcceptNow = assertFresh(),
               tunnels[tunnelId] === rec,
@@ -1130,7 +1156,8 @@ public actor EdgeTunnelManager {
         }
 
         // Post-connect inline freshness & revocation epoch check BEFORE activating (§1.3, §4.2, #8081 ①, #8083 #5)
-        let publicStillValidPostWs = !rec.egressMode.allowsPublic || (allowPublicEgress && publicEgressEpoch == egressEpochAtApprove)
+        let publicStillValidPostWs = !rec.egressMode.allowsPublic
+            || (allowPublicEgress && !vpnOnlyUpstreamActive && hasVerifiedNonVpnUpstreamActive && publicEgressEpoch == egressEpochAtApprove)
         let lanStillValidPostWs = !rec.egressMode.allowsLan || (localNetwork != .denied)
         guard let afterWsNow = assertFresh(),
               tunnels[tunnelId] === rec,

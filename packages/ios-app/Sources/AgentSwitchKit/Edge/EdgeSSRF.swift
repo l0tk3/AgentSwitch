@@ -328,12 +328,13 @@ public struct EdgeNetworkTopologyTracker: Sendable {
         if hotspot?.available == true && !types.contains("hotspot") {
             types.append("hotspot")
         }
+        let rawUpstreamSig = lastRawTypes.sorted().joined(separator: ",")
         let signature = EdgeSSRF.networkTopologySignature(
             status: lastStatus,
             interfaceTypes: types,
             wifi: wifi,
             hotspot: hotspot
-        ) + "#lock=\(vpnLockdown ? 1 : 0)"
+        ) + "#up=\(rawUpstreamSig)#lock=\(vpnLockdown ? 1 : 0)"
         guard forceEpochRotation || signature != lastTopologySignature else {
             return nil
         }
@@ -346,6 +347,7 @@ public struct EdgeNetworkTopologyTracker: Sendable {
         return EdgeNetworkPathSnapshot(
             status: lastStatus,
             interfaceTypes: types,
+            upstreamInterfaceTypes: lastRawTypes,
             isExpensive: lastIsExpensive,
             isConstrained: lastIsConstrained,
             supportsIPv4: lastSupportsIPv4 || wifi?.ipv4 != nil || hotspot?.ipv4 != nil,
@@ -2079,6 +2081,7 @@ public final class EdgeFieldClient: Sendable {
         enforceExplicitLanPresence: Bool = false,
         vpnLockdown: Bool = false,
         isVpnOnlyUpstream: Bool = false,
+        hasVerifiedNonVpnUpstream: Bool = true,
         timeoutSec: TimeInterval = 15,
         onStep: (@Sendable (EdgeProgressStep) -> Void)? = nil
     ) async throws -> EdgeFieldDiagResult {
@@ -2124,9 +2127,13 @@ public final class EdgeFieldClient: Sendable {
                 effectiveBinding = .wifi()
             }
         } else {
-            if !effectivePolicy.testAllowLoopbackHosts.contains("\(plan.pinnedIp):\(plan.target.port)")
-                && (vpnLockdown || wifi?.vpnLockdown == true || isVpnOnlyUpstream) {
-                throw EdgeFailure(.edgeVpnLockdown, localDetail: "VPN lockdown or VPN-only upstream blocks public diagnostic destination")
+            if !effectivePolicy.testAllowLoopbackHosts.contains("\(plan.pinnedIp):\(plan.target.port)") {
+                if vpnLockdown || wifi?.vpnLockdown == true || isVpnOnlyUpstream {
+                    throw EdgeFailure(.edgeVpnLockdown, localDetail: "VPN lockdown or VPN-only upstream blocks public diagnostic destination")
+                }
+                if !hasVerifiedNonVpnUpstream {
+                    throw EdgeFailure(.edgeWifiUnavailable, localDetail: "no verified non-VPN upstream available for public diagnostic destination")
+                }
             }
             effectiveBinding = .defaultRoute
         }
