@@ -511,7 +511,7 @@ fun SubagentSheetOverlay(
             val unmatchedChildren = remember(nestedChildren, matchedChildIds) {
                 nestedChildren.filter { it.id !in matchedChildIds }
             }
-            val canShowChanges = harness == "claude-code" || harness == "codex"
+            val canShowChanges = harness in terminalsChangesReadable
             val stepLoader: suspend (String, Int) -> com.agentswitch.kit.api.RecordStepDetail? = remember(model.api, harness, sessionId, activeId) {
                 { work, index ->
                     val api = model.api

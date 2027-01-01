@@ -108,7 +108,7 @@ fun TerminalRecordView(
     val classic = LocalLook.current.isClassic
     // The program waits on something it drew itself (a menu, a login): no card of ours says what.
     val prompting = page.status == TerminalStatus.Waiting && page.permissions.isEmpty()
-    val canShowChanges = terminal.agentSessionId != null && (terminal.harness == "claude-code" || terminal.harness == "codex")
+    val canShowChanges = terminal.agentSessionId != null && terminal.harness in terminalsChangesReadable
     val source = terminal.agentSessionId?.let { RecordPictureSource(terminal.harness, it) }
     // What was sent and is not in the record yet stands at its end (2026-10-08).
     val shown = remember(record.items, page.notices, page.retry, page.sent, working) {

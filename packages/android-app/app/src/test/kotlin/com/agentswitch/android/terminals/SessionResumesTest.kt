@@ -192,7 +192,7 @@ class SessionResumesTest {
     @Test
     fun grokContinueAsEligibleAndSendsSwitchFromRequest(): Unit = run {
         val defaultChoice = ProfileChoice("default", "Default")
-        val altChoice = ProfileChoice("grok-alt", "Work Grok")
+        val altChoice = ProfileChoice("grokalt1", "Work Grok")
         val twoProfiles = ProfileChoices(current = "default", profiles = listOf(defaultChoice, altChoice))
         val oneProfile = ProfileChoices(current = "default", profiles = listOf(defaultChoice))
 
@@ -205,7 +205,7 @@ class SessionResumesTest {
         assertEquals(listOf(altChoice), continueAsChoices(grokDefault, mapOf("grok" to twoProfiles)))
         assertEquals(
             listOf(defaultChoice),
-            continueAsChoices(grokDefault.copy(profile = TerminalProfile(name = "Work Grok", id = "grok-alt")), mapOf("grok" to twoProfiles)),
+            continueAsChoices(grokDefault.copy(profile = TerminalProfile(name = "Work Grok", id = "grokalt1")), mapOf("grok" to twoProfiles)),
         )
         assertTrue(continueAsChoices(grokDefault.copy(agentSessionId = null), mapOf("grok" to twoProfiles)).isEmpty())
         assertTrue(continueAsChoices(grokDefault, mapOf("grok" to oneProfile)).isEmpty())
@@ -222,10 +222,17 @@ class SessionResumesTest {
         phone.settled()
         val body = a.bodies.single()
         assertEquals(
-            listOf("grok", "tg1", "gs1", "grok-alt", "auto", "true"),
+            listOf("grok", "tg1", "gs1", "grokalt1", "auto", "true"),
             listOf("harness", "switchFrom", "agentSessionId", "profile", "mode", "allowContextTransfer").map { (body[it] as JsonPrimitive).content },
         )
         assertEquals(listOf<Pair<String, String?>>("new" to "tg1"), phone.opened)
         assertTrue(phone.failures.isEmpty())
+
+        // 3) Diff/Changes readability gate (#8221): claude-code, codex, grok allowed; agy, opencode, pi excluded.
+        assertEquals(setOf("claude-code", "codex", "grok"), terminalsChangesReadable)
+        assertTrue("grok" in terminalsChangesReadable)
+        assertTrue("agy" !in terminalsChangesReadable)
+        assertTrue("opencode" !in terminalsChangesReadable)
+        assertTrue("pi" !in terminalsChangesReadable)
     }
 }

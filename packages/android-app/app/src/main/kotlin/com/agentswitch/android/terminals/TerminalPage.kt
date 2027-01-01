@@ -730,7 +730,7 @@ private fun PageContent(opened: TerminalInfo, from: String, page: TerminalPageMo
                 verbose = !verbose
                 settings.putBool("record.verbose", verbose)
             }
-            if (record.hasSession && (page.harness == "claude-code" || page.harness == "codex")) {
+            if (record.hasSession && page.harness in terminalsChangesReadable) {
                 rows += PixelBox.Action("Changes") {
                     val session = recordSession
                     if (session != null) nav.present("changes") { ChangesSheet(harness = listed.harness, session = session, work = null) }

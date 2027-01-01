@@ -134,7 +134,7 @@ fun SessionTranscriptView(
         SessionRecordModel(demo = if (BuildConfig.DEBUG) ({ h, id -> DemoData.sessionRecord(h, id, screen) }) else null)
     }
     val shown = record.session ?: session
-    val hasChanges = session.harness == "claude-code" || session.harness == "codex"
+    val hasChanges = session.harness in terminalsChangesReadable
     val listState = rememberLazyListState()
     var menu by remember { mutableStateOf(false) }
     var anchor by remember { mutableStateOf<Rect?>(null) }

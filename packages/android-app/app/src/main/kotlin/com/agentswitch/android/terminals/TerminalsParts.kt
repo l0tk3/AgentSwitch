@@ -66,6 +66,9 @@ val terminalsResumable: Set<String> = setOf("claude-code", "codex", "opencode", 
  */
 val terminalsDeletable: Set<String> = setOf("claude-code", "codex", "opencode", "pi", "grok", "agy")
 
+/** Agents whose sessions expose structured file diffs (`GET /sessions/.../changes` & subagent changes, `#8221`). */
+val terminalsChangesReadable: Set<String> = setOf("claude-code", "codex", "grok")
+
 /**
  * Now · 3m ago · Today 14:20 · Yesterday 14:20 · 9/24 (docs/ui-v0.md §7.2.7, as on the Mac). `ms`: milliseconds since
  * 1970 (Components.swift's `Date.relative`).
