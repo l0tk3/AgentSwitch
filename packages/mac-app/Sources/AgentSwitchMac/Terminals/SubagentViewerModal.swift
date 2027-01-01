@@ -225,9 +225,21 @@ final class SubagentViewerState {
 
     @ObservationIgnored private var etag: String?
     @ObservationIgnored private var fetchGen = 0
+    /// Monotonic timeline generation incremented on full tail replacement, subagent switch, and stop
+    /// so stale `loadEarlier()` responses cannot splice removed items back (`#8141`, `#8154`).
+    @ObservationIgnored private var pageEpoch = 0
+    @ObservationIgnored private var earlierToken = 0
     @ObservationIgnored private var pollTask: Task<Void, Never>?
     @ObservationIgnored private var earlierTask: Task<Void, Never>?
     @ObservationIgnored var pollInterval: Duration = .milliseconds(1500)
+
+    private func invalidateEarlier() {
+        pageEpoch &+= 1
+        earlierToken &+= 1
+        earlierTask?.cancel()
+        earlierTask = nil
+        loadingEarlier = false
+    }
 
     /// Switches to `subId`, resetting prior state safely against stale cross-sibling responses,
     /// and starts 304 ETag polling while the subagent is still running.
@@ -242,8 +254,7 @@ final class SubagentViewerState {
     ) {
         pollTask?.cancel()
         pollTask = nil
-        earlierTask?.cancel()
-        earlierTask = nil
+        invalidateEarlier()
         fetchGen += 1
         let gen = fetchGen
 
@@ -252,7 +263,6 @@ final class SubagentViewerState {
         error = nil
         more = false
         cursor = 0
-        loadingEarlier = false
 
         if let staged = stagedRecords[subId] {
             summary = staged.subagent
@@ -290,18 +300,28 @@ final class SubagentViewerState {
         guard more, !loadingEarlier, !currentSubId.isEmpty, !sessionId.isEmpty else { return }
         let subId = currentSubId
         let gen = fetchGen
+        let epoch = pageEpoch
         let before = cursor
+        earlierToken &+= 1
+        let token = earlierToken
         loadingEarlier = true
         earlierTask?.cancel()
         earlierTask = Task { [weak self] in
             defer {
-                if let self, gen == self.fetchGen, subId == self.currentSubId {
+                if let self, self.earlierToken == token {
                     self.loadingEarlier = false
+                    self.earlierTask = nil
                 }
             }
             do {
                 guard let answer = try await client().subagentRecord(harness: harness, id: sessionId, subId: subId, limit: 80, before: before, unless: nil) else { return }
-                guard let self, !Task.isCancelled, gen == self.fetchGen, subId == self.currentSubId else { return }
+                guard let self,
+                      !Task.isCancelled,
+                      gen == self.fetchGen,
+                      epoch == self.pageEpoch,
+                      subId == self.currentSubId,
+                      before == self.cursor,
+                      self.more else { return }
                 let page = answer.value
                 let known = Set(self.items.map(\.id))
                 self.items = page.items.filter { !known.contains($0.id) } + self.items
@@ -317,8 +337,7 @@ final class SubagentViewerState {
         fetchGen += 1
         pollTask?.cancel()
         pollTask = nil
-        earlierTask?.cancel()
-        earlierTask = nil
+        invalidateEarlier()
     }
 
     private func fetchLatest(subId: String, harness: String, sessionId: String, gen: Int, client: @escaping () -> DaemonClient) async {
@@ -333,10 +352,15 @@ final class SubagentViewerState {
             let page = answer.value
             summary = page.subagent
             let (merged, replaced) = SessionRecord.merged(held: items, page: page.items)
-            if items != merged { items = merged }
+            let itemsChanged = items != merged
+            if itemsChanged { items = merged }
             if replaced {
+                let paginationChanged = itemsChanged || cursor != page.cursor || more != page.more
                 cursor = page.cursor
                 more = page.more
+                if paginationChanged {
+                    invalidateEarlier()
+                }
             }
         } catch {
             guard !Task.isCancelled, gen == fetchGen, subId == currentSubId else { return }

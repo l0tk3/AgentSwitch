@@ -133,6 +133,11 @@ final class PaneRecord {
     /// one before it.
     @ObservationIgnored private var toldSession: String?
     @ObservationIgnored private var cursor: Int64 = 0
+    /// Monotonic generation incremented on full tail replacement, session begin, and stop/reset
+    /// so late `earlier()` responses cannot splice removed items back (`#8141`).
+    @ObservationIgnored private var pageEpoch = 0
+    @ObservationIgnored private var earlierTask: Task<Void, Never>?
+    @ObservationIgnored private var earlierToken = 0
     /// The record's pages read one at a time, started over with each session (review #2552).
     @ObservationIgnored private let reads = RecordReads()
     @ObservationIgnored private var following: Task<Void, Never>?
@@ -308,12 +313,22 @@ final class PaneRecord {
         error = message
     }
 
+    /// Invalidates any in-flight `earlier()` pagination request when the timeline resets or is replaced (`#8141`).
+    private func invalidateEarlier() {
+        pageEpoch &+= 1
+        earlierToken &+= 1
+        earlierTask?.cancel()
+        earlierTask = nil
+        loadingEarlier = false
+    }
+
     /// The record of `session` from its start: what was shown of another is gone.
     private func begin(harness: String, session id: String?) {
         self.harness = harness
         session = id
         recordVersion = nil
         readOnlyGen += 1
+        invalidateEarlier()
         items = []; plan = []; usage = nil; mode = nil; more = false; cursor = 0; error = nil; effortAsked = nil; start = nil
         openFiles = []; diffs = [:]
         fetchedSubagents = []; openSubagentId = nil; openSubagentScope = .running(pinnedIds: []); subagentsVersion = nil; subagentsFetchGen += 1
@@ -336,6 +351,7 @@ final class PaneRecord {
         recordVersion = nil
         readOnlyGen += 1
         readOnly = false
+        invalidateEarlier()
         reads.restart()
         terminal = nil
         session = nil
@@ -497,12 +513,23 @@ final class PaneRecord {
         if usage != page.usage { usage = page.usage }
         if mode != page.mode { mode = page.mode }
         let (next, replaced) = SessionRecord.merged(held: items, page: page.items)
-        if items != next {
+        let itemsChanged = items != next
+        if itemsChanged {
             let kept = SessionRecord.shownStart(items: items, start: start, atEnd: atEnd)
             if start != kept { start = kept }
             items = next
         }
-        if replaced { cursor = page.cursor; more = page.more }
+        if replaced {
+            let paginationChanged = itemsChanged || cursor != page.cursor || more != page.more
+            cursor = page.cursor
+            more = page.more
+            if let currentStart = start, !items.contains(where: { $0.id == currentStart }) {
+                start = nil
+            }
+            if paginationChanged {
+                invalidateEarlier()
+            }
+        }
         loaded = true
         error = nil
         if !subagents.isEmpty || !fetchedSubagents.isEmpty || openSubagentId != nil
@@ -517,9 +544,25 @@ final class PaneRecord {
         guard let id = session, more, !loadingEarlier else { return }
         loadingEarlier = true
         let harness = harness, client = client, before = cursor
-        Task { [weak self] in
-            defer { self?.loadingEarlier = false }
-            guard let page = try? await client().sessionRecord(harness: harness, id: id, limit: 80, before: before), let self, id == self.session else { return }
+        let epoch = pageEpoch
+        earlierToken &+= 1
+        let token = earlierToken
+        earlierTask?.cancel()
+        earlierTask = Task { [weak self] in
+            defer {
+                if let self, self.earlierToken == token {
+                    self.loadingEarlier = false
+                    self.earlierTask = nil
+                }
+            }
+            guard let page = try? await client().sessionRecord(harness: harness, id: id, limit: 80, before: before),
+                  !Task.isCancelled,
+                  let self,
+                  epoch == self.pageEpoch,
+                  id == self.session,
+                  harness == self.harness,
+                  before == self.cursor,
+                  self.more else { return }
             let known = Set(self.items.map(\.id))
             self.items = page.items.filter { !known.contains($0.id) } + self.items
             self.start = self.items.first?.id
