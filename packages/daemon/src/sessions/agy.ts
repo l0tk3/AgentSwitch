@@ -423,7 +423,242 @@ function readAgyLiveTail(
   return { kept, reachedStart: true };
 }
 
-type AgyTranscriptMeta = { readonly mtimeMs: number; readonly size: number; readonly dbStamp: string; readonly model?: string; readonly startedAt?: number; readonly firstUser: string | null; readonly lastText: string };
+/** Maximum bytes buffered when a non-standard JSONL line does not place `step_index` in its first 64 bytes. */
+const AGY_STEP_LINE_CAP = 48 * 1024 * 1024;
+const AGY_STEP_HEAD_RE = /^\s*\{\s*"step_index"\s*:\s*(\d+)\s*[,}]/;
+const AGY_STEP_SCAN_CHUNK = 4 * 1024 * 1024;
+const AGY_STEP_HEAD_BYTES = 64;
+
+/** If `offset` lands strictly inside a line (not at byte 0 and not right after `\n`), walks backwards to that
+ *  straddling line's starting byte so `[..., aligned)` and `[aligned, size)` partition complete lines with zero gap (#8143). */
+export function alignAgyLineBefore(path: string, offset: number): number {
+  if (offset <= 0) return 0;
+  const fd = openSync(path, "r");
+  try {
+    const prev = Buffer.allocUnsafe(1);
+    if (readSync(fd, prev, 0, 1, offset - 1) <= 0 || prev[0] === 10) return offset;
+    const step = 64 * 1024;
+    let pos = offset - 1;
+    const buf = Buffer.allocUnsafe(step);
+    while (pos > 0) {
+      const start = Math.max(0, pos - step);
+      const len = pos - start;
+      let got = 0;
+      while (got < len) {
+        const n = readSync(fd, buf, got, len - got, start + got);
+        if (n <= 0) break;
+        got += n;
+      }
+      if (got <= 0) break;
+      const nl = buf.subarray(0, got).lastIndexOf(10);
+      if (nl >= 0) return start + nl + 1;
+      pos = start;
+    }
+    return 0;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** Scans complete JSONL lines in `[start, end)` of an `agy` transcript for the minimum valid `step_index <= ceiling`
+ *  and the byte offset of its rightmost occurrence (fast 64-byte head regex on standard `agy` lines, full JSON fallback
+ *  for arbitrary key order or non-newline EOF). */
+export function scanAgyStepsInRange(
+  path: string,
+  start: number,
+  end: number,
+  ceiling = Infinity,
+): { readonly minStep: number; readonly lastMinOffset: number } {
+  if (start >= end || ceiling < 0) return { minStep: Infinity, lastMinOffset: -1 };
+  const fd = openSync(path, "r");
+  let minStep = Infinity;
+  let lastMinOffset = -1;
+  try {
+    let skip = false;
+    if (start > 0) {
+      const prev = Buffer.allocUnsafe(1);
+      const got = readSync(fd, prev, 0, 1, start - 1);
+      skip = got <= 0 || prev[0] !== 10;
+    }
+    const buf = Buffer.allocUnsafe(Math.min(AGY_STEP_SCAN_CHUNK, end - start));
+    type State = "head" | "fast_wait_nl" | "collect" | "skip";
+    let state: State = skip ? "skip" : "head";
+    let headLen = 0;
+    const head = Buffer.allocUnsafe(AGY_STEP_HEAD_BYTES);
+    let pendingFastStep = -1;
+    let lineStartPos = start;
+    let collectChunks: Buffer[] = [];
+    let collectBytes = 0;
+
+    const recordStep = (s: number | null, at: number) => {
+      if (s === null || s > ceiling) return;
+      if (s < minStep || s === minStep) {
+        minStep = s;
+        lastMinOffset = at;
+      }
+    };
+
+    const parseJsonStep = (raw: Buffer): number | null => {
+      if (!raw.includes("step_index")) return null;
+      try {
+        return agyStepIndex(obj(JSON.parse(raw.toString("utf8")) as unknown));
+      } catch {
+        return null;
+      }
+    };
+
+    const finishLine = (atEof: boolean, curEndPos: number) => {
+      if (state === "head") {
+        if (headLen > 0) {
+          const slice = head.subarray(0, headLen);
+          const s = atEof ? parseJsonStep(slice) : (() => {
+            const m = AGY_STEP_HEAD_RE.exec(slice.toString("utf8"));
+            if (m) return Number(m[1]);
+            return parseJsonStep(slice);
+          })();
+          recordStep(s, lineStartPos);
+        }
+      } else if (state === "fast_wait_nl") {
+        if (!atEof) {
+          if (pendingFastStep >= 0) recordStep(pendingFastStep, lineStartPos);
+        } else if (curEndPos - lineStartPos <= AGY_STEP_LINE_CAP) {
+          const len = curEndPos - lineStartPos;
+          const tailBuf = Buffer.allocUnsafe(len);
+          let off = 0;
+          while (off < len) {
+            const g = readSync(fd, tailBuf, off, len - off, lineStartPos + off);
+            if (g <= 0) break;
+            off += g;
+          }
+          recordStep(parseJsonStep(tailBuf.subarray(0, off)), lineStartPos);
+        }
+      } else if (state === "collect") {
+        if (collectBytes > 0) {
+          const s = parseJsonStep(collectChunks.length === 1 ? collectChunks[0]! : Buffer.concat(collectChunks, collectBytes));
+          recordStep(s, lineStartPos);
+        }
+      }
+      state = "head";
+      headLen = 0;
+      pendingFastStep = -1;
+      collectChunks = [];
+      collectBytes = 0;
+    };
+
+    let pos = start;
+    while (pos < end) {
+      const want = Math.min(buf.length, end - pos);
+      const n = readSync(fd, buf, 0, want, pos);
+      if (n <= 0) break;
+      const view = buf.subarray(0, n);
+      let i = 0;
+      while (i < n) {
+        const nl = view.indexOf(10, i);
+        const segEnd = nl >= 0 ? nl : n;
+        const hasNl = nl >= 0;
+        if (state === "skip") {
+          // Discard bytes until newline.
+        } else if (state === "head") {
+          const segLen = segEnd - i;
+          const take = Math.min(AGY_STEP_HEAD_BYTES - headLen, segLen);
+          if (take > 0) {
+            view.copy(head, headLen, i, i + take);
+            headLen += take;
+          }
+          if (headLen === AGY_STEP_HEAD_BYTES) {
+            const m = AGY_STEP_HEAD_RE.exec(head.toString("utf8"));
+            if (m) {
+              pendingFastStep = Number(m[1]);
+              state = "fast_wait_nl";
+            } else {
+              state = "collect";
+              const headCopy = Buffer.from(head.subarray(0, headLen));
+              collectChunks = [headCopy];
+              collectBytes = headCopy.length;
+              const remLen = segLen - take;
+              if (remLen > 0) {
+                if (collectBytes + remLen <= AGY_STEP_LINE_CAP) {
+                  collectChunks.push(Buffer.from(view.subarray(i + take, segEnd)));
+                  collectBytes += remLen;
+                } else {
+                  collectChunks = [];
+                  collectBytes = 0;
+                  state = "skip";
+                }
+              }
+            }
+          }
+        } else if (state === "collect") {
+          const segLen = segEnd - i;
+          if (segLen > 0) {
+            if (collectBytes + segLen <= AGY_STEP_LINE_CAP) {
+              collectChunks.push(Buffer.from(view.subarray(i, segEnd)));
+              collectBytes += segLen;
+            } else {
+              collectChunks = [];
+              collectBytes = 0;
+              state = "skip";
+            }
+          }
+        }
+        if (hasNl) {
+          finishLine(false, pos + nl);
+          lineStartPos = pos + nl + 1;
+          i = nl + 1;
+        } else {
+          i = n;
+        }
+      }
+      pos += n;
+    }
+    finishLine(true, pos);
+  } finally {
+    closeSync(fd);
+  }
+  return { minStep, lastMinOffset };
+}
+
+const AGY_HEAD_SPANS = [64 * 1024, 512 * 1024, 2 * 1024 * 1024, 8 * 1024 * 1024];
+
+/** Reads the live branch's leading metadata (`startedAt`, `firstUser`) starting at `headOffset`, widening the window
+ *  if the leading prompt line exceeds 64 KiB. */
+function readAgyLiveHeadAt(
+  path: string,
+  headOffset: number,
+  size: number,
+  ceiling: number,
+): { readonly startedAt?: number; readonly firstUser: string | null; readonly headMaxStep: number | null } {
+  let lines: Json[] = [];
+  for (const span of AGY_HEAD_SPANS) {
+    const end = Math.min(size, headOffset + span);
+    const slice = readJsonSlice(path, headOffset, end);
+    if (slice.lines.length) {
+      lines = pruneAgyLines(slice.lines, agyStepIndex, ceiling).kept;
+      if (lines.length) break;
+    }
+    if (end >= size) break;
+  }
+  const startedLine = lines.find((l) => time(l.created_at) > 0);
+  const userLine = lines.find((l) => userText(l) !== null);
+  const startedAt = startedLine ? time(startedLine.created_at) : undefined;
+  const firstUser = userLine ? userText(userLine) : null;
+  const s1 = startedLine ? agyStepIndex(startedLine) : null;
+  const s2 = userLine ? agyStepIndex(userLine) : null;
+  const headMaxStep = s1 !== null && s2 !== null ? Math.max(s1, s2) : (s1 ?? s2);
+  return { firstUser, headMaxStep, ...(startedAt ? { startedAt } : {}) };
+}
+
+type AgyTranscriptMeta = {
+  readonly ino: number;
+  readonly mtimeMs: number;
+  readonly size: number;
+  readonly dbStamp: string;
+  readonly headMaxStep: number | null;
+  readonly model?: string;
+  readonly startedAt?: number;
+  readonly firstUser: string | null;
+  readonly lastText: string;
+};
 const AGY_META_CACHE = new Map<string, AgyTranscriptMeta>();
 const AGY_META_CACHE_MAX = 512;
 
@@ -435,7 +670,9 @@ function agyTranscriptMeta(path: string): AgyTranscriptMeta | null {
   const dbState = agyDbSummaryState(effective);
   const dbStamp = dbState.stamp;
   const cached = AGY_META_CACHE.get(effective);
-  if (dbState.status !== "busy" && cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size && cached.dbStamp === dbStamp) return cached;
+  if (dbState.status !== "busy" && cached && cached.ino === st.ino && cached.mtimeMs === st.mtimeMs && cached.size === st.size && cached.dbStamp === dbStamp) {
+    return cached;
+  }
   const ceiling = dbState.status === "ok" ? dbState.summary.maxStepIdx : Infinity;
   const tailScan = readAgyLiveTail(
     effective,
@@ -443,12 +680,58 @@ function agyTranscriptMeta(path: string): AgyTranscriptMeta | null {
     (kept) => kept.some((l) => replyText(l) !== null) && kept.some((l) => !!str(l.model)),
   );
   const tail = [...tailScan.kept].reverse();
-  const head = tailScan.reachedStart
-    ? tailScan.kept
-    : (ceiling < 0 ? [] : pruneAgyLines(headLines(effective).map(obj), agyStepIndex, ceiling).kept);
+
+  let startedAt: number | undefined;
+  let firstUser: string | null = null;
+  let headMaxStep: number | null = null;
+  if (ceiling < 0) {
+    // Rewound to 0 steps: live branch is empty.
+  } else if (tailScan.reachedStart) {
+    const startedLine = tailScan.kept.find((l) => time(l.created_at) > 0);
+    const userLine = tailScan.kept.find((l) => userText(l) !== null);
+    startedAt = startedLine ? time(startedLine.created_at) : undefined;
+    firstUser = userLine ? userText(userLine) : null;
+    const s1 = startedLine ? agyStepIndex(startedLine) : null;
+    const s2 = userLine ? agyStepIndex(userLine) : null;
+    headMaxStep = s1 !== null && s2 !== null ? Math.max(s1, s2) : (s1 ?? s2);
+  } else {
+    // Live branch exceeds the tail scan window. On append-only growth, scan only the newly appended suffix to see if a
+    // rewind superseded the cached head step; otherwise (cold start or superseded head), resolve the rightmost minimum
+    // surviving step_index <= ceiling without full JSON parsing (#8155).
+    let reused = false;
+    let resolvedOffset = -1;
+    if (cached && cached.ino === st.ino && st.size >= cached.size && cached.headMaxStep !== null && ceiling >= cached.headMaxStep) {
+      if (st.size === cached.size) {
+        reused = true;
+      } else {
+        const scanFrom = cached.size > 0 ? alignAgyLineBefore(effective, cached.size) : 0;
+        const delta = scanAgyStepsInRange(effective, scanFrom, st.size, ceiling);
+        if (delta.minStep > cached.headMaxStep) {
+          reused = true;
+        } else if (delta.lastMinOffset >= 0 && delta.minStep === 0) {
+          resolvedOffset = delta.lastMinOffset;
+        }
+      }
+    }
+    if (reused && cached) {
+      startedAt = cached.startedAt;
+      firstUser = cached.firstUser;
+      headMaxStep = cached.headMaxStep;
+    } else {
+      const headOffset = resolvedOffset >= 0 ? resolvedOffset : scanAgyStepsInRange(effective, 0, st.size, ceiling).lastMinOffset;
+      if (headOffset >= 0) {
+        const liveHead = readAgyLiveHeadAt(effective, headOffset, st.size, ceiling);
+        startedAt = liveHead.startedAt;
+        firstUser = liveHead.firstUser;
+        headMaxStep = liveHead.headMaxStep;
+      } else {
+        const fallbackHead = pruneAgyLines(headLines(effective).map(obj), agyStepIndex, ceiling).kept;
+        startedAt = fallbackHead.map((l) => time(l.created_at)).find((t) => t > 0);
+        firstUser = fallbackHead.map(userText).find((t) => t !== null) ?? null;
+      }
+    }
+  }
   let model = tail.map((l) => str(l.model)).find(Boolean);
-  let startedAt = head.map((l) => time(l.created_at)).find((t) => t > 0);
-  let firstUser = head.map(userText).find((t) => t !== null) ?? null;
   let lastText = tail.map(replyText).find((t) => t !== null) ?? "";
   // If a huge trailing tool block or rewound tail in `transcript_full.jsonl` pushed the latest reply out of the first pass, fall back to compact `transcript.jsonl`.
   if (effective !== path && ceiling >= 0 && (!lastText || !model)) {
@@ -461,7 +744,17 @@ function agyTranscriptMeta(path: string): AgyTranscriptMeta | null {
     if (!model) model = compactTail.map((l) => str(l.model)).find(Boolean);
     if (!lastText) lastText = compactTail.map(replyText).find((t) => t !== null) ?? "";
   }
-  const entry: AgyTranscriptMeta = { mtimeMs: st.mtimeMs, size: st.size, dbStamp, firstUser, lastText, ...(startedAt ? { startedAt } : {}), ...(model ? { model } : {}) };
+  const entry: AgyTranscriptMeta = {
+    ino: st.ino,
+    mtimeMs: st.mtimeMs,
+    size: st.size,
+    dbStamp,
+    headMaxStep,
+    firstUser,
+    lastText,
+    ...(startedAt ? { startedAt } : {}),
+    ...(model ? { model } : {}),
+  };
   // Never poison the meta cache with an un-pruned fallback read while the SQLite DB is transiently locked (#8140).
   if (dbState.status !== "busy") {
     if (AGY_META_CACHE.size >= AGY_META_CACHE_MAX) {

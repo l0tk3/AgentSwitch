@@ -9,7 +9,7 @@ import { closeSync, openSync, readSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { agyDbSummary, agyDbSummaryState, agyErrors, agyPrompt, agyReadableTranscript, agyStepIndex, pruneAgyLines, type AgyDbSummary } from "./agy.js";
+import { agyDbSummary, agyDbSummaryState, agyErrors, agyPrompt, agyReadableTranscript, agyStepIndex, alignAgyLineBefore, pruneAgyLines, scanAgyStepsInRange, type AgyDbSummary } from "./agy.js";
 import { isTypedText, obj, str, time, unwrapPastes, type Json } from "./jsonl.js";
 import { codexLimits, type UsageLimit } from "./usageLimits.js";
 import { errorNote, type SessionMessage } from "./types.js";
@@ -726,152 +726,9 @@ function agyStepOf(name: string, args: Json, cwd: string): Step {
 }
 
 const AGY_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const AGY_STEP_HEAD_RE = /^\s*\{\s*"step_index"\s*:\s*(\d+)\s*[,}]/;
-const AGY_STEP_SCAN_CHUNK = 4 * 1024 * 1024;
-const AGY_STEP_HEAD_BYTES = 64;
 
-/** Minimum valid `step_index` among complete JSONL lines in `[start, end)` of an `agy` transcript, used to compute
- *  the exact active step ceiling for lines before `start` when paginating (`before`) or resolving a work slice. */
 function agyMinStepInRange(path: string, start: number, end: number): number {
-  if (start >= end) return Infinity;
-  const fd = openSync(path, "r");
-  let min = Infinity;
-  try {
-    let skip = false;
-    if (start > 0) {
-      const prev = Buffer.allocUnsafe(1);
-      const got = readSync(fd, prev, 0, 1, start - 1);
-      skip = got <= 0 || prev[0] !== 10;
-    }
-    const buf = Buffer.allocUnsafe(Math.min(AGY_STEP_SCAN_CHUNK, end - start));
-    type State = "head" | "fast_wait_nl" | "collect" | "skip";
-    let state: State = skip ? "skip" : "head";
-    let headLen = 0;
-    const head = Buffer.allocUnsafe(AGY_STEP_HEAD_BYTES);
-    let pendingFastStep = -1;
-    let lineStartPos = start;
-    let collectChunks: Buffer[] = [];
-    let collectBytes = 0;
-
-    const parseJsonStep = (raw: Buffer): number | null => {
-      if (!raw.includes("step_index")) return null;
-      try {
-        return agyStepIndex(obj(JSON.parse(raw.toString("utf8")) as unknown));
-      } catch {
-        return null;
-      }
-    };
-
-    const finishLine = (atEof: boolean, curEndPos: number) => {
-      if (state === "head") {
-        if (headLen > 0) {
-          const slice = head.subarray(0, headLen);
-          const s = atEof ? parseJsonStep(slice) : (() => {
-            const m = AGY_STEP_HEAD_RE.exec(slice.toString("utf8"));
-            if (m) return Number(m[1]);
-            return parseJsonStep(slice);
-          })();
-          if (s !== null && s < min) min = s;
-        }
-      } else if (state === "fast_wait_nl") {
-        if (!atEof) {
-          if (pendingFastStep >= 0 && pendingFastStep < min) min = pendingFastStep;
-        } else if (curEndPos - lineStartPos <= IMAGE_LINE_BYTES) {
-          const len = curEndPos - lineStartPos;
-          const tailBuf = Buffer.allocUnsafe(len);
-          let off = 0;
-          while (off < len) {
-            const g = readSync(fd, tailBuf, off, len - off, lineStartPos + off);
-            if (g <= 0) break;
-            off += g;
-          }
-          const s = parseJsonStep(tailBuf.subarray(0, off));
-          if (s !== null && s < min) min = s;
-        }
-      } else if (state === "collect") {
-        if (collectBytes > 0) {
-          const s = parseJsonStep(collectChunks.length === 1 ? collectChunks[0]! : Buffer.concat(collectChunks, collectBytes));
-          if (s !== null && s < min) min = s;
-        }
-      }
-      state = "head";
-      headLen = 0;
-      pendingFastStep = -1;
-      collectChunks = [];
-      collectBytes = 0;
-    };
-
-    let pos = start;
-    while (pos < end) {
-      const want = Math.min(buf.length, end - pos);
-      const n = readSync(fd, buf, 0, want, pos);
-      if (n <= 0) break;
-      const view = buf.subarray(0, n);
-      let i = 0;
-      while (i < n) {
-        const nl = view.indexOf(10, i);
-        const segEnd = nl >= 0 ? nl : n;
-        const hasNl = nl >= 0;
-        if (state === "skip") {
-          // Discard bytes until newline.
-        } else if (state === "head") {
-          const segLen = segEnd - i;
-          const take = Math.min(AGY_STEP_HEAD_BYTES - headLen, segLen);
-          if (take > 0) {
-            view.copy(head, headLen, i, i + take);
-            headLen += take;
-          }
-          if (headLen === AGY_STEP_HEAD_BYTES) {
-            const m = AGY_STEP_HEAD_RE.exec(head.toString("utf8"));
-            if (m) {
-              pendingFastStep = Number(m[1]);
-              state = "fast_wait_nl";
-            } else {
-              state = "collect";
-              const headCopy = Buffer.from(head.subarray(0, headLen));
-              collectChunks = [headCopy];
-              collectBytes = headCopy.length;
-              const remLen = segLen - take;
-              if (remLen > 0) {
-                if (collectBytes + remLen <= IMAGE_LINE_BYTES) {
-                  collectChunks.push(Buffer.from(view.subarray(i + take, segEnd)));
-                  collectBytes += remLen;
-                } else {
-                  collectChunks = [];
-                  collectBytes = 0;
-                  state = "skip";
-                }
-              }
-            }
-          }
-        } else if (state === "collect") {
-          const segLen = segEnd - i;
-          if (segLen > 0) {
-            if (collectBytes + segLen <= IMAGE_LINE_BYTES) {
-              collectChunks.push(Buffer.from(view.subarray(i, segEnd)));
-              collectBytes += segLen;
-            } else {
-              collectChunks = [];
-              collectBytes = 0;
-              state = "skip";
-            }
-          }
-        }
-        if (hasNl) {
-          finishLine(false, pos + nl);
-          lineStartPos = pos + nl + 1;
-          i = nl + 1;
-        } else {
-          i = n;
-        }
-      }
-      pos += n;
-    }
-    finishLine(true, pos);
-  } finally {
-    closeSync(fd);
-  }
-  return min;
+  return scanAgyStepsInRange(path, start, end, Infinity).minStep;
 }
 
 function agyBuild(lines: readonly Line[], cwd: string, path?: string, atTail = true, ceiling = Infinity): Builder {
@@ -981,37 +838,6 @@ function agyBuild(lines: readonly Line[], cwd: string, path?: string, atTail = t
   return b;
 }
 
-/** If `offset` lands strictly inside a line (not at byte 0 and not right after `\n`), walks backwards to that
- *  straddling line's starting byte so `[..., aligned)` and `[aligned, size)` partition complete lines with zero gap (#8143). */
-function alignLineBoundaryBefore(path: string, offset: number): number {
-  if (offset <= 0) return 0;
-  const fd = openSync(path, "r");
-  try {
-    const prev = Buffer.allocUnsafe(1);
-    if (readSync(fd, prev, 0, 1, offset - 1) <= 0 || prev[0] === 10) return offset;
-    const step = 64 * 1024;
-    let pos = offset - 1;
-    const buf = Buffer.allocUnsafe(step);
-    while (pos > 0) {
-      const start = Math.max(0, pos - step);
-      const len = pos - start;
-      let got = 0;
-      while (got < len) {
-        const n = readSync(fd, buf, got, len - got, start + got);
-        if (n <= 0) break;
-        got += n;
-      }
-      if (got <= 0) break;
-      const nl = buf.subarray(0, got).lastIndexOf(10);
-      if (nl >= 0) return start + nl + 1;
-      pos = start;
-    }
-    return 0;
-  } finally {
-    closeSync(fd);
-  }
-}
-
 /** Reads and builds the live (post-`/rewind`) `agy` record ending at byte `end`, walking backwards in bounded chunks
  *  while carrying the active `step_index` ceiling right-to-left across chunk and rewind boundaries. */
 function readAgyRecord(
@@ -1024,7 +850,7 @@ function readAgyRecord(
   db: AgyDbSummary | null,
   skipDbErrors = false,
 ): { built: Builder; from: number } {
-  const alignedEnd = end < size ? alignLineBoundaryBefore(effective, end) : size;
+  const alignedEnd = end < size ? alignAgyLineBefore(effective, end) : size;
   let initialCeiling = db ? db.maxStepIdx : Infinity;
   if (alignedEnd < size && initialCeiling >= 0) {
     const minAfter = agyMinStepInRange(effective, alignedEnd, size);
@@ -1083,7 +909,7 @@ function readAgyRecord(
 function readAgyWorkSlice(effective: string, at: number, size: number, cwd: string): Builder {
   const db = agyDbSummary(effective);
   const rawSliceEnd = Math.min(size, at + WINDOWS[1]!);
-  const sliceEnd = rawSliceEnd < size ? alignLineBoundaryBefore(effective, rawSliceEnd) : size;
+  const sliceEnd = rawSliceEnd < size ? alignAgyLineBefore(effective, rawSliceEnd) : size;
   let ceiling = db ? db.maxStepIdx : Infinity;
   if (sliceEnd < size && ceiling >= 0) {
     const minAfter = agyMinStepInRange(effective, sliceEnd, size);

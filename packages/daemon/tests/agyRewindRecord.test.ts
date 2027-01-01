@@ -685,9 +685,79 @@ describe("agy in-place /rewind reflection in Simple View record & watchRecord (#
         expect(readStep("agy", path, { work, n: 0, cwd: CWD })).toBeNull();
         expect(readChanges("agy", path, { work, cwd: CWD })).toBeNull();
 
-        // Non-line-aligned `before` cutting right through the middle of `new-anchor-prompt` must still drop dead steps >= 1!
-        const unaligned = readRecord("agy", path, { cwd: CWD, before: newAnchorOffset + 25 })!;
-        expect(itemSummary(unaligned.items)).toEqual(["user:keep"]);
+        expect(readRecord("agy", path, { cwd: CWD, before: newAnchorOffset + 25 })!.items.map((i) => (i.type === "user" ? i.text : i.type))).toEqual(["keep"]);
+      } finally {
+        db.close();
+      }
+    }
+  });
+
+  it("resolves live first-turn title and startedAt even when post-rewind-to-0 chat exceeds 512 KiB (#8155)", () => {
+    // 1) 180 old turns -> rewind to 0 -> 300 new turns (>512 KiB new branch, warm cache + cold cache)
+    for (const warm of [true, false]) {
+      const home = createAgyHome();
+      registerSummary(home, CONV_ID, "");
+      const db = openConvDb(home, CONV_ID, false);
+      try {
+        const path = agyTranscript(home, CONV_ID);
+        const makeTurns = (count: number, tag: string, baseSec: number) =>
+          Array.from({ length: count }, (_, i) => [
+            userLine(2 * i, `${tag}-q${i}`, baseSec + 2 * i),
+            replyLine(2 * i + 1, `${tag}-a${i} ${"r".repeat(1600)}`, 1000, baseSec + 2 * i + 1),
+          ]).flat();
+        seedSteps(db, 180 * 2);
+        writeTranscript(path, makeTurns(180, "old", 0));
+        if (warm) expect(agySessions(home, 1)[0]?.title).toBe("old-q0");
+
+        db.exec("DELETE FROM steps;");
+        seedSteps(db, 300 * 2);
+        appendFileSync(path, makeTurns(300, "new", 12).map((l) => JSON.stringify(l)).join("\n") + "\n");
+
+        const meta = agySessions(home, 1)[0]!;
+        expect(meta.title).toBe("new-q0");
+        expect(meta.startedAt).toBe(Date.parse("2027-01-01T03:00:12Z"));
+        expect(meta.lastText.startsWith("new-a299 ")).toBe(true);
+
+        // Subsequent normal append keeps cached head without reverting to old-q0.
+        seedSteps(db, 301 * 2);
+        appendFileSync(path, [userLine(600, "new-q300", 700), replyLine(601, "new-a300", 1000, 701)].map((l) => JSON.stringify(l)).join("\n") + "\n");
+        const meta2 = agySessions(home, 1)[0]!;
+        expect(meta2.title).toBe("new-q0");
+        expect(meta2.startedAt).toBe(Date.parse("2027-01-01T03:00:12Z"));
+        expect(meta2.lastText).toBe("new-a300");
+      } finally {
+        db.close();
+      }
+    }
+
+    // 2) Single new turn with 600 KiB tool output in transcript_full.jsonl (both compact & full present)
+    {
+      const home = createAgyHome();
+      registerSummary(home, CONV_ID, "");
+      const db = openConvDb(home, CONV_ID, false);
+      try {
+        const compact = agyTranscript(home, CONV_ID);
+        const full = agyFullTranscript(home, CONV_ID);
+        const makeOne = (tag: string, chars: number, baseSec: number) => [
+          userLine(0, tag, baseSec),
+          toolCallLine(1, "echo example", baseSec + 1),
+          toolOutLine(2, "x".repeat(chars), baseSec + 2),
+          replyLine(3, `${tag}-last`, 1000, baseSec + 3),
+        ];
+        seedSteps(db, 4);
+        writeTranscript(compact, makeOne("old", 60, 0));
+        writeTranscript(full, makeOne("old", 300 * 1024, 0));
+        expect(agySessions(home, 1)[0]?.title).toBe("old");
+
+        db.exec("DELETE FROM steps;");
+        seedSteps(db, 4);
+        appendFileSync(compact, makeOne("new", 60, 12).map((l) => JSON.stringify(l)).join("\n") + "\n");
+        appendFileSync(full, makeOne("new", 600 * 1024, 12).map((l) => JSON.stringify(l)).join("\n") + "\n");
+
+        const meta = agySessions(home, 1)[0]!;
+        expect(meta.title).toBe("new");
+        expect(meta.lastText).toBe("new-last");
+        expect(meta.startedAt).toBe(Date.parse("2027-01-01T03:00:12Z"));
       } finally {
         db.close();
       }
