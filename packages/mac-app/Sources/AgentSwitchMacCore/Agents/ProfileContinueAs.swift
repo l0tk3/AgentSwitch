@@ -46,6 +46,9 @@ public struct ContinueAsResult: Decodable, Equatable, Sendable {
 }
 
 public enum ContinueAsWords {
+    /// Agents whose sessions can move across profiles via `Continue As` (`switchFrom` / `POST /terminals/continue-as`, `#8181`).
+    public static let agents: Set<String> = ["claude-code", "codex", "agy", "grok"]
+
     /// How long the confirmed call may take: the service moves one at a time and waits up to 15 s for each new
     /// terminal to be ready, besides stopping the old one; a call cut short would leave the rest moving unseen.
     public static func timeout(count: Int) -> TimeInterval { 30 + 30 * TimeInterval(max(count, 1)) }

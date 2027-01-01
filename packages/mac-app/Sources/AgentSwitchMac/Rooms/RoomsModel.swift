@@ -2651,9 +2651,9 @@ final class RoomsModel {
     }
 
     /// The profiles a member's terminal could go on under (`Continue As`): its agent's, but the one it runs under now;
-    /// empty when it cannot (not Claude Code, Codex, or Antigravity, no session yet, or only the Mac's own).
+    /// empty when it cannot (not a supported agent, no session yet, or only the Mac's own).
     func continueChoices(_ terminal: TerminalInfo) -> [AgentProfile] {
-        guard ["claude-code", "codex", "agy"].contains(terminal.harness), terminal.agentSessionId != nil,
+        guard ContinueAsWords.agents.contains(terminal.harness), terminal.agentSessionId != nil,
               let choices = profiles[terminal.harness], choices.several else { return [] }
         return choices.profiles.filter { $0.id != (terminal.profileId ?? "default") }
     }
@@ -2717,7 +2717,7 @@ final class RoomsModel {
     func remoteContinueChoices(for seat: RoomSeat) -> [AgentProfile] {
         guard seat.isRemote,
               let term = remoteSeatModels[seat.handle]?.terminal,
-              ["claude-code", "codex", "agy"].contains(term.harness),
+              ContinueAsWords.agents.contains(term.harness),
               term.agentSessionId != nil,
               let choices = remoteSeatProfiles[seat.handle]?[term.harness],
               choices.several else { return [] }

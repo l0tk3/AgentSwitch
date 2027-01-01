@@ -40,7 +40,7 @@ struct ProfilePage: View {
             }
             // This Mac's only (review #3729/#3730): another node's service does not pass the route on, and a batch can
             // outlast the 120 s a node's answer is waited for.
-            if agent.isClaude || agent.isCodex || agent.isAgy, state.node == nil, list.profiles.count > 1 { terminals }
+            if ContinueAsWords.agents.contains(agent.id), state.node == nil, list.profiles.count > 1 { terminals }
             if let problem = state.changeProblem[agent.id] { Section { SettingsProblem(problem) } }
         }
         .settingsForm()
