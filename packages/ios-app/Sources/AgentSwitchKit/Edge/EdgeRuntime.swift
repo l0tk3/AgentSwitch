@@ -116,9 +116,10 @@ public actor EdgeRuntime {
     private var runningTasks: [String: Task<Void, Never>] = [:]
     private var runningNetworkJobIds: Set<String> = []
     private var runningTcpBatchJobIds: Set<String> = []
-    /// Strictly in-memory capability & start timestamps for emitting redacted foreground feedback events (`#8337`, `#8342`).
+    /// Strictly in-memory capability, start timestamps, and redacted command summaries for foreground UI feedback (`#8337`, `#8342`, `#8474`).
     private var jobCapabilityById: [String: String] = [:]
     private var jobStartedAtById: [String: Int64] = [:]
+    private var jobCommandSummaryById: [String: String] = [:]
     private var inFlightSubmitJobIds: Set<String> = []
     /// Monotonic counter incremented whenever `gate.canAcceptNewJob` closes (lock/background/disable),
     /// ensuring an in-flight approval/claim or worker suspended across a lock→unlock / bg→fg cycle cannot resume execution (`#7422 ①`, `#7881`).
@@ -246,6 +247,7 @@ public actor EdgeRuntime {
         runningTcpBatchJobIds.removeAll()
         jobCapabilityById.removeAll()
         jobStartedAtById.removeAll()
+        jobCommandSummaryById.removeAll()
         autoApprovedJobIds.removeAll()
         sentJobIds.removeAll()
         cancelAllAutoApproveTasks(clearAttempted: true)
@@ -359,6 +361,7 @@ public actor EdgeRuntime {
         runningTcpBatchJobIds.removeAll()
         jobCapabilityById.removeAll()
         jobStartedAtById.removeAll()
+        jobCommandSummaryById.removeAll()
     }
 
     public var currentSnapshot: EdgeRuntimeSnapshot {
@@ -1378,6 +1381,7 @@ public actor EdgeRuntime {
         }
         emitSnapshot()
         let code = EdgeErrorCode(rawValue: wireErrorCode)
+        // Unverified pre-probe rejections always fall back to the fixed allowlisted short capability label (#8477 ①).
         onJobActivity?(EdgeJobActivityEvent(
             jobId: job.jobId,
             capabilityId: current.capabilityId,
@@ -1385,7 +1389,8 @@ public actor EdgeRuntime {
             durationMs: nil,
             reasonCode: code,
             timestampMs: nowMs(),
-            isPreProbeRejection: true
+            isPreProbeRejection: true,
+            commandSummary: EdgeJobActivityEvent.defaultCommandSummary(for: current.capabilityId)
         ))
     }
 
@@ -2409,15 +2414,24 @@ public actor EdgeRuntime {
         }
 
         // Emit `.started` strictly AFTER §1.3 pre-task throw guards so synchronous rejections never leave an orphan running pill (#8367 ③).
+        let cmdSummary = EdgeJobActivityEvent.buildCommandSummary(
+            capabilityId: job.capabilityId,
+            targetOrigin: saved.snapshot.targetOrigin ?? job.targetOrigin,
+            method: job.method,
+            canonicalActionPath: job.canonicalActionPath,
+            params: verifiedParams
+        )
         jobCapabilityById[job.jobId] = job.capabilityId
         jobStartedAtById[job.jobId] = activeRec.startedAtMs
+        jobCommandSummaryById[job.jobId] = cmdSummary
         onJobActivity?(EdgeJobActivityEvent(
             jobId: job.jobId,
             capabilityId: job.capabilityId,
             phase: .started,
             durationMs: nil,
             reasonCode: nil,
-            timestampMs: activeRec.startedAtMs
+            timestampMs: activeRec.startedAtMs,
+            commandSummary: cmdSummary
         ))
 
         if EdgeMobileCapabilities.requiresNetworkBinding(capabilityId: job.capabilityId, targetOrigin: saved.snapshot.targetOrigin) {
@@ -2792,10 +2806,13 @@ public actor EdgeRuntime {
         }
 
         let recordedAt = nowMs()
+        let pendingJobForActivity = state.pendingJobs[jobId]
         let activityCapabilityId = jobCapabilityById.removeValue(forKey: jobId)
-            ?? state.pendingJobs[jobId]?.capabilityId
+            ?? pendingJobForActivity?.capabilityId
         let activityStartedAt = jobStartedAtById.removeValue(forKey: jobId)
             ?? state.activeJobs[jobId]?.startedAtMs
+        let activityCommandSummary = jobCommandSummaryById.removeValue(forKey: jobId)
+            ?? activityCapabilityId.map { EdgeJobActivityEvent.defaultCommandSummary(for: $0) }
 
         let record = EdgePendingResultRecord(
             jobId: jobId,
@@ -2831,7 +2848,8 @@ public actor EdgeRuntime {
                 phase: phase,
                 durationMs: elapsed,
                 reasonCode: finalState == .succeeded || finalState == .canceled ? nil : finalErrorCode,
-                timestampMs: recordedAt
+                timestampMs: recordedAt,
+                commandSummary: activityCommandSummary
             ))
         }
         await flushPendingResults()

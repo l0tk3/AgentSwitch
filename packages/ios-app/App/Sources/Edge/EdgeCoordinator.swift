@@ -1891,8 +1891,23 @@ final class EdgeCoordinator {
         Int64(ProcessInfo.processInfo.systemUptime * 1_000.0)
     }
 
-    /// User manually tapped or swiped the floating Edge feedback pill away.
-    /// Keeps `recentJobActivities` intact so tapping the pill lands on the exact recent invocations (`#8394`).
+    /// User tapped the floating Edge feedback pill or expanded card header to expand/collapse in place (`#8474`).
+    /// Expanding pauses auto-dismiss; collapsing resumes the remaining linger without interrupting the active screen.
+    func toggleJobFeedbackPillExpanded() {
+        guard let current = jobFeedbackPill else { return }
+        jobFeedbackPill = jobFeedbackTracker.setExpanded(!current.isExpanded, nowMs: Self.monotonicNowMs())
+        scheduleJobFeedbackTimerIfNeeded()
+    }
+
+    /// User tapped outside the expanded card (backdrop) to collapse it cleanly (`#8474`).
+    func collapseJobFeedbackPill() {
+        guard jobFeedbackPill?.isExpanded == true else { return }
+        jobFeedbackPill = jobFeedbackTracker.setExpanded(false, nowMs: Self.monotonicNowMs())
+        scheduleJobFeedbackTimerIfNeeded()
+    }
+
+    /// User manually swiped the floating Edge feedback pill/card away or tapped "全部记录 ›".
+    /// Keeps `recentJobActivities` intact so opening full records lands on the exact recent invocations (`#8394`, `#8474`).
     func dismissJobFeedbackPill() {
         jobFeedbackTimerTask?.cancel()
         jobFeedbackTimerTask = nil
@@ -1952,12 +1967,13 @@ final class EdgeCoordinator {
             durationMs: event.durationMs,
             reasonCode: event.reasonCode,
             timestampMs: Self.monotonicNowMs(),
-            isPreProbeRejection: event.isPreProbeRejection
+            isPreProbeRejection: event.isPreProbeRejection,
+            commandSummary: event.commandSummary
         )
         jobFeedbackPill = jobFeedbackTracker.ingest(monotonicEvent, nodeName: nodeName)
         scheduleJobFeedbackTimerIfNeeded()
 
-        // Record strictly redacted wall-clock entry in the pure in-memory 30-item Recent Activity log (Plan C, #8394).
+        // Record strictly redacted wall-clock entry in the pure in-memory 30-item Recent Activity log (Plan C, #8394, #8474).
         let wallTs = event.timestampMs > 0 ? event.timestampMs : Int64(Date().timeIntervalSince1970 * 1_000)
         let logEvent = EdgeJobActivityEvent(
             jobId: event.jobId,
@@ -1966,7 +1982,8 @@ final class EdgeCoordinator {
             durationMs: event.durationMs,
             reasonCode: event.reasonCode,
             timestampMs: wallTs,
-            isPreProbeRejection: event.isPreProbeRejection
+            isPreProbeRejection: event.isPreProbeRejection,
+            commandSummary: event.commandSummary
         )
         recentJobActivities = jobActivityLog.ingest(logEvent, nodeName: nodeName)
     }
@@ -2107,20 +2124,20 @@ final class EdgeCoordinator {
         remoteLocalNodeFingerprint = primary.map { EdgeNodeAllowList.normalizeFingerprint($0.fingerprint) }
         remoteLocalApprovals = [sampleLocal]
 
-        // Populate realistic strictly redacted in-memory Recent Activity sample rows via `EdgeJobActivityLog` (Plan C, #8394).
+        // Populate realistic strictly redacted in-memory Recent Activity sample rows via `EdgeJobActivityLog` (Plan C, #8394, #8474).
         let demoNodeName = primary?.name ?? "Mac mini"
         jobActivityLog.reset()
         let demoEvents: [EdgeJobActivityEvent] = [
-            EdgeJobActivityEvent(jobId: "demo-c1", capabilityId: EdgeMobileCapabilities.tcpId, phase: .started, timestampMs: now - 240_000),
-            EdgeJobActivityEvent(jobId: "demo-c1", capabilityId: EdgeMobileCapabilities.tcpId, phase: .canceled, durationMs: 210, timestampMs: now - 239_790),
-            EdgeJobActivityEvent(jobId: "demo-f1", capabilityId: EdgeMobileCapabilities.diagId, phase: .started, timestampMs: now - 180_000),
-            EdgeJobActivityEvent(jobId: "demo-f1", capabilityId: EdgeMobileCapabilities.diagId, phase: .failed, durationMs: 10_000, reasonCode: .edgeExpired, timestampMs: now - 170_000),
+            EdgeJobActivityEvent(jobId: "demo-c1", capabilityId: EdgeMobileCapabilities.tcpId, phase: .started, timestampMs: now - 240_000, commandSummary: "TCP 192.168.31.10:22"),
+            EdgeJobActivityEvent(jobId: "demo-c1", capabilityId: EdgeMobileCapabilities.tcpId, phase: .canceled, durationMs: 210, timestampMs: now - 239_790, commandSummary: "TCP 192.168.31.10:22"),
+            EdgeJobActivityEvent(jobId: "demo-f1", capabilityId: EdgeMobileCapabilities.diagId, phase: .started, timestampMs: now - 180_000, commandSummary: "DIAG https://192.168.31.20:8443"),
+            EdgeJobActivityEvent(jobId: "demo-f1", capabilityId: EdgeMobileCapabilities.diagId, phase: .failed, durationMs: 10_000, reasonCode: .edgeExpired, timestampMs: now - 170_000, commandSummary: "DIAG https://192.168.31.20:8443"),
             EdgeJobActivityEvent(jobId: "demo-b1", capabilityId: EdgeMobileCapabilities.httpId, phase: .blocked, durationMs: nil, reasonCode: .edgeSSRFBlocked, timestampMs: now - 125_000, isPreProbeRejection: true),
-            EdgeJobActivityEvent(jobId: "demo-s1", capabilityId: EdgeMobileCapabilities.pathId, phase: .started, timestampMs: now - 62_000),
-            EdgeJobActivityEvent(jobId: "demo-s1", capabilityId: EdgeMobileCapabilities.pathId, phase: .succeeded, durationMs: 14, timestampMs: now - 61_986),
-            EdgeJobActivityEvent(jobId: "demo-s2", capabilityId: EdgeMobileCapabilities.dnsId, phase: .started, timestampMs: now - 24_000),
-            EdgeJobActivityEvent(jobId: "demo-s2", capabilityId: EdgeMobileCapabilities.dnsId, phase: .succeeded, durationMs: 42, timestampMs: now - 23_958),
-            EdgeJobActivityEvent(jobId: "demo-r1", capabilityId: EdgeMobileCapabilities.tcpBatchId, phase: .started, timestampMs: now - 1_200),
+            EdgeJobActivityEvent(jobId: "demo-s1", capabilityId: EdgeMobileCapabilities.pathId, phase: .started, timestampMs: now - 62_000, commandSummary: "PATH"),
+            EdgeJobActivityEvent(jobId: "demo-s1", capabilityId: EdgeMobileCapabilities.pathId, phase: .succeeded, durationMs: 14, timestampMs: now - 61_986, commandSummary: "PATH"),
+            EdgeJobActivityEvent(jobId: "demo-s2", capabilityId: EdgeMobileCapabilities.dnsId, phase: .started, timestampMs: now - 24_000, commandSummary: "DNS A example.com @ 223.5.5.5"),
+            EdgeJobActivityEvent(jobId: "demo-s2", capabilityId: EdgeMobileCapabilities.dnsId, phase: .succeeded, durationMs: 42, timestampMs: now - 23_958, commandSummary: "DNS A example.com @ 223.5.5.5"),
+            EdgeJobActivityEvent(jobId: "demo-r1", capabilityId: EdgeMobileCapabilities.httpId, phase: .started, timestampMs: now - 1_200, commandSummary: "GET https://1.1.1.1/cdn-cgi/trace"),
         ]
         for ev in demoEvents {
             _ = jobActivityLog.ingest(ev, nodeName: demoNodeName)
@@ -2136,52 +2153,68 @@ final class EdgeCoordinator {
         } else if screen == "edgelocalapproval" {
             presentedRemoteLocalApproval = sampleLocal
         } else if screen == "edgepill" {
+            jobFeedbackTracker.reset()
+            let ev = EdgeJobActivityEvent(jobId: "dp-1", capabilityId: EdgeMobileCapabilities.httpId, phase: .started, timestampMs: demoMono - 400, commandSummary: "GET https://1.1.1.1/cdn-cgi/trace")
+            _ = jobFeedbackTracker.ingest(ev, nodeName: demoNodeName)
             jobFeedbackPill = EdgeJobFeedbackPillState(
                 kind: .running,
-                nodeName: primary?.name ?? "Mac mini",
-                capabilityId: EdgeMobileCapabilities.tcpBatchId,
-                capabilityLabel: "tcp_batch",
+                nodeName: demoNodeName,
+                capabilityId: EdgeMobileCapabilities.httpId,
+                capabilityLabel: "http",
+                commandSummary: "GET https://1.1.1.1/cdn-cgi/trace",
                 activeCount: 1,
                 batchCount: 1,
                 startedAtMs: demoMono - 400,
                 durationMs: 400,
-                reasonTag: nil
+                reasonTag: nil,
+                items: jobFeedbackTracker.pill?.items ?? [],
+                isExpanded: false
             )
         } else if screen == "edgepilldone" {
-            jobFeedbackPill = EdgeJobFeedbackPillState(
-                kind: .done,
-                nodeName: primary?.name ?? "Mac mini",
-                capabilityId: EdgeMobileCapabilities.tcpBatchId,
-                capabilityLabel: "tcp_batch",
-                activeCount: 0,
-                batchCount: 1,
-                startedAtMs: demoMono - 1_500,
-                durationMs: 380,
-                reasonTag: nil
-            )
+            jobFeedbackTracker.reset()
+            _ = jobFeedbackTracker.ingest(EdgeJobActivityEvent(jobId: "dp-2", capabilityId: EdgeMobileCapabilities.httpId, phase: .started, timestampMs: demoMono - 1_500, commandSummary: "GET https://1.1.1.1/cdn-cgi/trace"), nodeName: demoNodeName)
+            jobFeedbackPill = jobFeedbackTracker.ingest(EdgeJobActivityEvent(jobId: "dp-2", capabilityId: EdgeMobileCapabilities.httpId, phase: .succeeded, durationMs: 380, timestampMs: demoMono - 100, commandSummary: "GET https://1.1.1.1/cdn-cgi/trace"), nodeName: demoNodeName)
         } else if screen == "edgepillmulti" {
+            jobFeedbackTracker.reset()
+            _ = jobFeedbackTracker.ingest(EdgeJobActivityEvent(jobId: "dp-m1", capabilityId: EdgeMobileCapabilities.dnsId, phase: .started, timestampMs: demoMono - 700, commandSummary: "DNS A example.com @ 223.5.5.5"), nodeName: demoNodeName)
+            _ = jobFeedbackTracker.ingest(EdgeJobActivityEvent(jobId: "dp-m2", capabilityId: EdgeMobileCapabilities.httpId, phase: .started, timestampMs: demoMono - 600, commandSummary: "GET https://1.1.1.1/cdn-cgi/trace"), nodeName: demoNodeName)
             jobFeedbackPill = EdgeJobFeedbackPillState(
                 kind: .running,
-                nodeName: primary?.name ?? "Mac mini",
-                capabilityId: EdgeMobileCapabilities.tcpBatchId,
-                capabilityLabel: "tcp_batch",
+                nodeName: demoNodeName,
+                capabilityId: EdgeMobileCapabilities.httpId,
+                capabilityLabel: "http",
+                commandSummary: "GET https://1.1.1.1/cdn-cgi/trace",
                 activeCount: 2,
                 batchCount: 2,
                 startedAtMs: demoMono - 600,
                 durationMs: 600,
-                reasonTag: nil
+                reasonTag: nil,
+                items: jobFeedbackTracker.pill?.items ?? [],
+                isExpanded: false
             )
+        } else if screen == "edgepillexpanded" {
+            jobFeedbackTracker.reset()
+            _ = jobFeedbackTracker.ingest(EdgeJobActivityEvent(jobId: "de-1", capabilityId: EdgeMobileCapabilities.pathId, phase: .started, timestampMs: demoMono - 2_000, commandSummary: "PATH"), nodeName: demoNodeName)
+            _ = jobFeedbackTracker.ingest(EdgeJobActivityEvent(jobId: "de-1", capabilityId: EdgeMobileCapabilities.pathId, phase: .succeeded, durationMs: 12, timestampMs: demoMono - 1_988, commandSummary: "PATH"), nodeName: demoNodeName)
+            _ = jobFeedbackTracker.ingest(EdgeJobActivityEvent(jobId: "de-2", capabilityId: EdgeMobileCapabilities.tcpId, phase: .started, timestampMs: demoMono - 1_800, commandSummary: "TCP 192.168.31.10:22"), nodeName: demoNodeName)
+            _ = jobFeedbackTracker.ingest(EdgeJobActivityEvent(jobId: "de-2", capabilityId: EdgeMobileCapabilities.tcpId, phase: .succeeded, durationMs: 38, timestampMs: demoMono - 1_762, commandSummary: "TCP 192.168.31.10:22"), nodeName: demoNodeName)
+            _ = jobFeedbackTracker.ingest(EdgeJobActivityEvent(jobId: "de-3", capabilityId: EdgeMobileCapabilities.dnsId, phase: .started, timestampMs: demoMono - 1_500, commandSummary: "DNS A example.com @ 223.5.5.5"), nodeName: demoNodeName)
+            _ = jobFeedbackTracker.ingest(EdgeJobActivityEvent(jobId: "de-3", capabilityId: EdgeMobileCapabilities.dnsId, phase: .succeeded, durationMs: 42, timestampMs: demoMono - 1_458, commandSummary: "DNS A example.com @ 223.5.5.5"), nodeName: demoNodeName)
+            _ = jobFeedbackTracker.ingest(EdgeJobActivityEvent(jobId: "de-4", capabilityId: EdgeMobileCapabilities.httpId, phase: .started, timestampMs: demoMono - 1_300, commandSummary: "GET https://1.1.1.1/cdn-cgi/trace"), nodeName: demoNodeName)
+            _ = jobFeedbackTracker.ingest(EdgeJobActivityEvent(jobId: "de-4", capabilityId: EdgeMobileCapabilities.httpId, phase: .succeeded, durationMs: 186, timestampMs: demoMono - 200, commandSummary: "GET https://1.1.1.1/cdn-cgi/trace"), nodeName: demoNodeName)
+            jobFeedbackPill = jobFeedbackTracker.setExpanded(true, nowMs: demoMono)
+        } else if screen == "edgepillexpandedblocked" {
+            jobFeedbackTracker.reset()
+            _ = jobFeedbackTracker.ingest(EdgeJobActivityEvent(jobId: "deb-1", capabilityId: EdgeMobileCapabilities.dnsId, phase: .started, timestampMs: demoMono - 800, commandSummary: "DNS A example.com @ 223.5.5.5"), nodeName: demoNodeName)
+            _ = jobFeedbackTracker.ingest(EdgeJobActivityEvent(jobId: "deb-1", capabilityId: EdgeMobileCapabilities.dnsId, phase: .succeeded, durationMs: 42, timestampMs: demoMono - 758, commandSummary: "DNS A example.com @ 223.5.5.5"), nodeName: demoNodeName)
+            _ = jobFeedbackTracker.ingest(EdgeJobActivityEvent(jobId: "deb-2", capabilityId: EdgeMobileCapabilities.httpId, phase: .started, timestampMs: demoMono - 340, commandSummary: "GET https://192.168.31.1/status"), nodeName: demoNodeName)
+            _ = jobFeedbackTracker.ingest(EdgeJobActivityEvent(jobId: "deb-2", capabilityId: EdgeMobileCapabilities.httpId, phase: .blocked, durationMs: 30, reasonCode: .edgeSSRFBlocked, timestampMs: demoMono - 300, commandSummary: "GET https://192.168.31.1/status"), nodeName: demoNodeName)
+            jobFeedbackPill = jobFeedbackTracker.setExpanded(true, nowMs: demoMono)
         } else if screen == "edgepillblocked" || screen == "edgepilltunnel" {
-            jobFeedbackPill = EdgeJobFeedbackPillState(
-                kind: .blocked,
-                nodeName: primary?.name ?? "Mac mini",
-                capabilityId: EdgeMobileCapabilities.httpId,
-                capabilityLabel: "http",
-                activeCount: 0,
-                batchCount: 1,
-                startedAtMs: demoMono - 300,
-                durationMs: 30,
-                reasonTag: "SSRF"
+            jobFeedbackTracker.reset()
+            jobFeedbackPill = jobFeedbackTracker.ingest(
+                EdgeJobActivityEvent(jobId: "dp-blk", capabilityId: EdgeMobileCapabilities.httpId, phase: .blocked, durationMs: 30, reasonCode: .edgeSSRFBlocked, timestampMs: demoMono - 300, commandSummary: "GET https://169.254.169.254/latest/meta-data"),
+                nodeName: demoNodeName
             )
             if screen == "edgepilltunnel" {
                 tunnelSnapshot = EdgeTunnelSnapshot(
@@ -2189,7 +2222,7 @@ final class EdgeCoordinator {
                         EdgeTunnelSummary(
                             tunnelId: "tun_demo_01",
                             state: .active,
-                            requesterName: primary?.name ?? "Mac mini",
+                            requesterName: demoNodeName,
                             requesterLabel: "@agentswitch-dev-agy",
                             allowedSubnet: "192.168.31.0/24",
                             egressMode: .lanOnly,

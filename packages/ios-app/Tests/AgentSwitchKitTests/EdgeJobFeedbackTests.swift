@@ -1003,6 +1003,629 @@ final class EdgeJobFeedbackTests: XCTestCase {
         XCTAssertEqual(merged?.batchCount, 2)
         XCTAssertEqual(merged?.startedAtMs, 3_100)
     }
+
+    // MARK: - 7. Structured Redacted Command Summaries & In-Place Pill Expansion (#8474)
+
+    func testStructuredCommandSummaryCoversAllSevenCapabilitiesAndIsIdempotent() {
+        let cases: [(cap: String, origin: String?, method: String?, action: String?, params: [String: EdgeJSONValue]?, expected: String)] = [
+            (
+                EdgeMobileCapabilities.pathId,
+                nil, nil, "mobile.net.path", [:],
+                "PATH"
+            ),
+            (
+                EdgeMobileCapabilities.httpId,
+                "https://1.1.1.1:443", "GET", "GET /cdn-cgi/trace",
+                [
+                    "method": .string("GET"),
+                    "path": .string("/cdn-cgi/trace?token=SECRET8474&key=abc"),
+                    "headers": .object(["Authorization": .string("Bearer TOPSECRET8474")]),
+                    "body": .string("password=RAWBODY8474"),
+                ],
+                "GET https://1.1.1.1/cdn-cgi/trace"
+            ),
+            (
+                EdgeMobileCapabilities.httpId,
+                "https://192.168.1.50:8443", nil, nil,
+                [
+                    "method": .string("POST"),
+                    "path": .string("/api/v1/health;jsessionid=SECRET8474"),
+                ],
+                "POST https://192.168.1.50:8443/api/v1/health"
+            ),
+            (
+                EdgeMobileCapabilities.httpId,
+                "https://user:pass@192.168.1.50:8443", nil, nil,
+                [
+                    "method": .string("GET"),
+                    "path": .string("/api/v1/health"),
+                ],
+                "HTTP" // malformed origin with userinfo rejected by EdgeSSRF -> fixed short fallback (#8489)
+            ),
+            (
+                EdgeMobileCapabilities.httpId,
+                "https://1.1.1.1:443", "GET", nil,
+                [
+                    "method": .string("GET"),
+                    "path": .string("/cdn-cgi/trace#frag"),
+                ],
+                "HTTP" // fragment in HTTP relative path rejected by EdgeSSRF -> fixed short fallback
+            ),
+            (
+                EdgeMobileCapabilities.httpId,
+                "https://api.example.com", "GET", nil,
+                [
+                    "method": .string("GET"),
+                    "path": .string("/api/token=SECRET8474/eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9_long"),
+                ],
+                "GET https://api.example.com/api/*/*"
+            ),
+            (
+                EdgeMobileCapabilities.dnsId,
+                nil, nil, nil,
+                [
+                    "name": .string("example.com."),
+                    "recordTypes": .array([.string("A")]),
+                    "server": .string("223.5.5.5"),
+                ],
+                "DNS A example.com @ 223.5.5.5"
+            ),
+            (
+                EdgeMobileCapabilities.dnsId,
+                nil, nil, nil,
+                [
+                    "name": .string("example.com"),
+                ],
+                "DNS A/AAAA example.com" // exact default alignment with executeDns (#8489 ①)
+            ),
+            (
+                EdgeMobileCapabilities.dnsId,
+                nil, nil, nil,
+                [
+                    "name": .string("_http._tcp.nas.local"),
+                    "recordTypes": .array([.string("SRV"), .string("TXT"), .string("A")]),
+                ],
+                "DNS SRV/TXT+1 _http._tcp.nas.local"
+            ),
+            (
+                EdgeMobileCapabilities.dnsId,
+                nil, nil, nil,
+                [
+                    "name": .string("example.com"),
+                    "recordTypes": .array([.string("A"), .string("MX")]),
+                ],
+                "DNS" // unsupported MX recordType -> whole command falls back to fixed short label (#8489 ①)
+            ),
+            (
+                EdgeMobileCapabilities.dnsId,
+                nil, nil, nil,
+                [
+                    "name": .string("example.com"),
+                    "recordTypes": .string("A"),
+                ],
+                "DNS" // non-array recordTypes -> whole command falls back to fixed short label (#8489 ①)
+            ),
+            (
+                EdgeMobileCapabilities.dnsId,
+                nil, nil, nil,
+                [
+                    "name": .string("example.com"),
+                    "server": .string("0177.0.0.1"),
+                ],
+                "DNS" // invalid/ambiguous DNS server -> whole command falls back to fixed short label (#8489 ①)
+            ),
+            (
+                EdgeMobileCapabilities.tcpId,
+                "192.168.31.10:22", nil, nil,
+                [
+                    "exchanges": .array([.object(["sendBase64": .string("U0VDUkVU")])]),
+                    "sni": .string("internal.secret.host"),
+                ],
+                "TCP 192.168.31.10:22"
+            ),
+            (
+                EdgeMobileCapabilities.tcpId,
+                "[fd00::10]:443", nil, nil,
+                ["tls": .bool(true)],
+                "TCP [fd00::10]:443 (TLS)"
+            ),
+            (
+                EdgeMobileCapabilities.udpId,
+                "192.168.31.1:5353", nil, nil,
+                ["payloadBase64": .string("U0VDUkVU")],
+                "UDP 192.168.31.1:5353"
+            ),
+            (
+                EdgeMobileCapabilities.tcpBatchId,
+                nil, nil, nil,
+                [
+                    "targets": .array([
+                        .object(["ip": .string("192.168.31.10"), "port": .int(22)]),
+                        .object(["ip": .string("192.168.31.11"), "port": .int(80)]),
+                        .object(["ip": .string("192.168.31.12"), "port": .int(443)]),
+                    ]),
+                ],
+                "TCP BATCH 192.168.31.10:22 (+2)"
+            ),
+            (
+                EdgeMobileCapabilities.tcpBatchId,
+                nil, nil, nil,
+                [
+                    "targets": .array([
+                        .object(["ip": .string("192.168.31.10"), "port": .int(22)]),
+                        .object(["ip": .string("not-an-ip"), "port": .int(80)]),
+                    ]),
+                ],
+                "TCP BATCH" // any invalid target rejects the entire batch summary (#8489 ②, #8490 ③)
+            ),
+            (
+                EdgeMobileCapabilities.diagId,
+                "https://192.168.31.20:8443", nil, nil, nil,
+                "DIAG https://192.168.31.20:8443"
+            ),
+            (
+                EdgeMobileCapabilities.diagId,
+                "https://user:pass@169.254.169.254:443/latest/meta-data?token=SECRET8474#top", nil, nil, nil,
+                "DIAG" // malformed origin with userinfo/path/query rejected by EdgeSSRF -> fixed short fallback
+            ),
+            (
+                "mobile.net.http?secret=MARK8474",
+                "https://1.1.1.1", "GET", "GET /ok", nil,
+                "edge"
+            ),
+        ]
+
+        for c in cases {
+            let built = EdgeJobActivityEvent.buildCommandSummary(
+                capabilityId: c.cap,
+                targetOrigin: c.origin,
+                method: c.method,
+                canonicalActionPath: c.action,
+                params: c.params
+            )
+            XCTAssertEqual(built, c.expected, "cap=\(c.cap)")
+            // Idempotency invariant: re-sanitizing any built summary returns the exact same string.
+            XCTAssertEqual(EdgeJobActivityEvent.sanitizeCommandSummary(built, capabilityId: c.cap), built, "idempotent cap=\(c.cap)")
+            XCTAssertFalse(built.contains("SECRET8474"))
+            XCTAssertFalse(built.contains("TOPSECRET8474"))
+            XCTAssertFalse(built.contains("RAWBODY8474"))
+            XCTAssertFalse(built.contains("MARK8474"))
+            XCTAssertFalse(built.contains("user:pass"))
+            XCTAssertFalse(built.contains("?"))
+            XCTAssertFalse(built.contains("#"))
+        }
+    }
+
+    func testCommandSummarySanitizerRejectsTaintedSyntheticInputsAcrossTrackerAndLog() {
+        let taintedSamples: [(cap: String, raw: String, expected: String)] = [
+            (EdgeMobileCapabilities.httpId, "GET https://admin:pw@1.1.1.1/cdn-cgi/trace?token=MARK8474#frag", "GET https://1.1.1.1/cdn-cgi/trace"),
+            (EdgeMobileCapabilities.httpId, "GET https://1.1.1.1/cdn-cgi/trace%3Ftoken=MARK8474", "HTTP"),
+            (EdgeMobileCapabilities.httpId, "GET https://1.1.1.1/cdn-cgi/trace%23MARK8474", "HTTP"),
+            (EdgeMobileCapabilities.httpId, "GET https://1.1.1.1/a%40b%2FMARK8474", "HTTP"),
+            (EdgeMobileCapabilities.httpId, "GET https://user%401.1.1.1/MARK8474", "HTTP"),
+            (EdgeMobileCapabilities.httpId, "GET https://1.1.1.1/ok\r\nX-Inject: MARK8474", "HTTP"),
+            (EdgeMobileCapabilities.httpId, "GET https://1.1.1.1/ok Authorization: Bearer MARK8474", "HTTP"),
+            (EdgeMobileCapabilities.httpId, "TRACE https://1.1.1.1/ok", "HTTP"),
+            (EdgeMobileCapabilities.httpId, "GET ftp://1.1.1.1/MARK8474", "HTTP"),
+            (EdgeMobileCapabilities.httpId, "freeform MARK8474\nline2", "HTTP"),
+            (EdgeMobileCapabilities.dnsId, "DNS EVIL https://10.0.0.1/secret_MARK8474", "DNS"),
+            (EdgeMobileCapabilities.dnsId, "DNS A bad/path/MARK8474 @ 223.5.5.5", "DNS"),
+            (EdgeMobileCapabilities.dnsId, "DNS A evil.com?secret=MARK8474 @ 223.5.5.5", "DNS"),
+            (EdgeMobileCapabilities.dnsId, "DNS A evil.com%3FMARK8474 @ 223.5.5.5", "DNS"),
+            (EdgeMobileCapabilities.dnsId, "DNS A example.com @ 0177.0.0.1", "DNS"),
+            (EdgeMobileCapabilities.tcpId, "TCP user:pass@192.168.31.10:22?k=MARK8474", "TCP"),
+            (EdgeMobileCapabilities.udpId, "UDP 192.168.31.1:5353#MARK8474", "UDP"),
+            (EdgeMobileCapabilities.tcpBatchId, "TCP BATCH evil.com:22 (+5)", "TCP BATCH"),
+            (EdgeMobileCapabilities.diagId, "DIAG https://1.1.1.1/MARK8474?a=1", "DIAG https://1.1.1.1"),
+            (EdgeMobileCapabilities.diagId, "DIAG https://1.1.1.1%3FMARK8474", "DIAG"),
+            (EdgeMobileCapabilities.pathId, "PATH secret=MARK8474", "PATH"),
+            ("unknown.cap?k=MARK8474", "GET https://1.1.1.1/ok", "edge"),
+        ]
+
+        var tracker = EdgeJobFeedbackTracker()
+        var log = EdgeJobActivityLog()
+
+        for (idx, sample) in taintedSamples.enumerated() {
+            let ev = EdgeJobActivityEvent(
+                jobId: "taint-\(idx)",
+                capabilityId: sample.cap,
+                phase: .started,
+                timestampMs: Int64(1_000 + idx * 10),
+                commandSummary: sample.raw
+            )
+            XCTAssertEqual(ev.commandSummary, sample.expected, "raw=\(sample.raw)")
+            let pill = tracker.ingest(ev, nodeName: "Mac")
+            let records = log.ingest(ev, nodeName: "Mac")
+            XCTAssertEqual(pill?.commandSummary, sample.expected)
+            XCTAssertEqual(records.first?.commandSummary, sample.expected)
+            XCTAssertFalse("\(String(describing: pill))".contains("MARK8474"))
+            XCTAssertFalse("\(records.first.debugDescription)".contains("MARK8474"))
+        }
+    }
+
+    func testExpandPausesAutoDismissAndCollapseResumesRemainingLinger() {
+        var tracker = EdgeJobFeedbackTracker()
+
+        // t=1000: HTTP starts, t=2300: finishes (> 1.2s floor) -> `.done`, dismissAtMs = 4300
+        _ = tracker.ingest(
+            EdgeJobActivityEvent(
+                jobId: "e1",
+                capabilityId: EdgeMobileCapabilities.httpId,
+                phase: .started,
+                timestampMs: 1_000,
+                commandSummary: "GET https://1.1.1.1/cdn-cgi/trace"
+            ),
+            nodeName: "Mac mini"
+        )
+        let done = tracker.ingest(
+            EdgeJobActivityEvent(
+                jobId: "e1",
+                capabilityId: EdgeMobileCapabilities.httpId,
+                phase: .succeeded,
+                durationMs: 1_300,
+                timestampMs: 2_300,
+                commandSummary: nil // terminal omits summary -> preserves `.started` summary
+            ),
+            nodeName: "Mac mini"
+        )
+        XCTAssertEqual(done?.kind, .done)
+        XCTAssertEqual(done?.isExpanded, false)
+        XCTAssertEqual(done?.commandSummary, "GET https://1.1.1.1/cdn-cgi/trace")
+        XCTAssertEqual(done?.items.count, 1)
+        XCTAssertEqual(done?.items.first?.commandSummary, "GET https://1.1.1.1/cdn-cgi/trace")
+        XCTAssertEqual(done?.items.first?.status, .succeeded)
+        XCTAssertEqual(done?.items.first?.durationMs, 1_300)
+        XCTAssertEqual(tracker.nextDeadlineMs, 4_300)
+
+        // t=3000 (1300ms remaining): expand in place -> pauses auto-dismiss (`nextDeadlineMs == nil`)
+        let expanded = tracker.setExpanded(true, nowMs: 3_000)
+        XCTAssertEqual(expanded?.isExpanded, true)
+        XCTAssertEqual(expanded?.kind, .done)
+        XCTAssertNil(tracker.nextDeadlineMs)
+
+        // Even 60s later while expanded, tick MUST NOT auto-dismiss
+        let stillOpen = tracker.tick(nowMs: 63_000)
+        XCTAssertEqual(stillOpen?.isExpanded, true)
+        XCTAssertEqual(stillOpen?.kind, .done)
+        XCTAssertNil(tracker.nextDeadlineMs)
+
+        // t=65000: collapse -> resumes exact 1300ms remaining linger (`dismissAtMs = 66300`)
+        let collapsed = tracker.setExpanded(false, nowMs: 65_000)
+        XCTAssertEqual(collapsed?.isExpanded, false)
+        XCTAssertEqual(collapsed?.kind, .done)
+        XCTAssertEqual(tracker.nextDeadlineMs, 66_300)
+        XCTAssertEqual(tracker.tick(nowMs: 66_299)?.kind, .done)
+        XCTAssertNil(tracker.tick(nowMs: 66_300))
+    }
+
+    func testExpandWhileRunningStillPromotesAfterFloorAndStaysPausedUntilCollapse() {
+        var tracker = EdgeJobFeedbackTracker()
+
+        // t=1000: fast job starts; t=1050: user expands while running; t=1080: job completes (< 1.2s floor -> pendingTerminalAtMs = 2200)
+        _ = tracker.ingest(
+            EdgeJobActivityEvent(jobId: "r1", capabilityId: EdgeMobileCapabilities.dnsId, phase: .started, timestampMs: 1_000, commandSummary: "DNS A example.com @ 223.5.5.5"),
+            nodeName: "Mac mini"
+        )
+        let expandedRunning = tracker.setExpanded(true, nowMs: 1_050)
+        XCTAssertEqual(expandedRunning?.isExpanded, true)
+        XCTAssertEqual(expandedRunning?.kind, .running)
+
+        _ = tracker.ingest(
+            EdgeJobActivityEvent(jobId: "r1", capabilityId: EdgeMobileCapabilities.dnsId, phase: .succeeded, durationMs: 80, timestampMs: 1_080, commandSummary: "DNS A example.com @ 223.5.5.5"),
+            nodeName: "Mac mini"
+        )
+        // Running->done promotion deadline STILL active while expanded
+        XCTAssertEqual(tracker.nextDeadlineMs, 2_200)
+        XCTAssertEqual(tracker.pill?.items.first?.status, .succeeded)
+
+        // t=2200: promotes to `.done` while staying expanded, and pauses dismiss (`nextDeadlineMs == nil`)
+        let promoted = tracker.tick(nowMs: 2_200)
+        XCTAssertEqual(promoted?.kind, .done)
+        XCTAssertEqual(promoted?.isExpanded, true)
+        XCTAssertNil(tracker.nextDeadlineMs)
+
+        // Remains open arbitrarily long until collapsed
+        XCTAssertNotNil(tracker.tick(nowMs: 50_000))
+
+        // Collapse at t=50000 -> starts full 2000ms done linger (`52000`)
+        let collapsed = tracker.setExpanded(false, nowMs: 50_000)
+        XCTAssertEqual(collapsed?.isExpanded, false)
+        XCTAssertEqual(tracker.nextDeadlineMs, 52_000)
+        XCTAssertNil(tracker.tick(nowMs: 52_000))
+    }
+
+    func testExpandedConcurrentNewJobAndDismissLateReplyIsolation() {
+        // Covers #8477 ③:
+        // 1) New job arriving while expanded on `.done` merges live & stays expanded.
+        // 2) New job arriving while expanded on `.blocked` starts a fresh burst (zero old failure contamination) & stays expanded.
+        // 3) Dismissing an expanded running card suppresses late `.succeeded` & `.canceled` replies.
+        var tracker = EdgeJobFeedbackTracker()
+        _ = tracker.ingest(EdgeJobActivityEvent(jobId: "c1", capabilityId: EdgeMobileCapabilities.dnsId, phase: .started, timestampMs: 1_000, commandSummary: "DNS A example.com @ 223.5.5.5"), nodeName: "Mac")
+        _ = tracker.ingest(EdgeJobActivityEvent(jobId: "c1", capabilityId: EdgeMobileCapabilities.dnsId, phase: .succeeded, durationMs: 1_300, timestampMs: 2_300, commandSummary: "DNS A example.com @ 223.5.5.5"), nodeName: "Mac")
+        _ = tracker.setExpanded(true, nowMs: 2_500)
+        XCTAssertEqual(tracker.pill?.isExpanded, true)
+        XCTAssertNil(tracker.nextDeadlineMs)
+
+        // Concurrent new job starts while expanded on `.done` -> merges as ×2 while staying expanded
+        let mergedStart = tracker.ingest(EdgeJobActivityEvent(jobId: "c2", capabilityId: EdgeMobileCapabilities.httpId, phase: .started, timestampMs: 10_000, commandSummary: "GET https://1.1.1.1/cdn-cgi/trace"), nodeName: "Mac")
+        XCTAssertEqual(mergedStart?.isExpanded, true)
+        XCTAssertEqual(mergedStart?.kind, .running)
+        XCTAssertEqual(mergedStart?.batchCount, 2)
+        XCTAssertEqual(mergedStart?.items.count, 2)
+        let mergedBlocked = tracker.ingest(EdgeJobActivityEvent(jobId: "c2", capabilityId: EdgeMobileCapabilities.httpId, phase: .blocked, durationMs: 40, reasonCode: .edgeSSRFBlocked, timestampMs: 10_040, commandSummary: "GET https://1.1.1.1/cdn-cgi/trace"), nodeName: "Mac")
+        XCTAssertEqual(mergedBlocked?.isExpanded, true)
+        XCTAssertEqual(mergedBlocked?.kind, .blocked)
+        XCTAssertEqual(mergedBlocked?.commandSummary, "GET https://1.1.1.1/cdn-cgi/trace")
+        XCTAssertNil(tracker.nextDeadlineMs)
+
+        // New healthy job starts while expanded on `.blocked` -> fresh burst (no old SSRF contamination!), stays expanded
+        let freshStart = tracker.ingest(EdgeJobActivityEvent(jobId: "c3", capabilityId: EdgeMobileCapabilities.pathId, phase: .started, timestampMs: 12_000, commandSummary: "PATH"), nodeName: "Mac")
+        XCTAssertEqual(freshStart?.isExpanded, true)
+        XCTAssertEqual(freshStart?.batchCount, 1)
+        XCTAssertEqual(freshStart?.items.count, 1)
+        XCTAssertEqual(freshStart?.commandSummary, "PATH")
+        let freshDone = tracker.ingest(EdgeJobActivityEvent(jobId: "c3", capabilityId: EdgeMobileCapabilities.pathId, phase: .succeeded, durationMs: 1_300, timestampMs: 13_300, commandSummary: "PATH"), nodeName: "Mac")
+        XCTAssertEqual(freshDone?.isExpanded, true)
+        XCTAssertEqual(freshDone?.kind, .done)
+        XCTAssertEqual(freshDone?.commandSummary, "PATH")
+        XCTAssertNil(freshDone?.reasonTag)
+
+        // Dismiss while running -> late `.succeeded` & `.canceled` MUST NOT resurrect pill or expanded card
+        tracker.reset()
+        _ = tracker.ingest(EdgeJobActivityEvent(jobId: "d1", capabilityId: EdgeMobileCapabilities.tcpId, phase: .started, timestampMs: 20_000, commandSummary: "TCP 192.168.31.10:22"), nodeName: "Mac")
+        _ = tracker.ingest(EdgeJobActivityEvent(jobId: "d2", capabilityId: EdgeMobileCapabilities.udpId, phase: .started, timestampMs: 20_010, commandSummary: "UDP 192.168.31.1:5353"), nodeName: "Mac")
+        _ = tracker.setExpanded(true, nowMs: 20_020)
+        tracker.dismiss()
+        XCTAssertNil(tracker.pill)
+        XCTAssertNil(tracker.ingest(EdgeJobActivityEvent(jobId: "d1", capabilityId: EdgeMobileCapabilities.tcpId, phase: .succeeded, durationMs: 50, timestampMs: 20_050, commandSummary: "TCP 192.168.31.10:22"), nodeName: "Mac"))
+        XCTAssertNil(tracker.ingest(EdgeJobActivityEvent(jobId: "d2", capabilityId: EdgeMobileCapabilities.udpId, phase: .canceled, durationMs: 60, timestampMs: 20_060, commandSummary: "UDP 192.168.31.1:5353"), nodeName: "Mac"))
+        XCTAssertNil(tracker.pill)
+    }
+
+    func testExpandedBurstTracksWorstCommandSummaryCapAt8ItemsAndResetsCleanly() {
+        var tracker = EdgeJobFeedbackTracker()
+
+        // Concurrent: A (http) blocked SSRF first, B (dns) succeeds later -> worst commandSummary stays HTTP, both visible in items
+        _ = tracker.ingest(EdgeJobActivityEvent(jobId: "a", capabilityId: EdgeMobileCapabilities.httpId, phase: .started, timestampMs: 1_000, commandSummary: "GET https://169.254.169.254/latest/meta-data"), nodeName: "Mac")
+        _ = tracker.ingest(EdgeJobActivityEvent(jobId: "b", capabilityId: EdgeMobileCapabilities.dnsId, phase: .started, timestampMs: 1_010, commandSummary: "DNS A example.com @ 223.5.5.5"), nodeName: "Mac")
+        _ = tracker.ingest(EdgeJobActivityEvent(jobId: "a", capabilityId: EdgeMobileCapabilities.httpId, phase: .blocked, durationMs: 20, reasonCode: .edgeSSRFBlocked, timestampMs: 1_020, commandSummary: "GET https://169.254.169.254/latest/meta-data"), nodeName: "Mac")
+        let final = tracker.ingest(EdgeJobActivityEvent(jobId: "b", capabilityId: EdgeMobileCapabilities.dnsId, phase: .succeeded, durationMs: 35, timestampMs: 1_045, commandSummary: "DNS A example.com @ 223.5.5.5"), nodeName: "Mac")
+        XCTAssertEqual(final?.kind, .blocked)
+        XCTAssertEqual(final?.commandSummary, "GET https://169.254.169.254/latest/meta-data")
+        XCTAssertEqual(final?.items.count, 2)
+        XCTAssertEqual(final?.items.first?.commandSummary, "GET https://169.254.169.254/latest/meta-data")
+        XCTAssertEqual(final?.items.last?.commandSummary, "DNS A example.com @ 223.5.5.5")
+
+        // Slow HTTP pushed past 8 green PATH jobs then finishing BLOCKED MUST surface at top of expanded 8 rows (#8488 ③)
+        tracker.reset()
+        _ = tracker.ingest(EdgeJobActivityEvent(jobId: "slow-blk", capabilityId: EdgeMobileCapabilities.httpId, phase: .started, timestampMs: 3_000, commandSummary: "GET https://192.168.31.1/admin"), nodeName: "Mac")
+        for i in 1...8 {
+            let t0 = Int64(3_010 + i * 20)
+            _ = tracker.ingest(EdgeJobActivityEvent(jobId: "green-\(i)", capabilityId: EdgeMobileCapabilities.pathId, phase: .started, timestampMs: t0, commandSummary: "PATH"), nodeName: "Mac")
+            _ = tracker.ingest(EdgeJobActivityEvent(jobId: "green-\(i)", capabilityId: EdgeMobileCapabilities.pathId, phase: .succeeded, durationMs: 8, timestampMs: t0 + 8, commandSummary: "PATH"), nodeName: "Mac")
+        }
+        let slowBlocked = tracker.ingest(EdgeJobActivityEvent(jobId: "slow-blk", capabilityId: EdgeMobileCapabilities.httpId, phase: .blocked, durationMs: 250, reasonCode: .edgeSSRFBlocked, timestampMs: 3_250, commandSummary: "GET https://192.168.31.1/admin"), nodeName: "Mac")
+        XCTAssertEqual(slowBlocked?.kind, .blocked)
+        XCTAssertEqual(slowBlocked?.batchCount, 9)
+        XCTAssertEqual(slowBlocked?.items.count, EdgeJobFeedbackTracker.maxDisplayedBurstItems)
+        XCTAssertEqual(slowBlocked?.items.first?.status, .blocked)
+        XCTAssertEqual(slowBlocked?.items.first?.commandSummary, "GET https://192.168.31.1/admin")
+
+        // Also verify HTTP missing `params["path"]` with `canonicalActionPath == "mobile.net.http"` defaults strictly to `/` (#8488 ①, #8490 ①)
+        XCTAssertEqual(
+            EdgeJobActivityEvent.buildCommandSummary(
+                capabilityId: EdgeMobileCapabilities.httpId,
+                targetOrigin: "http://127.0.0.1:8080",
+                method: "GET",
+                canonicalActionPath: EdgeMobileCapabilities.httpId,
+                params: ["method": .string("GET")]
+            ),
+            "GET http://127.0.0.1:8080/"
+        )
+
+        // Expand then reset (lock / background / Mac switch) -> immediately clears pill & isExpanded
+        _ = tracker.setExpanded(true, nowMs: 1_100)
+        XCTAssertEqual(tracker.pill?.isExpanded, true)
+        tracker.reset()
+        XCTAssertNil(tracker.pill)
+        XCTAssertNil(tracker.setExpanded(true, nowMs: 1_200))
+
+        // Burst of 12 jobs caps displayed `pill.items` at 8 while keeping exact `batchCount == 12`
+        for i in 1...12 {
+            let t0 = Int64(2_000 + i * 20)
+            _ = tracker.ingest(EdgeJobActivityEvent(jobId: "burst-\(i)", capabilityId: EdgeMobileCapabilities.tcpId, phase: .started, timestampMs: t0, commandSummary: "TCP 192.168.31.\(i):22"), nodeName: "Mac")
+            _ = tracker.ingest(EdgeJobActivityEvent(jobId: "burst-\(i)", capabilityId: EdgeMobileCapabilities.tcpId, phase: .succeeded, durationMs: 10, timestampMs: t0 + 10, commandSummary: "TCP 192.168.31.\(i):22"), nodeName: "Mac")
+        }
+        XCTAssertEqual(tracker.pill?.batchCount, 12)
+        XCTAssertEqual(tracker.pill?.items.count, EdgeJobFeedbackTracker.maxDisplayedBurstItems)
+        XCTAssertEqual(tracker.pill?.items.first?.commandSummary, "TCP 192.168.31.12:22")
+
+        // Sole canceled job while expanded closes cleanly
+        tracker.reset()
+        _ = tracker.ingest(EdgeJobActivityEvent(jobId: "solo", capabilityId: EdgeMobileCapabilities.pathId, phase: .started, timestampMs: 5_000, commandSummary: "PATH"), nodeName: "Mac")
+        _ = tracker.setExpanded(true, nowMs: 5_050)
+        XCTAssertEqual(tracker.pill?.isExpanded, true)
+        XCTAssertNil(tracker.ingest(EdgeJobActivityEvent(jobId: "solo", capabilityId: EdgeMobileCapabilities.pathId, phase: .canceled, durationMs: 60, timestampMs: 5_060, commandSummary: "PATH"), nodeName: "Mac"))
+        XCTAssertNil(tracker.pill)
+    }
+
+    func testActivityLogPreservesCommandSummaryAcrossEvictedCompletionAndPreProbe() {
+        var log = EdgeJobActivityLog(maxRecords: 2)
+        _ = log.ingest(EdgeJobActivityEvent(jobId: "slow-http", capabilityId: EdgeMobileCapabilities.httpId, phase: .started, timestampMs: 1_000, commandSummary: "GET https://1.1.1.1/cdn-cgi/trace"), nodeName: "Mac")
+        for i in 1...2 {
+            _ = log.ingest(EdgeJobActivityEvent(jobId: "p\(i)", capabilityId: EdgeMobileCapabilities.pathId, phase: .started, timestampMs: Int64(1_100 + i * 10), commandSummary: "PATH"), nodeName: "Mac")
+            _ = log.ingest(EdgeJobActivityEvent(jobId: "p\(i)", capabilityId: EdgeMobileCapabilities.pathId, phase: .succeeded, durationMs: 8, timestampMs: Int64(1_108 + i * 10), commandSummary: "PATH"), nodeName: "Mac")
+        }
+        // Evicted `slow-http` finishes later without repeating summary -> preserves original redacted commandSummary
+        _ = log.ingest(EdgeJobActivityEvent(jobId: "slow-http", capabilityId: EdgeMobileCapabilities.httpId, phase: .succeeded, durationMs: 920, timestampMs: 1_920), nodeName: "Mac")
+        XCTAssertEqual(log.records.first?.commandSummary, "GET https://1.1.1.1/cdn-cgi/trace")
+        XCTAssertEqual(log.records.first?.startedAtMs, 1_000)
+
+        // Manual clear + new pre-probe rejection falls back to fixed short capability label (`DIAG`) & durationMs == nil (#8477 ①)
+        log.clear()
+        _ = log.ingest(EdgeJobActivityEvent(jobId: "pre-1", capabilityId: EdgeMobileCapabilities.diagId, phase: .blocked, durationMs: nil, reasonCode: .edgeSSRFBlocked, timestampMs: 2_500, isPreProbeRejection: true, commandSummary: "DIAG https://169.254.169.254"), nodeName: "Mac")
+        XCTAssertEqual(log.records.count, 1)
+        XCTAssertEqual(log.records.first?.commandSummary, "DIAG")
+        XCTAssertNil(log.records.first?.durationMs)
+    }
+
+    func testEdgeRuntimeEmitsStructuredRedactedCommandSummaryForDnsHttpAndPreProbe() async throws {
+        // 1. DNS auto-approved job emits `DNS A example.com @ 223.5.5.5`
+        let fp = String(repeating: "f6", count: 32)
+        let dnsCanon = EdgeCanonical.json([
+            "name": .string("example.com"),
+            "recordTypes": .array([.string("A")]),
+            "server": .string("223.5.5.5"),
+        ])
+        let dnsJob = EdgePendingJob(
+            jobId: "cmd-dns-1",
+            providerId: "device:dev-1",
+            pairingEpoch: "pe-cmd",
+            dispatchEpoch: 0,
+            execLeaseIssued: false,
+            capabilityId: EdgeMobileCapabilities.dnsId,
+            manifestHash: "mh-1",
+            requesterScope: "local:terminal:t1:s1",
+            targetOrigin: nil,
+            executionState: .pendingApproval,
+            deliveryState: .delivered,
+            createdAt: 1_000,
+            deadlineAt: 90_000,
+            effectiveRisk: .scopedRead,
+            method: nil,
+            targetIdentity: nil,
+            canonicalActionPath: "mobile.net.dns",
+            impactSummary: "DNS query",
+            credentialRef: "none",
+            credentialVersion: "none",
+            paramsDigest: EdgeCanonical.sha256Hex(dnsCanon)
+        )
+        let dnsApi = FeedbackMockAPI(epoch: "pe-cmd", pendingJobs: [dnsJob], canonicalParams: dnsCanon, networkEpoch: "net-cmd")
+        let emittedDns = OSAllocatedUnfairLock<[EdgeJobActivityEvent]>(initialState: [])
+        let rtDns = EdgeRuntime(
+            nodeFingerprint: fp,
+            deviceId: "dev-1",
+            api: dnsApi,
+            store: MemoryEdgePartitionStore(),
+            executor: FeedbackMockExecutor(),
+            gate: EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true),
+            localNetwork: .granted,
+            networkEpoch: "net-cmd",
+            nowMs: { 4_000 },
+            onJobActivity: { ev in emittedDns.withLock { $0.append(ev) } }
+        )
+        _ = try await rtDns.registerAndReconcile()
+        await rtDns.waitForAllRunningJobs()
+        let dnsEvents = emittedDns.withLock { $0 }
+        XCTAssertEqual(dnsEvents.map(\.phase), [.started, .succeeded])
+        XCTAssertEqual(dnsEvents.first?.commandSummary, "DNS A example.com @ 223.5.5.5")
+        XCTAssertEqual(dnsEvents.last?.commandSummary, "DNS A example.com @ 223.5.5.5")
+
+        // 2. HTTP job with query secret + Authorization header emits redacted `GET https://1.1.1.1/cdn-cgi/trace`
+        let httpCanon = EdgeCanonical.json([
+            "method": .string("GET"),
+            "path": .string("/cdn-cgi/trace?token=SECRET_Q&key=99"),
+            "headers": .object(["Authorization": .string("Bearer SECRET_HDR")]),
+        ])
+        let httpJob = EdgePendingJob(
+            jobId: "cmd-http-1",
+            providerId: "device:dev-1",
+            pairingEpoch: "pe-http",
+            dispatchEpoch: 0,
+            execLeaseIssued: false,
+            capabilityId: EdgeMobileCapabilities.httpId,
+            manifestHash: "mh-1",
+            requesterScope: "local:terminal:t1:s1",
+            targetOrigin: "https://1.1.1.1:443",
+            executionState: .pendingApproval,
+            deliveryState: .delivered,
+            createdAt: 1_000,
+            deadlineAt: 90_000,
+            effectiveRisk: .scopedRead,
+            method: "GET",
+            targetIdentity: "tls_sha256:" + String(repeating: "a", count: 64),
+            canonicalActionPath: "GET /cdn-cgi/trace",
+            impactSummary: "HTTP trace",
+            credentialRef: "none",
+            credentialVersion: "none",
+            paramsDigest: EdgeCanonical.sha256Hex(httpCanon)
+        )
+        let httpApi = FeedbackMockAPI(epoch: "pe-http", pendingJobs: [httpJob], canonicalParams: httpCanon, networkEpoch: "net-http")
+        let emittedHttp = OSAllocatedUnfairLock<[EdgeJobActivityEvent]>(initialState: [])
+        let rtHttp = EdgeRuntime(
+            nodeFingerprint: fp,
+            deviceId: "dev-1",
+            api: httpApi,
+            store: MemoryEdgePartitionStore(),
+            executor: FeedbackMockExecutor(),
+            gate: EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true),
+            localNetwork: .granted,
+            networkEpoch: "net-http",
+            nowMs: { 5_000 },
+            onJobActivity: { ev in emittedHttp.withLock { $0.append(ev) } }
+        )
+        _ = try await rtHttp.registerAndReconcile()
+        await rtHttp.waitForAllRunningJobs()
+        let httpEvents = emittedHttp.withLock { $0 }
+        XCTAssertEqual(httpEvents.map(\.phase), [.started, .succeeded])
+        XCTAssertEqual(httpEvents.first?.commandSummary, "GET https://1.1.1.1/cdn-cgi/trace")
+        XCTAssertEqual(httpEvents.last?.commandSummary, "GET https://1.1.1.1/cdn-cgi/trace")
+        XCTAssertFalse("\(httpEvents)".contains("SECRET_Q"))
+        XCTAssertFalse("\(httpEvents)".contains("SECRET_HDR"))
+
+        // 3. Pre-probe SSRF rejection on unverified input falls back to fixed short label `HTTP` (#8477 ①)
+        let preCanon = EdgeCanonical.json(["method": .string("GET"), "path": .string("/latest/meta-data?token=SECRET_PRE")])
+        let preJob = EdgePendingJob(
+            jobId: "cmd-pre-1",
+            providerId: "device:dev-1",
+            pairingEpoch: "pe-pre2",
+            dispatchEpoch: 0,
+            execLeaseIssued: false,
+            capabilityId: EdgeMobileCapabilities.httpId,
+            manifestHash: "mh-1",
+            requesterScope: "local:terminal:t1:s1",
+            targetOrigin: "https://user:pass@169.254.169.254:443",
+            executionState: .pendingApproval,
+            deliveryState: .delivered,
+            createdAt: 1_000,
+            deadlineAt: 90_000,
+            effectiveRisk: .scopedRead,
+            method: "GET",
+            targetIdentity: nil,
+            canonicalActionPath: "GET /latest/meta-data?token=SECRET_PRE",
+            impactSummary: "Pre-probe SSRF",
+            credentialRef: "none",
+            credentialVersion: "none",
+            paramsDigest: EdgeCanonical.sha256Hex(preCanon)
+        )
+        let preApi = FeedbackMockAPI(epoch: "pe-pre2", pendingJobs: [preJob], canonicalParams: preCanon, networkEpoch: "net-pre2")
+        let emittedPre = OSAllocatedUnfairLock<[EdgeJobActivityEvent]>(initialState: [])
+        let rtPre = EdgeRuntime(
+            nodeFingerprint: fp,
+            deviceId: "dev-1",
+            api: preApi,
+            store: MemoryEdgePartitionStore(),
+            executor: FeedbackMockExecutor(),
+            gate: EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true),
+            localNetwork: .granted,
+            networkEpoch: "net-pre2",
+            targetIdentityProber: { _, _, _ in
+                throw EdgeFailure(.edgeSSRFBlocked, localDetail: "metadata blocked")
+            },
+            nowMs: { 6_000 },
+            onJobActivity: { ev in emittedPre.withLock { $0.append(ev) } }
+        )
+        _ = try await rtPre.registerAndReconcile()
+        await rtPre.waitForAllRunningJobs()
+        let preEvents = emittedPre.withLock { $0 }
+        XCTAssertEqual(preEvents.map(\.phase), [.blocked])
+        XCTAssertEqual(preEvents.first?.isPreProbeRejection, true)
+        XCTAssertEqual(preEvents.first?.commandSummary, "HTTP")
+        XCTAssertNil(preEvents.first?.durationMs)
+        XCTAssertFalse("\(preEvents)".contains("169.254.169.254"))
+        XCTAssertFalse("\(preEvents)".contains("SECRET_PRE"))
+        XCTAssertFalse("\(preEvents)".contains("user:pass"))
+    }
 }
 
 // MARK: - Minimal Test Doubles
@@ -1049,7 +1672,7 @@ private final class FeedbackMockAPI: EdgeBackhaulAPI, @unchecked Sendable {
             jobId: jobId,
             approvalDigest: "ad-\(jobId)",
             pairingEpoch: epoch,
-            networkEpoch: body.snapshot?.targetOrigin != nil ? (networkEpoch ?? body.snapshot?.networkEpoch) : nil,
+            networkEpoch: body.snapshot?.networkEpoch != nil ? (networkEpoch ?? body.snapshot?.networkEpoch) : nil,
             dispatchEpoch: 1,
             leaseExpiresAt: 90_000,
             canonicalParamsJson: canonicalParams

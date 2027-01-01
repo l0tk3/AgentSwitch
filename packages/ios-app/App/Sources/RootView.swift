@@ -57,12 +57,23 @@ struct RootView: View {
             Group {
                 if model.isPaired {
                     MainTabs()
+                        .overlay {
+                            if edge.jobFeedbackPill?.isExpanded == true {
+                                EdgeJobFeedbackBackdrop {
+                                    edge.collapseJobFeedbackPill()
+                                }
+                                .transition(.opacity)
+                            }
+                        }
                         .overlay(alignment: .top) {
                             if let pill = edge.jobFeedbackPill {
                                 let hasTopBanner = !edge.tunnelSnapshot.activeTunnels.isEmpty || edge.tunnelNotice != nil
                                 EdgeJobFeedbackPill(
                                     state: pill,
-                                    onTap: {
+                                    onToggleExpand: {
+                                        edge.toggleJobFeedbackPillExpanded()
+                                    },
+                                    onOpenAllRecords: {
                                         model.filesShown = false
                                         model.sheet = nil
                                         model.tab = .settings
@@ -79,7 +90,7 @@ struct RootView: View {
                                 .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
                             }
                         }
-                        .animation(reduceMotion ? .easeInOut(duration: 0.18) : .spring(response: 0.32, dampingFraction: 0.86), value: edge.jobFeedbackPill)
+                        .animation(reduceMotion ? .easeInOut(duration: 0.18) : .spring(response: 0.30, dampingFraction: 0.86), value: edge.jobFeedbackPill)
                 } else {
                     OnboardingView()
                 }

@@ -630,10 +630,12 @@ private struct EdgeJobActivityRow: View {
         HStack(alignment: .center, spacing: 10) {
             leadingStatusMark
             VStack(alignment: .leading, spacing: 2.5) {
-                Text(record.capabilityId)
-                    .mono(13, weight: .semibold)
+                Text(record.commandSummary)
+                    .mono(look.isClassic ? 12.5 : 12, weight: .semibold)
                     .foregroundStyle(Theme.ink)
-                    .lineLimit(1)
+                    .lineLimit(2)
+                    .truncationMode(.tail)
+                    .fixedSize(horizontal: false, vertical: true)
                 Text(subtitleText)
                     .font(look.isClassic ? .footnote : .system(size: 11.5, design: .monospaced))
                     .foregroundStyle(isAlertStatus ? Theme.failed : Theme.secondaryInk)
@@ -756,7 +758,7 @@ private struct EdgeJobActivityRow: View {
         let reasonPart = record.reasonTag.map { "，原因 \($0)" } ?? ""
         let durPart = record.durationMs.map { "，耗时 \(EdgeJobFeedbackPillState.formatDuration(ms: $0))" } ?? ""
         let clock = EdgeJobActivityClock.format(ms: record.updatedAtMs)
-        return "\(record.nodeName) 调用 \(record.capabilityId)，\(statusWord)\(reasonPart)\(durPart)，时间 \(clock)"
+        return "\(record.nodeName) 调用 \(record.commandSummary)，\(statusWord)\(reasonPart)\(durPart)，时间 \(clock)"
     }
 }
 
@@ -794,6 +796,16 @@ private struct EdgeJobActivityDetailSheet: View {
                 }
 
                 Section {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("简略命令")
+                            .font(.footnote)
+                            .foregroundStyle(Theme.secondaryInk)
+                        Text(record.commandSummary)
+                            .mono(13, weight: .semibold)
+                            .foregroundStyle(Theme.ink)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.vertical, 2)
                     LabeledContent("来源节点") {
                         Text(record.nodeName)
                             .mono(13, weight: .medium)
