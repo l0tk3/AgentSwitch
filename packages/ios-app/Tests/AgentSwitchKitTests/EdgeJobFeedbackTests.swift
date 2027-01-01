@@ -680,15 +680,20 @@ final class EdgeJobFeedbackTests: XCTestCase {
     }
 
     func testActivityLogIgnoresOutOfOrderLateStartedAndDuplicateTerminals() {
+        // 1. Tracked job completing in any terminal phase ignores subsequent late `.started` & duplicate terminal
         for terminalPhase in [EdgeJobActivityEvent.Phase.succeeded, .blocked, .failed, .canceled] {
             var log = EdgeJobActivityLog()
             let code: EdgeErrorCode? = terminalPhase == .blocked ? .edgeSSRFBlocked : (terminalPhase == .failed ? .edgeExpired : nil)
             _ = log.ingest(
+                EdgeJobActivityEvent(jobId: "ooo-tracked", capabilityId: EdgeMobileCapabilities.httpId, phase: .started, timestampMs: 4_900),
+                nodeName: "Mac mini"
+            )
+            _ = log.ingest(
                 EdgeJobActivityEvent(
-                    jobId: "ooo-log-1",
+                    jobId: "ooo-tracked",
                     capabilityId: EdgeMobileCapabilities.httpId,
                     phase: terminalPhase,
-                    durationMs: terminalPhase == .blocked ? nil : 55,
+                    durationMs: 55,
                     reasonCode: code,
                     timestampMs: 5_000
                 ),
@@ -699,7 +704,7 @@ final class EdgeJobFeedbackTests: XCTestCase {
 
             // Late `.started` must never overwrite terminal record or insert a duplicate `.running` row
             _ = log.ingest(
-                EdgeJobActivityEvent(jobId: "ooo-log-1", capabilityId: EdgeMobileCapabilities.httpId, phase: .started, timestampMs: 5_010),
+                EdgeJobActivityEvent(jobId: "ooo-tracked", capabilityId: EdgeMobileCapabilities.httpId, phase: .started, timestampMs: 5_010),
                 nodeName: "Mac mini"
             )
             XCTAssertEqual(log.records, [snapshot])
@@ -707,7 +712,7 @@ final class EdgeJobFeedbackTests: XCTestCase {
             // Duplicate terminal with conflicting phase/duration must also be ignored
             _ = log.ingest(
                 EdgeJobActivityEvent(
-                    jobId: "ooo-log-1",
+                    jobId: "ooo-tracked",
                     capabilityId: EdgeMobileCapabilities.dnsId,
                     phase: .succeeded,
                     durationMs: 999,
@@ -717,6 +722,48 @@ final class EdgeJobFeedbackTests: XCTestCase {
             )
             XCTAssertEqual(log.records, [snapshot])
         }
+
+        // 2. Untracked non-pre-probe terminals arriving out of order are dropped AND block a late `.started` from sticking `.running`
+        for phase in [EdgeJobActivityEvent.Phase.succeeded, .failed, .canceled] {
+            var log = EdgeJobActivityLog()
+            _ = log.ingest(
+                EdgeJobActivityEvent(
+                    jobId: "ooo-untracked",
+                    capabilityId: EdgeMobileCapabilities.pathId,
+                    phase: phase,
+                    durationMs: 12,
+                    reasonCode: phase == .failed ? .edgeExpired : nil,
+                    timestampMs: 5_000
+                ),
+                nodeName: "Mac mini"
+            )
+            XCTAssertTrue(log.records.isEmpty)
+            _ = log.ingest(
+                EdgeJobActivityEvent(jobId: "ooo-untracked", capabilityId: EdgeMobileCapabilities.pathId, phase: .started, timestampMs: 5_020),
+                nodeName: "Mac mini"
+            )
+            XCTAssertTrue(log.records.isEmpty)
+        }
+
+        // 3. Direct startless pre-probe rejection inserts once and blocks late `.started` & duplicate terminal
+        var preLog = EdgeJobActivityLog()
+        _ = preLog.ingest(
+            EdgeJobActivityEvent(
+                jobId: "ooo-pre",
+                capabilityId: EdgeMobileCapabilities.httpId,
+                phase: .blocked,
+                durationMs: nil,
+                reasonCode: .edgeSSRFBlocked,
+                timestampMs: 5_000,
+                isPreProbeRejection: true
+            ),
+            nodeName: "Mac mini"
+        )
+        XCTAssertEqual(preLog.records.count, 1)
+        let preSnap = preLog.records[0]
+        _ = preLog.ingest(EdgeJobActivityEvent(jobId: "ooo-pre", capabilityId: EdgeMobileCapabilities.httpId, phase: .started, timestampMs: 5_010), nodeName: "Mac mini")
+        _ = preLog.ingest(EdgeJobActivityEvent(jobId: "ooo-pre", capabilityId: EdgeMobileCapabilities.dnsId, phase: .succeeded, durationMs: 20, timestampMs: 5_020), nodeName: "Mac mini")
+        XCTAssertEqual(preLog.records, [preSnap])
     }
 
     func testActivityLogClearPreventsStaleResurrectionAndResetWipesAll() {
@@ -740,12 +787,12 @@ final class EdgeJobFeedbackTests: XCTestCase {
         _ = log.ingest(EdgeJobActivityEvent(jobId: "j2", capabilityId: EdgeMobileCapabilities.tcpBatchId, phase: .succeeded, durationMs: 180, timestampMs: 1_280), nodeName: "Mac A")
         XCTAssertTrue(log.records.isEmpty)
 
-        // Brand-new job j3 after Clear records cleanly once
-        _ = log.ingest(EdgeJobActivityEvent(jobId: "j3", capabilityId: EdgeMobileCapabilities.tcpBatchId, phase: .blocked, durationMs: 180, reasonCode: .edgeSSRFBlocked, timestampMs: 1_300), nodeName: "Mac A")
+        // Brand-new pre-probe rejection j3 after Clear records cleanly once with durationMs == nil
+        _ = log.ingest(EdgeJobActivityEvent(jobId: "j3", capabilityId: EdgeMobileCapabilities.tcpBatchId, phase: .blocked, durationMs: nil, reasonCode: .edgeSSRFBlocked, timestampMs: 1_300), nodeName: "Mac A")
         XCTAssertEqual(log.records.count, 1)
         XCTAssertEqual(log.records[0].status, .blocked)
         XCTAssertEqual(log.records[0].capabilityId, EdgeMobileCapabilities.tcpBatchId)
-        XCTAssertEqual(log.records[0].durationMs, 180)
+        XCTAssertNil(log.records[0].durationMs)
         XCTAssertEqual(log.records[0].reasonTag, "SSRF")
 
         // Reset (Mac switch / disable / lock) wipes everything cleanly
@@ -770,13 +817,117 @@ final class EdgeJobFeedbackTests: XCTestCase {
         XCTAssertEqual(log.records.count, 3)
         XCTAssertFalse(log.records.contains(where: { $0.capabilityId == EdgeMobileCapabilities.tcpBatchId }))
 
-        // Now `slow` finishes with failure -> surfaces at top (index 0) and keeps window <= 3
+        // Now `slow` finishes with failure -> surfaces at top (index 0) preserving original startedAtMs and keeps window <= 3
         _ = log.ingest(EdgeJobActivityEvent(jobId: "slow", capabilityId: EdgeMobileCapabilities.tcpBatchId, phase: .failed, durationMs: 4_500, reasonCode: .edgeExpired, timestampMs: 5_500), nodeName: "Mac")
         XCTAssertEqual(log.records.count, 3)
         XCTAssertEqual(log.records[0].capabilityId, EdgeMobileCapabilities.tcpBatchId)
         XCTAssertEqual(log.records[0].status, .failed)
         XCTAssertEqual(log.records[0].durationMs, 4_500)
         XCTAssertEqual(log.records[0].reasonTag, "超时")
+        XCTAssertEqual(log.records[0].startedAtMs, 1_000)
+        XCTAssertEqual(log.records[0].updatedAtMs, 5_500)
+    }
+
+    func testActivityLogEvictedRunningJobClearedNeverResurrects() {
+        // Covers #8425 ①: slow job evicted beyond 30-row window -> user taps Clear -> slow job finishes -> stays empty.
+        var log = EdgeJobActivityLog()
+        _ = log.ingest(EdgeJobActivityEvent(jobId: "slow", capabilityId: EdgeMobileCapabilities.tcpBatchId, phase: .started, timestampMs: 1_000), nodeName: "Mac")
+        for i in 0..<30 {
+            let t0 = Int64(1_100 + i * 20)
+            _ = log.ingest(EdgeJobActivityEvent(jobId: "fast-\(i)", capabilityId: EdgeMobileCapabilities.pathId, phase: .started, timestampMs: t0), nodeName: "Mac")
+            _ = log.ingest(EdgeJobActivityEvent(jobId: "fast-\(i)", capabilityId: EdgeMobileCapabilities.pathId, phase: .succeeded, durationMs: 5, timestampMs: t0 + 5), nodeName: "Mac")
+        }
+        XCTAssertEqual(log.records.count, 30)
+
+        log.clear()
+        XCTAssertTrue(log.records.isEmpty)
+
+        _ = log.ingest(EdgeJobActivityEvent(jobId: "slow", capabilityId: EdgeMobileCapabilities.tcpBatchId, phase: .succeeded, durationMs: 1_400, timestampMs: 2_400), nodeName: "Mac")
+        XCTAssertTrue(log.records.isEmpty)
+
+        // Brand-new pre-probe rejection after Clear still surfaces cleanly
+        _ = log.ingest(EdgeJobActivityEvent(jobId: "fresh-pre", capabilityId: EdgeMobileCapabilities.httpId, phase: .blocked, durationMs: nil, reasonCode: .edgeSSRFBlocked, timestampMs: 2_500, isPreProbeRejection: true), nodeName: "Mac")
+        XCTAssertEqual(log.records.count, 1)
+        XCTAssertNil(log.records.first?.durationMs)
+    }
+
+    func testActivityLogResetDropsLateNormalCompletionFromRuntimeOnForegroundReturn() async throws {
+        // Covers #8425 ② & #8427: real EdgeRuntime emits `.started`, app backgrounds (`log.reset()` + `updateGate(false)`),
+        // returns to foreground (`updateGate(true)`), and the held executor completes -> late `.succeeded` MUST be dropped.
+        let fp = String(repeating: "e5", count: 32)
+        let canon = "{}"
+        let job = EdgePendingJob(
+            jobId: "fb-bg-return-1",
+            providerId: "device:dev-1",
+            pairingEpoch: "pe-bg",
+            dispatchEpoch: 0,
+            execLeaseIssued: false,
+            capabilityId: EdgeMobileCapabilities.pathId,
+            manifestHash: "mh-1",
+            requesterScope: "local:terminal:t1:s1",
+            targetOrigin: nil,
+            executionState: .pendingApproval,
+            deliveryState: .delivered,
+            createdAt: 1_000,
+            deadlineAt: 90_000,
+            effectiveRisk: .observe,
+            method: nil,
+            targetIdentity: nil,
+            canonicalActionPath: "mobile.net.path",
+            impactSummary: "Observe network path",
+            credentialRef: "none",
+            credentialVersion: "none",
+            paramsDigest: EdgeCanonical.sha256Hex(canon)
+        )
+        let api = FeedbackMockAPI(epoch: "pe-bg", pendingJobs: [job], canonicalParams: canon)
+        let exec = HeldFeedbackMockExecutor()
+        let clock = OSAllocatedUnfairLock<Int64>(initialState: 2_000)
+        let emitted = OSAllocatedUnfairLock<[EdgeJobActivityEvent]>(initialState: [])
+
+        let rt = EdgeRuntime(
+            nodeFingerprint: fp,
+            deviceId: "dev-1",
+            api: api,
+            store: MemoryEdgePartitionStore(),
+            executor: exec,
+            gate: EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true),
+            localNetwork: .granted,
+            networkEpoch: "net-bg",
+            nowMs: {
+                clock.withLock { t in
+                    t += 25
+                    return t
+                }
+            },
+            onJobActivity: { event in
+                emitted.withLock { $0.append(event) }
+            }
+        )
+
+        _ = try await rt.registerAndReconcile()
+        for _ in 0..<200 {
+            if exec.held.withLock({ $0 != nil }) { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let held = try XCTUnwrap(exec.held.withLock { $0 })
+
+        var log = EdgeJobActivityLog()
+        let initial = emitted.withLock { $0 }
+        XCTAssertEqual(initial.map(\.phase), [.started])
+        for ev in initial { _ = log.ingest(ev, nodeName: "Mac") }
+        XCTAssertEqual(log.records.count, 1)
+
+        // Simulate background reset then returning to foreground before held job finishes
+        log.reset()
+        await rt.updateGate(EdgeExecutionGate(isForeground: false, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true))
+        await rt.updateGate(EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true))
+        held.resume()
+        await rt.waitForAllRunningJobs()
+
+        let late = emitted.withLock { $0 }.dropFirst()
+        XCTAssertFalse(late.isEmpty)
+        for ev in late { _ = log.ingest(ev, nodeName: "Mac") }
+        XCTAssertTrue(log.records.isEmpty, "Late normal completion after reset must not reappear")
     }
 
     func testActivityLogStrictlyAllowlistsCapabilitiesAndRedactsUntrustedInputs() {
@@ -784,6 +935,15 @@ final class EdgeJobFeedbackTests: XCTestCase {
         let taintedJobId = "https://user:pass@192.168.1.1/admin?token=SECRET8394"
         let taintedCap = "mobile.net.http?secret=LEAK8394&key=abc"
 
+        _ = log.ingest(
+            EdgeJobActivityEvent(
+                jobId: taintedJobId,
+                capabilityId: taintedCap,
+                phase: .started,
+                timestampMs: 2_950
+            ),
+            nodeName: "Mac\n\tOffice   "
+        )
         _ = log.ingest(
             EdgeJobActivityEvent(
                 jobId: taintedJobId,
@@ -928,6 +1088,18 @@ private final class FeedbackMockExecutor: EdgeCapabilityExecuting, @unchecked Se
         if let err = errorToThrow {
             throw err
         }
+        return EdgeExecutionOutput(result: ["ok": .bool(true)])
+    }
+}
+
+private final class HeldFeedbackMockExecutor: EdgeCapabilityExecuting, @unchecked Sendable {
+    let held = OSAllocatedUnfairLock<CheckedContinuation<Void, Never>?>(initialState: nil)
+
+    func execute(_ context: EdgeExecutionContext, onStep: @escaping @Sendable (EdgeProgressStep) -> Void) async throws -> EdgeExecutionOutput {
+        await withCheckedContinuation { cont in
+            held.withLock { $0 = cont }
+        }
+        onStep(.executing)
         return EdgeExecutionOutput(result: ["ok": .bool(true)])
     }
 }

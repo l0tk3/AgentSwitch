@@ -13,7 +13,6 @@ struct EdgeSettingsView: View {
     @State private var newCredAccount = ""
     @State private var newCredSecret = ""
     @State private var credError: String?
-    @State private var pendingScrollToken = 0
     @State private var selectedActivity: EdgeJobActivityRecord?
 
     private static let recentActivityEmptyAnchorId = "edge-recent-activity-empty-anchor"
@@ -365,7 +364,6 @@ struct EdgeSettingsView: View {
             .onAppear {
                 edge.reloadNodePermissions()
                 edge.reloadEnrolledCredentials()
-                consumeFocusRequestIfNeeded()
                 #if DEBUG
                 if selectedActivity == nil,
                    UserDefaults.standard.bool(forKey: "uiDemo"),
@@ -374,13 +372,11 @@ struct EdgeSettingsView: View {
                 }
                 #endif
             }
-            .onChange(of: edge.recentActivityFocusToken) { _, _ in
-                consumeFocusRequestIfNeeded()
-            }
-            .task(id: pendingScrollToken) {
-                guard pendingScrollToken > 0 else { return }
+            .task(id: edge.recentActivityFocusToken) {
+                guard let token = edge.recentActivityFocusToken else { return }
                 try? await Task.sleep(for: .milliseconds(220))
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, edge.recentActivityFocusToken == token else { return }
+                edge.consumeFocusRecentActivity(token)
                 scrollToRecentActivity(proxy: proxy)
             }
             .onChange(of: edge.recentJobActivities) { _, items in
@@ -450,12 +446,6 @@ struct EdgeSettingsView: View {
     private var recentActivityHeaderTitle: String {
         let count = edge.recentJobActivities.count
         return count == 0 ? "Recent Activity" : "Recent Activity · \(count)"
-    }
-
-    private func consumeFocusRequestIfNeeded() {
-        guard let token = edge.recentActivityFocusToken else { return }
-        edge.consumeFocusRecentActivity(token)
-        pendingScrollToken += 1
     }
 
     private func scrollToRecentActivity(proxy: ScrollViewProxy) {

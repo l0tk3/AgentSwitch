@@ -18,6 +18,7 @@ public struct EdgeJobActivityEvent: Sendable, Equatable {
     public let durationMs: Int64?
     public let reasonCode: EdgeErrorCode?
     public let timestampMs: Int64
+    public let isPreProbeRejection: Bool
 
     public init(
         jobId: String,
@@ -25,7 +26,8 @@ public struct EdgeJobActivityEvent: Sendable, Equatable {
         phase: Phase,
         durationMs: Int64? = nil,
         reasonCode: EdgeErrorCode? = nil,
-        timestampMs: Int64
+        timestampMs: Int64,
+        isPreProbeRejection: Bool = false
     ) {
         self.jobId = jobId
         self.capabilityId = capabilityId
@@ -33,6 +35,7 @@ public struct EdgeJobActivityEvent: Sendable, Equatable {
         self.durationMs = durationMs.map { max(0, min($0, 3_600_000)) }
         self.reasonCode = reasonCode
         self.timestampMs = timestampMs
+        self.isPreProbeRejection = isPreProbeRejection
     }
 
     /// Classifies an `EdgeErrorCode` into `.blocked` (security/policy/permission refusal) vs `.failed`.
@@ -609,13 +612,26 @@ public struct EdgeJobActivityRecord: Identifiable, Equatable, Sendable {
 public struct EdgeJobActivityLog: Sendable, Equatable {
     public static let defaultMaxRecords = 30
     private static let terminalJobCapacity = 256
+    private static let activeJobCapacity = 256
+
+    private struct ActiveJobMeta: Equatable, Sendable {
+        let nodeName: String
+        let capabilityId: String
+        let capabilityLabel: String
+        let capabilityTitle: String
+        let startedAtMs: Int64
+    }
 
     public let maxRecords: Int
     public private(set) var records: [EdgeJobActivityRecord] = []
 
     private var nextRecordId: UInt64 = 1
-    private var activeJobToRecordId: [String: UInt64] = [:]
-    private var activeRecordIdToJobId: [UInt64: String] = [:]
+    /// Live in-flight jobs decoupled from the 30-row visible window so evicted running jobs still track completion & Clear suppression (#8425 ①).
+    private var activeJobOrder: [String] = []
+    private var activeJobMeta: [String: ActiveJobMeta] = [:]
+    /// Mapping only for rows currently present inside `records`.
+    private var visibleJobToRecordId: [String: UInt64] = [:]
+    private var visibleRecordIdToJobId: [UInt64: String] = [:]
     private var terminalJobOrder: [String] = []
     private var terminalJobIds: Set<String> = []
 
@@ -635,9 +651,17 @@ public struct EdgeJobActivityLog: Sendable, Equatable {
         switch event.phase {
         case .started:
             // Late `.started` for an already finalized/cleared job, or duplicate `.started` for an active job, is ignored.
-            if terminalJobIds.contains(event.jobId) || activeJobToRecordId[event.jobId] != nil {
+            if terminalJobIds.contains(event.jobId) || activeJobMeta[event.jobId] != nil {
                 return records
             }
+            let meta = ActiveJobMeta(
+                nodeName: safeNode,
+                capabilityId: safeCapId,
+                capabilityLabel: safeCapLabel,
+                capabilityTitle: safeCapTitle,
+                startedAtMs: ts
+            )
+            rememberActive(event.jobId, meta: meta)
             let recordId = allocateRecordId()
             let row = EdgeJobActivityRecord(
                 id: recordId,
@@ -653,8 +677,8 @@ public struct EdgeJobActivityLog: Sendable, Equatable {
                 updatedAtMs: ts
             )
             records.insert(row, at: 0)
-            activeJobToRecordId[event.jobId] = recordId
-            activeRecordIdToJobId[recordId] = event.jobId
+            visibleJobToRecordId[event.jobId] = recordId
+            visibleRecordIdToJobId[recordId] = event.jobId
             trimToCapacity()
             return records
 
@@ -662,11 +686,21 @@ public struct EdgeJobActivityLog: Sendable, Equatable {
             if terminalJobIds.contains(event.jobId) {
                 return records
             }
-            let existingId = activeJobToRecordId.removeValue(forKey: event.jobId)
-            if let existingId {
-                activeRecordIdToJobId.removeValue(forKey: existingId)
+            let trackedMeta = removeActive(event.jobId)
+            let visibleId = visibleJobToRecordId.removeValue(forKey: event.jobId)
+            if let visibleId {
+                visibleRecordIdToJobId.removeValue(forKey: visibleId)
             }
             rememberTerminal(event.jobId)
+
+            // Only allow startless terminal records for genuine pre-probe rejections (explicit flag, or direct
+            // startless `.blocked` with `durationMs == nil` and a fixed `reasonCode`). Untracked normal completions
+            // arriving after `reset()` (e.g., background->foreground late completion) are dropped (#8425 ②).
+            let isDirectPreProbe = event.isPreProbeRejection
+                || (event.phase == .blocked && event.durationMs == nil && event.reasonCode != nil)
+            guard trackedMeta != nil || isDirectPreProbe else {
+                return records
+            }
 
             let status: EdgeJobActivityRecord.Status
             let reasonCode: EdgeErrorCode?
@@ -692,7 +726,7 @@ public struct EdgeJobActivityLog: Sendable, Equatable {
                 return records
             }
 
-            if let existingId, let idx = records.firstIndex(where: { $0.id == existingId }) {
+            if let visibleId, let idx = records.firstIndex(where: { $0.id == visibleId }) {
                 let prev = records[idx]
                 let resolvedCapId = safeCapId == "edge" ? prev.capabilityId : safeCapId
                 let resolvedCapLabel = safeCapId == "edge" ? prev.capabilityLabel : safeCapLabel
@@ -712,18 +746,23 @@ public struct EdgeJobActivityLog: Sendable, Equatable {
                 )
             } else {
                 let recordId = allocateRecordId()
+                let resolvedNode = trackedMeta?.nodeName ?? safeNode
+                let resolvedCapId = (safeCapId == "edge" ? trackedMeta?.capabilityId : nil) ?? safeCapId
+                let resolvedCapLabel = (safeCapId == "edge" ? trackedMeta?.capabilityLabel : nil) ?? safeCapLabel
+                let resolvedCapTitle = (safeCapId == "edge" ? trackedMeta?.capabilityTitle : nil) ?? safeCapTitle
+                let startedAt = trackedMeta?.startedAtMs ?? ts
                 let row = EdgeJobActivityRecord(
                     id: recordId,
-                    nodeName: safeNode,
-                    capabilityId: safeCapId,
-                    capabilityLabel: safeCapLabel,
-                    capabilityTitle: safeCapTitle,
+                    nodeName: resolvedNode,
+                    capabilityId: resolvedCapId,
+                    capabilityLabel: resolvedCapLabel,
+                    capabilityTitle: resolvedCapTitle,
                     status: status,
                     durationMs: event.durationMs,
                     reasonCode: reasonCode,
                     reasonTag: reasonTag,
-                    startedAtMs: ts,
-                    updatedAtMs: ts
+                    startedAtMs: startedAt,
+                    updatedAtMs: max(startedAt, ts)
                 )
                 records.insert(row, at: 0)
                 trimToCapacity()
@@ -732,22 +771,27 @@ public struct EdgeJobActivityLog: Sendable, Equatable {
         }
     }
 
-    /// Manual user Clear ("清空"): empties visible records immediately and suppresses resurrection of both
-    /// already-finished and currently in-flight jobs, while allowing brand-new jobs started afterwards.
+    /// Manual user Clear ("清空"): empties visible records immediately and suppresses resurrection of ALL
+    /// already-finished and currently in-flight jobs (including active jobs evicted past the 30-row window),
+    /// while allowing brand-new jobs and new pre-probe rejections afterwards.
     public mutating func clear() {
-        for jobId in activeJobToRecordId.keys {
+        for jobId in activeJobOrder {
             rememberTerminal(jobId)
         }
         records.removeAll()
-        activeJobToRecordId.removeAll()
-        activeRecordIdToJobId.removeAll()
+        activeJobOrder.removeAll()
+        activeJobMeta.removeAll()
+        visibleJobToRecordId.removeAll()
+        visibleRecordIdToJobId.removeAll()
     }
 
     /// Hard wipe on Mac switch, Edge disable, pairingEpoch change, lock, background, or runtime teardown.
     public mutating func reset() {
         records.removeAll()
-        activeJobToRecordId.removeAll()
-        activeRecordIdToJobId.removeAll()
+        activeJobOrder.removeAll()
+        activeJobMeta.removeAll()
+        visibleJobToRecordId.removeAll()
+        visibleRecordIdToJobId.removeAll()
         terminalJobOrder.removeAll()
         terminalJobIds.removeAll()
     }
@@ -762,10 +806,25 @@ public struct EdgeJobActivityLog: Sendable, Equatable {
     private mutating func trimToCapacity() {
         while records.count > maxRecords {
             let evicted = records.removeLast()
-            if let jobId = activeRecordIdToJobId.removeValue(forKey: evicted.id) {
-                activeJobToRecordId.removeValue(forKey: jobId)
+            if let jobId = visibleRecordIdToJobId.removeValue(forKey: evicted.id) {
+                visibleJobToRecordId.removeValue(forKey: jobId)
             }
         }
+    }
+
+    private mutating func rememberActive(_ jobId: String, meta: ActiveJobMeta) {
+        activeJobMeta[jobId] = meta
+        activeJobOrder.append(jobId)
+        if activeJobOrder.count > Self.activeJobCapacity {
+            let evicted = activeJobOrder.removeFirst()
+            activeJobMeta.removeValue(forKey: evicted)
+        }
+    }
+
+    private mutating func removeActive(_ jobId: String) -> ActiveJobMeta? {
+        guard let meta = activeJobMeta.removeValue(forKey: jobId) else { return nil }
+        activeJobOrder.removeAll { $0 == jobId }
+        return meta
     }
 
     private mutating func rememberTerminal(_ jobId: String) {

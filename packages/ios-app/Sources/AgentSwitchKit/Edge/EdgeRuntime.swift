@@ -1384,7 +1384,8 @@ public actor EdgeRuntime {
             phase: EdgeJobActivityEvent.classifyError(code),
             durationMs: nil,
             reasonCode: code,
-            timestampMs: nowMs()
+            timestampMs: nowMs(),
+            isPreProbeRejection: true
         ))
     }
 

@@ -1951,7 +1951,8 @@ final class EdgeCoordinator {
             phase: event.phase,
             durationMs: event.durationMs,
             reasonCode: event.reasonCode,
-            timestampMs: Self.monotonicNowMs()
+            timestampMs: Self.monotonicNowMs(),
+            isPreProbeRejection: event.isPreProbeRejection
         )
         jobFeedbackPill = jobFeedbackTracker.ingest(monotonicEvent, nodeName: nodeName)
         scheduleJobFeedbackTimerIfNeeded()
@@ -1964,7 +1965,8 @@ final class EdgeCoordinator {
             phase: event.phase,
             durationMs: event.durationMs,
             reasonCode: event.reasonCode,
-            timestampMs: wallTs
+            timestampMs: wallTs,
+            isPreProbeRejection: event.isPreProbeRejection
         )
         recentJobActivities = jobActivityLog.ingest(logEvent, nodeName: nodeName)
     }
@@ -2113,7 +2115,7 @@ final class EdgeCoordinator {
             EdgeJobActivityEvent(jobId: "demo-c1", capabilityId: EdgeMobileCapabilities.tcpId, phase: .canceled, durationMs: 210, timestampMs: now - 239_790),
             EdgeJobActivityEvent(jobId: "demo-f1", capabilityId: EdgeMobileCapabilities.diagId, phase: .started, timestampMs: now - 180_000),
             EdgeJobActivityEvent(jobId: "demo-f1", capabilityId: EdgeMobileCapabilities.diagId, phase: .failed, durationMs: 10_000, reasonCode: .edgeExpired, timestampMs: now - 170_000),
-            EdgeJobActivityEvent(jobId: "demo-b1", capabilityId: EdgeMobileCapabilities.httpId, phase: .blocked, durationMs: nil, reasonCode: .edgeSSRFBlocked, timestampMs: now - 125_000),
+            EdgeJobActivityEvent(jobId: "demo-b1", capabilityId: EdgeMobileCapabilities.httpId, phase: .blocked, durationMs: nil, reasonCode: .edgeSSRFBlocked, timestampMs: now - 125_000, isPreProbeRejection: true),
             EdgeJobActivityEvent(jobId: "demo-s1", capabilityId: EdgeMobileCapabilities.pathId, phase: .started, timestampMs: now - 62_000),
             EdgeJobActivityEvent(jobId: "demo-s1", capabilityId: EdgeMobileCapabilities.pathId, phase: .succeeded, durationMs: 14, timestampMs: now - 61_986),
             EdgeJobActivityEvent(jobId: "demo-s2", capabilityId: EdgeMobileCapabilities.dnsId, phase: .started, timestampMs: now - 24_000),
