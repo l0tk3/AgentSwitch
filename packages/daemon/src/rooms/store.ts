@@ -143,8 +143,10 @@ export type SeatRemote = {
   readonly terminal: string;
   readonly peerFingerprint: string;
   readonly leaseEpoch: number;
-  /** Last observed agent session ID on the peer node (for cross-node session following; #8300). */
+  /** Pinned agent session ID of this exact `terminal` on the peer node (for cross-node session following; #8300). */
   readonly sessionId?: string;
+  /** Unpinned follow-only fallback when rebound via `resumedFrom` before the new terminal reports its own `sessionId` (#8309). */
+  readonly priorSessionId?: string;
 };
 
 export type SeatImported = { readonly node: string; readonly at: number; readonly avatar?: Avatar };
@@ -1398,7 +1400,7 @@ export class RoomStore {
    *  switches profiles on the peer or remote session following detects a resumed terminal; #6229, #8300): bumps
    *  `leaseEpoch`, cancels prior-lease pending deliveries, carries custom avatar & terminal stage entries, and resets
    *  in-flight `delivered`/`ended` receipts to `sent`. */
-  rebindRemote(id: string, handle: string, o: { readonly terminal: string; readonly was: SeatWas; readonly sessionId?: string | null }): { readonly seat: Seat & { readonly remote: SeatRemote }; readonly prevTerminal: string; readonly prevLeaseEpoch: number } {
+  rebindRemote(id: string, handle: string, o: { readonly terminal: string; readonly was: SeatWas; readonly sessionId?: string | null; readonly priorSessionId?: string | null }): { readonly seat: Seat & { readonly remote: SeatRemote }; readonly prevTerminal: string; readonly prevLeaseEpoch: number } {
     const room = this.get(id);
     const seat = this.seatOf(room, handle);
     if (seat.kind === "user" || !seat.remote) throw new RoomError(400, "不是远端节点成员");
@@ -1409,8 +1411,15 @@ export class RoomStore {
     const prevTerminal = seat.remote.terminal;
     const prevLeaseEpoch = seat.remote.leaseEpoch;
     const nextSid = o.sessionId === undefined ? seat.remote.sessionId : (o.sessionId || undefined);
-    const { sessionId: _prevSid, ...baseRemote } = seat.remote;
-    const nextRemote: SeatRemote = { ...baseRemote, terminal: o.terminal, leaseEpoch: prevLeaseEpoch + 1, ...(nextSid ? { sessionId: nextSid } : {}) };
+    const nextPrior = nextSid ? undefined : (o.priorSessionId === undefined ? seat.remote.priorSessionId : (o.priorSessionId || undefined));
+    const { sessionId: _prevSid, priorSessionId: _prevPrior, ...baseRemote } = seat.remote;
+    const nextRemote: SeatRemote = {
+      ...baseRemote,
+      terminal: o.terminal,
+      leaseEpoch: prevLeaseEpoch + 1,
+      ...(nextSid ? { sessionId: nextSid } : {}),
+      ...(nextPrior ? { priorSessionId: nextPrior } : {}),
+    };
     if (prevTerminal !== o.terminal) {
       const oldAvatar = this.db.avatar(`r:${seat.remote.peerFingerprint}:${prevTerminal}`);
       if (oldAvatar && !this.db.avatar(`r:${seat.remote.peerFingerprint}:${o.terminal}`)) {
@@ -1440,19 +1449,21 @@ export class RoomStore {
     return { seat: nextSeat, prevTerminal, prevLeaseEpoch };
   }
 
-  /** Updates persisted `was` metadata and/or observed peer `sessionId` on an active remote seat (#6229, #8300). */
-  rememberRemote(id: string, handle: string, patch: Partial<SeatWas>, sessionId?: string): void {
+  /** Updates persisted `was` metadata and/or observed peer `sessionId` on an active remote seat (#6229, #8300, #8311). */
+  rememberRemote(id: string, handle: string, patch: Partial<SeatWas>, sessionId?: string, expected?: { readonly member: string; readonly leaseEpoch: number }): void {
     const room = this.all().get(id);
     const seat = room?.seats.find((s) => s.handle === handle && s.left === undefined && s.remote);
     if (!room || !seat || !seat.remote) return;
+    if (expected && (seat.member !== expected.member || seat.remote.leaseEpoch !== expected.leaseEpoch)) return;
     const nextWas: SeatWas | undefined = seat.was ? { ...seat.was, ...patch } : undefined;
     const wasChanged = Boolean(nextWas && JSON.stringify(seat.was) !== JSON.stringify(nextWas));
-    const sidChanged = Boolean(sessionId && seat.remote.sessionId !== sessionId);
+    const sidChanged = Boolean(sessionId && (seat.remote.sessionId !== sessionId || seat.remote.priorSessionId !== undefined));
     if (!wasChanged && !sidChanged) return;
+    const { priorSessionId: _oldPrior, ...baseRemote } = seat.remote;
     const nextSeat: Seat = {
       ...seat,
       ...(wasChanged && nextWas ? { was: nextWas } : {}),
-      ...(sidChanged && sessionId ? { remote: { ...seat.remote, sessionId } } : {}),
+      ...(sidChanged && sessionId ? { remote: { ...baseRemote, sessionId } } : {}),
     };
     this.save({ ...room, seats: room.seats.map((s) => (s === seat ? nextSeat : s)) });
   }
@@ -2603,7 +2614,11 @@ function seatFrom(v: unknown): Seat | null {
   const imported = i && str(i.node) && num(i.at) ? { node: i.node, at: i.at, ...(avatarFrom(i.avatar) ? { avatar: avatarFrom(i.avatar)! } : {}) } : undefined;
   const rm = o.remote as Record<string, unknown> | undefined;
   const remote: SeatRemote | undefined = rm && str(rm.nodeId) && str(rm.nodeName) && str(rm.terminal) && str(rm.peerFingerprint) && num(rm.leaseEpoch) && rm.leaseEpoch >= 1
-    ? { nodeId: rm.nodeId, nodeName: rm.nodeName, terminal: rm.terminal, peerFingerprint: rm.peerFingerprint, leaseEpoch: Math.floor(rm.leaseEpoch), ...(str(rm.sessionId) && rm.sessionId ? { sessionId: rm.sessionId } : {}) }
+    ? {
+      nodeId: rm.nodeId, nodeName: rm.nodeName, terminal: rm.terminal, peerFingerprint: rm.peerFingerprint, leaseEpoch: Math.floor(rm.leaseEpoch),
+      ...(str(rm.sessionId) && rm.sessionId ? { sessionId: rm.sessionId } : {}),
+      ...(!(str(rm.sessionId) && rm.sessionId) && str(rm.priorSessionId) && rm.priorSessionId ? { priorSessionId: rm.priorSessionId } : {}),
+    }
     : undefined;
   return {
     member: str(o.member) && o.member ? o.member : newMember(),

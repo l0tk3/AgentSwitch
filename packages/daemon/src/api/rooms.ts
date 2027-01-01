@@ -604,7 +604,7 @@ export function mountRooms(app: Hono, deps: ApiDeps): void {
       scope,
       c.req.query("path") ?? "",
     );
-    if (out.status !== 200) return c.json({ ok: false, error: out.error ?? "blob_error" }, out.status as 400);
+    if (out.status !== 200) return c.json(out.errorBody ?? { ok: false, error: out.error ?? "blob_error" }, out.status as 400);
     return new Response(new Uint8Array(out.body), {
       status: 200,
       headers: { "cache-control": "no-store", "x-content-type-options": "nosniff", ...(out.headers ?? {}) },

@@ -1056,7 +1056,7 @@ export function buildDaemon(cfg: DaemonConfig, overrides: BuildOverrides = {}): 
     sessionOf: seatSessionOf, wasOf: seatWasOf, changed: () => roomDelivery.look(),
     // The record taken back from is deleted once the member goes on (user #921): what Rewind Files… needs is kept here.
     keep: join(cfg.home, "rooms", "rewound"),
-    reidentified: (agent, from, to) => { sessionTitles.reidentified(agent, from, to); const a = PROFILE_AGENTS.find((x) => x === agent); if (a) profiles.noteSession(a, from, null); },
+    reidentified: (agent, from, to) => { sessionTitles.reidentified(agent, from, to); federationPeer?.onSessionReidentified(agent, from, to); const a = PROFILE_AGENTS.find((x) => x === agent); if (a) profiles.noteSession(a, from, null); },
     siblings: (agent, id) => {
       if (agent === "claude-code") return recordSiblings(sessions?.locate("claude-code", id) ?? null);
       if (agent !== "codex" || !sessions) return [];
