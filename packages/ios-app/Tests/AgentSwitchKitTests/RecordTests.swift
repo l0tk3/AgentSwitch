@@ -1096,4 +1096,174 @@ final class RecordTests: XCTestCase {
         XCTAssertTrue(resetState.items.isEmpty)
         XCTAssertFalse(resetState.more)
     }
+
+    func testPaginatedRecordReadsBypassReadCoalescerForSameCursor() async throws {
+        // #8156/#8172: With ReadCoalescer enabled (as in AppModel), concurrent `before != nil` reads with the same
+        // cursor `C` (e.g. stale pre-rewind `earlier(C)` still in flight when post-rewind `earlier(C)` fires) MUST
+        // issue independent HTTP requests and NEVER coalesce onto the stale flight for both session & subagent records,
+        // while `before == nil` tail reads remain eligible for coalescing.
+        actor StagedRecordTransport: HTTPTransport {
+            var calls = 0
+            var paused: [Int: CheckedContinuation<Void, Never>] = [:]
+            let holdSecond: Bool
+            let firstData: Data
+            let secondData: Data
+            let failFirst: Bool
+
+            init(firstData: Data, secondData: Data, failFirst: Bool, holdSecond: Bool) {
+                self.firstData = firstData
+                self.secondData = secondData
+                self.failFirst = failFirst
+                self.holdSecond = holdSecond
+            }
+
+            func waitForCalls(_ target: Int) async {
+                for _ in 0..<400 where calls < target {
+                    try? await Task.sleep(for: .milliseconds(2))
+                }
+            }
+
+            func release(_ index: Int) {
+                paused.removeValue(forKey: index)?.resume()
+            }
+
+            func stream(_ request: URLRequest) async throws -> (HTTPURLResponse, AsyncThrowingStream<Data, Error>) {
+                fatalError("unused")
+            }
+
+            func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+                calls += 1
+                let idx = calls
+                if idx == 1 {
+                    await withCheckedContinuation { paused[1] = $0 }
+                    let status = failFirst ? 400 : 200
+                    let body = failFirst ? Data(#"{"error":"stale-failure"}"#.utf8) : firstData
+                    return (body, HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!)
+                }
+                if idx == 2, holdSecond {
+                    await withCheckedContinuation { paused[2] = $0 }
+                }
+                return (secondData, HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+            }
+        }
+
+        let oldSessionJSON = Data(#"{"session":\#(session),"items":[{"type":"user","id":"60","ts":1000,"text":"stale-60"}],"more":true,"cursor":60,"rev":"old"}"#.utf8)
+        let freshSessionJSON = Data(#"{"session":\#(session),"items":[{"type":"user","id":"60","ts":9000,"text":"fresh-60"}],"more":true,"cursor":60,"rev":"new"}"#.utf8)
+        let subMeta = #"{"id":"sub-1","parentId":"c1","name":"Sub","type":"subagent","status":"done","startedAt":1000,"updatedAt":2000}"#
+        let oldSubJSON = Data(#"{"subagent":\#(subMeta),"items":[{"type":"user","id":"60","ts":1000,"text":"stale-sub-60"}],"more":true,"cursor":60,"rev":"old"}"#.utf8)
+        let freshSubJSON = Data(#"{"subagent":\#(subMeta),"items":[{"type":"user","id":"60","ts":9000,"text":"fresh-sub-60"}],"more":true,"cursor":60,"rev":"new"}"#.utf8)
+
+        for isSubagent in [false, true] {
+            for failFirst in [false, true] {
+                for firstFinishesFirst in [false, true] {
+                    let transport = StagedRecordTransport(
+                        firstData: isSubagent ? oldSubJSON : oldSessionJSON,
+                        secondData: isSubagent ? freshSubJSON : freshSessionJSON,
+                        failFirst: failFirst,
+                        holdSecond: firstFinishesFirst
+                    )
+                    let joinedBox = LockedBox(0)
+                    let coalescer = ReadCoalescer(joined: { _ in joinedBox.withLock { $0 += 1 } })
+                    var api = AgentSwitchAPI(
+                        endpoints: FixedEndpoint(.init(host: "example.invalid", port: 443, kind: .lan)),
+                        transport: transport,
+                        token: nil
+                    )
+                    api.coalescer = coalescer
+                    let sharedAPI = api
+
+                    let firstTask = Task<String, Error> {
+                        if isSubagent {
+                            return try await sharedAPI.subagentRecord(harness: "agy", id: "c1", subId: "sub-1", limit: 80, before: 140).items.first?.text ?? ""
+                        } else {
+                            return try await sharedAPI.sessionRecord(harness: "agy", id: "c1", limit: 80, before: 140).items.first?.text ?? ""
+                        }
+                    }
+                    await transport.waitForCalls(1)
+
+                    let secondTask = Task<String, Error> {
+                        if isSubagent {
+                            return try await sharedAPI.subagentRecord(harness: "agy", id: "c1", subId: "sub-1", limit: 80, before: 140).items.first?.text ?? ""
+                        } else {
+                            return try await sharedAPI.sessionRecord(harness: "agy", id: "c1", limit: 80, before: 140).items.first?.text ?? ""
+                        }
+                    }
+                    await transport.waitForCalls(2)
+
+                    XCTAssertEqual(joinedBox.withLock { $0 }, 0, "before != nil reads must NOT coalesce (sub=\(isSubagent), failFirst=\(failFirst), firstFirst=\(firstFinishesFirst))")
+                    let totalCalls = await transport.calls
+                    XCTAssertEqual(totalCalls, 2)
+
+                    if firstFinishesFirst {
+                        // Stale first flight completes first (200 stale or 400 error); second flight must still succeed with fresh data.
+                        await transport.release(1)
+                        if failFirst {
+                            do {
+                                _ = try await firstTask.value
+                                XCTFail("Expected stale first call to fail")
+                            } catch {
+                                // expected
+                            }
+                        } else {
+                            let firstText = try await firstTask.value
+                            XCTAssertEqual(firstText, isSubagent ? "stale-sub-60" : "stale-60")
+                        }
+                        await transport.release(2)
+                        let secondText = try await secondTask.value
+                        XCTAssertEqual(secondText, isSubagent ? "fresh-sub-60" : "fresh-60")
+                    } else {
+                        // Second flight completes independently while first flight is still suspended on the network.
+                        let secondText = try await secondTask.value
+                        XCTAssertEqual(secondText, isSubagent ? "fresh-sub-60" : "fresh-60")
+                        await transport.release(1)
+                        _ = try? await firstTask.value
+                    }
+                }
+            }
+
+            // Control: `before == nil` tail reads still share ReadCoalescer as before.
+            let tailTransport = StagedRecordTransport(
+                firstData: isSubagent ? freshSubJSON : freshSessionJSON,
+                secondData: isSubagent ? oldSubJSON : oldSessionJSON,
+                failFirst: false,
+                holdSecond: false
+            )
+            let tailJoined = LockedBox(0)
+            let tailCoalescer = ReadCoalescer(joined: { _ in tailJoined.withLock { $0 += 1 } })
+            var tailAPI = AgentSwitchAPI(
+                endpoints: FixedEndpoint(.init(host: "example.invalid", port: 443, kind: .lan)),
+                transport: tailTransport,
+                token: nil
+            )
+            tailAPI.coalescer = tailCoalescer
+            let sharedTailAPI = tailAPI
+
+            let t1 = Task<String, Error> {
+                if isSubagent {
+                    return try await sharedTailAPI.subagentRecord(harness: "agy", id: "c1", subId: "sub-1", limit: 60).items.first?.text ?? ""
+                } else {
+                    return try await sharedTailAPI.sessionRecord(harness: "agy", id: "c1", limit: 60).items.first?.text ?? ""
+                }
+            }
+            await tailTransport.waitForCalls(1)
+            let t2 = Task<String, Error> {
+                if isSubagent {
+                    return try await sharedTailAPI.subagentRecord(harness: "agy", id: "c1", subId: "sub-1", limit: 60).items.first?.text ?? ""
+                } else {
+                    return try await sharedTailAPI.sessionRecord(harness: "agy", id: "c1", limit: 60).items.first?.text ?? ""
+                }
+            }
+            for _ in 0..<200 where tailJoined.withLock({ $0 }) == 0 {
+                try? await Task.sleep(for: .milliseconds(2))
+            }
+            await tailTransport.release(1)
+            let r1 = try await t1.value
+            let r2 = try await t2.value
+            XCTAssertEqual(r1, isSubagent ? "fresh-sub-60" : "fresh-60")
+            XCTAssertEqual(r2, r1)
+            XCTAssertEqual(tailJoined.withLock { $0 }, 1, "before == nil tail reads should still coalesce (sub=\(isSubagent))")
+            let tailCalls = await tailTransport.calls
+            XCTAssertEqual(tailCalls, 1)
+        }
+    }
 }

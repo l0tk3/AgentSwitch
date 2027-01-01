@@ -31,7 +31,9 @@ extension AgentSwitchAPI {
         var query = [URLQueryItem(name: "limit", value: String(limit))]
         if let before { query.append(URLQueryItem(name: "before", value: String(before))) }
         do {
-            return try await get(["sessions", harness, id, "record"], query: query)
+            // Paginated `before != nil` reads must bypass ReadCoalescer so an in-flight pre-rewind `earlier(C)`
+            // can never be joined by a post-rewind `earlier(C)` with the same URL (#8156/#8172).
+            return try await get(["sessions", harness, id, "record"], query: query, alone: before != nil)
         } catch APIError.http(status: 404, message: _) where before == nil {
             return SessionRecord(coarse: try await session(harness: harness, id: id, limit: 200))
         }
@@ -86,7 +88,8 @@ extension AgentSwitchAPI {
     public func subagentRecord(harness: String, id: String, subId: String, limit: Int = 60, before: Int64? = nil) async throws -> SubagentRecord {
         var query = [URLQueryItem(name: "limit", value: String(limit))]
         if let before { query.append(URLQueryItem(name: "before", value: String(before))) }
-        return try await get(["sessions", harness, id, "subagents", subId, "record"], query: query)
+        // Paginated `before != nil` reads bypass ReadCoalescer to prevent stale pre-rewind join (#8156/#8172).
+        return try await get(["sessions", harness, id, "subagents", subId, "record"], query: query, alone: before != nil)
     }
 
     /// One expanded step of a sub-agent's record (`#5887`); nil when unavailable (404).
