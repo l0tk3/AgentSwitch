@@ -30,9 +30,10 @@ struct ChristmasWinterSky: View {
             : (dark ? ChristmasPalette.skyMidDark : ChristmasPalette.skyMidLight)
         LinearGradient(
             stops: [
-                .init(color: topColor.opacity(dark ? 0.68 : 0.64), location: 0),
-                .init(color: midColor.opacity(dark ? 0.28 : 0.28), location: 0.56),
-                .init(color: Color.clear, location: 1),
+                .init(color: topColor.opacity(dark ? 0.66 : 0.60), location: 0.0),
+                .init(color: midColor.opacity(dark ? 0.34 : 0.30), location: 0.42),
+                .init(color: midColor.opacity(dark ? 0.09 : 0.08), location: 0.76),
+                .init(color: Color.clear, location: 1.0),
             ],
             startPoint: .top,
             endPoint: .bottom
@@ -808,15 +809,20 @@ private final class ChristmasSnowflakesNSView: NSView {
 }
 
 /// Combined seasonal sky gradient + snowflakes (Christmas) or aerial fireworks (New Year's Day).
+/// Set `includeSky: false` for sub-bands below a header that already owns `ChristmasWinterSky` so no horizontal
+/// or column-edge tint discontinuity appears beneath the garland.
 struct ChristmasSnowfallBand: View {
     var height: CGFloat = 76
     var density: Int = 28
     var backdropSoft: Bool = false
+    var includeSky: Bool = true
     @Environment(\.holidayTheme) private var holidayTheme
 
     var body: some View {
         ZStack(alignment: .top) {
-            ChristmasWinterSky(height: height)
+            if includeSky {
+                ChristmasWinterSky(height: height)
+            }
             if holidayTheme.isNewYear {
                 NewYearFireworksLayer(height: height, backdropSoft: backdropSoft)
             } else {
@@ -1087,12 +1093,12 @@ final class NewYearFireworksNSView: NSView {
         fadeMask.startPoint = CGPoint(x: 0.5, y: 1.0)
         fadeMask.endPoint = CGPoint(x: 0.5, y: 0.0)
         fadeMask.colors = [
-            NewYearPalette.cg(0xFFFFFF, alpha: 0.96),
+            NewYearPalette.cg(0xFFFFFF, alpha: 0.35),
             NewYearPalette.cg(0xFFFFFF, alpha: 1.0),
             NewYearPalette.cg(0xFFFFFF, alpha: 0.94),
             NewYearPalette.cg(0xFFFFFF, alpha: 0.0),
         ]
-        fadeMask.locations = [0.0, 0.06, 0.78, 1.0]
+        fadeMask.locations = [0.0, 0.08, 0.78, 1.0]
 
         staticLayer.contentsGravity = .resize
         animContainer.mask = fadeMask
@@ -1698,6 +1704,8 @@ final class NewYearFireworksNSView: NSView {
 /// Delicate seasonal garland directly under `MainBar` (Christmas fairy lights or New Year champagne diamond charms).
 /// Uses a static wire layer plus two alternating charm layers animated purely on the GPU via `CABasicAnimation`.
 struct ChristmasFairyLightsStrip: View {
+    static func height(classic: Bool) -> CGFloat { classic ? 14 : 8 }
+
     @Environment(\.interfaceLook) private var look
     @Environment(\.colorScheme) private var scheme
     @Environment(\.holidayTheme) private var holidayTheme
@@ -1705,7 +1713,7 @@ struct ChristmasFairyLightsStrip: View {
     @Environment(\.onScreen) private var onScreen
 
     var body: some View {
-        let height: CGFloat = look.isClassic ? 14 : 8
+        let height = Self.height(classic: look.isClassic)
         ChristmasFairyLightsRepresentable(
             height: height,
             classic: look.isClassic,

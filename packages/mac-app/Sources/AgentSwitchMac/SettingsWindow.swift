@@ -381,19 +381,20 @@ struct SettingsView: View {
             .navigationSplitViewColumnWidth(min: 228, ideal: 238, max: 264)
             .toolbar(removing: .sidebarToggle)
         } detail: {
-            VStack(spacing: 0) {
-                if holidayTheme.decorationsActive {
-                    ChristmasFairyLightsStrip()
-                        .background(ChristmasWinterSky(height: 18))
-                }
-                ErrorBanner()
-                page(navigation.tab)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .overlay(alignment: .top) {
-                        if holidayTheme.decorationsActive {
-                            ChristmasSnowfallBand(height: holidayTheme.isNewYear ? 40 : 36, density: 20)
-                        }
+            ZStack(alignment: .top) {
+                VStack(spacing: 0) {
+                    if holidayTheme.decorationsActive {
+                        Color.clear.frame(height: ChristmasFairyLightsStrip.height(classic: true))
                     }
+                    ErrorBanner()
+                    page(navigation.tab)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+                if holidayTheme.decorationsActive {
+                    // Single continuous sky wash + particles across the garland into the form top inset (zero seam below the garland).
+                    ChristmasSnowfallBand(height: holidayTheme.isNewYear ? 54 : 50, density: 20)
+                    ChristmasFairyLightsStrip()
+                }
             }
             // Every page has something in the toolbar: a page with nothing there had a lower bar, with the window's
             // lights and its title somewhere else than on the pages with a button (user #401).
@@ -409,44 +410,48 @@ struct SettingsView: View {
             PixelSettingsSidebar(selected: navigation.tab, agentUpdates: model.agentUpdateCount, edgePending: model.edgeTools.pending.count) { navigation.select($0) }
             HairRule(color: Look.line, vertical: true)
             VStack(spacing: 0) {
-                ZStack {
-                    WindowDragArea()
-                    HStack(spacing: 8) {
-                        if navigation.tab == .agents, let back = navigation.agents.backTitle {
-                            PixelSettingsBackButton(title: back) { navigation.agents.back() }
-                            Text("/").foregroundStyle(Look.faint)
+                VStack(spacing: 0) {
+                    ZStack {
+                        WindowDragArea()
+                        HStack(spacing: 8) {
+                            if navigation.tab == .agents, let back = navigation.agents.backTitle {
+                                PixelSettingsBackButton(title: back) { navigation.agents.back() }
+                                Text("/").foregroundStyle(Look.faint)
+                            }
+                            if navigation.tab == .appearance, navigation.appearanceSubpage == .holidays {
+                                PixelSettingsBackButton(title: "Appearance") { navigation.appearanceSubpage = .root }
+                                Text("/").foregroundStyle(Look.faint)
+                            }
+                            Text(navigation.title)
+                                .foregroundStyle(Look.ink)
+                                .lineLimit(1).truncationMode(.middle)
+                            Spacer(minLength: 8)
+                            if navigation.tab == .agents {
+                                if navigation.agents.showsNode { AgentsNodePicker(state: navigation.agents) }
+                                if navigation.agents.place == .list { AgentsCheckButton(state: navigation.agents).buttonStyle(PixelSettingsButtonStyle()) }
+                            }
+                            if navigation.tab == .desk {
+                                SettingsNodePicker(node: Bindable(navigation).deskNode)
+                            }
+                            if navigation.tab == .channels {
+                                SettingsNodePicker(node: Bindable(navigation).channelsNode)
+                            }
+                            if let action = pixelBar.refreshAction {
+                                PixelSettingsRefreshButton(action: action)
+                            }
                         }
-                        if navigation.tab == .appearance, navigation.appearanceSubpage == .holidays {
-                            PixelSettingsBackButton(title: "Appearance") { navigation.appearanceSubpage = .root }
-                            Text("/").foregroundStyle(Look.faint)
-                        }
-                        Text(navigation.title)
-                            .foregroundStyle(Look.ink)
-                            .lineLimit(1).truncationMode(.middle)
-                        Spacer(minLength: 8)
-                        if navigation.tab == .agents {
-                            if navigation.agents.showsNode { AgentsNodePicker(state: navigation.agents) }
-                            if navigation.agents.place == .list { AgentsCheckButton(state: navigation.agents).buttonStyle(PixelSettingsButtonStyle()) }
-                        }
-                        if navigation.tab == .desk {
-                            SettingsNodePicker(node: Bindable(navigation).deskNode)
-                        }
-                        if navigation.tab == .channels {
-                            SettingsNodePicker(node: Bindable(navigation).channelsNode)
-                        }
-                        if let action = pixelBar.refreshAction {
-                            PixelSettingsRefreshButton(action: action)
-                        }
+                        .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                        .padding(.horizontal, 24)
                     }
-                    .font(.system(size: 13, weight: .semibold, design: .monospaced))
-                    .padding(.horizontal, 24)
+                    .frame(height: 44)
+                    if holidayTheme.decorationsActive {
+                        ChristmasFairyLightsStrip()
+                    }
                 }
-                .frame(height: 44)
                 .background(alignment: .top) {
-                    if holidayTheme.decorationsActive { ChristmasWinterSky(height: 44) }
-                }
-                if holidayTheme.decorationsActive {
-                    ChristmasFairyLightsStrip()
+                    if holidayTheme.decorationsActive {
+                        ChristmasWinterSky(height: 44 + ChristmasFairyLightsStrip.height(classic: false))
+                    }
                 }
                 HairRule(color: Look.line)
                 ErrorBanner()
@@ -455,7 +460,7 @@ struct SettingsView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(alignment: .top) {
                         if holidayTheme.decorationsActive {
-                            ChristmasSnowfallBand(height: holidayTheme.isNewYear ? 104 : 72, density: 22)
+                            ChristmasSnowfallBand(height: holidayTheme.isNewYear ? 104 : 72, density: 22, includeSky: false)
                         }
                     }
             }

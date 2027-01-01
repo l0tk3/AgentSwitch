@@ -90,7 +90,7 @@ private struct MainWindowLayout: View {
                 }
                 .background(alignment: .top) {
                     if holidayTheme.decorationsActive {
-                        ChristmasSnowfallBand(height: state.barHeight + (look.isClassic ? 14 : 8), density: 22)
+                        ChristmasSnowfallBand(height: state.barHeight + ChristmasFairyLightsStrip.height(classic: look.isClassic), density: 22)
                     }
                 }
                 // The bar's edge, while there is an outline to draw (BarRule).

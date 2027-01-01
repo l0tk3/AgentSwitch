@@ -320,7 +320,8 @@ private struct RoomsColumns: View {
             center.frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(alignment: .top) {
                     if holidayTheme.isNewYear {
-                        ChristmasSnowfallBand(height: 176, density: 34, backdropSoft: true)
+                        // MainBar already owns the full-width top sky wash; keep only particles here so no box edge cuts beside sideCards.
+                        ChristmasSnowfallBand(height: 176, density: 34, backdropSoft: true, includeSky: false)
                     }
                 }
                 .overlay(alignment: .trailing) { membersOver }
@@ -333,7 +334,8 @@ private struct RoomsColumns: View {
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
         .background(alignment: .top) {
             if holidayTheme.isChristmas {
-                ChristmasSnowfallBand(height: 96, density: 34)
+                // MainBar already owns the full-width top sky wash; keep only snowfall particles here so no seam appears below the garland or beside MainRail.
+                ChristmasSnowfallBand(height: 96, density: 34, includeSky: false)
             }
         }
         // The bar's Members button is the Chat Room page's (the Dispatch page has none).

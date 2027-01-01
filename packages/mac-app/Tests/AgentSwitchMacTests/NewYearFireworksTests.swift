@@ -291,6 +291,135 @@ final class NewYearFireworksTests: XCTestCase {
         XCTAssertEqual(gridAboveAlpha, 0, "Expected 2x2 IslandRoomPicture tiles to suppress holiday hats cleanly")
     }
 
+    func testWinterSkyEasesSmoothlyToTransparentBottom() throws {
+        for holiday in [HolidayTheme.newYear, .christmas] {
+            for scheme in [ColorScheme.light, .dark] {
+                let view = ChristmasWinterSky(height: 52)
+                    .frame(width: 120, height: 52)
+                    .environment(\.holidayTheme, holiday)
+                    .environment(\.colorScheme, scheme)
+                let renderer = ImageRenderer(content: view)
+                renderer.scale = 2
+                let img = try XCTUnwrap(renderer.cgImage)
+
+                let topA = pixelRGBA(in: img, x: img.width / 2, y: 2).a
+                let midA = pixelRGBA(in: img, x: img.width / 2, y: img.height / 2).a
+                let nearBottomA = pixelRGBA(in: img, x: img.width / 2, y: img.height - 6).a
+                let bottomA = pixelRGBA(in: img, x: img.width / 2, y: img.height - 1).a
+
+                XCTAssertGreaterThan(topA, 120, "Top of ChristmasWinterSky should carry visible tint for \(holiday)/\(scheme)")
+                XCTAssertGreaterThan(topA, midA)
+                XCTAssertGreaterThan(midA, nearBottomA)
+                XCTAssertLessThanOrEqual(bottomA, 6, "Bottom of ChristmasWinterSky must ease cleanly to transparent for \(holiday)/\(scheme)")
+            }
+        }
+    }
+
+    func testHeaderToColumnsJunctionHasNoHardCornerOrHorizontalStep() throws {
+        let cases: [(HolidayTheme, ColorScheme, NSAppearance.Name, Color)] = [
+            (.newYear, .light, .aqua, Color(nsColor: .rgb(0xF7F9FC))),
+            (.newYear, .dark, .darkAqua, Color(nsColor: .rgb(0x0B0F1A))),
+            (.christmas, .light, .aqua, Color(nsColor: .rgb(0xF5F8FC))),
+            (.christmas, .dark, .darkAqua, Color(nsColor: .rgb(0x0B110E))),
+        ]
+
+        let headerH: CGFloat = 52
+        let leftW: CGFloat = 240
+        let totalW: CGFloat = 640
+        let totalH: CGFloat = 228
+
+        for (holiday, scheme, appearanceName, ground) in cases {
+            let scene = VStack(spacing: 0) {
+                ChristmasWinterSky(height: headerH)
+                HStack(spacing: 0) {
+                    Color.clear.frame(width: leftW)
+                    Color.clear
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(alignment: .top) {
+                            ChristmasSnowfallBand(height: 176, density: 28, backdropSoft: true, includeSky: false)
+                        }
+                }
+            }
+            .frame(width: totalW, height: totalH)
+            .background(ground)
+            .environment(\.holidayTheme, holiday)
+            .environment(\.interfaceLook, .classic)
+            .environment(\.colorScheme, scheme)
+
+            let img = try renderHosted(scene, size: CGSize(width: totalW, height: totalH), appearance: appearanceName)
+
+            // Sample top-left corner of right column (x = leftW + 8) vs adjacent gutter (x = leftW - 8) just below header.
+            let yBelow = Int((headerH + 8) * 2)
+            let leftGutter = pixelRGBA(in: img, x: Int((leftW - 8) * 2), y: yBelow)
+            let centerTopLeft = pixelRGBA(in: img, x: Int((leftW + 8) * 2), y: yBelow)
+            XCTAssertLessThanOrEqual(maxRGBDiff(leftGutter, centerTopLeft), 2, "Detected vertical hard edge at column seam for \(holiday)/\(scheme)")
+
+            // Sample 1pt above vs 4pt below header bottom: sky must dissolve seamlessly into ground without a step jump.
+            let aboveSeam = pixelRGBA(in: img, x: Int((leftW + 8) * 2), y: Int((headerH - 1) * 2))
+            let belowSeam = pixelRGBA(in: img, x: Int((leftW + 8) * 2), y: Int((headerH + 4) * 2))
+            XCTAssertLessThanOrEqual(maxRGBDiff(aboveSeam, belowSeam), 4, "Detected horizontal step seam under header for \(holiday)/\(scheme)")
+
+            // Sanity contrast check: header top itself IS tinted relative to ground.
+            let headerTop = pixelRGBA(in: img, x: Int((leftW + 8) * 2), y: 4)
+            XCTAssertGreaterThan(maxRGBDiff(headerTop, belowSeam), 6, "Expected visible header sky wash at top edge for \(holiday)/\(scheme)")
+        }
+    }
+
+    private func renderHosted<V: View>(_ view: V, size: CGSize, appearance: NSAppearance.Name) throws -> CGImage {
+        _ = NSApplication.shared
+        let host = NSHostingView(rootView: view)
+        host.wantsLayer = true
+        host.appearance = NSAppearance(named: appearance)
+        host.frame = NSRect(origin: .zero, size: size)
+        let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.appearance = host.appearance
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        defer { window.close() }
+
+        let scale: CGFloat = 2
+        let rep = try XCTUnwrap(NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: Int((size.width * scale).rounded()),
+            pixelsHigh: Int((size.height * scale).rounded()),
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ))
+        rep.size = size
+        host.cacheDisplay(in: host.bounds, to: rep)
+        return try XCTUnwrap(rep.cgImage)
+    }
+
+    private func pixelRGBA(in image: CGImage, x: Int, y: Int) -> (r: UInt8, g: UInt8, b: UInt8, a: UInt8) {
+        let w = image.width, h = image.height
+        var buf = [UInt8](repeating: 0, count: w * h * 4)
+        let sRGB = CGColorSpace(name: CGColorSpace.sRGB)!
+        guard let ctx = CGContext(
+            data: &buf,
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bytesPerRow: w * 4,
+            space: sRGB,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return (0, 0, 0, 0) }
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+        let cx = max(0, min(w - 1, x))
+        let cy = max(0, min(h - 1, y))
+        let off = (cy * w + cx) * 4
+        return (buf[off], buf[off + 1], buf[off + 2], buf[off + 3])
+    }
+
+    private func maxRGBDiff(_ a: (r: UInt8, g: UInt8, b: UInt8, a: UInt8), _ b: (r: UInt8, g: UInt8, b: UInt8, a: UInt8)) -> Int {
+        max(abs(Int(a.r) - Int(b.r)), max(abs(Int(a.g) - Int(b.g)), abs(Int(a.b) - Int(b.b))))
+    }
+
     private func maxAlpha(in image: CGImage, xRange: Range<Int>, yRange: Range<Int>) -> UInt8 {
         let w = image.width, h = image.height
         var buf = [UInt8](repeating: 0, count: w * h * 4)

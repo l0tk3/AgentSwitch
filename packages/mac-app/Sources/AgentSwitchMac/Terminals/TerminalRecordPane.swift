@@ -278,9 +278,10 @@ struct TerminalRecordPane: View {
             ZStack(alignment: .top) {
                 Look.ground
                 if holidayTheme.isChristmas {
-                    ChristmasSnowfallBand(height: 96, density: 28)
+                    // MainBar owns the top sky gradient; keep only particles here so single and split panes never show a hard tint step.
+                    ChristmasSnowfallBand(height: 96, density: 28, includeSky: false)
                 } else if holidayTheme.isNewYear {
-                    ChristmasSnowfallBand(height: 156, density: 28, backdropSoft: true)
+                    ChristmasSnowfallBand(height: 156, density: 28, backdropSoft: true, includeSky: false)
                 }
             }
         }
