@@ -176,14 +176,14 @@ object EdgeActivityCommandSummary {
     private fun buildDnsSummary(params: JsonObject?): String? {
         if (params == null) return null
         if (params.keys.any { it !in ALLOWED_DNS_KEYS }) return null
-        val rawName = stringParam(params, "name") ?: return null
-        if (rawName.length > 253) return null
+        val rawName = rawStringParam(params, "name", 1, 253) ?: return null
         val validatedName = runCatching { EdgeDnsCodec.validateQueryName(rawName) }.getOrNull() ?: return null
         val name = sanitizeDnsName(validatedName) ?: return null
 
-        // Strictly align with EdgeNetPrimitives.executeNetDns: default [A, AAAA]; reject malformed/empty/unsupported recordTypes (#8489).
+        // Strictly align with EdgeNetPrimitives.executeNetDns: ONLY omitted key defaults to [A, AAAA];
+        // explicit `recordTypes: null` or malformed/empty/unsupported entries fall back to `"net.dns"` (#8489, #8499).
         val typesEl = params["recordTypes"]
-        val types: String = if (typesEl == null || typesEl is kotlinx.serialization.json.JsonNull) {
+        val types: String = if (typesEl == null) {
             "A,AAAA"
         } else {
             val arr = typesEl as? JsonArray ?: return null
@@ -197,9 +197,12 @@ object EdgeActivityCommandSummary {
             parsed.joinToString(",")
         }
 
+        // Match optionalString(params, "transport", 3, 3): check raw length BEFORE normalizing (#8499).
         val transportEl = params["transport"]
         if (transportEl != null && transportEl !is kotlinx.serialization.json.JsonNull) {
-            val t = (transportEl as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()?.lowercase() ?: return null
+            val rawTransport = (transportEl as? JsonPrimitive)?.takeIf { it.isString }?.content ?: return null
+            if (rawTransport.length != 3) return null
+            val t = rawTransport.lowercase()
             if (t != "udp" && t != "tcp") return null
         }
 
@@ -209,12 +212,14 @@ object EdgeActivityCommandSummary {
             if (ms !in 200..5000) return null
         }
 
+        // Match optionalString(params, "server", 3, 64): check raw length & canonical IP without trimming (#8499).
         val serverEl = params["server"]
         val server: String? = if (serverEl == null || serverEl is kotlinx.serialization.json.JsonNull) {
             null
         } else {
-            val rawServer = (serverEl as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim() ?: return null
-            if (rawServer.length !in 3..64 || '%' in rawServer || EdgeSsrfGuard.hasAmbiguousIpSpelling(rawServer)) return null
+            val rawServer = (serverEl as? JsonPrimitive)?.takeIf { it.isString }?.content ?: return null
+            if (rawServer.length !in 3..64 || rawServer.any { it.isWhitespace() || it.isISOControl() }) return null
+            if ('%' in rawServer || EdgeSsrfGuard.hasAmbiguousIpSpelling(rawServer)) return null
             EdgeSsrfGuard.normalizeIp(rawServer)?.ip ?: return null
         }
         return if (server != null) "DNS $types $name @ $server" else "DNS $types $name"
@@ -265,13 +270,13 @@ object EdgeActivityCommandSummary {
             (probeEl as? JsonPrimitive)?.takeIf { !it.isString }?.booleanOrNull ?: return null
         }
 
-        // Strict all-or-nothing target validation: ANY malformed entry rejects the whole batch to `"tcp_batch"` (#8489).
+        // Strict all-or-nothing target validation: ANY malformed entry rejects the whole batch to `"tcp_batch"` (#8489, #8499).
         var firstHostPort: String? = null
         for (el in arr) {
             val obj = el as? JsonObject ?: return null
             if (obj.keys.any { it !in ALLOWED_TCP_BATCH_TARGET_KEYS }) return null
-            val rawIp = stringParam(obj, "ip") ?: return null
-            if (rawIp.length !in 3..64 || '%' in rawIp || EdgeSsrfGuard.hasAmbiguousIpSpelling(rawIp)) return null
+            val rawIp = rawStringParam(obj, "ip", 3, 64) ?: return null
+            if (rawIp.any { it.isWhitespace() || it.isISOControl() } || '%' in rawIp || EdgeSsrfGuard.hasAmbiguousIpSpelling(rawIp)) return null
             val ip = EdgeSsrfGuard.normalizeIp(rawIp) ?: return null
             val port = (obj["port"] as? JsonPrimitive)?.takeIf { !it.isString }?.intOrNull ?: return null
             if (port !in 1..65535) return null
@@ -385,8 +390,10 @@ object EdgeActivityCommandSummary {
     private fun containsUnsafeChars(s: String): Boolean =
         s.any { it == '?' || it == '#' || it == '%' || it == ';' || it.isISOControl() }
 
-    private fun stringParam(obj: JsonObject, key: String): String? =
-        (obj[key] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()?.takeIf { it.isNotEmpty() }
+    private fun rawStringParam(obj: JsonObject, key: String, minLen: Int, maxLen: Int): String? {
+        val raw = (obj[key] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: return null
+        return if (raw.length in minLen..maxLen) raw else null
+    }
 
     private fun clampSingleLine(raw: String): String {
         val cleaned = raw.filter { !it.isISOControl() }.trim()

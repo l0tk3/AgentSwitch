@@ -480,6 +480,19 @@ class EdgeActivityPillTests {
                     add(kotlinx.serialization.json.JsonPrimitive("INVALID"))
                 })
             },
+            // Explicit recordTypes:null and raw-length-violating transport/server must fall back to "net.dns" (#8499)
+            kotlinx.serialization.json.buildJsonObject {
+                put("name", kotlinx.serialization.json.JsonPrimitive("example.com"))
+                put("recordTypes", kotlinx.serialization.json.JsonNull)
+            },
+            kotlinx.serialization.json.buildJsonObject {
+                put("name", kotlinx.serialization.json.JsonPrimitive("example.com"))
+                put("transport", kotlinx.serialization.json.JsonPrimitive(" udp "))
+            },
+            kotlinx.serialization.json.buildJsonObject {
+                put("name", kotlinx.serialization.json.JsonPrimitive("example.com"))
+                put("server", kotlinx.serialization.json.JsonPrimitive(" 223.5.5.5 "))
+            },
         )) {
             assertEquals("net.dns", EdgeActivityCommandSummary.build(EdgeCapabilities.MOBILE_NET_DNS, params = badDns))
         }
