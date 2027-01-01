@@ -89,7 +89,7 @@ export const EDGE_TOOLS: readonly EdgeKitTool[] = [
   {
     name: "edge_tunnel",
     description:
-      "Open, inspect, or close a temporary reverse jump-host L4 TCP tunnel through an explicitly named mobile provider (Edge v1b). Default OFF: every open requires explicit foreground confirmation on the phone showing Mac name, terminal label, active private Wi-Fi subnet, and TTL. Returns non-secret metadata only (zero credentials, zero extra Mac listening ports); consume via `node \"$AGENTSWITCH_EDGE_CLI\" tunnel stdio <tunnelId> <host> <port>` (e.g. ssh ProxyCommand) or `tunnel http <tunnelId> <METHOD> <url>`.",
+      "Open, inspect, or close a temporary reverse jump-host L4 TCP tunnel through an explicitly named mobile provider (Edge v1b). Default OFF: every open requires explicit foreground confirmation on the phone showing Mac name, terminal label, active private Wi-Fi/Hotspot LAN subnet or cellular/public egress, and TTL. Returns non-secret metadata only (zero credentials, zero extra Mac listening ports); consume via `node \"$AGENTSWITCH_EDGE_CLI\" tunnel stdio <tunnelId> <host> <port>` (e.g. ssh ProxyCommand) or `tunnel http <tunnelId> <METHOD> <url>`.",
     inputSchema: {
       type: "object",
       required: ["action"],
@@ -99,7 +99,7 @@ export const EDGE_TOOLS: readonly EdgeKitTool[] = [
         tunnelId: { type: "string", description: "Tunnel id required for action=status or action=close." },
         ttlSec: { type: "number", minimum: 60, maximum: 900 },
         idleTimeoutSec: { type: "number", minimum: 30, maximum: 600 },
-        dnsServer: { type: "string", description: "Optional private LAN DNS IP inside phone Wi-Fi subnet for domain targets." },
+        dnsServer: { type: "string", description: "Optional private LAN DNS IP inside phone Wi-Fi or Personal Hotspot subnet for domain targets." },
         waitSec: { type: "number", minimum: 0, maximum: 25 },
       },
       additionalProperties: false,

@@ -14,6 +14,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { ensureLocalToken, LocalAuth } from "../src/api/localAuth.js";
 import { buildDaemon, defaultConfig, listenLocal, startRemote, type Daemon } from "../src/daemon.js";
+import { EDGE_TOOLS } from "../src/edge/tools.js";
 import {
   createDefaultTunnelBootClock,
   DEFAULT_LOCAL_HANDSHAKE_TIMEOUT_MS,
@@ -1694,5 +1695,128 @@ describe("Edge v1b reverse jump-host tunnel audit suite (Rev 5 §4.4)", () => {
     expect(legacyPubDenied.body).toContain("acl_denied");
     await callEdge({ action: "close", tunnelId: legacyTid });
     wsLegacy.socket.destroy();
+  });
+
+  it("#9 personal hotspot LAN CIDRs (iOS 172.20.10.0/28 and Android 192.168.43.0/24) in lan_only and lan_and_public (#8485)", async () => {
+    const tunnelTool = EDGE_TOOLS.find((t) => t.name === "edge_tunnel");
+    expect(tunnelTool?.description).toContain("Wi-Fi/Hotspot LAN");
+    expect(tunnelTool?.description).toContain("cellular/public egress");
+    expect(
+      ((tunnelTool?.inputSchema.properties as Record<string, { description?: string }>)?.dnsServer?.description) ?? "",
+    ).toContain("Personal Hotspot");
+
+    const h = await makeHarness();
+    const callEdge = (args: Record<string, unknown>) =>
+      localReq(h.localPort, "POST", "/terminals/edge", {
+        authorization: `Bearer ${h.termA.token}`,
+        "x-agentswitch-terminal": h.termA.id,
+      }, { tool: "edge_tunnel", args });
+
+    // 1. iOS Personal Hotspot (172.20.10.0/28) in lan_only: accepts hotspot peer, blocks public & SSRF redlines
+    const openIos = await callEdge({ action: "open", providerId: `device:${h.phoneId}`, waitSec: 0 });
+    const iosTid = (JSON.parse(openIos.body.text as string) as { tunnelId: string }).tunnelId;
+    const iosOk = await remotePost(h.remotePort, `/edge/tunnels/${iosTid}/accept`, h.phoneToken, {
+      decision: "approve",
+      pairingEpoch: h.pairingEpoch,
+      networkEpoch: "net-epoch-1",
+      egressMode: "lan_only",
+      allowedSubnet: "172.20.10.0/28",
+    });
+    expect(iosOk.status).toBe(200);
+    expect(iosOk.body.egressMode).toBe("lan_only");
+    const wsIos = (await connectRemoteWs(h.remotePort, "/edge/tunnel/ws", {
+      authorization: `Bearer ${h.phoneToken}`,
+      "x-edge-tunnel-id": iosTid,
+      "x-edge-tunnel-token": iosOk.body.attachToken as string,
+      "x-edge-pairing-epoch": h.pairingEpoch,
+      "x-edge-network-epoch": "net-epoch-1",
+    })).ws!;
+
+    const stIos = await callEdge({ action: "status", tunnelId: iosTid });
+    const stIosInfo = JSON.parse(stIos.body.text as string) as { state: string; egressMode: string; allowedSubnet: string };
+    expect(stIosInfo.state).toBe("active");
+    expect(stIosInfo.egressMode).toBe("lan_only");
+    expect(stIosInfo.allowedSubnet).toBe("172.20.10.0/28");
+
+    const iosPeerP = connectLocalStream(h.localPort, {
+      "x-agentswitch-terminal-id": h.termA.id,
+      "x-agentswitch-hook-token": h.termA.token,
+      "x-edge-tunnel-id": iosTid,
+      "x-edge-target-host": "172.20.10.2",
+      "x-edge-target-port": "22",
+      "x-edge-target-host-type": "ipv4",
+    });
+    const iosFrame = await wsIos.waitForFrame((f) => f.type === MUX_TYPE.OPEN);
+    expect(JSON.parse(iosFrame.payload.toString("utf8"))).toEqual({ host: "172.20.10.2", port: 22, hostType: "ipv4" });
+    wsIos.sendJson(MUX_TYPE.OPEN_OK, iosFrame.streamId, { connectedIp: "172.20.10.2", connectedPort: 22 });
+    const iosPeer = await iosPeerP;
+    expect(iosPeer.status).toBe(101);
+    iosPeer.socket?.destroy();
+
+    for (const blocked of ["1.1.1.1", "127.0.0.1", "169.254.169.254", "100.64.0.1", "198.18.0.1"]) {
+      const denied = await connectLocalStream(h.localPort, {
+        "x-agentswitch-terminal-id": h.termA.id,
+        "x-agentswitch-hook-token": h.termA.token,
+        "x-edge-tunnel-id": iosTid,
+        "x-edge-target-host": blocked,
+        "x-edge-target-port": "443",
+        "x-edge-target-host-type": "ipv4",
+      });
+      expect(denied.status, `hotspot lan_only should block ${blocked}`).toBe(403);
+      expect(denied.body).toContain("acl_denied");
+    }
+    await callEdge({ action: "close", tunnelId: iosTid });
+    wsIos.socket.destroy();
+
+    // 2. Android SoftAP Hotspot (192.168.43.0/24) in lan_and_public: allows hotspot peer + public, keeps SSRF redlines blocked
+    const openAnd = await callEdge({ action: "open", providerId: `device:${h.phoneId}`, waitSec: 0 });
+    const andTid = (JSON.parse(openAnd.body.text as string) as { tunnelId: string }).tunnelId;
+    const andOk = await remotePost(h.remotePort, `/edge/tunnels/${andTid}/accept`, h.phoneToken, {
+      decision: "approve",
+      pairingEpoch: h.pairingEpoch,
+      networkEpoch: "net-epoch-1",
+      egressMode: "lan_and_public",
+      allowedSubnet: "192.168.43.0/24",
+    });
+    expect(andOk.status).toBe(200);
+    const wsAnd = (await connectRemoteWs(h.remotePort, "/edge/tunnel/ws", {
+      authorization: `Bearer ${h.phoneToken}`,
+      "x-edge-tunnel-id": andTid,
+      "x-edge-tunnel-token": andOk.body.attachToken as string,
+      "x-edge-pairing-epoch": h.pairingEpoch,
+      "x-edge-network-epoch": "net-epoch-1",
+    })).ws!;
+
+    for (const host of ["192.168.43.10", "1.1.1.1"]) {
+      const sp = connectLocalStream(h.localPort, {
+        "x-agentswitch-terminal-id": h.termA.id,
+        "x-agentswitch-hook-token": h.termA.token,
+        "x-edge-tunnel-id": andTid,
+        "x-edge-target-host": host,
+        "x-edge-target-port": "443",
+        "x-edge-target-host-type": "ipv4",
+      });
+      const frame = await wsAnd.waitForFrame(
+        (f) => f.type === MUX_TYPE.OPEN && (JSON.parse(f.payload.toString("utf8")) as { host: string }).host === host,
+      );
+      wsAnd.sendJson(MUX_TYPE.OPEN_OK, frame.streamId, { connectedIp: host, connectedPort: 443 });
+      const res = await sp;
+      expect(res.status).toBe(101);
+      res.socket?.destroy();
+    }
+    for (const blocked of ["127.0.0.1", "169.254.169.254", "100.64.0.1", "198.18.0.1"]) {
+      const denied = await connectLocalStream(h.localPort, {
+        "x-agentswitch-terminal-id": h.termA.id,
+        "x-agentswitch-hook-token": h.termA.token,
+        "x-edge-tunnel-id": andTid,
+        "x-edge-target-host": blocked,
+        "x-edge-target-port": "443",
+        "x-edge-target-host-type": "ipv4",
+      });
+      expect(denied.status, `hotspot lan_and_public should block ${blocked}`).toBe(403);
+      expect(denied.body).toContain("acl_denied");
+    }
+    await callEdge({ action: "close", tunnelId: andTid });
+    wsAnd.socket.destroy();
   });
 });
