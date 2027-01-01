@@ -9,7 +9,7 @@ import { closeSync, openSync, readSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { agyDbStamp, agyDbSummary, agyErrors, agyPrompt, agyReadableTranscript, agyStepIndex, pruneAgyLines, type AgyDbSummary } from "./agy.js";
+import { agyDbSummary, agyDbSummaryState, agyErrors, agyPrompt, agyReadableTranscript, agyStepIndex, pruneAgyLines, type AgyDbSummary } from "./agy.js";
 import { isTypedText, obj, str, time, unwrapPastes, type Json } from "./jsonl.js";
 import { codexLimits, type UsageLimit } from "./usageLimits.js";
 import { errorNote, type SessionMessage } from "./types.js";
@@ -672,7 +672,9 @@ export function fileRev(path: string): { rev: string; size: number } {
 
 function agyDbRevPart(db: AgyDbSummary): string {
   const base = `${db.stepCount.toString(36)}.${db.maxStepIdx < 0 ? "e" : db.maxStepIdx.toString(36)}`;
-  return db.errorCount > 0 ? `${base}.x${db.errorCount.toString(36)}_${db.lastErrorIdx.toString(36)}` : base;
+  if (db.errorCount <= 0) return base;
+  const err = `${db.errorCount.toString(36)}_${db.lastErrorIdx.toString(36)}${db.errorDigest ? `_${db.errorDigest}` : ""}`;
+  return `${base}.x${err}`;
 }
 
 /** Revision token for a session record file, incorporating `conversations/<id>.db` step bounds for `agy` so
@@ -979,6 +981,37 @@ function agyBuild(lines: readonly Line[], cwd: string, path?: string, atTail = t
   return b;
 }
 
+/** If `offset` lands strictly inside a line (not at byte 0 and not right after `\n`), walks backwards to that
+ *  straddling line's starting byte so `[..., aligned)` and `[aligned, size)` partition complete lines with zero gap (#8143). */
+function alignLineBoundaryBefore(path: string, offset: number): number {
+  if (offset <= 0) return 0;
+  const fd = openSync(path, "r");
+  try {
+    const prev = Buffer.allocUnsafe(1);
+    if (readSync(fd, prev, 0, 1, offset - 1) <= 0 || prev[0] === 10) return offset;
+    const step = 64 * 1024;
+    let pos = offset - 1;
+    const buf = Buffer.allocUnsafe(step);
+    while (pos > 0) {
+      const start = Math.max(0, pos - step);
+      const len = pos - start;
+      let got = 0;
+      while (got < len) {
+        const n = readSync(fd, buf, got, len - got, start + got);
+        if (n <= 0) break;
+        got += n;
+      }
+      if (got <= 0) break;
+      const nl = buf.subarray(0, got).lastIndexOf(10);
+      if (nl >= 0) return start + nl + 1;
+      pos = start;
+    }
+    return 0;
+  } finally {
+    closeSync(fd);
+  }
+}
+
 /** Reads and builds the live (post-`/rewind`) `agy` record ending at byte `end`, walking backwards in bounded chunks
  *  while carrying the active `step_index` ceiling right-to-left across chunk and rewind boundaries. */
 function readAgyRecord(
@@ -989,18 +1022,21 @@ function readAgyRecord(
   cwd: string,
   atTail: boolean,
   db: AgyDbSummary | null,
+  skipDbErrors = false,
 ): { built: Builder; from: number } {
+  const alignedEnd = end < size ? alignLineBoundaryBefore(effective, end) : size;
   let initialCeiling = db ? db.maxStepIdx : Infinity;
-  if (end < size && initialCeiling >= 0) {
-    const minAfter = agyMinStepInRange(effective, end, size);
+  if (alignedEnd < size && initialCeiling >= 0) {
+    const minAfter = agyMinStepInRange(effective, alignedEnd, size);
     if (Number.isFinite(minAfter)) initialCeiling = Math.min(initialCeiling, minAfter - 1);
   }
-  if (initialCeiling < 0 || end <= 0) return { built: new Builder(), from: 0 };
+  if (initialCeiling < 0 || alignedEnd <= 0) return { built: new Builder(), from: 0 };
 
+  const errorSource = skipDbErrors ? undefined : effective;
   let ceiling: number = initialCeiling;
   let carryNulls: Line[] = [];
-  let chunkEnd = end;
-  let from = end;
+  let chunkEnd = alignedEnd;
+  let from = alignedEnd;
   let spanIdx = 0;
   let spanOverride = 0;
   const chunks: Line[][] = [];
@@ -1034,10 +1070,10 @@ function readAgyRecord(
     if (ceiling < 0) {
       // Step 0 already reached: any bytes before `chunkEnd` belong solely to superseded rewind branches.
       from = 0;
-      built = agyBuild(chunks.slice().reverse().flat(), cwd, effective, atTail, initialCeiling);
+      built = agyBuild(chunks.slice().reverse().flat(), cwd, errorSource, atTail, initialCeiling);
       break;
     }
-    built = agyBuild(chunks.slice().reverse().flat(), cwd, effective, atTail, initialCeiling);
+    built = agyBuild(chunks.slice().reverse().flat(), cwd, errorSource, atTail, initialCeiling);
     if (chunkEnd === 0 || built.items.length > limit) break;
   }
   return { built, from };
@@ -1046,13 +1082,14 @@ function readAgyRecord(
 /** Reads an `agy` work slice starting at `at` and prunes superseded `/rewind` branches & steps above the active DB cap. */
 function readAgyWorkSlice(effective: string, at: number, size: number, cwd: string): Builder {
   const db = agyDbSummary(effective);
-  const sliceEnd = Math.min(size, at + WINDOWS[1]!);
+  const rawSliceEnd = Math.min(size, at + WINDOWS[1]!);
+  const sliceEnd = rawSliceEnd < size ? alignLineBoundaryBefore(effective, rawSliceEnd) : size;
   let ceiling = db ? db.maxStepIdx : Infinity;
   if (sliceEnd < size && ceiling >= 0) {
     const minAfter = agyMinStepInRange(effective, sliceEnd, size);
     if (Number.isFinite(minAfter)) ceiling = Math.min(ceiling, minAfter - 1);
   }
-  if (ceiling < 0) return new Builder();
+  if (ceiling < 0 || sliceEnd <= at) return new Builder();
   const lines = readLines(effective, at, sliceEnd).lines.filter((l) => l.at >= at);
   const pruned = pruneAgyLines(lines, (l) => agyStepIndex(l.value), ceiling);
   return agyBuild(pruned.kept, cwd, undefined, sliceEnd >= size, ceiling);
@@ -1080,20 +1117,22 @@ export function readRecord(harness: RecordHarness, path: string, o: { limit?: nu
   const { rev: baseRev, size, stamp } = fileRevWithStamp(effective);
   const limit = Math.max(1, Math.min(o.limit ?? RECORD_LIMIT, MAX_RECORD_LIMIT));
   const end = Math.max(0, Math.min(o.before ?? size, size));
-  const dbStamp = harness === "agy" ? agyDbStamp(effective) : "";
+  const dbState = harness === "agy" ? agyDbSummaryState(effective) : null;
+  const dbStamp = dbState?.stamp ?? "";
+  const db = dbState?.status === "ok" ? dbState.summary : null;
+  const dbBusy = dbState?.status === "busy";
   const cacheKey = `${harness}\0${effective}\0${stamp}\0${dbStamp}\0${limit}\0${o.before ?? ""}\0${o.cwd ?? ""}\0${o.includeSidechain === true ? 1 : 0}`;
-  if (RECORD_CACHE.has(cacheKey)) {
+  if (!dbBusy && RECORD_CACHE.has(cacheKey)) {
     const cached = RECORD_CACHE.get(cacheKey) ?? null;
     RECORD_CACHE.delete(cacheKey);
     RECORD_CACHE.set(cacheKey, cached);
     return cached;
   }
-  const db = harness === "agy" ? agyDbSummary(effective) : null;
   const rev = db ? `${baseRev}-${agyDbRevPart(db)}` : baseRev;
   let built: Builder | null = null;
   let from = end;
   if (harness === "agy") {
-    const res = readAgyRecord(effective, end, size, limit, o.cwd ?? "", o.before === undefined, db);
+    const res = readAgyRecord(effective, end, size, limit, o.cwd ?? "", o.before === undefined, db, dbBusy);
     built = res.built;
     from = res.from;
   } else {
@@ -1119,11 +1158,14 @@ export function readRecord(harness: RecordHarness, path: string, o: { limit?: nu
       plan: o.before === undefined ? built.plan : [], usage: o.before === undefined ? built.usage : null, mode: o.before === undefined ? built.mode : null,
     };
   })() : null;
-  if (RECORD_CACHE.size >= RECORD_CACHE_MAX) {
-    const oldest = RECORD_CACHE.keys().next().value;
-    if (oldest !== undefined) RECORD_CACHE.delete(oldest);
+  // Never poison RECORD_CACHE with a transient SQLITE_BUSY degraded read (#8140).
+  if (!dbBusy) {
+    if (RECORD_CACHE.size >= RECORD_CACHE_MAX) {
+      const oldest = RECORD_CACHE.keys().next().value;
+      if (oldest !== undefined) RECORD_CACHE.delete(oldest);
+    }
+    RECORD_CACHE.set(cacheKey, result);
   }
-  RECORD_CACHE.set(cacheKey, result);
   return result;
 }
 

@@ -17,16 +17,21 @@
  *  step of its own in `conversations/<id>.db` (`steps`, `step_type` 17), whose protobuf payload has the error's words
  *  (seen 2026-11-28 with agy 1.5.18 and a stand-in answering 400: `agyErrors`). */
 
+import { createHash } from "node:crypto";
 import { closeSync, existsSync, openSync, readSync, rmSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
-import { obj, str, tailLines as tailOf, headLines as headOf, time, type Json } from "./jsonl.js";
+import { obj, str, headLines as headOf, time, type Json } from "./jsonl.js";
 import { clipText, errorNote, MESSAGE_CHARS, type SessionMessage } from "./types.js";
 
 export type AgyFacts = { readonly id: string; readonly cwd: string; readonly title: string; readonly lastText: string; readonly updatedAt: number; readonly startedAt?: number; readonly model?: string };
-export type AgyDbSummary = { readonly stepCount: number; readonly maxStepIdx: number; readonly errorCount: number; readonly lastErrorIdx: number };
+export type AgyDbSummary = { readonly stepCount: number; readonly maxStepIdx: number; readonly errorCount: number; readonly lastErrorIdx: number; readonly errorDigest?: string };
+export type AgyDbSummaryResult =
+  | { readonly status: "ok"; readonly stamp: string; readonly summary: AgyDbSummary }
+  | { readonly status: "absent"; readonly stamp: string }
+  | { readonly status: "busy"; readonly stamp: string };
 
 /** The folder Antigravity keeps everything under: `<HOME>/.gemini` — `antigravity-cli/` the CLI's own, `config/` what
  *  it shares with the Antigravity app. The program has no variable for it; `AGENTSWITCH_AGY_HOME` is AgentSwitch's own,
@@ -42,11 +47,12 @@ export function agyHome(env: Readonly<Record<string, string | undefined>> = proc
   return join(agyGeminiDir(env), "antigravity-cli");
 }
 
-/** A transcript's lines; none where it is not there (a conversation with nothing said yet, or one deleted). */
-const tailLines = (path: string): unknown[] => (existsSync(path) ? tailOf(path) : []);
+/** A transcript's leading lines; none where it is not there (a conversation with nothing said yet, or one deleted). */
 const headLines = (path: string): unknown[] => (existsSync(path) ? headOf(path) : []);
 
 const BUSY_MS = 1_500;
+/** Short lock wait for read-only metadata / record probes so an external SQLite exclusive lock never stalls HTTP/SSE. */
+const PROBE_BUSY_MS = 150;
 /** A conversation id is a UUID: nothing else is taken for a file's name. */
 const ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -172,11 +178,12 @@ function statPart(path: string, headerOffset = 0, headerBytes = 0): { readonly s
 export function agyDbStamp(transcriptPath: string): string {
   const info = agyConversationDb(transcriptPath);
   if (!info) return "";
-  // SQLite file format: main[24..27] = file change counter; wal[12..23] = checkpoint seq + salts; shm[12..23] = WAL-index mxFrame + nPage.
+  // SQLite file format: main[24..27] = file change counter; wal[12..23] = checkpoint seq + salts;
+  // shm[8..31] = WAL-index iChange + flags + mxFrame + nPage + aFrameCksum.
   const main = statPart(info.dbPath, 24, 4);
   if (!main) return "";
   const wal = statPart(`${info.dbPath}-wal`, 12, 12);
-  const shm = statPart(`${info.dbPath}-shm`, 12, 12);
+  const shm = statPart(`${info.dbPath}-shm`, 8, 24);
   return `${main.stamp}|${wal?.stamp ?? ""}|${shm?.stamp ?? ""}`;
 }
 
@@ -194,34 +201,36 @@ function putDbSummaryCache(key: string, entry: AgyDbSummaryEntry): void {
 }
 
 /** Active step bounds and error-step summary of `conversations/<id>.db` (`steps` table).
- *  Returns `null` when the DB is absent, a 0-byte test stub, lacks a `steps` table, or is transiently unreadable. */
-export function agyDbSummary(transcriptPath: string): AgyDbSummary | null {
+ *  Distinguishes `"absent"` (missing DB, 0-byte stub, or permanent schema absence — safe for outer caches) from
+ *  `"busy"` (transient lock / unreadable DB — callers must NOT poison outer caches with un-pruned fallback results). */
+export function agyDbSummaryState(transcriptPath: string): AgyDbSummaryResult {
   const info = agyConversationDb(transcriptPath);
-  if (!info) return null;
+  if (!info) return { status: "absent", stamp: "" };
   const main = statPart(info.dbPath, 24, 4);
   if (!main) {
     AGY_DB_SUMMARY_CACHE.delete(info.dbPath);
-    return null;
+    return { status: "absent", stamp: "" };
   }
   const wal = statPart(`${info.dbPath}-wal`, 12, 12);
-  const shm = statPart(`${info.dbPath}-shm`, 12, 12);
+  const shm = statPart(`${info.dbPath}-shm`, 8, 24);
   const stamp = `${main.stamp}|${wal?.stamp ?? ""}|${shm?.stamp ?? ""}`;
   const cached = AGY_DB_SUMMARY_CACHE.get(info.dbPath);
   if (cached && cached.stamp === stamp) {
     AGY_DB_SUMMARY_CACHE.delete(info.dbPath);
     AGY_DB_SUMMARY_CACHE.set(info.dbPath, cached);
-    return cached.summary;
+    return cached.summary ? { status: "ok", stamp, summary: cached.summary } : { status: "absent", stamp };
   }
   // Empty placeholder DB (e.g. unit-test stubs) with no WAL: avoid opening SQLite repeatedly.
   if (main.size === 0n && !wal) {
     putDbSummaryCache(info.dbPath, { stamp, summary: null });
-    return null;
+    return { status: "absent", stamp };
   }
   let db: DatabaseSync | null = null;
   try {
     db = new DatabaseSync(info.dbPath, { readOnly: true });
-    db.exec(`PRAGMA busy_timeout=${BUSY_MS}`);
+    db.exec(`PRAGMA busy_timeout=${PROBE_BUSY_MS}`);
     let row: { c?: unknown; mx?: unknown; ec?: unknown; emx?: unknown } | undefined;
+    let hasStepType = true;
     try {
       row = db.prepare(
         "SELECT COUNT(*) AS c, MAX(idx) AS mx, SUM(CASE WHEN step_type = ? THEN 1 ELSE 0 END) AS ec, MAX(CASE WHEN step_type = ? THEN idx ELSE NULL END) AS emx FROM steps",
@@ -229,6 +238,7 @@ export function agyDbSummary(transcriptPath: string): AgyDbSummary | null {
     } catch (err) {
       const msg = err instanceof Error ? err.message : "";
       if (/no such column/i.test(msg)) {
+        hasStepType = false;
         row = db.prepare("SELECT COUNT(*) AS c, MAX(idx) AS mx FROM steps").get() as { c?: unknown; mx?: unknown } | undefined;
       } else {
         throw err;
@@ -238,24 +248,49 @@ export function agyDbSummary(transcriptPath: string): AgyDbSummary | null {
     const maxStepIdx = stepCount > 0 && row?.mx !== null && row?.mx !== undefined ? Number(row.mx) : -1;
     const errorCount = Number(row?.ec ?? 0);
     const lastErrorIdx = errorCount > 0 && row?.emx !== null && row?.emx !== undefined ? Number(row.emx) : -1;
+    let errorDigest: string | undefined;
+    if (hasStepType && errorCount > 0) {
+      const errRows = db.prepare("SELECT idx, step_payload FROM steps WHERE step_type = ? ORDER BY idx DESC LIMIT ?")
+        .all(ERROR_STEP, ERRORS_READ) as { idx: number; step_payload: Uint8Array | null }[];
+      const h = createHash("sha256");
+      for (const r of errRows) {
+        const parsed = r.step_payload ? agyErrorOf(r.step_payload) : null;
+        if (parsed) {
+          h.update(`${Number(r.idx)}:${parsed.at}:${parsed.cancelled ? 1 : 0}:${parsed.text}\0`);
+        } else {
+          h.update(`${Number(r.idx)}:raw:`);
+          if (r.step_payload) h.update(r.step_payload);
+          h.update("\0");
+        }
+      }
+      errorDigest = h.digest("hex").slice(0, 8);
+    }
     const summary: AgyDbSummary = {
       stepCount: Number.isFinite(stepCount) && stepCount > 0 ? stepCount : 0,
       maxStepIdx: Number.isFinite(maxStepIdx) ? maxStepIdx : -1,
       errorCount: Number.isFinite(errorCount) && errorCount > 0 ? errorCount : 0,
       lastErrorIdx: Number.isFinite(lastErrorIdx) ? lastErrorIdx : -1,
+      ...(errorDigest ? { errorDigest } : {}),
     };
     putDbSummaryCache(info.dbPath, { stamp, summary });
-    return summary;
+    return { status: "ok", stamp, summary };
   } catch (err) {
-    // Only cache `null` for permanent schema absence / non-SQLite stubs, never for transient SQLITE_BUSY lock errors.
+    // Only cache `"absent"` for permanent schema absence / non-SQLite stubs, never for transient SQLITE_BUSY lock errors.
     const msg = err instanceof Error ? err.message : "";
     if (/no such table|not a database/i.test(msg)) {
       putDbSummaryCache(info.dbPath, { stamp, summary: null });
+      return { status: "absent", stamp };
     }
-    return null;
+    return { status: "busy", stamp };
   } finally {
     try { db?.close(); } catch { /* never opened whole */ }
   }
+}
+
+/** Active step bounds and error-step summary of `conversations/<id>.db` (`steps` table); `null` when absent or busy. */
+export function agyDbSummary(transcriptPath: string): AgyDbSummary | null {
+  const res = agyDbSummaryState(transcriptPath);
+  return res.status === "ok" ? res.summary : null;
 }
 
 /** Valid non-negative integer `step_index` on an `agy` transcript line; `null` when absent. */
@@ -303,6 +338,91 @@ export function pruneAgyLines<T>(
   return { kept: rev, nextCeiling: ceiling, leadingNulls: pendingNulls };
 }
 
+const AGY_LIVE_SPANS = [512 * 1024, 2 * 1024 * 1024, 8 * 1024 * 1024, 32 * 1024 * 1024];
+
+function readJsonSlice(path: string, start: number, end: number): { readonly lines: Json[]; readonly from: number } {
+  const begin = Math.max(0, start - 1);
+  const buf = Buffer.allocUnsafe(Math.max(0, end - begin));
+  const fd = openSync(path, "r");
+  let n = 0;
+  try {
+    while (n < buf.length) {
+      const got = readSync(fd, buf, n, buf.length - n, begin + n);
+      if (got <= 0) break;
+      n += got;
+    }
+  } finally {
+    closeSync(fd);
+  }
+  const data = buf.subarray(0, n);
+  let i = 0;
+  if (start > 0) {
+    i = data[0] === 10 ? 1 : data.indexOf(10) + 1;
+    if (i === 0) return { lines: [], from: end };
+  }
+  const from = begin + i;
+  const lines: Json[] = [];
+  while (i < data.length) {
+    let stop = data.indexOf(10, i);
+    if (stop < 0) stop = data.length;
+    if (stop > i) {
+      try { lines.push(obj(JSON.parse(data.toString("utf8", i, stop)) as unknown)); } catch { /* cut or partial line */ }
+    }
+    i = stop + 1;
+  }
+  return { lines, from };
+}
+
+/** Walks backwards from EOF in growing chunks while pruning abandoned `/rewind` branches until `enough(kept)` holds,
+ *  the file's start is reached, or step 0 is encountered (`reachedStart = true` means `kept[0]` is live step 0). */
+function readAgyLiveTail(
+  path: string,
+  initialCeiling: number,
+  enough: (kept: readonly Json[]) => boolean,
+): { readonly kept: Json[]; readonly reachedStart: boolean } {
+  if (initialCeiling < 0 || !existsSync(path)) return { kept: [], reachedStart: true };
+  let size: number;
+  try { size = statSync(path).size; } catch { return { kept: [], reachedStart: true }; }
+  if (size <= 0) return { kept: [], reachedStart: true };
+
+  let ceiling: number = initialCeiling;
+  let carryNulls: Json[] = [];
+  let chunkEnd = size;
+  let spanIdx = 0;
+  let spanOverride = 0;
+  const chunks: Json[][] = [];
+  let kept: Json[] = [];
+
+  while (chunkEnd > 0) {
+    const baseSpan = AGY_LIVE_SPANS[Math.min(spanIdx, AGY_LIVE_SPANS.length - 1)]!;
+    const span = Math.max(baseSpan, spanOverride);
+    const start = Math.max(0, chunkEnd - span);
+    const slice = readJsonSlice(path, start, chunkEnd);
+    if (slice.from === chunkEnd && start > 0) {
+      spanOverride = Math.min(chunkEnd, span * 2);
+      continue;
+    }
+    spanOverride = 0;
+    spanIdx++;
+    const atFileStart = slice.from === 0;
+    const pruned: { readonly kept: Json[]; readonly nextCeiling: number; readonly leadingNulls: Json[] } = pruneAgyLines(
+      slice.lines,
+      agyStepIndex,
+      ceiling,
+      carryNulls,
+      atFileStart,
+    );
+    ceiling = pruned.nextCeiling;
+    carryNulls = pruned.leadingNulls;
+    if (pruned.kept.length) chunks.push(pruned.kept);
+    chunkEnd = slice.from;
+    kept = chunks.slice().reverse().flat();
+    if (ceiling < 0 || chunkEnd === 0) return { kept, reachedStart: true };
+    if (enough(kept)) return { kept, reachedStart: false };
+  }
+  return { kept, reachedStart: true };
+}
+
 type AgyTranscriptMeta = { readonly mtimeMs: number; readonly size: number; readonly dbStamp: string; readonly model?: string; readonly startedAt?: number; readonly firstUser: string | null; readonly lastText: string };
 const AGY_META_CACHE = new Map<string, AgyTranscriptMeta>();
 const AGY_META_CACHE_MAX = 512;
@@ -311,29 +431,45 @@ function agyTranscriptMeta(path: string): AgyTranscriptMeta | null {
   const effective = agyReadableTranscript(path);
   let st;
   try { st = statSync(effective); } catch { return null; }
-  const dbStamp = agyDbStamp(effective);
+  // Single atomic DB stat + summary lookup avoids TOCTOU mismatch between stamp and cached summary (#8143).
+  const dbState = agyDbSummaryState(effective);
+  const dbStamp = dbState.stamp;
   const cached = AGY_META_CACHE.get(effective);
-  if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size && cached.dbStamp === dbStamp) return cached;
-  const db = agyDbSummary(effective);
-  const ceiling = db ? db.maxStepIdx : Infinity;
-  const tail = [...pruneAgyLines(tailLines(effective).map(obj), agyStepIndex, ceiling).kept].reverse();
-  const head = ceiling < 0 ? [] : pruneAgyLines(headLines(effective).map(obj), agyStepIndex, ceiling).kept;
+  if (dbState.status !== "busy" && cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size && cached.dbStamp === dbStamp) return cached;
+  const ceiling = dbState.status === "ok" ? dbState.summary.maxStepIdx : Infinity;
+  const tailScan = readAgyLiveTail(
+    effective,
+    ceiling,
+    (kept) => kept.some((l) => replyText(l) !== null) && kept.some((l) => !!str(l.model)),
+  );
+  const tail = [...tailScan.kept].reverse();
+  const head = tailScan.reachedStart
+    ? tailScan.kept
+    : (ceiling < 0 ? [] : pruneAgyLines(headLines(effective).map(obj), agyStepIndex, ceiling).kept);
   let model = tail.map((l) => str(l.model)).find(Boolean);
   let startedAt = head.map((l) => time(l.created_at)).find((t) => t > 0);
   let firstUser = head.map(userText).find((t) => t !== null) ?? null;
   let lastText = tail.map(replyText).find((t) => t !== null) ?? "";
-  // If a huge trailing tool block or rewound tail in `transcript_full.jsonl` pushed the latest reply out of TAIL_BYTES, fall back to compact `transcript.jsonl`.
+  // If a huge trailing tool block or rewound tail in `transcript_full.jsonl` pushed the latest reply out of the first pass, fall back to compact `transcript.jsonl`.
   if (effective !== path && ceiling >= 0 && (!lastText || !model)) {
-    const compactTail = [...pruneAgyLines(tailLines(path).map(obj), agyStepIndex, ceiling).kept].reverse();
+    const compactScan = readAgyLiveTail(
+      path,
+      ceiling,
+      (kept) => kept.some((l) => replyText(l) !== null) && kept.some((l) => !!str(l.model)),
+    );
+    const compactTail = [...compactScan.kept].reverse();
     if (!model) model = compactTail.map((l) => str(l.model)).find(Boolean);
     if (!lastText) lastText = compactTail.map(replyText).find((t) => t !== null) ?? "";
   }
   const entry: AgyTranscriptMeta = { mtimeMs: st.mtimeMs, size: st.size, dbStamp, firstUser, lastText, ...(startedAt ? { startedAt } : {}), ...(model ? { model } : {}) };
-  if (AGY_META_CACHE.size >= AGY_META_CACHE_MAX) {
-    const first = AGY_META_CACHE.keys().next().value;
-    if (first !== undefined) AGY_META_CACHE.delete(first);
+  // Never poison the meta cache with an un-pruned fallback read while the SQLite DB is transiently locked (#8140).
+  if (dbState.status !== "busy") {
+    if (AGY_META_CACHE.size >= AGY_META_CACHE_MAX) {
+      const first = AGY_META_CACHE.keys().next().value;
+      if (first !== undefined) AGY_META_CACHE.delete(first);
+    }
+    AGY_META_CACHE.set(effective, entry);
   }
-  AGY_META_CACHE.set(effective, entry);
   return entry;
 }
 
@@ -375,11 +511,20 @@ export function agyFacts(home: string, id: string): AgyFacts | null {
     const effective = agyReadableTranscript(compact);
     const dbSummary = agyDbSummary(effective);
     const ceiling = dbSummary ? dbSummary.maxStepIdx : Infinity;
-    const tail = [...pruneAgyLines(tailLines(effective).map(obj), agyStepIndex, ceiling).kept].reverse();
+    const tailScan = readAgyLiveTail(
+      effective,
+      ceiling,
+      (kept) => kept.some((l) => replyText(l) !== null) && kept.some((l) => !!str(l.model)),
+    );
+    const tail = [...tailScan.kept].reverse();
     let model = tail.map((l) => str(l.model)).find(Boolean);
     let lastText = tail.map(replyText).find((t) => t !== null) ?? "";
     if (effective !== compact && ceiling >= 0 && (!lastText || !model)) {
-      const compactTail = [...pruneAgyLines(tailLines(compact).map(obj), agyStepIndex, ceiling).kept].reverse();
+      const compactTail = [...readAgyLiveTail(
+        compact,
+        ceiling,
+        (kept) => kept.some((l) => replyText(l) !== null) && kept.some((l) => !!str(l.model)),
+      ).kept].reverse();
       if (!model) model = compactTail.map((l) => str(l.model)).find(Boolean);
       if (!lastText) lastText = compactTail.map(replyText).find((t) => t !== null) ?? "";
     }
@@ -490,12 +635,16 @@ function parseAgyMessages(lines: readonly Json[], chars: number): SessionMessage
 /** The same, from a transcript's own file (upgrading compact `transcript.jsonl` to `transcript_full.jsonl` when present). */
 export function agyMessagesIn(path: string, limit: number, chars = MESSAGE_CHARS): SessionMessage[] {
   const effective = agyReadableTranscript(path);
-  const db = agyDbSummary(effective);
-  const ceiling = db ? db.maxStepIdx : Infinity;
-  let out = parseAgyMessages(pruneAgyLines(tailLines(effective).map(obj), agyStepIndex, ceiling).kept, chars);
-  // If a huge trailing GENERIC tool output or rewound tail in `transcript_full.jsonl` pushed messages out of TAIL_BYTES, fall back to compact `transcript.jsonl`.
-  if (!out.length && effective !== path && ceiling >= 0) out = parseAgyMessages(pruneAgyLines(tailLines(path).map(obj), agyStepIndex, ceiling).kept, chars);
-  return withErrors(out, effective).slice(-limit);
+  const dbState = agyDbSummaryState(effective);
+  const ceiling = dbState.status === "ok" ? dbState.summary.maxStepIdx : Infinity;
+  const need = Math.max(1, limit);
+  const live = readAgyLiveTail(effective, ceiling, (kept) => parseAgyMessages(kept, chars).length >= need);
+  let out = parseAgyMessages(live.kept, chars);
+  // If a huge trailing GENERIC tool output or rewound tail in `transcript_full.jsonl` yielded nothing, fall back to compact `transcript.jsonl`.
+  if (!out.length && effective !== path && ceiling >= 0) {
+    out = parseAgyMessages(readAgyLiveTail(path, ceiling, (kept) => parseAgyMessages(kept, chars).length >= need).kept, chars);
+  }
+  return (dbState.status === "busy" ? out : withErrors(out, effective)).slice(-limit);
 }
 
 /** The error steps of the conversation whose transcript is `path` (`<home>/brain/<id>/.system_generated/logs/…`), each

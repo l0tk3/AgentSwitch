@@ -9,7 +9,7 @@ import type { ApiDeps } from "../src/api/shared.js";
 import { watchRecord } from "../src/api/terminals.js";
 import { agyFacts, agyFullTranscript, agyMessages, agySessions, agyTranscript, pruneAgyLines } from "../src/sessions/agy.js";
 import { SessionMonitor } from "../src/sessions/monitor.js";
-import { readRecord, readStep, recordRev, type RecordItem } from "../src/sessions/record.js";
+import { readChanges, readRecord, readStep, recordRev, type RecordItem } from "../src/sessions/record.js";
 import type { TerminalHost } from "../src/terminals/host.js";
 
 const CONV_ID = "db8eb24f-79dd-498c-bbf7-3a149d27352d";
@@ -546,5 +546,151 @@ describe("agy in-place /rewind reflection in Simple View record & watchRecord (#
       { s: 1, id: "b-new" },
     ];
     expect(pruneAgyLines(mixed, (x) => x.s, Infinity).kept.map((x) => x.id)).toEqual(["a", "no-idx-live", "b-new"]);
+  });
+
+  it("recovers cleanly after transient SQLITE_BUSY without poisoning RECORD_CACHE or AGY_META_CACHE, and detects same-idx error replacement (#8140)", () => {
+    for (const which of ["page", "preview", "wal"] as const) {
+      const home = createAgyHome();
+      registerSummary(home, CONV_ID, "");
+      const db = openConvDb(home, CONV_ID, which === "wal");
+      try {
+        seedSteps(db, 4);
+        const path = agyTranscript(home, CONV_ID);
+        writeTranscript(path, [userLine(0, "keep"), replyLine(1, "kept"), userLine(2, "old"), replyLine(3, "removed")]);
+        if (which === "preview") expect(agySessions(home, 1)[0]?.lastText).toBe("removed");
+        else expect(itemSummary(readRecord("agy", path, { cwd: CWD })!.items)).toContain("answer:removed");
+
+        db.exec("DELETE FROM steps WHERE idx >= 2;");
+        db.exec("BEGIN EXCLUSIVE;");
+        const started = performance.now();
+        if (which === "preview") agySessions(home, 1);
+        else readRecord("agy", path, { cwd: CWD });
+        const elapsed = performance.now() - started;
+        db.exec("ROLLBACK;");
+        // Bounded busy wait (well under 1s, never double-blocking for 3s+).
+        expect(elapsed).toBeLessThan(1_000);
+
+        if (which === "preview") {
+          expect(agySessions(home, 1)[0]?.lastText).toBe("kept");
+        } else {
+          const post = readRecord("agy", path, { cwd: CWD })!;
+          expect(itemSummary(post.items)).toEqual(["user:keep", "answer:kept"]);
+          expect(post.rev).toBe(recordRev("agy", path).rev);
+        }
+      } finally {
+        db.close();
+      }
+    }
+
+    // Replacing a SQLite-only error step at the exact same idx (429 -> 500) must change both recordRev and readRecord.rev.
+    for (const wal of [false, true]) {
+      const home = createAgyHome();
+      registerSummary(home, CONV_ID);
+      const db = openConvDb(home, CONV_ID, wal);
+      try {
+        const path = agyTranscript(home, CONV_ID);
+        writeTranscript(path, [userLine(0, "hello"), replyLine(1, "world")]);
+        seedSteps(db, 2);
+        const put = db.prepare("INSERT INTO steps (idx, step_type, step_payload) VALUES (2, 17, ?)");
+        put.run(encodeErrorPayload("API error (attempt 1): Error 429, Message: rate limited, Status: RESOURCE_EXHAUSTED"));
+        const a = readRecord("agy", path, { cwd: CWD })!;
+        expect(itemSummary(a.items)).toEqual(["user:hello", "answer:world", "note:Error: 429 rate limited"]);
+
+        db.exec("DELETE FROM steps WHERE idx >= 2;");
+        put.run(encodeErrorPayload("API error (attempt 2): Error 500, Message: server died, Status: INTERNAL"));
+        const b = readRecord("agy", path, { cwd: CWD })!;
+        expect(itemSummary(b.items)).toEqual(["user:hello", "answer:world", "note:Error: 500 server died"]);
+        expect(b.rev).not.toBe(a.rev);
+        expect(recordRev("agy", path).rev).toBe(b.rev);
+      } finally {
+        db.close();
+      }
+    }
+  });
+
+  it("keeps agyMessages, agyFacts, agySessions preview/empty-title fallback, and readChanges consistent across >512KB abandoned tails (#8142)", () => {
+    // 1) 400 abandoned turns (~680 KB > 512 KB TAIL_BYTES) rewound back to step 1: preview & messages recover kept turn.
+    {
+      const home = createAgyHome();
+      registerSummary(home, CONV_ID, "");
+      const db = openConvDb(home, CONV_ID, false);
+      try {
+        const path = agyTranscript(home, CONV_ID);
+        const rows: object[] = [userLine(0, "keep"), replyLine(1, "kept-answer")];
+        for (let i = 0; i < 400; i++) rows.push(userLine(2 + i * 2, `old-${i}`), replyLine(3 + i * 2, `old-${i}${"x".repeat(1600)}`));
+        writeTranscript(path, rows);
+        seedSteps(db, rows.length);
+        db.exec("DELETE FROM steps WHERE idx >= 2;");
+
+        expect(itemSummary(readRecord("agy", path, { cwd: CWD })!.items)).toEqual(["user:keep", "answer:kept-answer"]);
+        expect(agyFacts(home, CONV_ID)?.lastText).toBe("kept-answer");
+        expect(agySessions(home, 1)[0]?.lastText).toBe("kept-answer");
+        expect(agyMessages(home, CONV_ID, 10).map((m) => m.text)).toEqual(["keep", "kept-answer"]);
+      } finally {
+        db.close();
+      }
+    }
+
+    // 2) Rewind to step 0 past 400 abandoned turns then new chat: empty-title fallback must pick `new-title`, not `old-0`.
+    {
+      const home = createAgyHome();
+      registerSummary(home, CONV_ID, "");
+      const db = openConvDb(home, CONV_ID, false);
+      try {
+        const path = agyTranscript(home, CONV_ID);
+        const rows: object[] = [];
+        for (let i = 0; i < 400; i++) rows.push(userLine(i * 2, `old-${i}`), replyLine(1 + i * 2, `old-${i}${"x".repeat(1600)}`));
+        writeTranscript(path, rows);
+        seedSteps(db, rows.length);
+        db.exec("DELETE FROM steps;");
+        seedSteps(db, 2);
+        appendFileSync(path, [userLine(0, "new-title"), replyLine(1, "new-answer")].map((l) => JSON.stringify(l)).join("\n") + "\n");
+
+        expect(itemSummary(readRecord("agy", path, { cwd: CWD })!.items)).toEqual(["user:new-title", "answer:new-answer"]);
+        expect(agySessions(home, 1)[0]?.title).toBe("new-title");
+        expect(agySessions(home, 1)[0]?.lastText).toBe("new-answer");
+      } finally {
+        db.close();
+      }
+    }
+
+    // 3) Abandoned work item whose live replacement straddles the exact `at + 8 MiB` slice boundary (or starts just before/after it)
+    //    must NEVER leak through readStep/readChanges, and unaligned `before` mid-line must NEVER leak through readRecord (#8143).
+    for (const delta of [-40, 0, 512]) {
+      const home = createAgyHome();
+      registerSummary(home, CONV_ID);
+      const db = openConvDb(home, CONV_ID, false);
+      try {
+        const path = agyTranscript(home, CONV_ID);
+        seedSteps(db, 6);
+        const keepLines = [userLine(0, "keep")];
+        const deadLines = [toolCallLine(1, "echo dead-work"), toolOutLine(2, "dead-out"), userLine(3, "dead-q"), replyLine(4, "dead-a")];
+        writeTranscript(path, [...keepLines, ...deadLines]);
+        const work = readRecord("agy", path, { cwd: CWD })!.items.find((i) => i.type === "work")!.id;
+        const workAt = Number(work.split(".")[0]);
+        expect(readStep("agy", path, { work, n: 0, cwd: CWD })?.out).toBe("dead-out");
+
+        const currentSize = Buffer.byteLength([...keepLines, ...deadLines].map((l) => JSON.stringify(l) + "\n").join(""));
+        const targetStart = workAt + 8 * 1024 * 1024 + delta;
+        const emptyFillerLen = Buffer.byteLength(JSON.stringify(toolOutLine(5, "")) + "\n");
+        const padLen = Math.max(0, targetStart - currentSize - emptyFillerLen);
+        appendFileSync(path, JSON.stringify(toolOutLine(5, "x".repeat(padLen))) + "\n");
+        const newAnchorOffset = Buffer.byteLength([...keepLines, ...deadLines, toolOutLine(5, "x".repeat(padLen))].map((l) => JSON.stringify(l) + "\n").join(""));
+
+        // Rewind back to step 1 (exact step_index of dead work!) and write new branch starting at step_index=1 straddling `workAt + 8 MiB` when delta = -40.
+        db.exec("DELETE FROM steps WHERE idx >= 1;");
+        seedSteps(db, 3);
+        appendFileSync(path, [userLine(1, "new-anchor-prompt"), replyLine(2, "new-anchor-reply")].map((l) => JSON.stringify(l)).join("\n") + "\n");
+
+        expect(readStep("agy", path, { work, n: 0, cwd: CWD })).toBeNull();
+        expect(readChanges("agy", path, { work, cwd: CWD })).toBeNull();
+
+        // Non-line-aligned `before` cutting right through the middle of `new-anchor-prompt` must still drop dead steps >= 1!
+        const unaligned = readRecord("agy", path, { cwd: CWD, before: newAnchorOffset + 25 })!;
+        expect(itemSummary(unaligned.items)).toEqual(["user:keep"]);
+      } finally {
+        db.close();
+      }
+    }
   });
 });
