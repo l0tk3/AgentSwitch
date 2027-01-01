@@ -45,7 +45,7 @@ import { checkTerminalCwd } from "./cwdPolicy.js";
 import { parseBody, sessionLocks, type ApiDeps } from "./shared.js";
 import { whereNow } from "../sessions/moved.js";
 import type { SessionMonitor } from "../sessions/monitor.js";
-import { fileRev, type RecordItem } from "../sessions/record.js";
+import { recordRev, type RecordItem } from "../sessions/record.js";
 import { AttachmentClaims, attachmentsMayGo } from "../terminals/stateFiles.js";
 
 export type Terminals = {
@@ -250,7 +250,7 @@ export function watchRecord(host: TerminalHost, sessions: SessionMonitor, id: st
       const upgraded = sessions.locate(t.harness, session);
       if (upgraded && upgraded !== path) { path = upgraded; last = null; }
     }
-    try { const { rev } = fileRev(path); if (rev !== last) { last = rev; told = true; changed(rev, session); } } catch { path = null; }
+    try { const { rev } = recordRev(t.harness, path); if (rev !== last) { last = rev; told = true; changed(rev, session); } } catch { path = null; }
   };
   look();
   const timer = setInterval(look, everyMs);

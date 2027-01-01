@@ -17,7 +17,7 @@
  *  step of its own in `conversations/<id>.db` (`steps`, `step_type` 17), whose protobuf payload has the error's words
  *  (seen 2026-11-28 with agy 1.5.18 and a stand-in answering 400: `agyErrors`). */
 
-import { existsSync, rmSync, statSync } from "node:fs";
+import { closeSync, existsSync, openSync, readSync, rmSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -26,6 +26,7 @@ import { obj, str, tailLines as tailOf, headLines as headOf, time, type Json } f
 import { clipText, errorNote, MESSAGE_CHARS, type SessionMessage } from "./types.js";
 
 export type AgyFacts = { readonly id: string; readonly cwd: string; readonly title: string; readonly lastText: string; readonly updatedAt: number; readonly startedAt?: number; readonly model?: string };
+export type AgyDbSummary = { readonly stepCount: number; readonly maxStepIdx: number; readonly errorCount: number; readonly lastErrorIdx: number };
 
 /** The folder Antigravity keeps everything under: `<HOME>/.gemini` — `antigravity-cli/` the CLI's own, `config/` what
  *  it shares with the Antigravity app. The program has no variable for it; `AGENTSWITCH_AGY_HOME` is AgentSwitch's own,
@@ -136,7 +137,173 @@ export function agySaid(line: Json): string | null {
   return userText(line) ?? replyText(line);
 }
 
-type AgyTranscriptMeta = { readonly mtimeMs: number; readonly size: number; readonly model?: string; readonly startedAt?: number; readonly firstUser: string | null; readonly lastText: string };
+/** Where an `agy` transcript's companion conversation SQLite file lives (`<home>/conversations/<id>.db`). */
+export function agyConversationDb(transcriptPath: string): { readonly home: string; readonly id: string; readonly dbPath: string } | null {
+  const brain = dirname(dirname(dirname(dirname(transcriptPath))));
+  const id = basename(dirname(dirname(dirname(transcriptPath))));
+  if (basename(brain) !== "brain" || !ID.test(id)) return null;
+  const home = dirname(brain);
+  return { home, id, dbPath: join(home, "conversations", `${id}.db`) };
+}
+
+function statPart(path: string, headerOffset = 0, headerBytes = 0): { readonly stamp: string; readonly size: bigint } | null {
+  try {
+    const st = statSync(path, { bigint: true });
+    let hdr = "";
+    if (headerBytes > 0 && st.size >= BigInt(headerOffset + headerBytes)) {
+      const fd = openSync(path, "r");
+      try {
+        const b = Buffer.allocUnsafe(headerBytes);
+        const n = readSync(fd, b, 0, headerBytes, headerOffset);
+        if (n > 0) hdr = b.subarray(0, n).toString("hex");
+      } finally {
+        closeSync(fd);
+      }
+    }
+    return { stamp: `${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}:${hdr}`, size: st.size };
+  } catch {
+    return null;
+  }
+}
+
+/** Stat + SQLite commit-counter fingerprint of `conversations/<id>.db`, `-wal`, and `-shm` so caches and record
+ *  watchers reliably detect same-tick / constant-size SQLite mutations (rollback-journal `DELETE`, WAL frame reuse
+ *  after passive checkpoint, in-place `/rewind`, and SQLite-only error steps) even when `transcript*.jsonl` is untouched. */
+export function agyDbStamp(transcriptPath: string): string {
+  const info = agyConversationDb(transcriptPath);
+  if (!info) return "";
+  // SQLite file format: main[24..27] = file change counter; wal[12..23] = checkpoint seq + salts; shm[12..23] = WAL-index mxFrame + nPage.
+  const main = statPart(info.dbPath, 24, 4);
+  if (!main) return "";
+  const wal = statPart(`${info.dbPath}-wal`, 12, 12);
+  const shm = statPart(`${info.dbPath}-shm`, 12, 12);
+  return `${main.stamp}|${wal?.stamp ?? ""}|${shm?.stamp ?? ""}`;
+}
+
+type AgyDbSummaryEntry = { readonly stamp: string; readonly summary: AgyDbSummary | null };
+const AGY_DB_SUMMARY_CACHE = new Map<string, AgyDbSummaryEntry>();
+const AGY_DB_SUMMARY_CACHE_MAX = 256;
+
+function putDbSummaryCache(key: string, entry: AgyDbSummaryEntry): void {
+  AGY_DB_SUMMARY_CACHE.delete(key);
+  if (AGY_DB_SUMMARY_CACHE.size >= AGY_DB_SUMMARY_CACHE_MAX) {
+    const first = AGY_DB_SUMMARY_CACHE.keys().next().value;
+    if (first !== undefined) AGY_DB_SUMMARY_CACHE.delete(first);
+  }
+  AGY_DB_SUMMARY_CACHE.set(key, entry);
+}
+
+/** Active step bounds and error-step summary of `conversations/<id>.db` (`steps` table).
+ *  Returns `null` when the DB is absent, a 0-byte test stub, lacks a `steps` table, or is transiently unreadable. */
+export function agyDbSummary(transcriptPath: string): AgyDbSummary | null {
+  const info = agyConversationDb(transcriptPath);
+  if (!info) return null;
+  const main = statPart(info.dbPath, 24, 4);
+  if (!main) {
+    AGY_DB_SUMMARY_CACHE.delete(info.dbPath);
+    return null;
+  }
+  const wal = statPart(`${info.dbPath}-wal`, 12, 12);
+  const shm = statPart(`${info.dbPath}-shm`, 12, 12);
+  const stamp = `${main.stamp}|${wal?.stamp ?? ""}|${shm?.stamp ?? ""}`;
+  const cached = AGY_DB_SUMMARY_CACHE.get(info.dbPath);
+  if (cached && cached.stamp === stamp) {
+    AGY_DB_SUMMARY_CACHE.delete(info.dbPath);
+    AGY_DB_SUMMARY_CACHE.set(info.dbPath, cached);
+    return cached.summary;
+  }
+  // Empty placeholder DB (e.g. unit-test stubs) with no WAL: avoid opening SQLite repeatedly.
+  if (main.size === 0n && !wal) {
+    putDbSummaryCache(info.dbPath, { stamp, summary: null });
+    return null;
+  }
+  let db: DatabaseSync | null = null;
+  try {
+    db = new DatabaseSync(info.dbPath, { readOnly: true });
+    db.exec(`PRAGMA busy_timeout=${BUSY_MS}`);
+    let row: { c?: unknown; mx?: unknown; ec?: unknown; emx?: unknown } | undefined;
+    try {
+      row = db.prepare(
+        "SELECT COUNT(*) AS c, MAX(idx) AS mx, SUM(CASE WHEN step_type = ? THEN 1 ELSE 0 END) AS ec, MAX(CASE WHEN step_type = ? THEN idx ELSE NULL END) AS emx FROM steps",
+      ).get(ERROR_STEP, ERROR_STEP) as { c?: unknown; mx?: unknown; ec?: unknown; emx?: unknown } | undefined;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "";
+      if (/no such column/i.test(msg)) {
+        row = db.prepare("SELECT COUNT(*) AS c, MAX(idx) AS mx FROM steps").get() as { c?: unknown; mx?: unknown } | undefined;
+      } else {
+        throw err;
+      }
+    }
+    const stepCount = Number(row?.c ?? 0);
+    const maxStepIdx = stepCount > 0 && row?.mx !== null && row?.mx !== undefined ? Number(row.mx) : -1;
+    const errorCount = Number(row?.ec ?? 0);
+    const lastErrorIdx = errorCount > 0 && row?.emx !== null && row?.emx !== undefined ? Number(row.emx) : -1;
+    const summary: AgyDbSummary = {
+      stepCount: Number.isFinite(stepCount) && stepCount > 0 ? stepCount : 0,
+      maxStepIdx: Number.isFinite(maxStepIdx) ? maxStepIdx : -1,
+      errorCount: Number.isFinite(errorCount) && errorCount > 0 ? errorCount : 0,
+      lastErrorIdx: Number.isFinite(lastErrorIdx) ? lastErrorIdx : -1,
+    };
+    putDbSummaryCache(info.dbPath, { stamp, summary });
+    return summary;
+  } catch (err) {
+    // Only cache `null` for permanent schema absence / non-SQLite stubs, never for transient SQLITE_BUSY lock errors.
+    const msg = err instanceof Error ? err.message : "";
+    if (/no such table|not a database/i.test(msg)) {
+      putDbSummaryCache(info.dbPath, { stamp, summary: null });
+    }
+    return null;
+  } finally {
+    try { db?.close(); } catch { /* never opened whole */ }
+  }
+}
+
+/** Valid non-negative integer `step_index` on an `agy` transcript line; `null` when absent. */
+export function agyStepIndex(line: Json): number | null {
+  return typeof line.step_index === "number" && Number.isInteger(line.step_index) && line.step_index >= 0 ? line.step_index : null;
+}
+
+/** Drops abandoned `/rewind` branches and steps beyond `initialCeiling` (the active `conversations/<id>.db` max `idx`,
+ *  or the step before a later page) by scanning right-to-left: whenever `agy` rewinds in-place, `transcript*.jsonl` is
+ *  append-only, so later turns reuse lower `step_index` values and supersede all earlier lines with `step_index >= s`.
+ *  Unindexed lines (`step_index === null`) inherit the fate of their preceding indexed line (or survive if leading). */
+export function pruneAgyLines<T>(
+  lines: readonly T[],
+  stepOf: (item: T) => number | null,
+  initialCeiling = Infinity,
+  carryNulls: readonly T[] = [],
+  flushLeadingNulls = true,
+): { readonly kept: T[]; readonly nextCeiling: number; readonly leadingNulls: T[] } {
+  if (initialCeiling < 0) return { kept: [], nextCeiling: -1, leadingNulls: [] };
+  let ceiling = initialCeiling;
+  // Stored in reverse order (later items first) until attached to the preceding indexed line or flushed at file start.
+  let pendingNulls: T[] = [...carryNulls];
+  const rev: T[] = [];
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const item = lines[i]!;
+    const s = stepOf(item);
+    if (s === null) {
+      pendingNulls.push(item);
+    } else if (s <= ceiling) {
+      if (pendingNulls.length) {
+        for (const n of pendingNulls) rev.push(n);
+        pendingNulls = [];
+      }
+      rev.push(item);
+      ceiling = s - 1;
+    } else {
+      pendingNulls = [];
+    }
+  }
+  if (flushLeadingNulls && pendingNulls.length) {
+    for (const n of pendingNulls) rev.push(n);
+    pendingNulls = [];
+  }
+  rev.reverse();
+  return { kept: rev, nextCeiling: ceiling, leadingNulls: pendingNulls };
+}
+
+type AgyTranscriptMeta = { readonly mtimeMs: number; readonly size: number; readonly dbStamp: string; readonly model?: string; readonly startedAt?: number; readonly firstUser: string | null; readonly lastText: string };
 const AGY_META_CACHE = new Map<string, AgyTranscriptMeta>();
 const AGY_META_CACHE_MAX = 512;
 
@@ -144,20 +311,24 @@ function agyTranscriptMeta(path: string): AgyTranscriptMeta | null {
   const effective = agyReadableTranscript(path);
   let st;
   try { st = statSync(effective); } catch { return null; }
+  const dbStamp = agyDbStamp(effective);
   const cached = AGY_META_CACHE.get(effective);
-  if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) return cached;
-  const tail = [...tailLines(effective).map(obj)].reverse(), head = headLines(effective).map(obj);
+  if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size && cached.dbStamp === dbStamp) return cached;
+  const db = agyDbSummary(effective);
+  const ceiling = db ? db.maxStepIdx : Infinity;
+  const tail = [...pruneAgyLines(tailLines(effective).map(obj), agyStepIndex, ceiling).kept].reverse();
+  const head = ceiling < 0 ? [] : pruneAgyLines(headLines(effective).map(obj), agyStepIndex, ceiling).kept;
   let model = tail.map((l) => str(l.model)).find(Boolean);
   let startedAt = head.map((l) => time(l.created_at)).find((t) => t > 0);
   let firstUser = head.map(userText).find((t) => t !== null) ?? null;
   let lastText = tail.map(replyText).find((t) => t !== null) ?? "";
-  // If a huge trailing tool block in `transcript_full.jsonl` pushed the latest reply out of TAIL_BYTES, fall back to compact `transcript.jsonl`.
-  if (effective !== path && (!lastText || !model)) {
-    const compactTail = [...tailLines(path).map(obj)].reverse();
+  // If a huge trailing tool block or rewound tail in `transcript_full.jsonl` pushed the latest reply out of TAIL_BYTES, fall back to compact `transcript.jsonl`.
+  if (effective !== path && ceiling >= 0 && (!lastText || !model)) {
+    const compactTail = [...pruneAgyLines(tailLines(path).map(obj), agyStepIndex, ceiling).kept].reverse();
     if (!model) model = compactTail.map((l) => str(l.model)).find(Boolean);
     if (!lastText) lastText = compactTail.map(replyText).find((t) => t !== null) ?? "";
   }
-  const entry: AgyTranscriptMeta = { mtimeMs: st.mtimeMs, size: st.size, firstUser, lastText, ...(startedAt ? { startedAt } : {}), ...(model ? { model } : {}) };
+  const entry: AgyTranscriptMeta = { mtimeMs: st.mtimeMs, size: st.size, dbStamp, firstUser, lastText, ...(startedAt ? { startedAt } : {}), ...(model ? { model } : {}) };
   if (AGY_META_CACHE.size >= AGY_META_CACHE_MAX) {
     const first = AGY_META_CACHE.keys().next().value;
     if (first !== undefined) AGY_META_CACHE.delete(first);
@@ -202,11 +373,13 @@ export function agyFacts(home: string, id: string): AgyFacts | null {
     if (!r || !cwd) return null;
     const compact = agyTranscript(home, id);
     const effective = agyReadableTranscript(compact);
-    const tail = [...tailLines(effective).map(obj)].reverse();
+    const dbSummary = agyDbSummary(effective);
+    const ceiling = dbSummary ? dbSummary.maxStepIdx : Infinity;
+    const tail = [...pruneAgyLines(tailLines(effective).map(obj), agyStepIndex, ceiling).kept].reverse();
     let model = tail.map((l) => str(l.model)).find(Boolean);
     let lastText = tail.map(replyText).find((t) => t !== null) ?? "";
-    if (effective !== compact && (!lastText || !model)) {
-      const compactTail = [...tailLines(compact).map(obj)].reverse();
+    if (effective !== compact && ceiling >= 0 && (!lastText || !model)) {
+      const compactTail = [...pruneAgyLines(tailLines(compact).map(obj), agyStepIndex, ceiling).kept].reverse();
       if (!model) model = compactTail.map((l) => str(l.model)).find(Boolean);
       if (!lastText) lastText = compactTail.map(replyText).find((t) => t !== null) ?? "";
     }
@@ -317,9 +490,11 @@ function parseAgyMessages(lines: readonly Json[], chars: number): SessionMessage
 /** The same, from a transcript's own file (upgrading compact `transcript.jsonl` to `transcript_full.jsonl` when present). */
 export function agyMessagesIn(path: string, limit: number, chars = MESSAGE_CHARS): SessionMessage[] {
   const effective = agyReadableTranscript(path);
-  let out = parseAgyMessages(tailLines(effective).map(obj), chars);
-  // If a huge trailing GENERIC tool output in `transcript_full.jsonl` pushed messages out of TAIL_BYTES, fall back to compact `transcript.jsonl`.
-  if (!out.length && effective !== path) out = parseAgyMessages(tailLines(path).map(obj), chars);
+  const db = agyDbSummary(effective);
+  const ceiling = db ? db.maxStepIdx : Infinity;
+  let out = parseAgyMessages(pruneAgyLines(tailLines(effective).map(obj), agyStepIndex, ceiling).kept, chars);
+  // If a huge trailing GENERIC tool output or rewound tail in `transcript_full.jsonl` pushed messages out of TAIL_BYTES, fall back to compact `transcript.jsonl`.
+  if (!out.length && effective !== path && ceiling >= 0) out = parseAgyMessages(pruneAgyLines(tailLines(path).map(obj), agyStepIndex, ceiling).kept, chars);
   return withErrors(out, effective).slice(-limit);
 }
 

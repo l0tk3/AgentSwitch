@@ -7,9 +7,9 @@
 
 import { closeSync, openSync, readSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { agyErrors, agyPrompt, agyReadableTranscript } from "./agy.js";
+import { agyDbStamp, agyDbSummary, agyErrors, agyPrompt, agyReadableTranscript, agyStepIndex, pruneAgyLines, type AgyDbSummary } from "./agy.js";
 import { isTypedText, obj, str, time, unwrapPastes, type Json } from "./jsonl.js";
 import { codexLimits, type UsageLimit } from "./usageLimits.js";
 import { errorNote, type SessionMessage } from "./types.js";
@@ -670,6 +670,21 @@ export function fileRev(path: string): { rev: string; size: number } {
   return { rev, size };
 }
 
+function agyDbRevPart(db: AgyDbSummary): string {
+  const base = `${db.stepCount.toString(36)}.${db.maxStepIdx < 0 ? "e" : db.maxStepIdx.toString(36)}`;
+  return db.errorCount > 0 ? `${base}.x${db.errorCount.toString(36)}_${db.lastErrorIdx.toString(36)}` : base;
+}
+
+/** Revision token for a session record file, incorporating `conversations/<id>.db` step bounds for `agy` so
+ *  in-place `/rewind` step deletions and SQLite-only error steps immediately trigger record SSE & ETag updates. */
+export function recordRev(harness: string, path: string): { rev: string; size: number } {
+  const effective = harness === "agy" ? agyReadableTranscript(path) : path;
+  const { rev, size } = fileRevWithStamp(effective);
+  if (harness !== "agy") return { rev, size };
+  const db = agyDbSummary(effective);
+  return { rev: db ? `${rev}-${agyDbRevPart(db)}` : rev, size };
+}
+
 function agyArgText(value: unknown): string {
   if (typeof value !== "string") return value === undefined || value === null ? "" : JSON.stringify(value);
   try { const v: unknown = JSON.parse(value); return typeof v === "string" ? v : value; } catch { return value; }
@@ -709,15 +724,162 @@ function agyStepOf(name: string, args: Json, cwd: string): Step {
 }
 
 const AGY_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const AGY_STEP_HEAD_RE = /^\s*\{\s*"step_index"\s*:\s*(\d+)\s*[,}]/;
+const AGY_STEP_SCAN_CHUNK = 4 * 1024 * 1024;
+const AGY_STEP_HEAD_BYTES = 64;
 
-function agyBuild(lines: readonly Line[], cwd: string, path?: string, atTail = true): Builder {
+/** Minimum valid `step_index` among complete JSONL lines in `[start, end)` of an `agy` transcript, used to compute
+ *  the exact active step ceiling for lines before `start` when paginating (`before`) or resolving a work slice. */
+function agyMinStepInRange(path: string, start: number, end: number): number {
+  if (start >= end) return Infinity;
+  const fd = openSync(path, "r");
+  let min = Infinity;
+  try {
+    let skip = false;
+    if (start > 0) {
+      const prev = Buffer.allocUnsafe(1);
+      const got = readSync(fd, prev, 0, 1, start - 1);
+      skip = got <= 0 || prev[0] !== 10;
+    }
+    const buf = Buffer.allocUnsafe(Math.min(AGY_STEP_SCAN_CHUNK, end - start));
+    type State = "head" | "fast_wait_nl" | "collect" | "skip";
+    let state: State = skip ? "skip" : "head";
+    let headLen = 0;
+    const head = Buffer.allocUnsafe(AGY_STEP_HEAD_BYTES);
+    let pendingFastStep = -1;
+    let lineStartPos = start;
+    let collectChunks: Buffer[] = [];
+    let collectBytes = 0;
+
+    const parseJsonStep = (raw: Buffer): number | null => {
+      if (!raw.includes("step_index")) return null;
+      try {
+        return agyStepIndex(obj(JSON.parse(raw.toString("utf8")) as unknown));
+      } catch {
+        return null;
+      }
+    };
+
+    const finishLine = (atEof: boolean, curEndPos: number) => {
+      if (state === "head") {
+        if (headLen > 0) {
+          const slice = head.subarray(0, headLen);
+          const s = atEof ? parseJsonStep(slice) : (() => {
+            const m = AGY_STEP_HEAD_RE.exec(slice.toString("utf8"));
+            if (m) return Number(m[1]);
+            return parseJsonStep(slice);
+          })();
+          if (s !== null && s < min) min = s;
+        }
+      } else if (state === "fast_wait_nl") {
+        if (!atEof) {
+          if (pendingFastStep >= 0 && pendingFastStep < min) min = pendingFastStep;
+        } else if (curEndPos - lineStartPos <= IMAGE_LINE_BYTES) {
+          const len = curEndPos - lineStartPos;
+          const tailBuf = Buffer.allocUnsafe(len);
+          let off = 0;
+          while (off < len) {
+            const g = readSync(fd, tailBuf, off, len - off, lineStartPos + off);
+            if (g <= 0) break;
+            off += g;
+          }
+          const s = parseJsonStep(tailBuf.subarray(0, off));
+          if (s !== null && s < min) min = s;
+        }
+      } else if (state === "collect") {
+        if (collectBytes > 0) {
+          const s = parseJsonStep(collectChunks.length === 1 ? collectChunks[0]! : Buffer.concat(collectChunks, collectBytes));
+          if (s !== null && s < min) min = s;
+        }
+      }
+      state = "head";
+      headLen = 0;
+      pendingFastStep = -1;
+      collectChunks = [];
+      collectBytes = 0;
+    };
+
+    let pos = start;
+    while (pos < end) {
+      const want = Math.min(buf.length, end - pos);
+      const n = readSync(fd, buf, 0, want, pos);
+      if (n <= 0) break;
+      const view = buf.subarray(0, n);
+      let i = 0;
+      while (i < n) {
+        const nl = view.indexOf(10, i);
+        const segEnd = nl >= 0 ? nl : n;
+        const hasNl = nl >= 0;
+        if (state === "skip") {
+          // Discard bytes until newline.
+        } else if (state === "head") {
+          const segLen = segEnd - i;
+          const take = Math.min(AGY_STEP_HEAD_BYTES - headLen, segLen);
+          if (take > 0) {
+            view.copy(head, headLen, i, i + take);
+            headLen += take;
+          }
+          if (headLen === AGY_STEP_HEAD_BYTES) {
+            const m = AGY_STEP_HEAD_RE.exec(head.toString("utf8"));
+            if (m) {
+              pendingFastStep = Number(m[1]);
+              state = "fast_wait_nl";
+            } else {
+              state = "collect";
+              const headCopy = Buffer.from(head.subarray(0, headLen));
+              collectChunks = [headCopy];
+              collectBytes = headCopy.length;
+              const remLen = segLen - take;
+              if (remLen > 0) {
+                if (collectBytes + remLen <= IMAGE_LINE_BYTES) {
+                  collectChunks.push(Buffer.from(view.subarray(i + take, segEnd)));
+                  collectBytes += remLen;
+                } else {
+                  collectChunks = [];
+                  collectBytes = 0;
+                  state = "skip";
+                }
+              }
+            }
+          }
+        } else if (state === "collect") {
+          const segLen = segEnd - i;
+          if (segLen > 0) {
+            if (collectBytes + segLen <= IMAGE_LINE_BYTES) {
+              collectChunks.push(Buffer.from(view.subarray(i, segEnd)));
+              collectBytes += segLen;
+            } else {
+              collectChunks = [];
+              collectBytes = 0;
+              state = "skip";
+            }
+          }
+        }
+        if (hasNl) {
+          finishLine(false, pos + nl);
+          lineStartPos = pos + nl + 1;
+          i = nl + 1;
+        } else {
+          i = n;
+        }
+      }
+      pos += n;
+    }
+    finishLine(true, pos);
+  } finally {
+    closeSync(fd);
+  }
+  return min;
+}
+
+function agyBuild(lines: readonly Line[], cwd: string, path?: string, atTail = true, ceiling = Infinity): Builder {
   const b = new Builder();
   let pending: Step[] = [];
   const stepAts: { stepIndex: number; at: number }[] = [];
   const errorSteps = new Set<number>();
   for (const { at, value: line } of lines) {
     const ts = time(line.created_at);
-    const stepIndex = typeof line.step_index === "number" ? line.step_index : null;
+    const stepIndex = agyStepIndex(line);
     if (stepIndex !== null) stepAts.push({ stepIndex, at });
     const type = str(line.type);
     if (type === "USER_INPUT") {
@@ -802,7 +964,8 @@ function agyBuild(lines: readonly Line[], cwd: string, path?: string, atTail = t
     const id = basename(dirname(dirname(dirname(path))));
     if (basename(brain) === "brain" && AGY_UUID.test(id)) {
       const firstStep = stepAts[0]!.stepIndex, lastStep = stepAts[stepAts.length - 1]!.stepIndex;
-      const dbErrors = agyErrors(dirname(brain), id).filter((e) => e.n >= firstStep && (atTail || e.n <= lastStep) && !errorSteps.has(e.n));
+      const maxErrStep = Number.isFinite(ceiling) ? ceiling : (atTail ? Infinity : lastStep);
+      const dbErrors = agyErrors(dirname(brain), id).filter((e) => e.n >= firstStep && e.n <= maxErrStep && !errorSteps.has(e.n));
       for (const e of dbErrors) {
         let prev = stepAts[0]!;
         for (const s of stepAts) if (s.stepIndex <= e.n) prev = s; else break;
@@ -816,6 +979,85 @@ function agyBuild(lines: readonly Line[], cwd: string, path?: string, atTail = t
   return b;
 }
 
+/** Reads and builds the live (post-`/rewind`) `agy` record ending at byte `end`, walking backwards in bounded chunks
+ *  while carrying the active `step_index` ceiling right-to-left across chunk and rewind boundaries. */
+function readAgyRecord(
+  effective: string,
+  end: number,
+  size: number,
+  limit: number,
+  cwd: string,
+  atTail: boolean,
+  db: AgyDbSummary | null,
+): { built: Builder; from: number } {
+  let initialCeiling = db ? db.maxStepIdx : Infinity;
+  if (end < size && initialCeiling >= 0) {
+    const minAfter = agyMinStepInRange(effective, end, size);
+    if (Number.isFinite(minAfter)) initialCeiling = Math.min(initialCeiling, minAfter - 1);
+  }
+  if (initialCeiling < 0 || end <= 0) return { built: new Builder(), from: 0 };
+
+  let ceiling: number = initialCeiling;
+  let carryNulls: Line[] = [];
+  let chunkEnd = end;
+  let from = end;
+  let spanIdx = 0;
+  let spanOverride = 0;
+  const chunks: Line[][] = [];
+  let built = new Builder();
+
+  while (chunkEnd > 0) {
+    const baseSpan = WINDOWS[Math.min(spanIdx, WINDOWS.length - 1)]!;
+    const span = Math.max(baseSpan, spanOverride);
+    const start = Math.max(0, chunkEnd - span);
+    const read = readLines(effective, start, chunkEnd);
+    if (read.from === chunkEnd && start > 0) {
+      // Single JSONL line ending at `chunkEnd` exceeds `span`: widen window instead of stalling.
+      spanOverride = Math.min(chunkEnd, span * 2);
+      continue;
+    }
+    spanOverride = 0;
+    spanIdx++;
+    const atFileStart = read.from === 0;
+    const pruned: { readonly kept: Line[]; readonly nextCeiling: number; readonly leadingNulls: Line[] } = pruneAgyLines(
+      read.lines,
+      (l) => agyStepIndex(l.value),
+      ceiling,
+      carryNulls,
+      atFileStart,
+    );
+    ceiling = pruned.nextCeiling;
+    carryNulls = pruned.leadingNulls;
+    if (pruned.kept.length) chunks.push(pruned.kept);
+    from = read.from;
+    chunkEnd = read.from;
+    if (ceiling < 0) {
+      // Step 0 already reached: any bytes before `chunkEnd` belong solely to superseded rewind branches.
+      from = 0;
+      built = agyBuild(chunks.slice().reverse().flat(), cwd, effective, atTail, initialCeiling);
+      break;
+    }
+    built = agyBuild(chunks.slice().reverse().flat(), cwd, effective, atTail, initialCeiling);
+    if (chunkEnd === 0 || built.items.length > limit) break;
+  }
+  return { built, from };
+}
+
+/** Reads an `agy` work slice starting at `at` and prunes superseded `/rewind` branches & steps above the active DB cap. */
+function readAgyWorkSlice(effective: string, at: number, size: number, cwd: string): Builder {
+  const db = agyDbSummary(effective);
+  const sliceEnd = Math.min(size, at + WINDOWS[1]!);
+  let ceiling = db ? db.maxStepIdx : Infinity;
+  if (sliceEnd < size && ceiling >= 0) {
+    const minAfter = agyMinStepInRange(effective, sliceEnd, size);
+    if (Number.isFinite(minAfter)) ceiling = Math.min(ceiling, minAfter - 1);
+  }
+  if (ceiling < 0) return new Builder();
+  const lines = readLines(effective, at, sliceEnd).lines.filter((l) => l.at >= at);
+  const pruned = pruneAgyLines(lines, (l) => agyStepIndex(l.value), ceiling);
+  return agyBuild(pruned.kept, cwd, undefined, sliceEnd >= size, ceiling);
+}
+
 function build(harness: RecordHarness, lines: readonly Line[], cwd: string, path?: string, atTail = true, includeSidechain = false): Builder | null {
   if (harness === "claude-code") return claudeBuild(lines, includeSidechain);
   if (harness === "agy") return agyBuild(lines, cwd, path, atTail);
@@ -824,19 +1066,6 @@ function build(harness: RecordHarness, lines: readonly Line[], cwd: string, path
 
 function resolveRecordPath(harness: RecordHarness, path: string): string {
   return harness === "agy" ? agyReadableTranscript(path) : path;
-}
-
-/** Stat stamp of `conversations/<id>.db` (and `-wal`) for `agy` transcripts so `RECORD_CACHE` invalidates when API or
- *  cancellation errors are written to the sidecar DB without modifying `transcript*.jsonl`. */
-function agyDbStamp(path: string): string {
-  const brain = dirname(dirname(dirname(dirname(path))));
-  const id = basename(dirname(dirname(dirname(path))));
-  if (basename(brain) !== "brain" || !AGY_UUID.test(id)) return "";
-  const dbPath = join(dirname(brain), "conversations", `${id}.db`);
-  const part = (p: string) => {
-    try { const st = statSync(p); return `${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}`; } catch { return ""; }
-  };
-  return `${part(dbPath)}|${part(`${dbPath}-wal`)}`;
 }
 
 /** Bounded LRU cache for parsed `SessionRecord` pages keyed by exact file stat stamp and query options so 304 polls on
@@ -848,7 +1077,7 @@ const RECORD_CACHE_MAX = 64;
  *  (an older Codex rollout): the caller falls back to the coarse messages. */
 export function readRecord(harness: RecordHarness, path: string, o: { limit?: number; before?: number; cwd?: string; includeSidechain?: boolean } = {}): SessionRecord | null {
   const effective = resolveRecordPath(harness, path);
-  const { rev, size, stamp } = fileRevWithStamp(effective);
+  const { rev: baseRev, size, stamp } = fileRevWithStamp(effective);
   const limit = Math.max(1, Math.min(o.limit ?? RECORD_LIMIT, MAX_RECORD_LIMIT));
   const end = Math.max(0, Math.min(o.before ?? size, size));
   const dbStamp = harness === "agy" ? agyDbStamp(effective) : "";
@@ -859,17 +1088,25 @@ export function readRecord(harness: RecordHarness, path: string, o: { limit?: nu
     RECORD_CACHE.set(cacheKey, cached);
     return cached;
   }
+  const db = harness === "agy" ? agyDbSummary(effective) : null;
+  const rev = db ? `${baseRev}-${agyDbRevPart(db)}` : baseRev;
   let built: Builder | null = null;
   let from = end;
-  for (const window of WINDOWS) {
-    const start = Math.max(0, end - window);
-    const read = readLines(effective, start, end);
-    from = read.from;
-    built = build(harness, read.lines, o.cwd ?? "", effective, o.before === undefined, o.includeSidechain === true);
-    // One more than asked for: the first may be a run of work the window cut in two.
-    if (start === 0 || (built && built.items.length > limit)) break;
-    // A rollout with no items in its last megabytes has none earlier either.
-    if (!built) break;
+  if (harness === "agy") {
+    const res = readAgyRecord(effective, end, size, limit, o.cwd ?? "", o.before === undefined, db);
+    built = res.built;
+    from = res.from;
+  } else {
+    for (const window of WINDOWS) {
+      const start = Math.max(0, end - window);
+      const read = readLines(effective, start, end);
+      from = read.from;
+      built = build(harness, read.lines, o.cwd ?? "", effective, o.before === undefined, o.includeSidechain === true);
+      // One more than asked for: the first may be a run of work the window cut in two.
+      if (start === 0 || (built && built.items.length > limit)) break;
+      // A rollout with no items in its last megabytes has none earlier either.
+      if (!built) break;
+    }
   }
   const result: SessionRecord | null = built ? (() => {
     const all = built.items;
@@ -898,14 +1135,18 @@ export function readChanges(harness: RecordHarness, path: string, o: { work?: st
   if (o.work !== undefined) {
     const at = Number(o.work.split(".")[0]);
     if (!Number.isInteger(at) || at < 0 || at >= size) return null;
-    const built = build(harness, readLines(effective, at, Math.min(size, at + WINDOWS[1]!)).lines.filter((l) => l.at >= at), o.cwd ?? "", undefined, true, o.includeSidechain === true);
+    const built = harness === "agy"
+      ? readAgyWorkSlice(effective, at, size, o.cwd ?? "")
+      : build(harness, readLines(effective, at, Math.min(size, at + WINDOWS[1]!)).lines.filter((l) => l.at >= at), o.cwd ?? "", undefined, true, o.includeSidechain === true);
     const all = built?.items ?? [];
     const i = ids(all).indexOf(o.work);
     const hit = all[i];
     if (!hit || hit.type !== "work" || hit.at !== at) return null;
     works = [hit];
   } else {
-    const built = build(harness, readLines(effective, Math.max(0, size - WINDOWS[1]!), size).lines, o.cwd ?? "", undefined, true, o.includeSidechain === true);
+    const built = harness === "agy"
+      ? readAgyRecord(effective, size, size, RECORD_LIMIT, o.cwd ?? "", true, agyDbSummary(effective)).built
+      : build(harness, readLines(effective, Math.max(0, size - WINDOWS[1]!), size).lines, o.cwd ?? "", undefined, true, o.includeSidechain === true);
     if (!built) return null;
     const last = built.items.findLastIndex((it) => it.type === "user" && !it.queued);
     works = built.items.slice(last + 1).filter((it): it is Extract<Built, { type: "work" }> => it.type === "work");
@@ -959,7 +1200,9 @@ function stepOf(harness: RecordHarness, path: string, o: { work: string; n: numb
   const { size } = fileRev(effective);
   const at = Number(o.work.split(".")[0]);
   if (!Number.isInteger(at) || at < 0 || at >= size || !Number.isInteger(o.n) || o.n < 0) return null;
-  const built = build(harness, readLines(effective, at, Math.min(size, at + WINDOWS[1]!)).lines.filter((l) => l.at >= at), o.cwd ?? "", undefined, true, o.includeSidechain === true);
+  const built = harness === "agy"
+    ? readAgyWorkSlice(effective, at, size, o.cwd ?? "")
+    : build(harness, readLines(effective, at, Math.min(size, at + WINDOWS[1]!)).lines.filter((l) => l.at >= at), o.cwd ?? "", undefined, true, o.includeSidechain === true);
   const all = built?.items ?? [];
   const hit = all[ids(all).indexOf(o.work)];
   if (!hit || hit.type !== "work" || hit.at !== at) return null;
