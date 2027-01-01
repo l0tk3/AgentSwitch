@@ -233,6 +233,7 @@ export type RemoteSeatFollowReport = RemoteSeatLiveDetail & {
   readonly terminal: string;
   readonly agent?: string;
   readonly sessionId?: string;
+  readonly fromSessionId?: string;
 };
 
 type ParsedReportedSeat = RemoteSeatLiveDetail & {
@@ -305,11 +306,13 @@ function parseRemoteFollow(v: unknown, nodeName: string): RemoteSeatFollowReport
   if (rawAgent && card && rawAgent !== card.agent) return undefined;
   const agent = rawAgent ?? card?.agent;
   const sessionId = typeof o.sessionId === "string" && o.sessionId ? o.sessionId.slice(0, 200) : undefined;
+  const fromSessionId = typeof o.fromSessionId === "string" && o.fromSessionId ? o.fromSessionId.slice(0, 200) : undefined;
   return {
     terminal,
     state: st as SeatLive["state"],
     ...(agent ? { agent } : {}),
     ...(sessionId ? { sessionId } : {}),
+    ...(fromSessionId ? { fromSessionId } : {}),
     ...(typeof o.elsewhere === "boolean" ? { elsewhere: o.elsewhere } : {}),
     ...(typeof o.compacting === "boolean" ? { compacting: o.compacting } : {}),
     ...(o.failed !== undefined ? { failed: parseRemoteFailed(o.failed) } : {}),
@@ -977,6 +980,9 @@ export class FederationHost {
     let activeSeat: Seat & { readonly remote: SeatRemote };
     try {
       ({ seat: activeSeat } = this.activeRemoteSeat(roomId, member, leaseEpoch, peer));
+      if (!activeSeat.remote.sessionId && activeSeat.remote.priorSessionId) {
+        throw new FederationError(409, "session_unconfirmed");
+      }
     } catch (err) {
       return this.staleOrErrorResponse(errorStatus(err), (err as Error).message, roomId, member, leaseEpoch, peer);
     }
@@ -1030,6 +1036,9 @@ export class FederationHost {
     try {
       result = this.o.store.txRoom(roomId, () => {
         const { room, seat } = this.activeRemoteSeat(roomId, member, leaseEpoch, peer);
+        if (!seat.remote.sessionId && seat.remote.priorSessionId) {
+          throw new FederationError(409, "session_unconfirmed");
+        }
         endedTerminal = { fp: seat.remote.peerFingerprint, terminal: seat.remote.terminal };
         const db = this.o.store.federationDb;
         const floor = db.federationOpFloor(roomId, member, leaseEpoch);
@@ -1332,6 +1341,7 @@ export class FederationHost {
     }
     const changedRooms = new Set<string>();
     let hasUnfollowedExited = false;
+    let hasUnconfirmed = false;
     const bindings = this.o.store.remoteSeats()
       .filter(({ seat }) => safeEqual(seat.remote.peerFingerprint, peer.fingerprint))
       .map(({ room, seat }) => {
@@ -1353,10 +1363,13 @@ export class FederationHost {
               const cardAgentOk = !f.card || ((!followAgent || f.card.agent === followAgent) && (!seat.was?.agent || f.card.agent === seat.was.agent));
               const agentOk = cardAgentOk && (!seat.was?.agent || (Boolean(followAgent) && followAgent === seat.was.agent));
               const freshRoom = this.o.store.get(room.id);
+              const fromSessionOk = Boolean(
+                f.fromSessionId && !this.sessionOwnedByOtherSeat(freshRoom, seat, peer.fingerprint, f.fromSessionId, followAgent),
+              );
               const sessionOwnedByOther = Boolean(
                 f.sessionId && this.sessionOwnedByOtherSeat(freshRoom, seat, peer.fingerprint, f.sessionId, followAgent),
               );
-              if (agentOk && !sessionOwnedByOther) {
+              if (agentOk && fromSessionOk && !sessionOwnedByOther) {
                 const nextWas: SeatWas = f.card
                   ? {
                     agent: f.card.agent,
@@ -1369,13 +1382,14 @@ export class FederationHost {
                   : (seat.was ?? { agent: followAgent ?? "claude-code", name: seat.handle, cwd: "", model: null, profile: null });
                 try {
                   // Pin `sessionId` ONLY when the proposed follow candidate already had a confirmed `f.sessionId`;
-                  // for first-time `resumedFrom` before SessionStart, leave `sessionId` unpinned and store `priorSessionId` (#8309 ①)!
+                  // for first-time `resumedFrom` before SessionStart, leave `sessionId` unpinned and store `priorSessionId`
+                  // (including Peer-reported `f.fromSessionId` when parent exited before Host A saw its ID; #8309 ①, #8324 ①)!
                   const bound = this.o.store.rebindRemote(room.id, seat.handle, {
                     terminal: f.terminal,
                     was: nextWas,
                     ...(f.sessionId
                       ? { sessionId: f.sessionId, priorSessionId: null }
-                      : { sessionId: null, priorSessionId: seat.remote.sessionId ?? seat.remote.priorSessionId ?? null }),
+                      : { sessionId: null, priorSessionId: f.fromSessionId ?? seat.remote.sessionId ?? seat.remote.priorSessionId ?? null }),
                   });
                   curSeat = bound.seat;
                   curRoom = this.o.store.get(room.id);
@@ -1445,6 +1459,7 @@ export class FederationHost {
             }
           }
         }
+        if (!curSeat.remote.sessionId && curSeat.remote.priorSessionId) hasUnconfirmed = true;
         return {
           roomId: curRoom.id,
           roomName: curRoom.name,
@@ -1461,8 +1476,8 @@ export class FederationHost {
         };
       });
     for (const rId of changedRooms) this.o.changed?.(rId);
-    // Compatibility fallback for older peers that do not report `followCapable: true`: bounded `GET /terminals` lookup (#8300).
-    if (applyHeartbeat && hasReported && !followCapable && hasUnfollowedExited && !this.closed) {
+    // Compatibility fallback for older peers that do not report `followCapable: true`: bounded `GET /terminals` lookup (#8300, #8326).
+    if (applyHeartbeat && hasReported && !followCapable && (hasUnfollowedExited || hasUnconfirmed) && !this.closed) {
       this.scheduleHostFallbackFollow(peer);
     }
     return { status: 200, body: { ok: true, bindings } };
@@ -1547,23 +1562,44 @@ export class FederationHost {
           s.kind === "session" && Boolean(s.remote) && safeEqual(s.remote!.peerFingerprint, peer.fingerprint),
         );
         const activeSeats = allPeerSeats.filter((s) => s.left === undefined);
-        const taken = new Set(activeSeats.map((s) => s.remote.terminal));
-        const knownSessions = new Map(allPeerSeats.map((s) => [
+        // Confirm any pre-existing unconfirmed seat on an old peer once `GET /terminals` exposes its real `agentSessionId` (#8326).
+        for (const s of activeSeats) {
+          if (s.remote.sessionId || !s.remote.priorSessionId) continue;
+          const curT = byId.get(s.remote.terminal);
+          if (!curT || curT.status === "exited" || !curT.agentSessionId) continue;
+          const freshRoom = this.o.store.get(roomId);
+          if ((s.was?.agent && curT.harness !== s.was.agent) || this.sessionOwnedByOtherSeat(freshRoom, s, peer.fingerprint, curT.agentSessionId, curT.harness)) {
+            this.noteRemoteState(peer, s.member, s.remote.leaseEpoch, "exited");
+          } else {
+            this.o.store.rememberRemote(roomId, s.handle, {}, curT.agentSessionId, { member: s.member, leaseEpoch: s.remote.leaseEpoch });
+            this.o.changed?.(roomId);
+          }
+        }
+        try { room = this.o.store.get(roomId); } catch { continue; }
+        const freshPeerSeats = room.seats.filter((s): s is Seat & { readonly remote: SeatRemote } =>
+          s.kind === "session" && Boolean(s.remote) && safeEqual(s.remote!.peerFingerprint, peer.fingerprint),
+        );
+        const freshActiveSeats = freshPeerSeats.filter((s) => s.left === undefined);
+        const taken = new Set(freshActiveSeats.map((s) => s.remote.terminal));
+        const knownSessions = new Map(freshPeerSeats.map((s) => [
           s,
           [s.remote.sessionId, s.remote.priorSessionId, byId.get(s.remote.terminal)?.agentSessionId].filter((x): x is string => Boolean(x)),
         ]));
-        const waiting = new Set(activeSeats.filter((s) => {
+        const waiting = new Set(freshActiveSeats.filter((s) => {
           if (this.remoteLiveState(s) !== "exited") return false;
           const oldT = byId.get(s.remote.terminal);
           // Never steal a seat whose original terminal is still alive (e.g. session swap #6090).
           return !oldT || oldT.status === "exited";
         }));
+        // Prefer confirmed `sessionId`, then exited terminal's own first real `agentSessionId`, falling back to `priorSessionId` last (#8329 ①).
         const sidOf = (s: Seat & { readonly remote: SeatRemote }): string | null =>
-          s.remote.sessionId ?? s.remote.priorSessionId ?? byId.get(s.remote.terminal)?.agentSessionId ?? null;
+          s.remote.sessionId ?? byId.get(s.remote.terminal)?.agentSessionId ?? s.remote.priorSessionId ?? null;
+        const sidAllowed = (s: Seat & { readonly remote: SeatRemote }, sid: string | null): sid is string =>
+          Boolean(sid) && !this.sessionOwnedByOtherSeat(room, s, peer.fingerprint, sid!, s.was?.agent);
         const free = (s: Seat & { readonly remote: SeatRemote }): PeerListTerm[] =>
           alive.filter((t) => !taken.has(t.id) && t.id !== s.remote.terminal && (!s.was?.agent || t.harness === s.was.agent));
         const others = (seat: Seat & { readonly remote: SeatRemote }, t: PeerListTerm, sid: string | null): boolean =>
-          Boolean(sid) && sid !== seat.remote.sessionId && sid !== seat.remote.priorSessionId && allPeerSeats.some((s) => s !== seat && (!s.was?.agent || s.was.agent === t.harness) && (knownSessions.get(s)?.includes(sid!) ?? false));
+          Boolean(sid) && sid !== seat.remote.sessionId && sid !== seat.remote.priorSessionId && freshPeerSeats.some((s) => s !== seat && (!s.was?.agent || s.was.agent === t.harness) && (knownSessions.get(s)?.includes(sid!) ?? false));
         const plan: { readonly seat: Seat & { readonly remote: SeatRemote }; readonly to: PeerListTerm; readonly wantedSid: string }[] = [];
         const pick = (seat: Seat & { readonly remote: SeatRemote }, to: PeerListTerm | undefined, wantedSid: string): void => {
           if (!to) return;
@@ -1572,8 +1608,18 @@ export class FederationHost {
           if (to.agentSessionId) knownSessions.get(seat)!.push(to.agentSessionId);
           plan.push({ seat, to, wantedSid });
         };
-        for (const s of [...waiting]) { const sid = sidOf(s); if (sid) pick(s, free(s).find((t) => t.agentSessionId === sid), sid); }
-        for (const s of [...waiting]) { const sid = sidOf(s); if (sid) pick(s, free(s).find((t) => t.resumedFrom === sid && !t.forked && !others(s, t, t.agentSessionId)), sid); }
+        for (const s of [...waiting]) {
+          const sid = sidOf(s);
+          if (sidAllowed(s, sid)) pick(s, free(s).find((t) => t.agentSessionId === sid && !others(s, t, t.agentSessionId)), sid);
+        }
+        for (const s of [...waiting]) {
+          const sid = sidOf(s);
+          if (sidAllowed(s, sid)) {
+            // Old peers do not report `sessionId` in `/reconcile`, so wait until a `resumedFrom` candidate exposes its
+            // real `agentSessionId` before rebinding — avoiding both permanent `session_unconfirmed` lock and departed-seat hijack (#8326).
+            pick(s, free(s).find((t) => t.resumedFrom === sid && !t.forked && Boolean(t.agentSessionId) && !others(s, t, t.agentSessionId)), sid);
+          }
+        }
         for (const { seat, to, wantedSid } of plan) {
           if (this.closed) break;
           let freshSeat: (Seat & { readonly remote: SeatRemote }) | undefined;
@@ -1625,7 +1671,11 @@ export class FederationHost {
     if (!peer || !caller) return { status: 403, body: { ok: false, error: "unpaired_peer" } };
     let room: Room;
     try {
-      ({ room } = this.activeRemoteSeat(roomId, member, leaseEpoch, peer));
+      const active = this.activeRemoteSeat(roomId, member, leaseEpoch, peer);
+      if (!active.seat.remote.sessionId && active.seat.remote.priorSessionId) {
+        throw new FederationError(409, "session_unconfirmed");
+      }
+      room = active.room;
     } catch (err) {
       return this.staleOrErrorResponse(errorStatus(err), (err as Error).message, roomId, member, leaseEpoch, peer);
     }
@@ -1678,7 +1728,11 @@ export class FederationHost {
     if (!peer || !caller) return { status: 403, body: Buffer.alloc(0), error: "unpaired_peer" };
     let room: Room;
     try {
-      ({ room } = this.activeRemoteSeat(roomId, member, leaseEpoch, peer));
+      const active = this.activeRemoteSeat(roomId, member, leaseEpoch, peer);
+      if (!active.seat.remote.sessionId && active.seat.remote.priorSessionId) {
+        throw new FederationError(409, "session_unconfirmed");
+      }
+      room = active.room;
     } catch (err) {
       const code = errorStatus(err);
       const upgraded = code === 410 ? this.supersededUpgradeBody(roomId, member, leaseEpoch, peer) : null;
@@ -1750,7 +1804,10 @@ export class FederationHost {
     if (bytes.length > MAX_PUT) return { status: 413, body: { ok: false, error: "too_large" } };
     try {
       return this.o.store.txRoom(roomId, () => {
-        this.activeRemoteSeat(roomId, member, leaseEpoch, peer);
+        const { seat } = this.activeRemoteSeat(roomId, member, leaseEpoch, peer);
+        if (!seat.remote.sessionId && seat.remote.priorSessionId) {
+          throw new FederationError(409, "session_unconfirmed");
+        }
         const db = this.o.store.federationDb;
         const sha = sha256Hex(bytes);
         const existing = db.federationUpload(roomId, member, leaseEpoch, uploadId);
@@ -2096,6 +2153,7 @@ export class FederationPeer {
     for (const b of this.bindings.values()) {
       if (b.agent && b.agent !== agent) continue;
       if (b.sessionId === from) {
+        if (b.sessionPendingHostApproval) continue;
         b.sessionId = to;
         delete b.priorSessionId;
         dirty = true;
@@ -2110,8 +2168,8 @@ export class FederationPeer {
   /** Finds live local terminal follow candidates for ended bindings of `hostFingerprint`, scoped per room and strictly
    *  matching local `rooms/follow.ts` rules: exact `sessionId` first, then non-forked `resumedFrom` not owned by any
    *  sibling binding, never stealing an alive terminal or `attachedBg` terminal (#8300). */
-  private findFollowCandidatesForHost(hostFingerprint: string): Map<string, PeerTerminalSnapshot> {
-    const out = new Map<string, PeerTerminalSnapshot>();
+  private findFollowCandidatesForHost(hostFingerprint: string): Map<string, { readonly terminal: PeerTerminalSnapshot; readonly fromSessionId: string }> {
+    const out = new Map<string, { readonly terminal: PeerTerminalSnapshot; readonly fromSessionId: string }>();
     if (!this.o.listTerminals) return out;
     const allTerms = this.o.listTerminals();
     const alive = allTerms.filter((t) => LIVE_FOLLOW_STATES.has(t.state) && !t.attachedBg);
@@ -2162,18 +2220,18 @@ export class FederationPeer {
           && matchesAgent(b, t)
           && !this.isRevoked(b.hostFingerprint, b.roomId, b.member, t.id, b.leaseEpoch + 1),
         );
-      const claim = (b: RemoteBinding, to: PeerTerminalSnapshot | undefined): void => {
+      const claim = (b: RemoteBinding, to: PeerTerminalSnapshot | undefined, fromSessionId: string): void => {
         if (!to) return;
         waiting.delete(b);
         taken.add(to.id);
         if (to.sessionId) knownSessions.get(b)!.push(to.sessionId);
-        out.set(b.key, to);
+        out.set(b.key, { terminal: to, fromSessionId });
       };
       for (const [b, sid] of [...waiting]) {
-        claim(b, free(b).find((t) => t.sessionId === sid));
+        claim(b, free(b).find((t) => t.sessionId === sid), sid);
       }
       for (const [b, sid] of [...waiting]) {
-        claim(b, free(b).find((t) => t.resumedFrom === sid && !t.forked && !others(b, t, t.sessionId ?? null)));
+        claim(b, free(b).find((t) => t.resumedFrom === sid && !t.forked && !others(b, t, t.sessionId ?? null)), sid);
       }
     }
     return out;
@@ -2186,8 +2244,8 @@ export class FederationPeer {
     const hostFps = new Set<string>();
     for (const b of this.bindings.values()) {
       hostFps.add(b.hostFingerprint);
-      if (b.sessionPendingHostApproval && b.sessionId) return true;
       const info = this.o.terminalInfo(b.terminal);
+      if (b.sessionPendingHostApproval && (b.sessionId || info?.sessionId)) return true;
       if (info && (info.state === "busy" || info.state === "waiting" || info.state === "reconnecting" || Boolean(info.asks) || Boolean(info.retrying))) {
         return true;
       }
@@ -2947,11 +3005,13 @@ export class FederationPeer {
     for (const b of hostBindings) {
       const detail = details.get(b.key)!;
       const liveSid = detail.state !== "exited" && detail.state !== "signed_out" && b.sessionId ? b.sessionId : undefined;
-      const followTerm = detail.state === "exited" ? follows.get(b.key) : undefined;
+      const followPick = detail.state === "exited" ? follows.get(b.key) : undefined;
+      const followTerm = followPick?.terminal;
       const followAgent = followTerm ? (followTerm.agent ?? followTerm.card?.agent) : undefined;
-      const follow: RemoteSeatFollowReport | undefined = followTerm
+      const follow: RemoteSeatFollowReport | undefined = followTerm && followPick
         ? {
           terminal: followTerm.id,
+          fromSessionId: followPick.fromSessionId,
           ...(followAgent ? { agent: followAgent } : {}),
           ...(followTerm.sessionId ? { sessionId: followTerm.sessionId } : {}),
           ...this.liveDetailOf(b, followTerm.id, followTerm),
