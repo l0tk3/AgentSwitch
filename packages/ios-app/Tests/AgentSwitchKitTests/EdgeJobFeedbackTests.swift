@@ -153,7 +153,7 @@ final class EdgeJobFeedbackTests: XCTestCase {
     func testBlockedAndFailedSurfaceImmediatelyFor3500msAndWinOverDone() {
         var tracker = EdgeJobFeedbackTracker()
 
-        // Direct pre-probe SSRF block (no prior `.started`)
+        // Direct pre-probe SSRF block (no prior `.started`, explicitly flagged)
         let preBlock = tracker.ingest(
             EdgeJobActivityEvent(
                 jobId: "blk-1",
@@ -161,7 +161,8 @@ final class EdgeJobFeedbackTests: XCTestCase {
                 phase: .blocked,
                 durationMs: nil,
                 reasonCode: .edgeSSRFBlocked,
-                timestampMs: 5_000
+                timestampMs: 5_000,
+                isPreProbeRejection: true
             ),
             nodeName: "Mac mini"
         )
@@ -796,8 +797,8 @@ final class EdgeJobFeedbackTests: XCTestCase {
         _ = log.ingest(EdgeJobActivityEvent(jobId: "j2", capabilityId: EdgeMobileCapabilities.tcpBatchId, phase: .succeeded, durationMs: 180, timestampMs: 1_280), nodeName: "Mac A")
         XCTAssertTrue(log.records.isEmpty)
 
-        // Brand-new pre-probe rejection j3 after Clear records cleanly once with durationMs == nil
-        _ = log.ingest(EdgeJobActivityEvent(jobId: "j3", capabilityId: EdgeMobileCapabilities.tcpBatchId, phase: .blocked, durationMs: nil, reasonCode: .edgeSSRFBlocked, timestampMs: 1_300), nodeName: "Mac A")
+        // Brand-new explicit pre-probe rejection j3 after Clear records cleanly once with durationMs == nil
+        _ = log.ingest(EdgeJobActivityEvent(jobId: "j3", capabilityId: EdgeMobileCapabilities.tcpBatchId, phase: .blocked, durationMs: nil, reasonCode: .edgeSSRFBlocked, timestampMs: 1_300, isPreProbeRejection: true), nodeName: "Mac A")
         XCTAssertEqual(log.records.count, 1)
         XCTAssertEqual(log.records[0].status, .blocked)
         XCTAssertEqual(log.records[0].capabilityId, EdgeMobileCapabilities.tcpBatchId)
@@ -1410,14 +1411,50 @@ final class EdgeJobFeedbackTests: XCTestCase {
         XCTAssertEqual(freshPre?.commandSummary, "HTTP")
         XCTAssertEqual(freshPre?.isExpanded, false)
 
-        // Untracked ordinary terminals after reset() are dropped while explicit pre-probe still surfaces (#8508 ②)
+        // Untracked ordinary terminals after reset() are dropped — even with `durationMs == nil` & `reasonCode != nil` —
+        // while explicit `isPreProbeRejection: true` still surfaces with fixed short label (#8508 ②, #8521)
         for phase in [EdgeJobActivityEvent.Phase.succeeded, .blocked, .failed, .canceled] {
             var t2 = EdgeJobFeedbackTracker()
+            var l2 = EdgeJobActivityLog()
             _ = t2.ingest(EdgeJobActivityEvent(jobId: "old-bg", capabilityId: EdgeMobileCapabilities.httpId, phase: .started, timestampMs: 1_000), nodeName: "Mac")
+            _ = l2.ingest(EdgeJobActivityEvent(jobId: "old-bg", capabilityId: EdgeMobileCapabilities.httpId, phase: .started, timestampMs: 1_000), nodeName: "Mac")
             t2.reset()
-            XCTAssertNil(t2.ingest(EdgeJobActivityEvent(jobId: "old-bg", capabilityId: EdgeMobileCapabilities.httpId, phase: phase, durationMs: 2_000, timestampMs: 3_000), nodeName: "Mac"))
+            l2.reset()
+            let lateWithDur = EdgeJobActivityEvent(jobId: "old-bg", capabilityId: EdgeMobileCapabilities.httpId, phase: phase, durationMs: 2_000, timestampMs: 3_000)
+            XCTAssertNil(t2.ingest(lateWithDur, nodeName: "Mac"))
             XCTAssertNil(t2.pill)
+            XCTAssertTrue(l2.ingest(lateWithDur, nodeName: "Mac").isEmpty)
+
+            let lateNilDur = EdgeJobActivityEvent(
+                jobId: "old-nil",
+                capabilityId: EdgeMobileCapabilities.httpId,
+                phase: phase,
+                durationMs: nil,
+                reasonCode: .edgeDisabled,
+                timestampMs: 3_100,
+                isPreProbeRejection: false,
+                commandSummary: "GET https://example.com/status"
+            )
+            XCTAssertNil(t2.ingest(lateNilDur, nodeName: "Mac"))
+            XCTAssertNil(t2.pill)
+            XCTAssertTrue(l2.ingest(lateNilDur, nodeName: "Mac").isEmpty)
         }
+        var tPre = EdgeJobFeedbackTracker()
+        var lPre = EdgeJobActivityLog()
+        tPre.reset()
+        lPre.reset()
+        let explicitPre = EdgeJobActivityEvent(
+            jobId: "fresh-explicit-pre",
+            capabilityId: EdgeMobileCapabilities.httpId,
+            phase: .blocked,
+            durationMs: nil,
+            reasonCode: .edgeDisabled,
+            timestampMs: 3_200,
+            isPreProbeRejection: true,
+            commandSummary: "GET https://example.com/status"
+        )
+        XCTAssertEqual(tPre.ingest(explicitPre, nodeName: "Mac")?.commandSummary, "HTTP")
+        XCTAssertEqual(lPre.ingest(explicitPre, nodeName: "Mac").first?.commandSummary, "HTTP")
     }
 
     func testExpandedBurstTracksWorstCommandSummaryCapAt8ItemsAndResetsCleanly() {

@@ -1030,11 +1030,9 @@ public struct EdgeJobFeedbackTracker: Sendable, Equatable {
                 activeJobOrder.removeAll { $0 == event.jobId }
             }
 
-            // Align with `EdgeJobActivityLog` (#8508 ②): only tracked active jobs or explicit/startless pre-probe
-            // rejections may enter the pill; untracked ordinary terminals arriving after `reset()` are dropped.
-            let isDirectPreProbe = event.isPreProbeRejection
-                || (event.phase == .blocked && event.durationMs == nil && event.reasonCode != nil)
-            guard prevActiveCap != nil || isDirectPreProbe else {
+            // Align strictly with `EdgeJobActivityLog` (#8508 ②, #8521): only tracked active jobs or explicitly marked
+            // pre-probe rejections (`isPreProbeRejection == true`) may enter the pill — never infer pre-probe from nil duration.
+            guard prevActiveCap != nil || event.isPreProbeRejection else {
                 rememberFinished(event.jobId)
                 return pill
             }
@@ -1614,12 +1612,9 @@ public struct EdgeJobActivityLog: Sendable, Equatable {
             }
             rememberTerminal(event.jobId)
 
-            // Only allow startless terminal records for genuine pre-probe rejections (explicit flag, or direct
-            // startless `.blocked` with `durationMs == nil` and a fixed `reasonCode`). Untracked normal completions
-            // arriving after `reset()` (e.g., background->foreground late completion) are dropped (#8425 ②).
-            let isDirectPreProbe = event.isPreProbeRejection
-                || (event.phase == .blocked && event.durationMs == nil && event.reasonCode != nil)
-            guard trackedMeta != nil || isDirectPreProbe else {
+            // Only allow startless terminal records for explicitly marked pre-probe rejections (`isPreProbeRejection == true`).
+            // Untracked ordinary terminals arriving after `reset()` — even with `durationMs == nil` — are dropped (#8425 ②, #8521).
+            guard trackedMeta != nil || event.isPreProbeRejection else {
                 return records
             }
 
