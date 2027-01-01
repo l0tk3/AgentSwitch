@@ -3279,5 +3279,50 @@ describe("cross-node room federation & weak-network chaos (#6064)", () => {
       }
       lab.m.hostA.close();
     }
+
+    // 14. #8351 regression: Peer upgraded in-place while Host holds `pendingSessionId: "s3"` and Peer's on-disk
+    //     binding has mismatched `sessionId: "s4"` MUST absorb Host's `pendingSessionId` and recover cleanly once
+    //     `mid` exits/disappears and legitimate `next` (`s3` or `resumedFrom: "s3" -> "s5"`) appears, while still
+    //     refusing mismatched `next` (`s4`)!
+    for (const mode of ["recover-exact", "recover-resumed", "recover-removed", "reject-mismatched"] as const) {
+      const lab = makeFollowLab();
+      const nodeId = lab.m.pair.peerBOnA.id;
+      const w = { agent: "codex", name: "worker", cwd: "/p", model: null, profile: null };
+      const room = lab.m.a.store.create({ name: `upgrade8351-${mode}` });
+      lab.terms.set("mid", { agent: "codex", state: "idle", sessionId: "s4" });
+      const seat = await lab.m.hostA.seatRemoteMember(room.id, { nodeId, terminal: "mid", was: w });
+      const key = lab.peer.listBindings("mid")[0]!.key;
+      // Simulate Host holding `pendingSessionId: "s3"` at epoch 2 while Peer persisted `sessionId: "s4"` at epoch 2
+      lab.m.a.store.rebindRemote(room.id, seat.handle, { terminal: "mid", was: w, sessionId: null, priorSessionId: null, pendingSessionId: "s3" });
+      const bFile = join(lab.m.b.home, "rooms", FEDERATION_STATE_DIR, "bindings.json");
+      const rawB = JSON.parse(readFileSync(bFile, "utf8")) as Record<string, unknown>[];
+      for (const b of rawB) { b.leaseEpoch = 2; b.sessionId = "s4"; }
+      writeFileSync(bFile, JSON.stringify(rawB));
+      lab.restartPeer();
+
+      if (mode === "recover-removed") lab.terms.delete("mid");
+      else lab.terms.set("mid", { agent: "codex", state: "exited", sessionId: "s4" });
+      lab.terms.set("next", mode === "recover-resumed"
+        ? { agent: "codex", state: "idle", sessionId: "s5", resumedFrom: "s3", forked: false }
+        : { agent: "codex", state: "idle", sessionId: mode === "reject-mismatched" ? "s4" : "s3" });
+
+      // Tick 1 learns `pendingSessionId: "s3"` from Host; Tick 2 follows legitimate `next` (or refuses `s4`)!
+      await lab.peer.reconcileWithHost(lab.m.pair.peerAOnB);
+      await lab.peer.reconcileWithHost(lab.m.pair.peerAOnB);
+      const cur = lab.m.a.store.remoteSeats(room.id).find((x) => x.seat.member === seat.member)!.seat.remote;
+      lab.m.a.store.post(room.id, { from: "you", text: `@${seat.handle} verify-8351` });
+      await lab.m.hostA.deliverSeatOnce(room.id, seat.member, cur.leaseEpoch);
+      await lab.peer.pumpInbox(key);
+      const rpc = await lab.peer.callRpc(key, "room_post", { text: "post-8351" });
+      if (mode === "reject-mismatched") {
+        expect(cur).toMatchObject({ terminal: "mid", leaseEpoch: 2, pendingSessionId: "s3" });
+        expect({ delivered: lab.m.b.deliveredPrompts.length, posted: rpc.ok }).toEqual({ delivered: 0, posted: false });
+      } else {
+        expect(cur).toMatchObject({ terminal: "next", leaseEpoch: 3, sessionId: mode === "recover-resumed" ? "s5" : "s3" });
+        expect(cur.pendingSessionId).toBeUndefined();
+        expect({ delivered: lab.m.b.deliveredPrompts.map((p) => p.terminal), posted: rpc.ok }).toEqual({ delivered: ["next"], posted: true });
+      }
+      lab.m.hostA.close();
+    }
   });
 });

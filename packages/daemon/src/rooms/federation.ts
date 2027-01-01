@@ -440,6 +440,7 @@ export class FederationHost {
       ...(seat.was?.agent ? { nextAgent: seat.was.agent } : {}),
       ...(seat.remote.sessionId ? { nextSessionId: seat.remote.sessionId } : {}),
       ...(!seat.remote.sessionId && (seat.remote.priorSessionId || seat.remote.pendingSessionId) ? { nextPriorSessionId: seat.remote.priorSessionId ?? seat.remote.pendingSessionId } : {}),
+      ...(!seat.remote.sessionId && seat.remote.pendingSessionId ? { nextPendingSessionId: seat.remote.pendingSessionId } : {}),
       contentRev: room.contentRev ?? 0,
       deleteRev: room.deleteRev ?? 0,
       clearedSeq: room.cleared?.seq ?? 0,
@@ -1507,6 +1508,7 @@ export class FederationHost {
           ...(curSeat.was?.agent ? { agent: curSeat.was.agent } : {}),
           ...(curSeat.remote.sessionId ? { sessionId: curSeat.remote.sessionId } : {}),
           ...(!curSeat.remote.sessionId && (curSeat.remote.priorSessionId || curSeat.remote.pendingSessionId) ? { priorSessionId: curSeat.remote.priorSessionId ?? curSeat.remote.pendingSessionId } : {}),
+          ...(!curSeat.remote.sessionId && curSeat.remote.pendingSessionId ? { pendingSessionId: curSeat.remote.pendingSessionId } : {}),
           contentRev: curRoom.contentRev ?? 0,
           deleteRev: curRoom.deleteRev ?? 0,
           clearedSeq: curRoom.cleared?.seq ?? 0,
@@ -1971,6 +1973,7 @@ export type RemoteBinding = {
   agent?: string;                    // Captured agent harness so remote session follow never crosses harnesses (#8300)
   sessionId?: string;                // Captured terminal session ID so arbiter verifies target identity (pinned on first observation if null at bind; #6098)
   priorSessionId?: string;           // Temporary follow-only fallback when upgraded onto a resumed terminal before its own sessionId arrives (cleared once sessionId pins; NEVER used by verifyTerminalIdentity; #8300)
+  pendingSessionId?: string;         // Host-expected session ID from an unconfirmed old-peer fallback rebind; sole follow source once old terminal exits (#8351)
   sessionPendingHostApproval?: true; // Set on unpinned `resumedFrom` follow until Host A verifies the first observed sessionId does not belong to another/departed member (#8317 ②)
   readonly boundAt: number;
   lastLeaseVerifiedAt: number;
@@ -2312,16 +2315,22 @@ export class FederationPeer {
       const taken = new Set<string>(roomBindings.map((b) => b.terminal));
       const knownSessions = new Map<RemoteBinding, string[]>(roomBindings.map((b) => [
         b,
-        [b.sessionId, b.priorSessionId, this.o.terminalInfo(b.terminal)?.sessionId].filter((x): x is string => Boolean(x)),
+        (b.pendingSessionId
+          ? [b.pendingSessionId]
+          : [b.sessionId, b.priorSessionId, this.o.terminalInfo(b.terminal)?.sessionId]
+        ).filter((x): x is string => Boolean(x)),
       ]));
       const waiting = new Map<RemoteBinding, string>();
       for (const b of roomBindings) {
         const cur = this.o.terminalInfo(b.terminal);
         // Only follow once the previously bound terminal is gone or exited (never steal an alive session-swapped terminal; #6090).
         if (cur && cur.state !== "exited") continue;
-        // Prefer already-pinned `b.sessionId`, then the exited terminal's own first real `cur.sessionId`, and use
-        // `b.priorSessionId` ONLY when the terminal exited without ever reporting an ID (#8313 ①, #8317 ①)!
-        const sid = b.sessionId ?? cur?.sessionId ?? b.priorSessionId ?? (cur?.resumedFrom && !cur.forked ? cur.resumedFrom : undefined);
+        // When Host A holds an unconfirmed `pendingSessionId` (e.g. peer upgraded in-place after an old-peer mid-bind
+        // swap), ONLY follow `b.pendingSessionId` once the old terminal is gone/exited (#8351); otherwise prefer
+        // already-pinned `b.sessionId`, then exited terminal's `cur.sessionId`, then `b.priorSessionId` (#8313 ①, #8317 ①)!
+        const sid = b.pendingSessionId
+          ? b.pendingSessionId
+          : (b.sessionId ?? cur?.sessionId ?? b.priorSessionId ?? (cur?.resumedFrom && !cur.forked ? cur.resumedFrom : undefined));
         if (!sid) continue;
         waiting.set(b, sid);
       }
@@ -2603,6 +2612,7 @@ export class FederationPeer {
       readonly agent?: string;
       readonly sessionId?: string;
       readonly priorSessionId?: string;
+      readonly pendingSessionId?: string;
       readonly contentRev?: number;
       readonly deleteRev?: number;
       readonly clearedSeq?: number;
@@ -2622,19 +2632,20 @@ export class FederationPeer {
 
     const tInfo = this.o.terminalInfo(target.terminal);
     const tAlive = Boolean(tInfo && tInfo.state !== "exited" && tInfo.state !== "signed_out");
-    const { sessionId: _oldSid, priorSessionId: _oldPrior, sessionPendingHostApproval: _oldPend, ...baseB } = b;
+    const { sessionId: _oldSid, priorSessionId: _oldPrior, pendingSessionId: _oldPending, sessionPendingHostApproval: _oldPend, ...baseB } = b;
     const nextAgent = target.agent || tInfo?.agent || tInfo?.card?.agent || b.agent;
     // Security (#8309 ①): if Host A confirmed a pinned `target.sessionId` for this epoch, ALWAYS pin it instead of
     // adopting a mid-flight swapped `tInfo.sessionId`! Only accept `tInfo.sessionId` when Host A left `sessionId`
     // unpinned (first-time `resumedFrom` before SessionStart or unpinned `Continue As`).
     const nextSessionId = target.sessionId
       || (tAlive ? (tInfo!.sessionId || undefined) : (tInfo?.sessionId || (target.terminal === b.terminal ? b.sessionId : undefined)));
+    const nextPendingSessionId = !target.sessionId && target.pendingSessionId ? target.pendingSessionId : undefined;
     const nextPriorSessionId = !nextSessionId
       ? (target.priorSessionId || (tInfo?.resumedFrom && !tInfo.forked ? tInfo.resumedFrom : undefined) || undefined)
       : undefined;
-    // Security (#8317 ②): when Host A accepted an unpinned `resumedFrom` follow (`!target.sessionId && target.priorSessionId`),
-    // block local handoff & RPC until Host A approves the terminal's first observed `sessionId` (covers `during`/`after`/`after-restart`)!
-    const pendingHostApproval = Boolean(!target.sessionId && target.priorSessionId);
+    // Security (#8317 ②, #8351): when Host A accepted an unpinned follow (`!target.sessionId && (priorSessionId || pendingSessionId)`),
+    // block local handoff & RPC until Host A approves the terminal's observed `sessionId`!
+    const pendingHostApproval = Boolean(!target.sessionId && (target.priorSessionId || target.pendingSessionId));
     const upgraded: RemoteBinding = {
       ...baseB,
       roomName: target.roomName || b.roomName,
@@ -2644,6 +2655,7 @@ export class FederationPeer {
       ...(nextAgent ? { agent: nextAgent } : {}),
       ...(nextSessionId ? { sessionId: nextSessionId } : {}),
       ...(nextPriorSessionId ? { priorSessionId: nextPriorSessionId } : {}),
+      ...(nextPendingSessionId ? { pendingSessionId: nextPendingSessionId } : {}),
       ...(pendingHostApproval ? { sessionPendingHostApproval: true as const } : {}),
       lastLeaseVerifiedAt: this.now(),
       contentRev: Math.max(b.contentRev, target.contentRev ?? 0),
@@ -2680,6 +2692,7 @@ export class FederationPeer {
         ...(typeof body.nextAgent === "string" && body.nextAgent ? { agent: body.nextAgent } : {}),
         ...(typeof body.nextSessionId === "string" && body.nextSessionId ? { sessionId: body.nextSessionId } : {}),
         ...(typeof body.nextPriorSessionId === "string" && body.nextPriorSessionId ? { priorSessionId: body.nextPriorSessionId } : {}),
+        ...(typeof body.nextPendingSessionId === "string" && body.nextPendingSessionId ? { pendingSessionId: body.nextPendingSessionId } : {}),
         ...(typeof body.contentRev === "number" ? { contentRev: body.contentRev } : {}),
         ...(typeof body.deleteRev === "number" ? { deleteRev: body.deleteRev } : {}),
         ...(typeof body.clearedSeq === "number" ? { clearedSeq: body.clearedSeq } : {}),
@@ -3155,7 +3168,7 @@ export class FederationPeer {
     if (res.status !== 200 || res.body.ok !== true || !Array.isArray(res.body.bindings)) {
       throw new Error(`reconcile failed (${res.status})`);
     }
-    const auth = new Map<string, { leaseEpoch: number; terminal: string; handle: string; roomName: string; agent: string; sessionId: string; priorSessionId: string; contentRev: number; deleteRev: number; clearedSeq: number }>();
+    const auth = new Map<string, { leaseEpoch: number; terminal: string; handle: string; roomName: string; agent: string; sessionId: string; priorSessionId: string; pendingSessionId: string; contentRev: number; deleteRev: number; clearedSeq: number }>();
     for (const raw of res.body.bindings as Record<string, unknown>[]) {
       if (typeof raw?.roomId === "string" && typeof raw?.member === "string" && typeof raw?.leaseEpoch === "number") {
         auth.set(this.bindingKey(hostPeer.fingerprint, raw.roomId, raw.member), {
@@ -3166,6 +3179,7 @@ export class FederationPeer {
           agent: typeof raw.agent === "string" ? raw.agent : "",
           sessionId: typeof raw.sessionId === "string" ? raw.sessionId : "",
           priorSessionId: typeof raw.priorSessionId === "string" ? raw.priorSessionId : "",
+          pendingSessionId: typeof raw.pendingSessionId === "string" ? raw.pendingSessionId : "",
           contentRev: typeof raw.contentRev === "number" ? raw.contentRev : 0,
           deleteRev: typeof raw.deleteRev === "number" ? raw.deleteRev : 0,
           clearedSeq: typeof raw.clearedSeq === "number" ? raw.clearedSeq : 0,
@@ -3188,6 +3202,7 @@ export class FederationPeer {
           agent: hit.agent,
           sessionId: hit.sessionId,
           priorSessionId: hit.priorSessionId,
+          pendingSessionId: hit.pendingSessionId,
           contentRev: hit.contentRev,
           deleteRev: hit.deleteRev,
           clearedSeq: hit.clearedSeq,
@@ -3200,8 +3215,14 @@ export class FederationPeer {
       } else {
         b.lastLeaseVerifiedAt = now;
         if (!b.agent && hit.agent) b.agent = hit.agent;
-        if (b.sessionPendingHostApproval && hit.sessionId && b.sessionId === hit.sessionId) {
-          delete b.sessionPendingHostApproval;
+        if (hit.pendingSessionId && !hit.sessionId) {
+          b.pendingSessionId = hit.pendingSessionId;
+          b.sessionPendingHostApproval = true;
+        } else {
+          if (b.pendingSessionId) delete b.pendingSessionId;
+          if (b.sessionPendingHostApproval && hit.sessionId && b.sessionId === hit.sessionId) {
+            delete b.sessionPendingHostApproval;
+          }
         }
         if (!b.sessionId && !b.priorSessionId && (hit.sessionId || hit.priorSessionId)) {
           const cur = this.o.terminalInfo(b.terminal);
