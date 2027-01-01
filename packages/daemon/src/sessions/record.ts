@@ -1139,6 +1139,7 @@ function grokApplyToolUpdate(step: Step, u: Json, at: number, callId: string, cw
   const failed = status === "failed" || status === "error" || u.isError === true
     || (typeof rawOut.exit_code === "number" && rawOut.exit_code !== 0)
     || (typeof rawOut.exitCode === "number" && rawOut.exitCode !== 0);
+  const aborted = status === "cancelled" || status === "canceled" || status === "rejected" || status === "denied";
   if (failed) step.failed = true;
 
   const texts: string[] = [];
@@ -1177,8 +1178,8 @@ function grokApplyToolUpdate(step: Step, u: Json, at: number, callId: string, cw
     step.added = merged.reduce((acc, p) => acc + p.added, 0);
     step.removed = merged.reduce((acc, p) => acc + p.removed, 0);
     hasAcpDiff.add(step);
-  } else if (step.failed && !hasAcpDiff.has(step)) {
-    // A failed edit/write that emitted no actual ACP diff must not leave speculative rawInput patches in Changes (#8244).
+  } else if ((step.failed || aborted) && !hasAcpDiff.has(step)) {
+    // A failed/cancelled/rejected edit/write that emitted no actual ACP diff must not leave speculative rawInput patches in Changes (#8244, #8250).
     delete step.patches;
     delete step.added;
     delete step.removed;
@@ -1537,11 +1538,25 @@ export function readImage(harness: RecordHarness, path: string, item: string, n:
     for (let i = idx; i < slice.length; i++) {
       const line = slice[i]!.value;
       const u = obj(obj(line.params).update);
-      if (str(u.sessionUpdate) !== "user_message_chunk") break;
-      const ts = grokStamp(line);
-      if (i > idx && prevTs > 0 && ts > 0 && ts - prevTs >= 2000) break;
-      if (ts > prevTs) prevTs = ts;
-      for (const blk of grokContentBlocks(u.content)) grokExtractImagesFromBlock(blk, imgs);
+      const k = str(u.sessionUpdate);
+      if (!k) continue;
+      if (k === "user_message_chunk") {
+        const blocks = grokContentBlocks(u.content);
+        let hasText = false;
+        const chunkImgs: GrokImageRef[] = [];
+        for (const blk of blocks) {
+          if (str(blk.type) === "text" && str(blk.text)) hasText = true;
+          grokExtractImagesFromBlock(blk, chunkImgs);
+        }
+        if (!hasText && !chunkImgs.length) continue;
+        const ts = grokStamp(line);
+        if (i > idx && prevTs > 0 && ts > 0 && ts - prevTs >= 2000) break;
+        if (ts > prevTs) prevTs = ts;
+        imgs.push(...chunkImgs);
+        continue;
+      }
+      // Match `grokBuild`: skip metadata-only updates (`usage_update`, `current_mode_update`, `plan`, non-`post_compact` hooks) (#8250).
+      if (k === "agent_thought_chunk" || k === "agent_message_chunk" || k === "tool_call" || k === "tool_call_update" || k === "turn_completed" || (k === "hook_execution" && str(u.event_name) === "post_compact")) break;
     }
     const hit = imgs[n];
     if (!hit) return null;

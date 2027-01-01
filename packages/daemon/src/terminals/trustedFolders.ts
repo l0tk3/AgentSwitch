@@ -605,7 +605,8 @@ export function trustInGrokFile(path: string, keys: readonly string[], now: numb
       }
       const header = read.find((e) => e.header && e.path.length === 2 && e.path[1] === key);
       if (header) {
-        lines.splice(header.line + 1, 0, `trusted = true${end}`, `decided_at = ${decidedAt}${end}`);
+        const hasDecidedAt = read.some((e) => !e.header && e.path.length === 3 && e.path[1] === key && e.path[2] === "decided_at");
+        lines.splice(header.line + 1, 0, `trusted = true${end}`, ...(hasDecidedAt ? [] : [`decided_at = ${decidedAt}${end}`]));
         changed = true;
         continue;
       }

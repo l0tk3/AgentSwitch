@@ -175,8 +175,10 @@ export function moveGrokSession(sourceUpdatesPath: string, targetSessions: strin
   };
 
   // BFS collect parent + all nested descendant subagent dirs before mutating anything; refuse to split deep/oversized trees (#8242).
+  // Track every referenced subagent ID (even if missing on source) so target pre-check prevents attaching an unrelated target session (#8250).
   const planned: { id: string; fromGroupDir: string; groupName: string; from: string; to: string }[] = [];
   const seen = new Set<string>([id]);
+  const referencedIds = new Set<string>([id]);
   let frontier: { groupName: string; groupDir: string; dir: string }[] = [{ groupName: fromGroupName, groupDir: fromGroupDir, dir: sessionDir }];
   planned.push({ id, fromGroupDir, groupName: fromGroupName, from: sessionDir, to: join(targetSessions, fromGroupName, id) });
 
@@ -189,7 +191,9 @@ export function moveGrokSession(sourceUpdatesPath: string, targetSessions: strin
         try { return readdirSync(d); } catch { return []; }
       });
       for (const cid of children) {
-        if (!GROK_SESSION_ID.test(cid) || seen.has(cid)) continue;
+        if (!GROK_SESSION_ID.test(cid)) continue;
+        referencedIds.add(cid);
+        if (seen.has(cid)) continue;
         const found = locateChild(item.groupDir, cid);
         if (!found) continue;
         if (planned.length >= MAX_GROK_MOVE_DIRS) throw new Error("grok session subagent tree exceeds directory limit");
@@ -209,21 +213,22 @@ export function moveGrokSession(sourceUpdatesPath: string, targetSessions: strin
       try { return readdirSync(d); } catch { return []; }
     });
     for (const cid of children) {
-      if (!GROK_SESSION_ID.test(cid) || seen.has(cid)) continue;
+      if (!GROK_SESSION_ID.test(cid)) continue;
+      referencedIds.add(cid);
+      if (seen.has(cid)) continue;
       if (locateChild(item.groupDir, cid)) throw new Error("grok session subagent tree exceeds depth limit");
     }
   }
 
-  // Fail-closed pre-checks: verify zero symlinks in sources, zero cross-group collisions/symlinks or .cwd conflicts at target.
+  // Fail-closed pre-checks: verify zero symlinks in sources, zero cross-group collisions (incl. dangling refs) or .cwd conflicts at target.
   if (entryPresent(targetSessions) && !isRealDirectory(targetSessions)) throw new Error("target sessions path is not a directory");
-  const plannedIds = new Set(planned.map((p) => p.id));
   if (isRealDirectory(targetSessions)) {
     for (const existingGroup of readdirSync(targetSessions)) {
       if (!existingGroup || existingGroup === "." || existingGroup === "..") continue;
       const gDir = join(targetSessions, existingGroup);
       if (!isRealDirectory(gDir)) continue;
-      for (const pid of plannedIds) {
-        if (entryPresent(join(gDir, pid))) throw new Error("the target already has this session");
+      for (const rid of referencedIds) {
+        if (entryPresent(join(gDir, rid))) throw new Error("the target already has this session");
       }
     }
   }

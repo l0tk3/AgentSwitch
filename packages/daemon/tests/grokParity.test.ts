@@ -19,7 +19,7 @@ import { readChanges, readImage, readRecord, readStep, readStepImage, recordRev 
 import { grokSubagents } from "../src/sessions/subagents.js";
 import { TerminalHost, type LaunchRequest } from "../src/terminals/host.js";
 import { grokMeterOnScreen, grokWorkingOnScreen, screenTopRows } from "../src/terminals/screenDetect.js";
-import { grokTrustFile, pretrust, sharedTrust, trustListed, trustedElsewhere } from "../src/terminals/trustedFolders.js";
+import { grokTrustFile, pretrust, sharedTrust, trustInGrokFile, trustListed, trustedElsewhere } from "../src/terminals/trustedFolders.js";
 
 const PNG_1X1 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2ioAAAAASUVORK5CYII=";
 
@@ -300,9 +300,11 @@ describe("Grok structured Simple View (record, step, changes, images, pagination
         { type: "usage_update", more: { used: 1000, size: 256000 }, at: t0 + 120 },
         { type: "current_mode_update", more: { currentModeId: "auto" }, at: t0 + 140 },
         chunk("agent_message_chunk", "world!", t0 + 160),
-        // Failed edit without ACP diff must NOT leak rawInput patch into Changes (#8244 ②)
+        // Failed & cancelled/rejected/denied edits without ACP diff must NOT leak rawInput patch into Changes (#8244 ②, #8250 ②)
         { type: "tool_call", more: { toolCallId: "e-fail", rawInput: { file_path: `${cwd}/fail.ts`, old_string: "a", new_string: "b" }, _meta: { "x.ai/tool": { name: "search_replace" } } }, at: t0 + 200 },
         { type: "tool_call_update", more: { toolCallId: "e-fail", status: "failed" }, at: t0 + 210 },
+        { type: "tool_call", more: { toolCallId: "e-cancel", rawInput: { file_path: `${cwd}/cancel.ts`, old_string: "a", new_string: "b" }, _meta: { "x.ai/tool": { name: "search_replace" } } }, at: t0 + 220 },
+        { type: "tool_call_update", more: { toolCallId: "e-cancel", status: "rejected" }, at: t0 + 230 },
         // Multi-update ACP diffs on one toolCallId keep distinct files & dedupe same file (#8244 ②)
         { type: "tool_call", more: { toolCallId: "e-multi", rawInput: { file_path: `${cwd}/a.ts` }, _meta: { "x.ai/tool": { name: "search_replace" } } }, at: t0 + 300 },
         { type: "tool_call_update", more: { toolCallId: "e-multi", status: "in_progress", content: [{ type: "diff", path: `${cwd}/a.ts`, oldText: "1\n", newText: "2\n" }] }, at: t0 + 310 },
@@ -310,6 +312,10 @@ describe("Grok structured Simple View (record, step, changes, images, pagination
         { type: "tool_call_update", more: { toolCallId: "e-multi", status: "completed", content: [{ type: "diff", path: `${cwd}/a.ts`, oldText: "1\n", newText: "2b\n" }] }, at: t0 + 330 },
         // Empty callId with inline base64 image must remain readable via readStepImage (#8246 ④)
         { type: "tool_call_update", more: { title: "snap", status: "completed", content: [{ type: "image", data: PNG_1X1, mimeType: "image/png" }] }, at: t0 + 400 },
+        // User image split across interleaved metadata update remains readable via readImage (#8250 ②)
+        chunk("user_message_chunk", "Look at this", t0 + 5_000),
+        { type: "usage_update", more: { used: 1200, size: 256000 }, at: t0 + 5_050 },
+        { type: "user_message_chunk", more: { content: { type: "image", data: PNG_1X1, mimeType: "image/png" } }, at: t0 + 5_100 },
       ],
     });
 
@@ -320,8 +326,11 @@ describe("Grok structured Simple View (record, step, changes, images, pagination
 
     const work = rec.items.find((i) => i.type === "work")!;
     expect(readChanges("grok", updatesPath, { work: work.id, cwd })?.map((f) => f.path)).toEqual(["a.ts", "b.ts"]);
-    expect(readChanges("grok", updatesPath, { cwd })?.map((f) => f.path)).toEqual(["a.ts", "b.ts"]);
-    expect(readStepImage("grok", updatesPath, { work: work.id, n: 2, k: 0, cwd })?.type).toBe("image/png");
+    expect(readChanges("grok", updatesPath, { cwd })?.map((f) => f.path)).toEqual([]);
+    expect(readStepImage("grok", updatesPath, { work: work.id, n: 3, k: 0, cwd })?.type).toBe("image/png");
+    const lastUser = rec.items.at(-1)!;
+    expect(lastUser).toMatchObject({ type: "user", images: 1 });
+    expect(readImage("grok", updatesPath, lastUser.id, 0)?.type).toBe("image/png");
 
     // Sub-millisecond mtime change and atomic same-mtime rename must both change recordRev and trigger watchRecord (#8245)
     const sum = join(dir, "summary.json");
@@ -684,6 +693,18 @@ describe("Grok cross-profile migration, Continue As, and Batch Continue As (#820
     expect(() => moveGrokSession(chain[0]!.updatesPath, deepDst)).toThrow(/depth limit/);
     expect(chain.every((c) => existsSync(c.updatesPath))).toBe(true);
 
+    // Dangling subagent reference in source must still collide against an unrelated target session with that ID (#8250 ①)
+    const dangleSrc = join(root, "dangle-src", "sessions");
+    const dangleDst = join(root, "dangle-dst", "sessions");
+    const dParent = writeGrokSession(dangleSrc, cwdMain, "dp-1", {
+      groupName: "main",
+      updates: [chunk("user_message_chunk", "p", 1_000)],
+      children: ["lost-sub"],
+    });
+    writeGrokSession(dangleDst, cwdSub, "lost-sub", { groupName: "side", updates: [chunk("user_message_chunk", "unrelated", 1_000)] });
+    expect(() => moveGrokSession(dParent.updatesPath, dangleDst)).toThrow(/already has/);
+    expect(existsSync(dParent.updatesPath)).toBe(true);
+
     // Rollback must throw when moved target disappeared and source was not restored (#8242 ④)
     const movedForLoss = moveGrokSession(parent.updatesPath, dstRoot);
     rmSync(movedForLoss.items[0]!.to, { recursive: true, force: true });
@@ -929,6 +950,18 @@ describe("Grok shared trusted folders across profiles", () => {
       writeFileSync(dstFile, body);
       expect(pretrust("grok", realRepo, { GROK_HOME: targetHome }, list)).toBe("skipped");
       expect(readFileSync(dstFile, "utf8")).toBe(body);
+    }
+
+    // Existing `[folders."<path>"]` with `decided_at` or `"decided_at"` must not get a duplicate `decided_at` key (#8251)
+    for (const field of ["decided_at = 1700000000", '"decided_at" = 1700000000']) {
+      const hDir = join(root, `grok-stamp-${field.startsWith('"') ? "q" : "p"}`);
+      mkdirSync(hDir, { recursive: true });
+      const f = join(hDir, "trusted_folders.toml");
+      writeFileSync(f, `[folders.${JSON.stringify(realRepo)}]\n${field}\n`);
+      expect(trustInGrokFile(f, [realRepo], 1_800_000_000_000).outcome).toBe("written");
+      const out = readFileSync(f, "utf8");
+      expect(out).toContain("trusted = true");
+      expect((out.match(/decided_at/g) ?? []).length).toBe(1);
     }
   });
 });
