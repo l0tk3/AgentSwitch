@@ -62,6 +62,25 @@ data class EdgeWifiInfo(
     }
 }
 
+/** Non-PII local hotspot / tethering LAN metadata for `mobile.net.path`, LAN primitives, and jump tunnels (`#8485`, `#8515`). */
+data class EdgeHotspotInfo(
+    val available: Boolean,
+    val interfaceName: String?,
+    val ipv4: String?,
+    val prefixLength: Int?,
+    val cidr: String?,
+    val ipv6: List<String> = emptyList(),
+) {
+    fun toJson(): JsonObject = buildJsonObject {
+        put("available", JsonPrimitive(available))
+        put("interfaceName", interfaceName?.let { JsonPrimitive(it) } ?: JsonNull)
+        put("ipv4", ipv4?.let { JsonPrimitive(it) } ?: JsonNull)
+        put("prefixLength", prefixLength?.let { JsonPrimitive(it) } ?: JsonNull)
+        put("cidr", cidr?.let { JsonPrimitive(it) } ?: JsonNull)
+        put("ipv6", JsonArray(ipv6.map { JsonPrimitive(it) }))
+    }
+}
+
 /**
  * Isolated single-network binding for on-site Android Edge execution (`docs/edge-tools-v0.md §2.3`).
  *
@@ -97,6 +116,26 @@ interface EdgeNetworkBinding {
     fun bindDatagramSocket(socket: DatagramSocket) {}
     /** Whether the physical Wi-Fi network has dropped. */
     fun isWifiLost(): Boolean = isLost()
+    /** Non-PII local hotspot / tethering LAN snapshot (`null` when no active private hotspot interface). */
+    fun hotspotInfo(): EdgeHotspotInfo? = null
+    /**
+     * Hotspot-interface-bound socket factory that explicitly binds the hotspot's own local source IP with
+     * `Proxy.NO_PROXY` and fails closed on bind error (NEVER falls back to default/cellular or `wifiNetwork`).
+     */
+    val hotspotSocketFactory: SocketFactory? get() = null
+    /** Family-specific hotspot socket factory (`family == 4` for IPv4, `6` for IPv6 ULA); defaults to [hotspotSocketFactory]. */
+    fun hotspotSocketFactoryForFamily(family: Int): SocketFactory? = hotspotSocketFactory
+    /**
+     * Create a `DatagramSocket` explicitly bound to the active hotspot local source IP for [family] (`4` or `6`).
+     * Must fail closed with `EDGE_WIFI_UNAVAILABLE` if hotspot is lost or bind fails (NEVER falls back to default/cellular).
+     */
+    fun createHotspotDatagramSocket(family: Int = 4): DatagramSocket {
+        throw EdgeException(EdgeErrorCode.EDGE_WIFI_UNAVAILABLE, "hotspot interface unavailable")
+    }
+    /** Whether the bound hotspot interface has dropped or drifted. */
+    fun isHotspotLost(): Boolean = isLost() || hotspotInfo()?.available != true
+    /** Non-PII system DNS server IPs from active network LinkProperties for `mobile.net.dns` fallback when no Wi-Fi DNS exists. */
+    fun systemDnsServers(): List<String> = emptyList()
 }
 
 /**
@@ -222,6 +261,97 @@ object EdgeFieldTransport {
         }
     }
 
+    internal enum class PrivateLanRoute {
+        WIFI,
+        HOTSPOT,
+    }
+
+    /** Collect all own interface IPs including Wi-Fi and hotspot local gateway IPs so self-connection is impossible (#8485, #8515). */
+    internal fun collectAllLocalIps(
+        binding: EdgeNetworkBinding,
+        policyLocalIps: Set<String> = emptySet(),
+        wifi: EdgeWifiInfo? = binding.wifiInfo(),
+        hotspot: EdgeHotspotInfo? = binding.hotspotInfo(),
+    ): Set<String> {
+        val out = LinkedHashSet<String>(policyLocalIps.ifEmpty { binding.localInterfaceIps() })
+        wifi?.ipv4?.let { EdgeSsrfGuard.normalizeIp(it)?.ip?.let(out::add) }
+        wifi?.ipv6?.forEach { EdgeSsrfGuard.normalizeIp(it)?.ip?.let(out::add) }
+        hotspot?.ipv4?.let { EdgeSsrfGuard.normalizeIp(it)?.ip?.let(out::add) }
+        hotspot?.ipv6?.forEach { EdgeSsrfGuard.normalizeIp(it)?.ip?.let(out::add) }
+        return out
+    }
+
+    internal fun isDirectedBroadcastOnAnyLan(
+        ip: String,
+        wifi: EdgeWifiInfo?,
+        hotspot: EdgeHotspotInfo?,
+    ): Boolean =
+        EdgeSsrfGuard.isDirectedBroadcast(ip, wifi?.ipv4, wifi?.prefixLength) ||
+            EdgeSsrfGuard.isDirectedBroadcast(ip, hotspot?.ipv4, hotspot?.prefixLength)
+
+    internal fun hasValidPrivateWifi(wifi: EdgeWifiInfo?): Boolean {
+        if (wifi == null || !wifi.available) return false
+        val hasV4 = wifi.ipv4 != null &&
+            wifi.prefixLength != null &&
+            wifi.prefixLength in 1..30 &&
+            EdgeSsrfGuard.isPrivateRfc1918OrUla(wifi.ipv4) &&
+            !EdgeSsrfGuard.isFakeIp(wifi.ipv4)
+        val hasV6 = wifi.ipv6.any { EdgeSsrfGuard.isPrivateRfc1918OrUla(it) }
+        return hasV4 || hasV6
+    }
+
+    internal fun hasValidPrivateHotspot(hotspot: EdgeHotspotInfo?): Boolean {
+        if (hotspot == null || !hotspot.available) return false
+        val hasV4 = hotspot.ipv4 != null &&
+            hotspot.prefixLength != null &&
+            hotspot.prefixLength in 1..30 &&
+            EdgeSsrfGuard.isPrivateRfc1918OrUla(hotspot.ipv4) &&
+            !EdgeSsrfGuard.isFakeIp(hotspot.ipv4)
+        val hasV6 = hotspot.ipv6.any { EdgeSsrfGuard.isPrivateRfc1918OrUla(it) }
+        return hasV4 || hasV6
+    }
+
+    /**
+     * Select the exact physical LAN route (`WIFI` vs `HOTSPOT`) for a private RFC-1918 / IPv6 ULA destination [norm].
+     * - Matches target subnet against physical Wi-Fi and active hotspot FIRST (critical on dual STA+AP devices).
+     * - Falls back to routed Wi-Fi ONLY if physical Wi-Fi is active and [allowWifiGatewayRoute] is true.
+     * - NEVER silently falls back to default/cellular routing for private targets.
+     */
+    internal fun selectPrivateLanRoute(
+        norm: EdgeSsrfGuard.NormalizedIp,
+        binding: EdgeNetworkBinding,
+        allowWifiGatewayRoute: Boolean = true,
+    ): Pair<PrivateLanRoute, SocketFactory> {
+        val wifi = binding.wifiInfo()?.takeIf { it.available && !binding.isWifiLost() }
+        val hotspot = binding.hotspotInfo()?.takeIf { it.available && !binding.isHotspotLost() }
+
+        if (wifi != null && EdgeSsrfGuard.isInActualPrivateSubnet(norm.ip, wifi.ipv4, wifi.prefixLength, wifi.ipv6)) {
+            if (wifi.vpnLockdown) {
+                throw EdgeException(EdgeErrorCode.EDGE_VPN_LOCKDOWN, "OS VPN lockdown blocks physical Wi-Fi binding")
+            }
+            val wf = binding.wifiSocketFactory
+                ?: throw EdgeException(EdgeErrorCode.EDGE_WIFI_UNAVAILABLE, "physical Wi-Fi socket factory unavailable")
+            return PrivateLanRoute.WIFI to wf
+        }
+
+        if (hotspot != null && EdgeSsrfGuard.isInActualPrivateSubnet(norm.ip, hotspot.ipv4, hotspot.prefixLength, hotspot.ipv6)) {
+            val hf = binding.hotspotSocketFactoryForFamily(norm.family)
+                ?: throw EdgeException(EdgeErrorCode.EDGE_WIFI_UNAVAILABLE, "hotspot socket factory unavailable for IP family")
+            return PrivateLanRoute.HOTSPOT to hf
+        }
+
+        if (allowWifiGatewayRoute && wifi != null) {
+            if (wifi.vpnLockdown) {
+                throw EdgeException(EdgeErrorCode.EDGE_VPN_LOCKDOWN, "OS VPN lockdown blocks physical Wi-Fi binding")
+            }
+            val wf = binding.wifiSocketFactory
+                ?: throw EdgeException(EdgeErrorCode.EDGE_WIFI_UNAVAILABLE, "physical Wi-Fi socket factory unavailable")
+            return PrivateLanRoute.WIFI to wf
+        }
+
+        throw EdgeException(EdgeErrorCode.EDGE_WIFI_UNAVAILABLE, "active Wi-Fi or hotspot LAN required for private LAN destination")
+    }
+
     /**
      * Perform SSRF-guarded DNS, TCP, and TLS diagnostic (`mobile.net.diag`) strictly bound to [binding].
      * No connection reuse; missing TLS handshake on `http://` reports `tlsMs = null`, `tlsIdentity = null`.
@@ -239,7 +369,9 @@ object EdgeFieldTransport {
     ): NetDiagResult {
         ensureNetworkAlive(binding, deadlineMs, nowMs)
         val target = EdgeSsrfGuard.parseStructuredTarget(targetOrigin, "/", allowHttp = policy.allowHttp)
-        val effectivePolicy = policy.copy(localInterfaceIps = policy.localInterfaceIps.ifEmpty { binding.localInterfaceIps() })
+        val wifi = binding.wifiInfo()
+        val hotspot = binding.hotspotInfo()
+        val effectivePolicy = policy.copy(localInterfaceIps = collectAllLocalIps(binding, policy.localInterfaceIps, wifi, hotspot))
 
         val dnsStart = System.nanoTime()
         val rawAddresses = try {
@@ -258,16 +390,22 @@ object EdgeFieldTransport {
         val dnsMs = elapsedMs(dnsStart)
         val validated = EdgeSsrfGuard.validateResolvedAddresses(target, rawAddresses, effectivePolicy)
         val pinnedAddr = validated.first()
-        val pinnedNorm = EdgeSsrfGuard.normalizeIp(pinnedAddr)?.ip
+        val pinnedNormObj = EdgeSsrfGuard.normalizeIp(pinnedAddr)
             ?: throw EdgeException(EdgeErrorCode.EDGE_SSRF_BLOCKED, "unable to normalize pinned IP")
+        val pinnedNorm = pinnedNormObj.ip
+        if (isDirectedBroadcastOnAnyLan(pinnedNorm, wifi, hotspot)) {
+            throw EdgeException(EdgeErrorCode.EDGE_SSRF_BLOCKED, "broadcast or network destination is forbidden")
+        }
         onStep(EdgeProgressStep.DNS_RESOLVED)
 
         ensureNetworkAlive(binding, deadlineMs, nowMs)
         val remainingTcp = remainingTimeoutMs(timeoutMs, deadlineMs, nowMs)
 
         val tcpStart = System.nanoTime()
-        val chosenFactory = if (EdgeSsrfGuard.isPrivateRfc1918OrUla(pinnedNorm) && binding.wifiSocketFactory != null) {
-            binding.wifiSocketFactory!!
+        val isPrivateDest = EdgeSsrfGuard.isPrivateRfc1918OrUla(pinnedNorm) &&
+            pinnedNorm !in effectivePolicy.testAllowLoopbackHosts
+        val chosenFactory = if (isPrivateDest) {
+            selectPrivateLanRoute(pinnedNormObj, binding, allowWifiGatewayRoute = true).second
         } else {
             binding.socketFactory
         }
@@ -398,7 +536,9 @@ object EdgeFieldTransport {
             throw EdgeException(EdgeErrorCode.EDGE_BAD_REQUEST, "request body exceeds limit")
         }
 
-        val effectivePolicy = policy.copy(localInterfaceIps = policy.localInterfaceIps.ifEmpty { binding.localInterfaceIps() })
+        val wifi = binding.wifiInfo()
+        val hotspot = binding.hotspotInfo()
+        val effectivePolicy = policy.copy(localInterfaceIps = collectAllLocalIps(binding, policy.localInterfaceIps, wifi, hotspot))
         val rawAddresses = try {
             binding.resolveAll(target.hostname)
         } catch (e: CancellationException) {
@@ -414,8 +554,12 @@ object EdgeFieldTransport {
         }
         val validated = EdgeSsrfGuard.validateResolvedAddresses(target, rawAddresses, effectivePolicy)
         val pinnedAddr = validated.first()
-        val pinnedNorm = EdgeSsrfGuard.normalizeIp(pinnedAddr)?.ip
+        val pinnedNormObj = EdgeSsrfGuard.normalizeIp(pinnedAddr)
             ?: throw EdgeException(EdgeErrorCode.EDGE_SSRF_BLOCKED, "unable to normalize pinned IP")
+        val pinnedNorm = pinnedNormObj.ip
+        if (isDirectedBroadcastOnAnyLan(pinnedNorm, wifi, hotspot)) {
+            throw EdgeException(EdgeErrorCode.EDGE_SSRF_BLOCKED, "broadcast or network destination is forbidden")
+        }
         onStep(EdgeProgressStep.DNS_RESOLVED)
 
         val remaining = remainingTimeoutMs(timeoutMs, deadlineMs, nowMs)
@@ -436,8 +580,10 @@ object EdgeFieldTransport {
             listOf(pinnedAddr)
         }
 
-        val chosenSocketFactory = if (EdgeSsrfGuard.isPrivateRfc1918OrUla(pinnedNorm) && binding.wifiSocketFactory != null) {
-            binding.wifiSocketFactory!!
+        val isPrivateDest = EdgeSsrfGuard.isPrivateRfc1918OrUla(pinnedNorm) &&
+            pinnedNorm !in effectivePolicy.testAllowLoopbackHosts
+        val chosenSocketFactory = if (isPrivateDest) {
+            selectPrivateLanRoute(pinnedNormObj, binding, allowWifiGatewayRoute = true).second
         } else {
             binding.socketFactory
         }

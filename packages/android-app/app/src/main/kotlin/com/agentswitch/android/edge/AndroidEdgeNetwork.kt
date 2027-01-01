@@ -1,6 +1,9 @@
 package com.agentswitch.android.edge
 
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.LinkProperties
@@ -8,6 +11,7 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.os.Build
+import android.os.SystemClock
 import android.system.ErrnoException
 import android.system.OsConstants
 import androidx.core.content.ContextCompat
@@ -15,6 +19,7 @@ import com.agentswitch.kit.edge.EdgeCanonicalJson
 import com.agentswitch.kit.edge.EdgeCapabilities
 import com.agentswitch.kit.edge.EdgeErrorCode
 import com.agentswitch.kit.edge.EdgeException
+import com.agentswitch.kit.edge.EdgeHotspotInfo
 import com.agentswitch.kit.edge.EdgeNetworkBinding
 import com.agentswitch.kit.edge.EdgeRuntimeAvailability
 import com.agentswitch.kit.edge.EdgeRuntimeStatus
@@ -25,9 +30,11 @@ import java.net.Inet4Address
 import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.NetworkInterface
 import java.net.Proxy
 import java.net.Socket
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import javax.net.SocketFactory
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
@@ -36,15 +43,18 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 
 /**
- * Isolated single-`Network` on-site binding & `targetSdk 36/37` local-network permission observer for Android Edge
- * (`docs/edge-tools-v0.md §2.3, §3.2`, `Edge-v1a-Contract-7846.md §2.1`).
+ * Isolated single-`Network` + personal hotspot/tethering LAN binding & `targetSdk 36/37` local-network permission
+ * observer for Android Edge (`docs/edge-tools-v0.md §2.3, §3.2`, `Edge-v1a-Contract-7846.md §2.1`, `#8485`, `#8515`).
  *
  * - Strictly binds DNS (`network.getAllByName`) and sockets (`network.socketFactory`) to ONE selected `android.net.Network`.
- * - Tracks the active physical `TRANSPORT_WIFI` `Network` independently so private LAN probes bind directly to physical
+ * - Tracks the active physical `TRANSPORT_WIFI` `Network` independently so Wi-Fi LAN probes bind directly to physical
  *   Wi-Fi (bypassing VPN/Fake-IP) and detect OS VPN Lockdown (`EPERM`/`SecurityException` -> `edge_vpn_lockdown`).
- * - Tracks `onLost(network)` on both the bound network and physical Wi-Fi so field execution aborts immediately with 0
- *   leaked sockets/FDs (NEVER falling back to default routing).
- * - `observeNetPath()` reads ONLY existing `ConnectivityManager` state (ZERO implicit probing, ZERO SSID/BSSID/MAC,
+ * - Scans non-VPN SoftAP/tethering interfaces (`ap*`/`swlan*`/`softap*`/`rndis*`/`usb*` and non-STA `wlan*`), hashes
+ *   hotspot state into `networkEpoch`, and exposes `hotspotSocketFactory` / `createHotspotDatagramSocket` explicitly
+ *   bound to the hotspot's local source IP with `Proxy.NO_PROXY` (fail-closed; NEVER falls back to default/cellular or `wifiNetwork`).
+ * - Tracks `onLost(network)` and hotspot enable/disable/IP changes so field execution and jump tunnels abort
+ *   immediately with 0 leaked sockets/FDs.
+ * - `observeNetPath()` reads ONLY existing OS network state (ZERO implicit probing, ZERO SSID/BSSID/MAC,
  *   ZERO Location permission; excludes Fake-IP `198.18.0.0/15`).
  */
 class AndroidEdgeNetwork(
@@ -58,72 +68,112 @@ class AndroidEdgeNetwork(
     private var preferredNetworkHandle: Long? = null
     private var currentNetwork: Network? = null
     private var currentWifiNetwork: Network? = null
+    private var currentHotspot: EdgeHotspotInfo? = null
     private var currentBinding: BoundAndroidNetwork? = null
     private var currentEpoch: String? = null
     private var callbackRegistered = false
+    private var tetherReceiverRegistered = false
     private var userDeniedLocalNetwork = false
+    private val lastHotspotScanMonoMs = AtomicLong(0L)
 
     private val callback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
-            refreshSelection()
+            refreshSelection(forceHotspotScan = true)
         }
 
         override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
-            refreshSelection()
+            refreshSelection(forceHotspotScan = true)
         }
 
         override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
-            refreshSelection()
+            refreshSelection(forceHotspotScan = true)
         }
 
         override fun onLost(network: Network) {
             val notify: Boolean
+            val toCancel = ArrayList<BoundAndroidNetwork>()
             synchronized(lock) {
                 if (currentNetwork == network) {
-                    currentBinding?.markLost()
+                    currentBinding?.let {
+                        it.markLostFlagOnly()
+                        toCancel.add(it)
+                    }
                     currentNetwork = null
                     currentBinding = null
                 }
                 if (currentWifiNetwork == network) {
-                    currentBinding?.markWifiLost()
+                    currentBinding?.let {
+                        it.markWifiLostFlagOnly()
+                        toCancel.add(it)
+                    }
                     currentWifiNetwork = null
                 }
                 val prevEpoch = currentEpoch
-                updateSelectionLocked()
+                updateSelectionLocked(forceHotspotScan = true, toCancel = toCancel)
                 notify = prevEpoch != currentEpoch
             }
+            for (b in toCancel.distinct()) b.cancelAll()
             if (notify) onNetworkEpochChanged()
+        }
+    }
+
+    private val tetherReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            refreshSelection(forceHotspotScan = true)
         }
     }
 
     fun startMonitoring() {
         val cm = connectivity ?: return
+        val toCancel = ArrayList<BoundAndroidNetwork>()
         synchronized(lock) {
-            if (callbackRegistered) return
-            val req = NetworkRequest.Builder()
-                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED)
-                .build()
-            runCatching {
-                cm.registerNetworkCallback(req, callback)
-                callbackRegistered = true
+            if (!callbackRegistered) {
+                val req = NetworkRequest.Builder()
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED)
+                    .build()
+                runCatching {
+                    cm.registerNetworkCallback(req, callback)
+                    callbackRegistered = true
+                }
             }
-            updateSelectionLocked()
+            if (!tetherReceiverRegistered) {
+                val filter = IntentFilter().apply {
+                    addAction(ACTION_WIFI_AP_STATE_CHANGED)
+                    addAction(ACTION_TETHER_STATE_CHANGED)
+                }
+                runCatching {
+                    ContextCompat.registerReceiver(appContext, tetherReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+                    tetherReceiverRegistered = true
+                }
+            }
+            updateSelectionLocked(forceHotspotScan = true, toCancel = toCancel)
         }
+        for (b in toCancel.distinct()) b.cancelAll()
     }
 
     fun stopMonitoring() {
         val cm = connectivity ?: return
+        val prevBinding: BoundAndroidNetwork?
         synchronized(lock) {
-            if (!callbackRegistered) return
-            runCatching { cm.unregisterNetworkCallback(callback) }
-            callbackRegistered = false
-            currentBinding?.markLost()
-            currentBinding?.markWifiLost()
+            if (callbackRegistered) {
+                runCatching { cm.unregisterNetworkCallback(callback) }
+                callbackRegistered = false
+            }
+            if (tetherReceiverRegistered) {
+                runCatching { appContext.unregisterReceiver(tetherReceiver) }
+                tetherReceiverRegistered = false
+            }
+            prevBinding = currentBinding
+            prevBinding?.markLostFlagOnly()
+            prevBinding?.markWifiLostFlagOnly()
+            prevBinding?.markHotspotLostFlagOnly()
             currentBinding = null
             currentNetwork = null
             currentWifiNetwork = null
+            currentHotspot = null
             currentEpoch = null
         }
+        prevBinding?.cancelAll()
     }
 
     fun markLocalNetworkPermissionDenied(denied: Boolean) {
@@ -131,12 +181,21 @@ class AndroidEdgeNetwork(
     }
 
     fun currentBinding(): EdgeNetworkBinding? {
-        synchronized(lock) {
-            if (currentBinding == null || currentBinding?.isLost() == true) {
-                updateSelectionLocked()
+        var epochChanged = false
+        val toCancel = ArrayList<BoundAndroidNetwork>()
+        val binding = synchronized(lock) {
+            val nowMono = runCatching { SystemClock.elapsedRealtime() }.getOrDefault(System.nanoTime() / 1_000_000L)
+            val staleHotspotScan = (nowMono - lastHotspotScanMonoMs.get()) >= HOTSPOT_RESCAN_INTERVAL_MS
+            if (currentBinding == null || currentBinding?.isLost() == true || staleHotspotScan) {
+                val prevEpoch = currentEpoch
+                updateSelectionLocked(forceHotspotScan = true, toCancel = toCancel)
+                epochChanged = prevEpoch != currentEpoch
             }
-            return currentBinding
+            currentBinding
         }
+        for (b in toCancel.distinct()) b.cancelAll()
+        if (epochChanged) onNetworkEpochChanged()
+        return binding
     }
 
     private fun currentLocalNetworkPermission(): String {
@@ -154,20 +213,26 @@ class AndroidEdgeNetwork(
         )
     }
 
-    /** Compute `(mobile.net.path availability, local-network capabilities availability)` for registration (#6783). */
+    /** Compute `(mobile.net.path availability, field-network capabilities availability)` for registration (#6783, #8485). */
     fun runtimeAvailabilities(): Pair<EdgeRuntimeAvailability, EdgeRuntimeAvailability> {
         val cm = connectivity
         val binding: EdgeNetworkBinding?
         val chosenNet: Network?
+        val hotspot: EdgeHotspotInfo?
         val pinnedHandle: Long?
+        var epochChanged = false
+        val toCancel = ArrayList<BoundAndroidNetwork>()
         synchronized(lock) {
-            if (currentBinding == null || currentBinding?.isLost() == true) {
-                updateSelectionLocked()
-            }
+            val prevEpoch = currentEpoch
+            updateSelectionLocked(forceHotspotScan = true, toCancel = toCancel)
+            epochChanged = prevEpoch != currentEpoch
             binding = currentBinding
             chosenNet = currentNetwork
+            hotspot = currentHotspot
             pinnedHandle = preferredNetworkHandle
         }
+        for (b in toCancel.distinct()) b.cancelAll()
+        if (epochChanged) onNetworkEpochChanged()
         val selectedMissing = pinnedHandle != null && binding == null
         val pathAvail = when {
             binding != null -> EdgeRuntimeAvailability(EdgeRuntimeStatus.AVAILABLE.wire)
@@ -176,83 +241,150 @@ class AndroidEdgeNetwork(
         }
         val caps = if (cm != null && chosenNet != null) runCatching { cm.getNetworkCapabilities(chosenNet) }.getOrNull() else null
         val isVpnOnly = caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
-        val isLanCapable = caps == null || (!isVpnOnly &&
-            (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) || caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)))
+        val hasWifiOrEthernet = caps != null && !isVpnOnly &&
+            (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) || caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET))
+        val hasCellular = caps != null && !isVpnOnly && caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+        val hasHotspot = hotspot != null && hotspot.available
         val targetSdk = appContext.applicationInfo?.targetSdkVersion ?: 36
         val granted = if (Build.VERSION.SDK_INT >= 37 && targetSdk >= 37) {
             ContextCompat.checkSelfPermission(appContext, PERMISSION_ACCESS_LOCAL_NETWORK) == PackageManager.PERMISSION_GRANTED
         } else {
             true
         }
-        val localAvail = when {
-            selectedMissing -> EdgeRuntimeAvailability(EdgeRuntimeStatus.UNAVAILABLE.wire, reason = "selected_network_unavailable")
-            binding != null && isVpnOnly -> EdgeRuntimeAvailability(EdgeRuntimeStatus.UNAVAILABLE.wire, reason = "vpn_only_network")
-            binding != null && !isLanCapable -> EdgeRuntimeAvailability(EdgeRuntimeStatus.UNAVAILABLE.wire, reason = "no_lan_network")
-            else -> EdgeCapabilities.evaluateLocalNetworkAvailability(
-                sdkInt = Build.VERSION.SDK_INT,
-                targetSdk = targetSdk,
-                permissionGranted = granted,
-                permanentlyDenied = userDeniedLocalNetwork,
-                hasActiveNetwork = binding != null,
-            )
-        }
+        val localAvail = evaluateFieldNetworkAvailability(
+            hasBinding = binding != null,
+            selectedMissing = selectedMissing,
+            isVpnOnly = isVpnOnly,
+            hasWifiOrEthernet = hasWifiOrEthernet,
+            hasCellular = hasCellular,
+            hasHotspot = hasHotspot,
+            sdkInt = Build.VERSION.SDK_INT,
+            targetSdk = targetSdk,
+            permissionGranted = granted,
+            permanentlyDenied = userDeniedLocalNetwork,
+        )
         return pathAvail to localAvail
     }
 
-    private fun refreshSelection() {
+    private fun refreshSelection(forceHotspotScan: Boolean = false) {
         val changed: Boolean
+        val toCancel = ArrayList<BoundAndroidNetwork>()
         synchronized(lock) {
             val prevEpoch = currentEpoch
-            updateSelectionLocked()
+            updateSelectionLocked(forceHotspotScan = forceHotspotScan, toCancel = toCancel)
             changed = prevEpoch != currentEpoch
         }
+        for (b in toCancel.distinct()) b.cancelAll()
         if (changed) onNetworkEpochChanged()
     }
 
-    private fun updateSelectionLocked() {
+    private fun updateSelectionLocked(
+        forceHotspotScan: Boolean = false,
+        toCancel: MutableList<BoundAndroidNetwork>,
+    ) {
         val cm = connectivity ?: return
         val chosen = selectFieldNetwork(cm)
         val wifiNet = selectPhysicalWifiNetwork(cm)
-        if (chosen == null) {
-            currentBinding?.markLost()
-            currentBinding?.markWifiLost()
+        val hotspot = if (forceHotspotScan || currentHotspot == null) {
+            lastHotspotScanMonoMs.set(runCatching { SystemClock.elapsedRealtime() }.getOrDefault(System.nanoTime() / 1_000_000L))
+            detectActiveHotspot(cm)
+        } else {
+            currentHotspot
+        }
+
+        // Allow hotspot-only binding when no upstream ConnectivityManager network exists and user has not pinned a missing interface.
+        val allowHotspotOnly = chosen == null && preferredNetworkHandle == null && hotspot != null && hotspot.available
+        if (chosen == null && !allowHotspotOnly) {
+            currentBinding?.let {
+                it.markLostFlagOnly()
+                it.markWifiLostFlagOnly()
+                it.markHotspotLostFlagOnly()
+                toCancel.add(it)
+            }
             currentNetwork = null
             currentWifiNetwork = null
+            currentHotspot = null
             currentBinding = null
             currentEpoch = null
             return
         }
-        val caps = runCatching { cm.getNetworkCapabilities(chosen) }.getOrNull()
-        val links = runCatching { cm.getLinkProperties(chosen) }.getOrNull()
+
+        val caps = chosen?.let { runCatching { cm.getNetworkCapabilities(it) }.getOrNull() }
+        val links = chosen?.let { runCatching { cm.getLinkProperties(it) }.getOrNull() }
         val wifiLinks = wifiNet?.takeIf { it != chosen }?.let { runCatching { cm.getLinkProperties(it) }.getOrNull() }
-        val nextEpoch = computeNetworkEpoch(chosen, caps, links, wifiNet, wifiLinks)
+        val nextEpoch = computeNetworkEpoch(chosen, caps, links, wifiNet, wifiLinks, hotspot)
         val wifiChanged = currentWifiNetwork != wifiNet
-        if (currentNetwork != chosen || wifiChanged || currentEpoch != nextEpoch || currentBinding?.isLost() == true) {
-            // Mark the previous binding lost even when the SAME Network object changes epoch (#6700).
-            currentBinding?.markLost()
-            if (wifiChanged) currentBinding?.markWifiLost()
+        val hotspotChanged = currentHotspot != hotspot
+        if (currentNetwork != chosen || wifiChanged || hotspotChanged || currentEpoch != nextEpoch || currentBinding?.isLost() == true) {
+            // Mark the previous binding lost even when the SAME Network object changes epoch (#6700, #8515).
+            currentBinding?.let {
+                it.markLostFlagOnly()
+                if (wifiChanged) it.markWifiLostFlagOnly()
+                if (hotspotChanged) it.markHotspotLostFlagOnly()
+                toCancel.add(it)
+            }
             currentNetwork = chosen
             currentWifiNetwork = wifiNet
+            currentHotspot = hotspot
             currentEpoch = nextEpoch
             currentBinding = BoundAndroidNetwork(
                 cm = cm,
                 network = chosen,
                 wifiNetwork = wifiNet,
+                hotspotSnapshot = hotspot,
                 networkEpoch = nextEpoch,
                 permissionProvider = { currentLocalNetworkPermission() },
+                hotspotVerifier = { verifyHotspotStillPresent(hotspot) },
             )
         }
+    }
+
+    /**
+     * Lock-free throttled liveness verification so turning off hotspot revokes active tunnels even on ROMs that omit
+     * AP broadcasts, without ever acquiring `AndroidEdgeNetwork.lock` or invoking external callbacks under caller locks.
+     */
+    private fun verifyHotspotStillPresent(expected: EdgeHotspotInfo?): Boolean {
+        if (expected == null || !expected.available) return false
+        val cm = connectivity ?: return false
+        val nowMono = runCatching { SystemClock.elapsedRealtime() }.getOrDefault(System.nanoTime() / 1_000_000L)
+        if ((nowMono - lastHotspotScanMonoMs.get()) < HOTSPOT_RESCAN_INTERVAL_MS) {
+            return true
+        }
+        val live = detectActiveHotspot(cm)
+        lastHotspotScanMonoMs.set(nowMono)
+        return live == expected
+    }
+
+    private fun detectActiveHotspot(cm: ConnectivityManager): EdgeHotspotInfo? {
+        @Suppress("DEPRECATION")
+        val all = runCatching { cm.allNetworks }.getOrNull().orEmpty()
+        val staWifiInterfaces = LinkedHashSet<String>()
+        val vpnInterfaces = LinkedHashSet<String>()
+        for (net in all) {
+            val caps = runCatching { cm.getNetworkCapabilities(net) }.getOrNull() ?: continue
+            val iface = runCatching { cm.getLinkProperties(net)?.interfaceName }.getOrNull()?.trim()?.lowercase()
+                ?.takeIf { it.isNotEmpty() } ?: continue
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                vpnInterfaces.add(iface)
+            } else if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                staWifiInterfaces.add(iface)
+            }
+        }
+        val candidates = scanSystemHotspotCandidates()
+        return selectHotspotInfo(candidates, staWifiInterfaces = staWifiInterfaces, vpnInterfaces = vpnInterfaces)
     }
 
     /** Explicitly select one candidate field Wi-Fi/Ethernet network handle when multiple exist (#6706). */
     fun selectFieldNetworkHandle(handle: Long?) {
         val changed: Boolean
+        val toCancel = ArrayList<BoundAndroidNetwork>()
         synchronized(lock) {
             preferredNetworkHandle = handle
             val prevEpoch = currentEpoch
-            updateSelectionLocked()
+            updateSelectionLocked(forceHotspotScan = true, toCancel = toCancel)
             changed = prevEpoch != currentEpoch
         }
+        for (b in toCancel.distinct()) b.cancelAll()
         if (changed) onNetworkEpochChanged()
     }
 
@@ -304,13 +436,14 @@ class AndroidEdgeNetwork(
     }
 
     private fun computeNetworkEpoch(
-        network: Network,
+        network: Network?,
         caps: NetworkCapabilities?,
         links: LinkProperties?,
         wifiNetwork: Network? = null,
         wifiLinks: LinkProperties? = null,
+        hotspot: EdgeHotspotInfo? = null,
     ): String {
-        val transport = transportLabel(caps)
+        val transport = if (network != null) transportLabel(caps) else "hotspot"
         val iface = links?.interfaceName.orEmpty()
         val addrs = links?.linkAddresses
             ?.mapNotNull { la -> EdgeSsrfGuard.normalizeIp(la.address)?.let { "${it.ip}/${la.prefixLength}" } }
@@ -327,33 +460,44 @@ class AndroidEdgeNetwork(
         } else {
             ""
         }
-        val digest = EdgeCanonicalJson.sha256Hex("${network.networkHandle}|$transport|$iface|$addrs$wifiPart").take(16)
-        return "net:$transport:$digest"
+        return computeNetworkEpochFromParts(
+            networkHandle = network?.networkHandle ?: 0L,
+            transport = transport,
+            iface = iface,
+            addrs = addrs,
+            wifiPart = wifiPart,
+            hotspot = hotspot,
+        )
     }
 
     private class BoundAndroidNetwork(
         private val cm: ConnectivityManager,
-        private val network: Network,
+        private val network: Network?,
         private val wifiNetwork: Network?,
+        private val hotspotSnapshot: EdgeHotspotInfo?,
         override val networkEpoch: String?,
         private val permissionProvider: () -> String,
+        private val hotspotVerifier: () -> Boolean,
     ) : EdgeNetworkBinding {
         private val lost = AtomicBoolean(false)
         private val wifiLost = AtomicBoolean(wifiNetwork == null)
+        private val hotspotLost = AtomicBoolean(hotspotSnapshot == null || !hotspotSnapshot.available)
         private val vpnLockdownObserved = AtomicBoolean(false)
         private val cancelables = LinkedHashSet<() -> Unit>()
 
-        fun markLost() {
+        fun markLostFlagOnly() {
             lost.set(true)
-            cancelAll()
         }
 
-        fun markWifiLost() {
+        fun markWifiLostFlagOnly() {
             wifiLost.set(true)
-            cancelAll()
         }
 
-        private fun cancelAll() {
+        fun markHotspotLostFlagOnly() {
+            hotspotLost.set(true)
+        }
+
+        fun cancelAll() {
             val toCancel = synchronized(cancelables) {
                 cancelables.toList().also { cancelables.clear() }
             }
@@ -377,11 +521,13 @@ class AndroidEdgeNetwork(
             }
         }
 
-        /** Merge OS NetworkInterface IPs AND ConnectivityManager LinkProperties IPs so Android 11+ SELinux never hides local IPs (U2). */
+        /** Merge OS NetworkInterface IPs, ConnectivityManager LinkProperties IPs, AND hotspot local IPs (U2, #8515). */
         override fun localInterfaceIps(): Set<String> {
             val out = LinkedHashSet(EdgeSsrfGuard.collectLocalInterfaceIps())
-            runCatching { cm.getLinkProperties(network)?.linkAddresses }.getOrNull()?.forEach { la ->
-                EdgeSsrfGuard.normalizeIp(la.address)?.let { out.add(it.ip) }
+            network?.let { net ->
+                runCatching { cm.getLinkProperties(net)?.linkAddresses }.getOrNull()?.forEach { la ->
+                    EdgeSsrfGuard.normalizeIp(la.address)?.let { out.add(it.ip) }
+                }
             }
             @Suppress("DEPRECATION")
             runCatching { cm.allNetworks }.getOrNull()?.forEach { net ->
@@ -389,6 +535,8 @@ class AndroidEdgeNetwork(
                     EdgeSsrfGuard.normalizeIp(la.address)?.let { out.add(it.ip) }
                 }
             }
+            hotspotSnapshot?.ipv4?.let { EdgeSsrfGuard.normalizeIp(it)?.let { n -> out.add(n.ip) } }
+            hotspotSnapshot?.ipv6?.forEach { v6 -> EdgeSsrfGuard.normalizeIp(v6)?.let { n -> out.add(n.ip) } }
             return out
         }
 
@@ -441,14 +589,56 @@ class AndroidEdgeNetwork(
                 }
             }
 
-        private val networkIsVpn: Boolean = runCatching {
+        private val networkIsVpn: Boolean = network != null && runCatching {
             cm.getNetworkCapabilities(network)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
         }.getOrDefault(false)
 
-        override val socketFactory: SocketFactory = createNetworkBoundSocketFactory(network, detectLockdown = !networkIsVpn)
+        override val socketFactory: SocketFactory = if (network != null) {
+            createNetworkBoundSocketFactory(network, detectLockdown = !networkIsVpn)
+        } else {
+            object : SocketFactory() {
+                private fun fail(): Nothing =
+                    throw EdgeException(EdgeErrorCode.EDGE_WIFI_UNAVAILABLE, "no upstream network available on hotspot-only binding")
+                override fun createSocket(): Socket = fail()
+                override fun createSocket(host: String?, port: Int): Socket = fail()
+                override fun createSocket(host: String?, port: Int, localHost: InetAddress?, localPort: Int): Socket = fail()
+                override fun createSocket(host: InetAddress?, port: Int): Socket = fail()
+                override fun createSocket(address: InetAddress?, port: Int, localAddress: InetAddress?, localPort: Int): Socket = fail()
+            }
+        }
 
         override val wifiSocketFactory: SocketFactory? = wifiNetwork?.let { wn ->
             createNetworkBoundSocketFactory(wn, detectLockdown = true)
+        }
+
+        private val hotspotIpv4Factory: SocketFactory? = hotspotSnapshot?.let { hs ->
+            selectHotspotSourceIp(hs, family = 4)?.let { ip ->
+                createSourceIpBoundSocketFactory(ip) { isHotspotLost() }
+            }
+        }
+
+        private val hotspotIpv6Factory: SocketFactory? = hotspotSnapshot?.let { hs ->
+            selectHotspotSourceIp(hs, family = 6)?.let { ip ->
+                createSourceIpBoundSocketFactory(ip) { isHotspotLost() }
+            }
+        }
+
+        override val hotspotSocketFactory: SocketFactory? = hotspotIpv4Factory ?: hotspotIpv6Factory
+
+        override fun hotspotSocketFactoryForFamily(family: Int): SocketFactory? = when (family) {
+            4 -> hotspotIpv4Factory
+            6 -> hotspotIpv6Factory
+            else -> null
+        }
+
+        override fun createHotspotDatagramSocket(family: Int): DatagramSocket {
+            val hs = hotspotSnapshot
+            if (hs == null || isHotspotLost()) {
+                throw EdgeException(EdgeErrorCode.EDGE_WIFI_UNAVAILABLE, "hotspot interface unavailable")
+            }
+            val localIp = selectHotspotSourceIp(hs, family)
+                ?: throw EdgeException(EdgeErrorCode.EDGE_WIFI_UNAVAILABLE, "hotspot lacks matching IP family local address")
+            return createSourceIpBoundDatagramSocket(localIp) { isHotspotLost() }
         }
 
         override fun bindWifiDatagramSocket(socket: DatagramSocket) {
@@ -468,29 +658,58 @@ class AndroidEdgeNetwork(
         }
 
         override fun bindDatagramSocket(socket: DatagramSocket) {
-            if (isLost()) {
+            val net = network
+            if (isLost() || net == null) {
                 throw EdgeException(EdgeErrorCode.EDGE_STALE_EPOCH, "bound network lost before UDP bind")
             }
-            network.bindSocket(socket)
+            net.bindSocket(socket)
         }
 
         override fun resolveAll(hostname: String): List<InetAddress> {
+            val net = network ?: return emptyList()
             if (isLost()) return emptyList()
-            return network.getAllByName(hostname).toList()
+            return net.getAllByName(hostname).toList()
         }
 
         override fun isLost(): Boolean = lost.get()
 
         override fun isWifiLost(): Boolean = lost.get() || wifiLost.get()
 
+        override fun isHotspotLost(): Boolean {
+            if (lost.get() || hotspotLost.get() || hotspotSnapshot == null || !hotspotSnapshot.available) return true
+            if (!hotspotVerifier()) {
+                hotspotLost.set(true)
+                return true
+            }
+            return false
+        }
+
         override fun isVpnLockdown(): Boolean = vpnLockdownObserved.get()
 
         override fun networkTransport(): String {
-            val caps = runCatching { cm.getNetworkCapabilities(network) }.getOrNull()
+            val net = network ?: return "hotspot"
+            val caps = runCatching { cm.getNetworkCapabilities(net) }.getOrNull()
             return transportLabel(caps)
         }
 
         override fun localNetworkPermission(): String = permissionProvider()
+
+        override fun hotspotInfo(): EdgeHotspotInfo? =
+            if (isHotspotLost()) null else hotspotSnapshot
+
+        override fun systemDnsServers(): List<String> {
+            if (isLost()) return emptyList()
+            val raw = LinkedHashSet<String>()
+            network?.let { net ->
+                runCatching { cm.getLinkProperties(net)?.dnsServers }.getOrNull()
+                    ?.mapNotNull { it.hostAddress }
+                    ?.forEach(raw::add)
+            }
+            runCatching { cm.activeNetwork?.let { cm.getLinkProperties(it)?.dnsServers } }.getOrNull()
+                ?.mapNotNull { it.hostAddress }
+                ?.forEach(raw::add)
+            return filterSystemDnsServers(raw.toList(), localInterfaceIps())
+        }
 
         override fun wifiInfo(): EdgeWifiInfo? {
             val wn = wifiNetwork ?: return null
@@ -523,8 +742,8 @@ class AndroidEdgeNetwork(
         }
 
         override fun observeNetPath(): JsonObject {
-            val caps = runCatching { cm.getNetworkCapabilities(network) }.getOrNull()
-            val links = runCatching { cm.getLinkProperties(network) }.getOrNull()
+            val caps = network?.let { runCatching { cm.getNetworkCapabilities(it) }.getOrNull() }
+            val links = network?.let { runCatching { cm.getLinkProperties(it) }.getOrNull() }
             val hasVpn = detectVpnActive(cm, network)
             val ifaces = links?.linkAddresses?.mapNotNull { la ->
                 val norm = EdgeSsrfGuard.normalizeIp(la.address) ?: return@mapNotNull null
@@ -538,23 +757,43 @@ class AndroidEdgeNetwork(
             } ?: emptyList()
 
             val wifi = wifiInfo()
+            val hotspot = hotspotInfo()
 
             return buildJsonObject {
-                put("transport", JsonPrimitive(transportLabel(caps)))
-                put("metered", JsonPrimitive(caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) != true))
-                put("validated", JsonPrimitive(caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true))
+                put("transport", JsonPrimitive(if (network != null) transportLabel(caps) else "hotspot"))
+                put("metered", JsonPrimitive(network != null && caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) != true))
+                put("validated", JsonPrimitive(network != null && caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true))
                 put("hasVpn", JsonPrimitive(hasVpn))
                 put("networkEpoch", networkEpoch?.let { JsonPrimitive(it) } ?: JsonNull)
                 put("interfaces", JsonArray(ifaces))
                 put("observedAt", JsonPrimitive(System.currentTimeMillis()))
                 put("localNetworkPermission", JsonPrimitive(localNetworkPermission()))
                 put("wifi", wifi?.toJson() ?: JsonNull)
+                put("hotspot", hotspot?.toJson() ?: JsonNull)
             }
         }
     }
 
+    /** Pure, non-PII snapshot of one local OS network interface for deterministic hotspot selection tests. */
+    internal data class HotspotInterfaceCandidate(
+        val name: String,
+        val isUp: Boolean,
+        val isLoopback: Boolean,
+        val isPointToPoint: Boolean,
+        val ipv4Links: List<Pair<String, Int>>,
+        val ipv6Addrs: List<String>,
+    )
+
     companion object {
         const val PERMISSION_ACCESS_LOCAL_NETWORK = "android.permission.ACCESS_LOCAL_NETWORK"
+        private const val ACTION_WIFI_AP_STATE_CHANGED = "android.net.wifi.WIFI_AP_STATE_CHANGED"
+        private const val ACTION_TETHER_STATE_CHANGED = "android.net.conn.TETHER_STATE_CHANGED"
+        private const val HOTSPOT_RESCAN_INTERVAL_MS = 500L
+
+        private val EXCLUDED_INTERFACE_PREFIXES = listOf(
+            "tun", "tap", "wg", "ppp", "utun", "ipsec", "xfrm", "vti",
+            "lo", "rmnet", "ccmni", "clat", "v4-", "dummy", "sit", "p2p", "aware", "bt-",
+        )
 
         internal fun evaluateLocalNetworkPermission(
             sdkInt: Int,
@@ -570,6 +809,279 @@ class AndroidEdgeNetwork(
                 }
             }
             return "granted"
+        }
+
+        /**
+         * Pure runtime availability classifier for field capabilities (`#6783`, `#8485`):
+         * Wi-Fi, Ethernet, Cellular, AND active Hotspot are all field-capable (`AVAILABLE`, subject to Android 17+ permission).
+         * Only missing pinned interface, no active network, or VPN-only without hotspot report `UNAVAILABLE`.
+         */
+        internal fun evaluateFieldNetworkAvailability(
+            hasBinding: Boolean,
+            selectedMissing: Boolean,
+            isVpnOnly: Boolean,
+            hasWifiOrEthernet: Boolean,
+            hasCellular: Boolean,
+            hasHotspot: Boolean,
+            sdkInt: Int,
+            targetSdk: Int,
+            permissionGranted: Boolean,
+            permanentlyDenied: Boolean,
+        ): EdgeRuntimeAvailability {
+            if (selectedMissing) {
+                return EdgeRuntimeAvailability(EdgeRuntimeStatus.UNAVAILABLE.wire, reason = "selected_network_unavailable")
+            }
+            if (!hasBinding) {
+                return EdgeRuntimeAvailability(EdgeRuntimeStatus.UNAVAILABLE.wire, reason = "no_active_network")
+            }
+            if (isVpnOnly && !hasHotspot) {
+                return EdgeRuntimeAvailability(EdgeRuntimeStatus.UNAVAILABLE.wire, reason = "vpn_only_network")
+            }
+            val isFieldCapable = (!isVpnOnly && (hasWifiOrEthernet || hasCellular)) || hasHotspot
+            if (!isFieldCapable) {
+                return EdgeRuntimeAvailability(EdgeRuntimeStatus.UNAVAILABLE.wire, reason = "no_lan_network")
+            }
+            return EdgeCapabilities.evaluateLocalNetworkAvailability(
+                sdkInt = sdkInt,
+                targetSdk = targetSdk,
+                permissionGranted = permissionGranted,
+                permanentlyDenied = permanentlyDenied,
+                hasActiveNetwork = true,
+            )
+        }
+
+        /**
+         * Pure non-PII hotspot / tethering interface selector (`#8485`, `#8515`, `#8517`):
+         * - Accepts ONLY `ap*`, `swlan*`, `softap*`, `rndis*`, `usb*`, and non-STA `wlan*` (`name !in staWifiInterfaces`).
+         * - Rejects down, loopback, point-to-point, VPN (`tun*`/`wg*`/`ppp*`/`vpnInterfaces`), cellular, and any
+         *   interface lacking a valid private RFC-1918 IPv4 (`prefixLength in 1..30`) or IPv6 ULA address.
+         * - Excludes Fake-IP (`198.18.0.0/15`), CGNAT (`100.64.0.0/10`), loopback, link-local, and multicast.
+         * - ZERO PII (never SSID, BSSID, MAC, or client list).
+         */
+        internal fun selectHotspotInfo(
+            candidates: List<HotspotInterfaceCandidate>,
+            staWifiInterfaces: Set<String> = emptySet(),
+            vpnInterfaces: Set<String> = emptySet(),
+        ): EdgeHotspotInfo? {
+            val staLower = staWifiInterfaces.map { it.trim().lowercase() }.toSet()
+            val vpnLower = vpnInterfaces.map { it.trim().lowercase() }.toSet()
+
+            val matched = candidates.mapNotNull { cand ->
+                if (!cand.isUp || cand.isLoopback || cand.isPointToPoint) return@mapNotNull null
+                val rawName = cand.name.trim()
+                val lower = rawName.lowercase()
+                if (lower.isEmpty() || lower in vpnLower) return@mapNotNull null
+                if (EXCLUDED_INTERFACE_PREFIXES.any { lower.startsWith(it) }) return@mapNotNull null
+
+                val priority = when {
+                    lower.startsWith("ap") || lower.startsWith("swlan") || lower.startsWith("softap") -> 0
+                    lower.startsWith("rndis") || lower.startsWith("usb") -> 1
+                    lower.startsWith("wlan") && lower !in staLower -> 2
+                    else -> return@mapNotNull null
+                }
+
+                val chosenV4 = cand.ipv4Links.firstNotNullOfOrNull { (rawIp, prefix) ->
+                    if (prefix !in 1..30) return@firstNotNullOfOrNull null
+                    val norm = EdgeSsrfGuard.normalizeIp(rawIp)?.takeIf { it.family == 4 } ?: return@firstNotNullOfOrNull null
+                    if (EdgeSsrfGuard.isFakeIp(norm.ip) || EdgeSsrfGuard.isCgnat(norm.ip)) return@firstNotNullOfOrNull null
+                    if (!EdgeSsrfGuard.isPrivateRfc1918OrUla(norm.ip)) return@firstNotNullOfOrNull null
+                    norm.ip to prefix
+                }
+                val ipv4 = chosenV4?.first
+                val prefixLength = chosenV4?.second
+                val cidr = if (ipv4 != null && prefixLength != null) EdgeSsrfGuard.ipv4SubnetCidr(ipv4, prefixLength) else null
+
+                val cleanUlaV6 = cand.ipv6Addrs.mapNotNull { rawV6 ->
+                    val norm = EdgeSsrfGuard.normalizeIp(rawV6)?.takeIf { it.family == 6 } ?: return@mapNotNull null
+                    if (!EdgeSsrfGuard.isPrivateRfc1918OrUla(norm.ip)) return@mapNotNull null
+                    val groups = norm.ip.split(':').map { it.toInt(16) }.toIntArray()
+                    EdgeSsrfGuard.formatCanonicalIpv6(groups)
+                }.distinct().sorted()
+
+                if (ipv4 == null && cleanUlaV6.isEmpty()) return@mapNotNull null
+
+                Triple(
+                    priority,
+                    if (ipv4 != null) 0 else 1,
+                    EdgeHotspotInfo(
+                        available = true,
+                        interfaceName = rawName,
+                        ipv4 = ipv4,
+                        prefixLength = prefixLength,
+                        cidr = cidr,
+                        ipv6 = cleanUlaV6,
+                    ),
+                )
+            }
+
+            return matched
+                .sortedWith(compareBy<Triple<Int, Int, EdgeHotspotInfo>>({ it.first }, { it.second }, { it.third.interfaceName.orEmpty() }))
+                .firstOrNull()
+                ?.third
+        }
+
+        private fun scanSystemHotspotCandidates(): List<HotspotInterfaceCandidate> {
+            val out = ArrayList<HotspotInterfaceCandidate>()
+            val ifaces = runCatching { NetworkInterface.getNetworkInterfaces() }.getOrNull() ?: return out
+            while (ifaces.hasMoreElements()) {
+                val nif = ifaces.nextElement()
+                val up = runCatching { nif.isUp }.getOrDefault(false)
+                val loop = runCatching { nif.isLoopback }.getOrDefault(true)
+                val ptp = runCatching { nif.isPointToPoint }.getOrDefault(false)
+                val v4 = ArrayList<Pair<String, Int>>()
+                val v6 = ArrayList<String>()
+                runCatching { nif.interfaceAddresses }.getOrNull()?.forEach { ia ->
+                    val addr = ia.address ?: return@forEach
+                    val host = addr.hostAddress ?: return@forEach
+                    when (addr) {
+                        is Inet4Address -> v4.add(host to ia.networkPrefixLength.toInt())
+                        is Inet6Address -> v6.add(host)
+                    }
+                }
+                out.add(
+                    HotspotInterfaceCandidate(
+                        name = nif.name.orEmpty(),
+                        isUp = up,
+                        isLoopback = loop,
+                        isPointToPoint = ptp,
+                        ipv4Links = v4,
+                        ipv6Addrs = v6,
+                    ),
+                )
+            }
+            return out
+        }
+
+        internal fun selectHotspotSourceIp(hotspot: EdgeHotspotInfo, family: Int): String? = when (family) {
+            4 -> hotspot.ipv4?.takeIf { it.isNotBlank() }
+            6 -> hotspot.ipv6.firstOrNull { it.isNotBlank() }
+            else -> null
+        }
+
+        /**
+         * Create a hotspot TCP [SocketFactory] that explicitly calls `sock.bind(InetSocketAddress(localAddr, 0))` on
+         * `Socket(Proxy.NO_PROXY)` and FAILS CLOSED with `EDGE_WIFI_UNAVAILABLE` if lost or bind fails (`#8517` ①).
+         * NEVER falls back to default/cellular routing or `wifiNetwork`.
+         */
+        internal fun createSourceIpBoundSocketFactory(
+            localIp: String,
+            isLostCheck: () -> Boolean,
+        ): SocketFactory {
+            val localAddr = InetAddress.getByName(localIp)
+            return object : SocketFactory() {
+                override fun createSocket(): Socket {
+                    if (isLostCheck()) {
+                        throw EdgeException(EdgeErrorCode.EDGE_WIFI_UNAVAILABLE, "hotspot interface lost")
+                    }
+                    val sock = Socket(Proxy.NO_PROXY)
+                    try {
+                        sock.bind(InetSocketAddress(localAddr, 0))
+                        return sock
+                    } catch (e: Throwable) {
+                        runCatching { sock.close() }
+                        throw EdgeException(
+                            EdgeErrorCode.EDGE_WIFI_UNAVAILABLE,
+                            "hotspot local IP bind failed: ${e.javaClass.simpleName}",
+                        )
+                    }
+                }
+
+                override fun createSocket(host: String?, port: Int): Socket =
+                    createConnected(InetAddress.getByName(host), port)
+
+                override fun createSocket(host: String?, port: Int, localHost: InetAddress?, localPort: Int): Socket =
+                    throw EdgeException(EdgeErrorCode.EDGE_WIFI_UNAVAILABLE, "custom local bind is disallowed on hotspot socket")
+
+                override fun createSocket(host: InetAddress?, port: Int): Socket =
+                    createConnected(host, port)
+
+                override fun createSocket(address: InetAddress?, port: Int, localAddress: InetAddress?, localPort: Int): Socket =
+                    throw EdgeException(EdgeErrorCode.EDGE_WIFI_UNAVAILABLE, "custom local bind is disallowed on hotspot socket")
+
+                private fun createConnected(address: InetAddress?, port: Int): Socket {
+                    val sock = createSocket()
+                    try {
+                        sock.connect(InetSocketAddress(address, port))
+                        return sock
+                    } catch (e: Throwable) {
+                        runCatching { sock.close() }
+                        throw e
+                    }
+                }
+            }
+        }
+
+        /**
+         * Create an unbound `DatagramSocket(null)` and explicitly bind it to [localIp] on an ephemeral port;
+         * fails closed with `EDGE_WIFI_UNAVAILABLE` on loss or bind failure (NEVER falls back to default/cellular).
+         */
+        internal fun createSourceIpBoundDatagramSocket(
+            localIp: String,
+            isLostCheck: () -> Boolean,
+        ): DatagramSocket {
+            if (isLostCheck()) {
+                throw EdgeException(EdgeErrorCode.EDGE_WIFI_UNAVAILABLE, "hotspot interface lost")
+            }
+            val localAddr = InetAddress.getByName(localIp)
+            val sock = DatagramSocket(null)
+            try {
+                sock.bind(InetSocketAddress(localAddr, 0))
+                return sock
+            } catch (e: Throwable) {
+                runCatching { sock.close() }
+                throw EdgeException(
+                    EdgeErrorCode.EDGE_WIFI_UNAVAILABLE,
+                    "hotspot UDP local IP bind failed: ${e.javaClass.simpleName}",
+                )
+            }
+        }
+
+        /**
+         * Filter system DNS servers for `mobile.net.dns` fallback (`#8485`, `#8515`, `#8517` ③):
+         * strictly strips loopback, link-local/cloud metadata, CGNAT (`100.64.0.0/10`), Fake-IP (`198.18.0.0/15`),
+         * unspecified, multicast, reserved, and own interface IPs.
+         */
+        internal fun filterSystemDnsServers(
+            rawDnsServers: List<String>,
+            localIps: Set<String> = emptySet(),
+        ): List<String> {
+            val out = LinkedHashSet<String>()
+            for (raw in rawDnsServers) {
+                val trimmed = raw.trim()
+                if (trimmed.isEmpty() || '%' in trimmed || EdgeSsrfGuard.hasAmbiguousIpSpelling(trimmed)) continue
+                val norm = EdgeSsrfGuard.normalizeIp(trimmed) ?: continue
+                if (':' in trimmed && norm.family != 6) continue
+                if (EdgeSsrfGuard.isFakeIp(norm.ip) || EdgeSsrfGuard.isCgnat(norm.ip)) continue
+                if (norm.ip in localIps) continue
+                if (EdgeSsrfGuard.classifyIp(norm.ip, localIps) == EdgeSsrfGuard.IpClass.FORBIDDEN) continue
+                val canonical = if (norm.family == 6) {
+                    EdgeSsrfGuard.formatCanonicalIpv6(norm.ip.split(':').map { it.toInt(16) }.toIntArray())
+                } else {
+                    norm.ip
+                }
+                out.add(canonical)
+            }
+            return out.toList()
+        }
+
+        /** Pure deterministic `networkEpoch` builder including hotspot state so hotspot on/off/subnet changes rotate epoch (`#8515`). */
+        internal fun computeNetworkEpochFromParts(
+            networkHandle: Long,
+            transport: String,
+            iface: String,
+            addrs: String,
+            wifiPart: String = "",
+            hotspot: EdgeHotspotInfo? = null,
+        ): String {
+            val hotspotPart = if (hotspot != null && hotspot.available) {
+                val v4 = hotspot.ipv4?.let { "$it/${hotspot.prefixLength ?: 0}" }.orEmpty()
+                val v6 = hotspot.ipv6.sorted().joinToString(",")
+                "|hotspot:${hotspot.interfaceName.orEmpty()}:$v4:$v6"
+            } else {
+                ""
+            }
+            val digest = EdgeCanonicalJson.sha256Hex("$networkHandle|$transport|$iface|$addrs$wifiPart$hotspotPart").take(16)
+            return "net:$transport:$digest"
         }
 
         /**
@@ -648,8 +1160,8 @@ class AndroidEdgeNetwork(
             )
         }
 
-        private fun detectVpnActive(cm: ConnectivityManager, currentNet: Network): Boolean {
-            val curCaps = runCatching { cm.getNetworkCapabilities(currentNet) }.getOrNull()
+        private fun detectVpnActive(cm: ConnectivityManager, currentNet: Network?): Boolean {
+            val curCaps = currentNet?.let { runCatching { cm.getNetworkCapabilities(it) }.getOrNull() }
             if (curCaps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true) return true
             val activeCaps = runCatching { cm.activeNetwork?.let { cm.getNetworkCapabilities(it) } }.getOrNull()
             if (activeCaps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true) return true

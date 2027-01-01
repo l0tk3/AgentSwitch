@@ -84,6 +84,7 @@ object EdgeCapabilities {
                         put("observedAt", buildJsonObject { put("type", JsonPrimitive("number")) })
                         put("localNetworkPermission", buildJsonObject { put("type", JsonPrimitive("string")) })
                         put("wifi", buildJsonObject { put("type", JsonArray(listOf(JsonPrimitive("object"), JsonPrimitive("null")))) })
+                        put("hotspot", buildJsonObject { put("type", JsonArray(listOf(JsonPrimitive("object"), JsonPrimitive("null")))) })
                     },
                 )
             },

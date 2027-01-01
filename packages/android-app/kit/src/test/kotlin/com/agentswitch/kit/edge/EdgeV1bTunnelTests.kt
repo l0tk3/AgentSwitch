@@ -1967,6 +1967,177 @@ class EdgeV1bTunnelTests {
         }
     }
 
+    @Test
+    fun hotspotTunnelLanOnlyAndLanAndPublicAclRoutingAndInstantRevocation() = runBlocking {
+        val echoServer = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
+        val echoRunning = AtomicBoolean(true)
+        val echoThread = Thread {
+            while (echoRunning.get()) {
+                val sock = runCatching { echoServer.accept() }.getOrNull() ?: break
+                Thread {
+                    runCatching {
+                        sock.use { s ->
+                            val buf = ByteArray(1024)
+                            val n = s.getInputStream().read(buf)
+                            if (n > 0) {
+                                s.getOutputStream().write(buf, 0, n)
+                                s.getOutputStream().flush()
+                            }
+                        }
+                    }
+                }.apply { isDaemon = true; start() }
+            }
+        }.apply { isDaemon = true; start() }
+
+        class VirtualRedirectFactory(private val targetIp: String, private val redirectPort: Int) : SocketFactory() {
+            val dialed = CopyOnWriteArrayList<String>()
+            override fun createSocket(): Socket = object : Socket(java.net.Proxy.NO_PROXY) {
+                private var virtualAddr: InetAddress? = null
+                private var virtualPort: Int = -1
+                override fun connect(endpoint: java.net.SocketAddress?, timeout: Int) {
+                    val isa = endpoint as java.net.InetSocketAddress
+                    val ip = EdgeSsrfGuard.normalizeIp(isa.address)?.ip ?: isa.address.hostAddress.orEmpty()
+                    dialed.add("$ip:${isa.port}")
+                    if (ip == targetIp) {
+                        virtualAddr = isa.address
+                        virtualPort = isa.port
+                        super.connect(java.net.InetSocketAddress(InetAddress.getByName("127.0.0.1"), redirectPort), timeout)
+                    } else {
+                        throw java.net.ConnectException("refused: $ip")
+                    }
+                }
+                override fun getInetAddress(): InetAddress? = virtualAddr ?: super.getInetAddress()
+                override fun getPort(): Int = if (virtualPort > 0) virtualPort else super.getPort()
+            }
+            override fun createSocket(host: String?, port: Int) = error("unused")
+            override fun createSocket(host: String?, port: Int, localHost: InetAddress?, localPort: Int) = error("unused")
+            override fun createSocket(host: InetAddress?, port: Int) = error("unused")
+            override fun createSocket(address: InetAddress?, port: Int, localAddress: InetAddress?, localPort: Int) = error("unused")
+        }
+
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val clock = FakeBootClock(50_000L)
+        val hotspotFactory = VirtualRedirectFactory("192.168.43.20", echoServer.localPort)
+        val defaultFactory = VirtualRedirectFactory("1.1.1.1", echoServer.localPort)
+        val hotspotDropped = AtomicBoolean(false)
+        val curEpoch = java.util.concurrent.atomic.AtomicReference("net:cellular:hs-t1")
+
+        val binding = object : EdgeNetworkBinding {
+            override val networkEpoch: String? get() = curEpoch.get()
+            override val socketFactory: SocketFactory get() = defaultFactory
+            override val wifiSocketFactory: SocketFactory? = null
+            override val hotspotSocketFactory: SocketFactory? get() = if (hotspotDropped.get()) null else hotspotFactory
+            override fun resolveAll(hostname: String): List<InetAddress> = emptyList()
+            override fun isLost(): Boolean = false
+            override fun isWifiLost(): Boolean = true
+            override fun isHotspotLost(): Boolean = hotspotDropped.get()
+            override fun networkTransport(): String = "cellular"
+            override fun localNetworkPermission(): String = "granted"
+            override fun localInterfaceIps(): Set<String> = emptySet() // Hotspot gateway IP must still be auto-blocked!
+            override fun observeNetPath(): JsonObject = buildJsonObject {}
+            override fun wifiInfo(): EdgeWifiInfo? = null
+            override fun hotspotInfo(): EdgeHotspotInfo? = if (hotspotDropped.get()) {
+                null
+            } else {
+                EdgeHotspotInfo(
+                    available = true,
+                    interfaceName = "ap0",
+                    ipv4 = "192.168.43.1",
+                    prefixLength = 24,
+                    cidr = "192.168.43.0/24",
+                )
+            }
+        }
+
+        val wsConnector = FakeWsConnector()
+        val http = FakeTunnelHttpTransport(echoEgressMode = true)
+        val api = makeApi(http)
+        val manager = EdgeTunnelManager(
+            scope = scope,
+            networkProvider = { binding },
+            bootMonoMs = clock::now,
+            wsConnector = wsConnector,
+            watchdogIntervalMs = 50L,
+        )
+        manager.onGateChanged(EdgeGateState(enabled = true, isForeground = true, isDeviceUnlocked = true, isAppUnlocked = true))
+        manager.updateAllowPublicEgress(true)
+
+        try {
+            // 1) Hotspot dnsServer pointing to own gateway IP or broadcast MUST be denied immediately with edge_ssrf_blocked
+            manager.onTunnelOpenRequested(api, "fp", "pe-1", sampleRequest("hs-bad-gw", "net:cellular:hs-t1", dnsServer = "192.168.43.1"))
+            manager.onTunnelOpenRequested(api, "fp", "pe-1", sampleRequest("hs-bad-bc", "net:cellular:hs-t1", dnsServer = "192.168.43.255"))
+            waitUntil { http.acceptCalls.size >= 2 }
+            assertEquals("edge_ssrf_blocked", http.acceptCalls[0].second["errorCode"]!!.jsonPrimitive.content)
+            assertEquals("edge_ssrf_blocked", http.acceptCalls[1].second["errorCode"]!!.jsonPrimitive.content)
+
+            // 2) Hotspot LAN_ONLY tunnel: enters PENDING_APPROVAL with hotspot CIDR & isHotspotLan = true
+            manager.onTunnelOpenRequested(api, "fp", "pe-1", sampleRequest("hs-lan", "net:cellular:hs-t1"))
+            val pendingLan = assertNotNull(manager.snapshot().pendingApproval)
+            assertEquals("192.168.43.0/24", pendingLan.allowedSubnet)
+            assertEquals(EdgeTunnelEgressMode.LAN_ONLY, pendingLan.egressMode)
+            assertTrue(pendingLan.isHotspotLan)
+            assertTrue(pendingLan.canOptIntoPublicEgress)
+
+            assertTrue(manager.approveTunnel("hs-lan", allowPublicEgress = false))
+            waitUntil { wsConnector.connectCount.get() == 1 }
+            val wsLan = wsConnector.openLast()
+            waitUntil { manager.snapshot().activeTunnels.any { it.tunnelId == "hs-lan" && it.state == EdgeTunnelState.ACTIVE } }
+
+            // 2a) Allowed hotspot downstream device dials strictly through hotspotSocketFactory!
+            wsLan.deliverFromServer(EdgeTunnelCodec.encodeOpen(1L, EdgeTunnelOpenPayload("192.168.43.20", echoServer.localPort, "ipv4")))
+            val f1 = wsLan.awaitFrame(1L)
+            assertIs<EdgeTunnelCodec.Frame.OpenOk>(f1, "expected OpenOk for hotspot stream, got $f1 (dialed=${hotspotFactory.dialed})")
+            assertEquals(listOf("192.168.43.20:${echoServer.localPort}"), hotspotFactory.dialed.toList())
+            assertTrue(defaultFactory.dialed.isEmpty(), "LAN_ONLY hotspot stream must never dial default/cellular factory")
+
+            // 2b) Own hotspot gateway, broadcast, network, out-of-subnet private, CGNAT, Fake-IP, and public all get ACL_DENIED
+            val deniedHosts = listOf(
+                "192.168.43.1",
+                "192.168.43.255",
+                "192.168.43.0",
+                "192.168.1.10",
+                "100.64.0.1",
+                "198.18.0.1",
+                "169.254.169.254",
+                "1.1.1.1",
+            )
+            deniedHosts.forEachIndexed { idx, host ->
+                val sid = 2L + idx
+                wsLan.deliverFromServer(EdgeTunnelCodec.encodeOpen(sid, EdgeTunnelOpenPayload(host, 80, "ipv4")))
+                val errFrame = assertIs<EdgeTunnelCodec.Frame.OpenErr>(wsLan.awaitFrame(sid))
+                assertEquals(EdgeTunnelOpenErrorCode.ACL_DENIED.wire, errFrame.payload.code, "expected acl_denied for $host")
+            }
+
+            // 3) Second concurrent hotspot tunnel approved as LAN_AND_PUBLIC: routes hotspot to hotspotFactory and 1.1.1.1 to defaultFactory!
+            manager.onTunnelOpenRequested(api, "fp", "pe-1", sampleRequest("hs-dual", "net:cellular:hs-t1"))
+            val pendingDual = assertNotNull(manager.snapshot().pendingApproval)
+            assertTrue(manager.approveTunnel("hs-dual", allowPublicEgress = true, expectedPublicEgressEpoch = pendingDual.publicEgressEpoch))
+            waitUntil { wsConnector.connectCount.get() == 2 }
+            val wsDual = wsConnector.openLast()
+            waitUntil { manager.snapshot().activeTunnels.count { it.state == EdgeTunnelState.ACTIVE } == 2 }
+
+            wsDual.deliverFromServer(EdgeTunnelCodec.encodeOpen(1L, EdgeTunnelOpenPayload("1.1.1.1", echoServer.localPort, "ipv4")))
+            assertIs<EdgeTunnelCodec.Frame.OpenOk>(wsDual.awaitFrame(1L))
+            assertEquals(listOf("1.1.1.1:${echoServer.localPort}"), defaultFactory.dialed.toList())
+
+            // Turning public egress master switch OFF immediately revokes hs-dual (LAN_AND_PUBLIC) while keeping hs-lan (LAN_ONLY) alive!
+            manager.updateAllowPublicEgress(false)
+            assertEquals(listOf("hs-lan"), manager.snapshot().activeTunnels.map { it.tunnelId })
+
+            // Turning hotspot OFF immediately revokes hs-lan!
+            hotspotDropped.set(true)
+            curEpoch.set("net:cellular:no-hs")
+            manager.onNetworkChanged()
+            assertTrue(manager.snapshot().activeTunnels.isEmpty(), "disabling hotspot must immediately revoke hotspot LAN tunnel")
+        } finally {
+            manager.closeAll("test_done", notifyServer = false)
+            echoRunning.set(false)
+            echoServer.close()
+            echoThread.interrupt()
+            scope.cancel()
+        }
+    }
+
     // =========================================================================
     // Test Helpers & Fakes
     // =========================================================================

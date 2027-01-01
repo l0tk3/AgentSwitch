@@ -256,6 +256,43 @@ object EdgeSsrfGuard {
         return inCidr4(ipv4ToLong(norm.ip), "198.18.0.0", 15)
     }
 
+    /** True for Carrier-Grade NAT (`100.64.0.0/10`, RFC 6598). */
+    fun isCgnat(rawIp: String): Boolean {
+        val norm = normalizeIp(rawIp) ?: return false
+        if (norm.family != 4) return false
+        return inCidr4(ipv4ToLong(norm.ip), "100.64.0.0", 10)
+    }
+
+    /**
+     * True if [targetIp] is strictly inside the actual private RFC-1918 IPv4 subnet (`lanIpv4/lanPrefixLength`)
+     * or `/64` IPv6 ULA prefix (`lanIpv6s`), excluding the interface's own IP, network address, directed broadcast,
+     * subnet-router anycast, and Fake-IP.
+     */
+    fun isInActualPrivateSubnet(
+        targetIp: String,
+        lanIpv4: String?,
+        lanPrefixLength: Int?,
+        lanIpv6s: List<String>,
+    ): Boolean {
+        val target = normalizeIp(targetIp) ?: return false
+        if (target.family == 4) {
+            if (lanIpv4 == null || lanPrefixLength == null || lanPrefixLength !in 1..30) return false
+            val lanNorm = normalizeIp(lanIpv4)?.takeIf { it.family == 4 } ?: return false
+            if (!isPrivateRfc1918OrUla(lanNorm.ip) || isFakeIp(lanNorm.ip)) return false
+            if (!isPrivateRfc1918OrUla(target.ip) || isFakeIp(target.ip)) return false
+            val lanLong = ipv4ToLong(lanNorm.ip)
+            val targetLong = ipv4ToLong(target.ip)
+            if (targetLong == lanLong) return false
+            val mask = (0xffffffffL shl (32 - lanPrefixLength)) and 0xffffffffL
+            val net = lanLong and mask
+            val bcast = net or (mask.inv() and 0xffffffffL)
+            if ((targetLong and mask) != net) return false
+            if (targetLong == net || targetLong == bcast) return false
+            return true
+        }
+        return isInEffectiveScanSubnet(targetIp, null, null, lanIpv6s)
+    }
+
     /** True for RFC-1918 IPv4 (`10/8`, `172.16/12`, `192.168/16`) or IPv6 ULA (`fc00::/7`, excluding AWS IMDS). */
     fun isPrivateRfc1918OrUla(rawIp: String): Boolean {
         val norm = normalizeIp(rawIp) ?: return false

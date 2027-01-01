@@ -721,7 +721,7 @@ class EdgeActivityPillController(
             errorCode == EdgeErrorCode.EDGE_PERMISSION_DENIED.wire -> "权限"
             errorCode == EdgeErrorCode.EDGE_VPN_LOCKDOWN.wire -> "VPN"
             errorCode == EdgeErrorCode.EDGE_WITHHELD.wire -> "脱敏"
-            errorCode == EdgeErrorCode.EDGE_WIFI_UNAVAILABLE.wire -> "无Wi-Fi"
+            errorCode == EdgeErrorCode.EDGE_WIFI_UNAVAILABLE.wire -> "无局域网"
             errorCode == EdgeErrorCode.EDGE_DENIED.wire ||
                 errorCode == EdgeErrorCode.EDGE_DISABLED.wire ||
                 errorCode == EdgeErrorCode.APPROVAL_UNAVAILABLE.wire -> "策略"

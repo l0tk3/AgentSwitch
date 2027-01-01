@@ -182,11 +182,11 @@ internal fun EdgeSettingsPage(
         }
 
         FormSection(
-            "Jump Tunnel Egress",
-            footer = "默认关闭（仅限当前 Wi-Fi 局域网段）。开启后可在每次前台授权时放行蜂窝或公网出口；始终拦截回环、本机 IP、云元数据、Fake-IP 与配对控制口。",
+            "Cellular & Public Network",
+            footer = "默认关闭（局域网探测与跳板隧道仅限当前 Wi-Fi 或个人热点局域网段）。开启后允许蜂窝/公网批量探测（单批≤32）及每次前台授权的公网跳板出口；始终拦截回环、本机 IP、云元数据、CGNAT、Fake-IP 与配对控制口。",
         ) {
             ToggleRow(
-                label = "允许跳板隧道访问公网 / 蜂窝网络",
+                label = "允许公网 / 蜂窝网络（探测与跳板隧道）",
                 checked = edge.allowPublicTunnelEgress,
                 first = true,
             ) { on ->
@@ -854,7 +854,7 @@ fun EdgeTunnelApprovalSheet(
                     monospace = true,
                 )
                 tunnel.dnsServer?.let { dns ->
-                    DetailField("Wi-Fi DNS Server", dns, monospace = true)
+                    DetailField(if (tunnel.isHotspotLan) "Hotspot DNS Server" else "Wi-Fi DNS Server", dns, monospace = true)
                 }
                 DetailField("Duration Limit", formatSeconds(tunnel.ttlSec), monospace = true)
                 DetailField("Idle Timeout", formatSeconds(tunnel.idleTimeoutSec), monospace = true)
@@ -1137,28 +1137,53 @@ internal fun tunnelApprovalCopy(
         )
     }
 
-    val subnet = tunnel.allowedSubnet ?: "当前 Wi-Fi 局域网"
+    val isHotspot = tunnel.isHotspotLan
+    val subnet = tunnel.allowedSubnet ?: if (isHotspot) "当前个人热点局域网" else "当前 Wi-Fi 局域网"
     val includesPublic = allowPublicChecked && tunnel.canOptIntoPublicEgress
     return if (includesPublic) {
-        TunnelApprovalCopy(
-            badge = if (classic) "Wi-Fi 局域网 + 公网出口" else "[WI-FI 局域网 + 公网出口]",
-            headline = "$requesterShort 请求访问 $subnet 并同时放行公网出口，最长 $ttlText。",
-            costNotice = "已勾选本次放行公网出口：如当前 Wi-Fi 为个人热点或计费网络可能产生流量费用；仍严格拦截非当前子网私网、回环、云元数据与 Fake-IP。",
-            scopeDetail = "$subnet + 公网出口",
-            stopInstruction = stopLine,
-            pinnedSummary = "本次范围：$subnet + 公网出口（可能计费）· 最长 $ttlText · 顶栏可随时停止",
-            includesPublic = true,
-        )
+        if (isHotspot) {
+            TunnelApprovalCopy(
+                badge = if (classic) "热点局域网 + 公网出口" else "[热点局域网 + 公网出口]",
+                headline = "$requesterShort 请求访问个人热点 $subnet 并同时放行公网出口，最长 $ttlText。",
+                costNotice = "已勾选本次放行公网出口：经个人热点与移动网络可能产生流量费用；仍严格拦截非当前子网私网、本机热点网关、回环、云元数据与 Fake-IP。",
+                scopeDetail = "$subnet + 公网出口",
+                stopInstruction = stopLine,
+                pinnedSummary = "本次范围：$subnet + 公网出口（可能计费）· 最长 $ttlText · 顶栏可随时停止",
+                includesPublic = true,
+            )
+        } else {
+            TunnelApprovalCopy(
+                badge = if (classic) "Wi-Fi 局域网 + 公网出口" else "[WI-FI 局域网 + 公网出口]",
+                headline = "$requesterShort 请求访问 $subnet 并同时放行公网出口，最长 $ttlText。",
+                costNotice = "已勾选本次放行公网出口：如当前 Wi-Fi 为个人热点或计费网络可能产生流量费用；仍严格拦截非当前子网私网、回环、云元数据与 Fake-IP。",
+                scopeDetail = "$subnet + 公网出口",
+                stopInstruction = stopLine,
+                pinnedSummary = "本次范围：$subnet + 公网出口（可能计费）· 最长 $ttlText · 顶栏可随时停止",
+                includesPublic = true,
+            )
+        }
     } else {
-        TunnelApprovalCopy(
-            badge = if (classic) "Temporary Wi-Fi Jump Tunnel" else "[JUMP TUNNEL REQUEST]",
-            headline = "$requesterShort 请求仅访问当前 Wi-Fi 局域网 $subnet（不含公网），最长 $ttlText。",
-            costNotice = null,
-            scopeDetail = "$subnet（仅当前 Wi-Fi 局域网，不含公网）",
-            stopInstruction = stopLine,
-            pinnedSummary = "本次范围：仅局域网 $subnet（不含公网）· 最长 $ttlText · 顶栏可随时停止",
-            includesPublic = false,
-        )
+        if (isHotspot) {
+            TunnelApprovalCopy(
+                badge = if (classic) "Temporary Hotspot Jump Tunnel" else "[HOTSPOT TUNNEL REQUEST]",
+                headline = "$requesterShort 请求仅访问当前个人热点局域网 $subnet（不含公网），最长 $ttlText。",
+                costNotice = null,
+                scopeDetail = "$subnet（仅当前个人热点局域网，不含公网）",
+                stopInstruction = stopLine,
+                pinnedSummary = "本次范围：仅热点局域网 $subnet（不含公网）· 最长 $ttlText · 顶栏可随时停止",
+                includesPublic = false,
+            )
+        } else {
+            TunnelApprovalCopy(
+                badge = if (classic) "Temporary Wi-Fi Jump Tunnel" else "[JUMP TUNNEL REQUEST]",
+                headline = "$requesterShort 请求仅访问当前 Wi-Fi 局域网 $subnet（不含公网），最长 $ttlText。",
+                costNotice = null,
+                scopeDetail = "$subnet（仅当前 Wi-Fi 局域网，不含公网）",
+                stopInstruction = stopLine,
+                pinnedSummary = "本次范围：仅局域网 $subnet（不含公网）· 最长 $ttlText · 顶栏可随时停止",
+                includesPublic = false,
+            )
+        }
     }
 }
 

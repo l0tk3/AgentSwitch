@@ -358,6 +358,7 @@ class AndroidEdgeController(
             resetActivityLog()
             tunnelManager.closeAll(reason, notifyServer = false)
         },
+        allowPublicEgressProvider = { allowPublicTunnelEgress },
         onActivityEvent = { event ->
             val curFp = activeNodeFingerprint?.let(EdgeNodeAllowList::normalizeFingerprint)
             val curEpoch = snapshot.pairingEpoch

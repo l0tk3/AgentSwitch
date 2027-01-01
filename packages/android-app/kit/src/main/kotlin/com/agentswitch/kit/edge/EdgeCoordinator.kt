@@ -94,6 +94,7 @@ class EdgeCoordinator(
     private val deviceInfoProvider: () -> EdgeDeviceInfo? = { null },
     private val onTunnelStreamEvent: (suspend (AgentSwitchAPI, EdgePartitionKey, EdgeStreamEvent) -> Unit)? = null,
     private val onTunnelSessionInvalidated: ((String) -> Unit)? = null,
+    private val allowPublicEgressProvider: () -> Boolean = { false },
     private val onActivityEvent: (EdgeActivityEvent) -> Unit = {},
     private val onStateChanged: (EdgeUiSnapshot) -> Unit = {},
 ) {
@@ -3216,6 +3217,7 @@ class EdgeCoordinator(
                             nowMs = nowMs,
                             ioDispatcher = ioDispatcher,
                             customTls = customTls,
+                            allowPublicTargets = allowPublicEgressProvider(),
                         )
                         batchRes to null
                     }

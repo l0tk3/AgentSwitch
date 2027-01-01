@@ -163,6 +163,7 @@ data class EdgeTunnelUiItem(
     val approvalRemainingMs: Long,
     val expiresAt: Long,
     val keepAliveInBackground: Boolean = false,
+    val isHotspotLan: Boolean = false,
 )
 
 data class EdgeTunnelSnapshot(
