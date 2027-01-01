@@ -73,16 +73,13 @@ internal data class EdgePillCopy(
     val trailing: String,
 )
 
+@Suppress("UNUSED_PARAMETER")
 internal fun edgeActivityPillCopy(
     state: EdgeActivityPillState,
     nowMs: Long,
-    classic: Boolean,
+    classic: Boolean = true,
 ): EdgePillCopy {
-    val badge = if (state.batchCount > 1) {
-        if (classic) "+${state.batchCount}" else "×${state.batchCount}"
-    } else {
-        null
-    }
+    val badge = if (state.batchCount > 1) "×${state.batchCount}" else null
     return when (state.phase) {
         EdgePillPhase.RUNNING -> {
             val elapsedMs = (nowMs - state.startedAtMs).coerceAtLeast(0L)
@@ -103,12 +100,22 @@ internal fun edgeActivityPillCopy(
             )
         }
         EdgePillPhase.BLOCKED -> {
-            EdgePillCopy(
-                lead = "已拦截",
-                capability = state.capabilityShort,
-                badge = badge,
-                trailing = state.blockTag ?: "策略",
-            )
+            val durText = state.durationMs?.let { EdgeActivityPillController.formatDuration(it) }.orEmpty()
+            if (state.isFailure) {
+                EdgePillCopy(
+                    lead = "调用失败",
+                    capability = state.capabilityShort,
+                    badge = badge,
+                    trailing = state.blockTag?.takeIf { it != "失败" } ?: durText,
+                )
+            } else {
+                EdgePillCopy(
+                    lead = "已拦截",
+                    capability = state.capabilityShort,
+                    badge = badge,
+                    trailing = state.blockTag ?: "策略",
+                )
+            }
         }
     }
 }
@@ -152,7 +159,7 @@ fun EdgeActivityPill(
                 delay(100L)
             }
         }
-        val copy = edgeActivityPillCopy(current, nowMs = nowMs, classic = classic)
+        val copy = edgeActivityPillCopy(current, nowMs = nowMs)
 
         val accentColor = when (current.phase) {
             EdgePillPhase.RUNNING -> Theme.busy

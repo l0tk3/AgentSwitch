@@ -3081,6 +3081,8 @@ class EdgeCoordinator(
                         outcome = outcome,
                         errorCode = errorCode,
                         atMs = nowMs(),
+                        nodeFingerprint = key.nodeFingerprint,
+                        pairingEpoch = key.pairingEpoch,
                     ),
                 )
             }
@@ -3091,6 +3093,8 @@ class EdgeCoordinator(
                     jobId = job.jobId,
                     capabilityId = job.capabilityId,
                     atMs = nowMs(),
+                    nodeFingerprint = key.nodeFingerprint,
+                    pairingEpoch = key.pairingEpoch,
                 ),
             )
         }
@@ -3311,7 +3315,7 @@ class EdgeCoordinator(
                         )
                     }
                 } else if ((pinned.autoApproved || job.capabilityId in EdgeCapabilities.NON_GRANTABLE_CAPABILITIES) && gateGeneration.get() != pinned.gateGeneration) {
-                    emitActivityFinished(EdgeActivityOutcome.BLOCKED, EdgeErrorCode.EDGE_DENIED.wire)
+                    emitActivityFinished(EdgeActivityOutcome.CANCELED, EdgeErrorCode.EDGE_DENIED.wire)
                     withContext(NonCancellable) {
                         submitAndPersistResult(
                             api,
@@ -3751,7 +3755,7 @@ class EdgeCoordinator(
                             true
                         }
                         if (!canSend) return
-                        suspend fun cleanupLocalPendingAfterPreProbeDeny(markTerminal: Boolean) {
+                        suspend fun cleanupLocalPendingAfterPreProbeDeny(markTerminal: Boolean): Boolean {
                             val cleaned = withContext(NonCancellable) {
                                 mutex.withLock {
                                     if (nodePurgeCount(key.nodeFingerprint) != myPurgeGen) return@withLock false
@@ -3759,7 +3763,8 @@ class EdgeCoordinator(
                                     if (latest.corrupted) return@withLock false
                                     // Swallow cleanup disk I/O errors so they NEVER escape to CoroutineExceptionHandler (#7625);
                                     // `attemptKey` stays committed (no duplicate deny) and next reconciliation clears it.
-                                    runCatching {
+                                    var removedPending = false
+                                    val saved = runCatching {
                                         store.update(key) { prev ->
                                             val curJob = prev.pendingJobs[job.jobId]
                                             val samePending = curJob != null &&
@@ -3770,20 +3775,25 @@ class EdgeCoordinator(
                                                 job.jobId !in prev.pendingLeaseRequests
                                             if (!samePending) {
                                                 prev
-                                            } else if (markTerminal) {
-                                                prev.copy(
-                                                    pendingJobs = prev.pendingJobs - job.jobId,
-                                                    canceledJobIds = prev.canceledJobIds + job.jobId,
-                                                    completedJobIds = prev.completedJobIds + job.jobId,
-                                                )
                                             } else {
-                                                prev.copy(pendingJobs = prev.pendingJobs - job.jobId)
+                                                removedPending = true
+                                                if (markTerminal) {
+                                                    prev.copy(
+                                                        pendingJobs = prev.pendingJobs - job.jobId,
+                                                        canceledJobIds = prev.canceledJobIds + job.jobId,
+                                                        completedJobIds = prev.completedJobIds + job.jobId,
+                                                    )
+                                                } else {
+                                                    prev.copy(pendingJobs = prev.pendingJobs - job.jobId)
+                                                }
                                             }
                                         }
                                     }.isSuccess
+                                    saved && removedPending
                                 }
                             }
                             if (cleaned) publish()
+                            return cleaned
                         }
                         val reply200 = try {
                             callEdgeControl(
@@ -3819,7 +3829,24 @@ class EdgeCoordinator(
                             (reply200.executionState == EdgeExecutionState.FAILED.wire ||
                                 reply200.executionState == EdgeExecutionState.DENIED.wire)
                         if (validTerminal200) {
-                            cleanupLocalPendingAfterPreProbeDeny(markTerminal = true)
+                            val cleaned = cleanupLocalPendingAfterPreProbeDeny(markTerminal = true)
+                            if (cleaned && !isSupersededOrInactive()) {
+                                val execState = reply200.executionState.ifBlank { EdgeExecutionState.DENIED.wire }
+                                runCatching {
+                                    onActivityEvent(
+                                        EdgeActivityEvent.Finished(
+                                            jobId = job.jobId,
+                                            capabilityId = job.capabilityId,
+                                            outcome = EdgeActivityPillController.classifyOutcome(execState, wireCode),
+                                            errorCode = wireCode,
+                                            atMs = nowMs(),
+                                            nodeFingerprint = key.nodeFingerprint,
+                                            pairingEpoch = key.pairingEpoch,
+                                            preProbeDeny = true,
+                                        ),
+                                    )
+                                }
+                            }
                         }
                     }
                     try {

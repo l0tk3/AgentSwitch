@@ -195,11 +195,53 @@ class EdgeActivityPillTests {
             assertEquals(EdgePillPhase.RUNNING, ctrl.state?.phase)
             assertEquals(3, ctrl.state?.batchCount)
 
-            // Explicit dismiss() clears immediately and suppresses resurrection when that dismissed job finishes (#8360)!
+            // Explicit dismiss() clears immediately and suppresses resurrection even on repeated BLOCKED finishes (#8360, #8374 ①)!
             ctrl.dismiss()
             assertNull(ctrl.state)
-            ctrl.onFinished("b3", EdgeCapabilities.MOBILE_NET_PATH, EdgeActivityOutcome.BLOCKED, EdgeErrorCode.EDGE_SSRF_BLOCKED.wire, atMs = 43_000L)
-            assertNull(ctrl.state, "dismissed running job must NOT resurrect the pill on finish (even if BLOCKED)")
+            repeat(2) {
+                ctrl.onFinished("b3", EdgeCapabilities.MOBILE_NET_PATH, EdgeActivityOutcome.BLOCKED, EdgeErrorCode.EDGE_SSRF_BLOCKED.wire, atMs = 43_000L)
+            }
+            assertNull(ctrl.state, "dismissed running job must NOT resurrect the pill on repeated finish (even if BLOCKED)")
+
+            // Late BLOCKED from a prior node after reset() MUST NOT pollute the new node's burst (#8374 ①)
+            ctrl.onStarted("old-a", EdgeCapabilities.MOBILE_NET_HTTP, "Mac A", atMs = 44_000L)
+            ctrl.reset()
+            ctrl.onStarted("new-b", EdgeCapabilities.MOBILE_NET_DNS, "Mac B", atMs = 44_100L)
+            ctrl.onFinished("old-a", EdgeCapabilities.MOBILE_NET_HTTP, EdgeActivityOutcome.BLOCKED, EdgeErrorCode.EDGE_DENIED.wire, "Mac B", atMs = 44_150L)
+            ctrl.onFinished("new-b", EdgeCapabilities.MOBILE_NET_DNS, EdgeActivityOutcome.SUCCEEDED, null, "Mac B", atMs = 46_000L)
+            val cleanB = assertNotNull(ctrl.state)
+            assertEquals(EdgePillPhase.DONE, cleanB.phase, "stale Mac A BLOCKED must not poison Mac B burst")
+            assertEquals("net.dns", cleanB.capabilityShort)
+            assertEquals(1, cleanB.batchCount)
+            ctrl.reset()
+
+            // Explicit same-generation pre-probe deny (`allowUntracked = true`) surfaces cleanly without Started and deduplicates (#8374 ②)
+            ctrl.onFinished(
+                jobId = "pre-ssrf",
+                capabilityId = EdgeCapabilities.MOBILE_NET_DIAG,
+                outcome = EdgeActivityOutcome.BLOCKED,
+                errorCode = EdgeErrorCode.EDGE_SSRF_BLOCKED.wire,
+                nodeName = "Mac mini",
+                atMs = 47_000L,
+                allowUntracked = true,
+            )
+            val preBlocked = assertNotNull(ctrl.state)
+            assertEquals(EdgePillPhase.BLOCKED, preBlocked.phase)
+            assertEquals("net.diag", preBlocked.capabilityShort)
+            assertEquals("SSRF", preBlocked.blockTag)
+            assertEquals(1, preBlocked.batchCount)
+            // Duplicate pre-probe finish for same jobId is ignored
+            ctrl.onFinished(
+                jobId = "pre-ssrf",
+                capabilityId = EdgeCapabilities.MOBILE_NET_DIAG,
+                outcome = EdgeActivityOutcome.BLOCKED,
+                errorCode = EdgeErrorCode.EDGE_SSRF_BLOCKED.wire,
+                nodeName = "Mac mini",
+                atMs = 47_050L,
+                allowUntracked = true,
+            )
+            assertEquals(1, ctrl.state?.batchCount)
+            ctrl.reset()
 
             // Brand-new call after dismiss starts cleanly at batchCount = 1, and concurrent severity precedence
             // (#8360, #8364) preserves the worst-outcome job's own capability label & duration instead of blaming a later sibling!
@@ -319,5 +361,51 @@ class EdgeActivityPillTests {
         assertEquals("14ms", EdgeActivityPillController.formatDuration(14L))
         assertEquals("999ms", EdgeActivityPillController.formatDuration(999L))
         assertEquals("1.2s", EdgeActivityPillController.formatDuration(1_200L))
+    }
+
+    @Test
+    fun concurrentResetNeverGetsOverwrittenByStaleOnStateChangedCallback(): Unit = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val enteredFirstDispatch = java.util.concurrent.CountDownLatch(1)
+        val allowFirstDispatchToFinish = java.util.concurrent.CountDownLatch(1)
+        val delivered = CopyOnWriteArrayList<EdgeActivityPillState?>()
+        val firstCall = java.util.concurrent.atomic.AtomicBoolean(true)
+        try {
+            val ctrl = EdgeActivityPillController(
+                scope = scope,
+                onStateChanged = { next ->
+                    if (firstCall.compareAndSet(true, false)) {
+                        enteredFirstDispatch.countDown()
+                        allowFirstDispatchToFinish.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                    }
+                    delivered.add(next)
+                },
+            )
+            val ioThread = Thread {
+                ctrl.onStarted("io-1", EdgeCapabilities.MOBILE_NET_PATH, "Mac A", atMs = 1_000L)
+            }
+            ioThread.start()
+            assertTrue(enteredFirstDispatch.await(5, java.util.concurrent.TimeUnit.SECONDS))
+
+            // While IO thread is mid-dispatch for Mac A, UI thread resets (e.g. Mac switched / locked / revoked).
+            val resetThread = Thread { ctrl.reset() }
+            resetThread.start()
+            // Wait until reset() has mutated state to null under lock before releasing IO thread's callback.
+            val deadline = System.nanoTime() + 2_000_000_000L
+            while (ctrl.state != null && System.nanoTime() < deadline) {
+                Thread.sleep(1)
+            }
+            assertNull(ctrl.state, "reset() must clear controller state immediately")
+            allowFirstDispatchToFinish.countDown()
+            ioThread.join(5_000)
+            resetThread.join(5_000)
+
+            assertNull(ctrl.state)
+            assertTrue(delivered.isNotEmpty())
+            assertNull(delivered.last(), "final delivered UI state must be null, never overwritten by stale Mac A (#8372)")
+        } finally {
+            allowFirstDispatchToFinish.countDown()
+            scope.cancel()
+        }
     }
 }

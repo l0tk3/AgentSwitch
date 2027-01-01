@@ -22,11 +22,15 @@ sealed interface EdgeActivityEvent {
     val jobId: String
     val capabilityId: String
     val atMs: Long
+    val nodeFingerprint: String?
+    val pairingEpoch: String?
 
     data class Started(
         override val jobId: String,
         override val capabilityId: String,
         override val atMs: Long,
+        override val nodeFingerprint: String? = null,
+        override val pairingEpoch: String? = null,
     ) : EdgeActivityEvent
 
     data class Finished(
@@ -35,6 +39,10 @@ sealed interface EdgeActivityEvent {
         val outcome: EdgeActivityOutcome,
         val errorCode: String? = null,
         override val atMs: Long,
+        override val nodeFingerprint: String? = null,
+        override val pairingEpoch: String? = null,
+        /** True ONLY for same-generation confirmed pre-probe denials where `Started` was never emitted (#8374). */
+        val preProbeDeny: Boolean = false,
     ) : EdgeActivityEvent
 }
 
@@ -57,6 +65,7 @@ data class EdgeActivityPillState(
     val startedAtMs: Long,
     val durationMs: Long? = null,
     val blockTag: String? = null,
+    val isFailure: Boolean = false,
 )
 
 /**
@@ -85,12 +94,17 @@ class EdgeActivityPillController(
     )
 
     private val lock = Any()
+    // Dedicated dispatch lock guarantees strictly monotonic, in-order `onStateChanged` delivery (#8372).
+    // Lock order is strictly `dispatchLock -> lock` (never reversed), preventing stale overwrites after `reset()`/`dismiss()`.
+    private val dispatchLock = Any()
     private val activeJobs = LinkedHashMap<String, ActiveJob>()
     // Jobs explicitly dismissed by the user while still running so their late `Finished` never resurrects the pill (#8360).
     private val dismissedJobIds = LinkedHashSet<String>()
     // Jobs already finished so out-of-order/late `Started` events never resurrect or wedge the pill in RUNNING (#8367).
     private val finishedJobIds = LinkedHashSet<String>()
     private var currentState: EdgeActivityPillState? = null
+    private var stateVersion: Long = 0L
+    private var lastDispatchedVersion: Long = 0L
     private var burstCount: Int = 0
     private var burstStartedAtMs: Long = 0L
     // Preserves the highest-severity terminal outcome WITH its own capability & duration across concurrent bursts (#8364).
@@ -101,6 +115,26 @@ class EdgeActivityPillController(
 
     val state: EdgeActivityPillState?
         get() = synchronized(lock) { currentState }
+
+    private fun setStateLocked(next: EdgeActivityPillState?) {
+        currentState = next
+        stateVersion += 1L
+    }
+
+    private fun dispatchLatest() {
+        synchronized(dispatchLock) {
+            while (true) {
+                val (ver, latest) = synchronized(lock) {
+                    if (stateVersion == lastDispatchedVersion) return
+                    stateVersion to currentState
+                }
+                lastDispatchedVersion = ver
+                onStateChanged(latest)
+                val upToDate = synchronized(lock) { stateVersion == lastDispatchedVersion }
+                if (upToDate) return
+            }
+        }
+    }
 
     fun onEvent(event: EdgeActivityEvent, nodeName: String?) {
         when (event) {
@@ -117,6 +151,7 @@ class EdgeActivityPillController(
                 errorCode = event.errorCode,
                 nodeName = nodeName,
                 atMs = event.atMs,
+                allowUntracked = event.preProbeDeny,
             )
         }
     }
@@ -164,11 +199,12 @@ class EdgeActivityPillController(
                 startedAtMs = burstStartedAtMs,
                 durationMs = null,
                 blockTag = null,
+                isFailure = false,
             )
-            currentState = next
+            setStateLocked(next)
         }
         timerToCancel?.cancel()
-        onStateChanged(next)
+        dispatchLatest()
     }
 
     fun onFinished(
@@ -178,9 +214,9 @@ class EdgeActivityPillController(
         errorCode: String? = null,
         nodeName: String? = null,
         atMs: Long = nowMs(),
+        allowUntracked: Boolean = false,
     ) {
-        var emitImmediateClear = false
-        val immediateState: EdgeActivityPillState?
+        var shouldDispatch = false
         val timerToCancel: Job?
         var scheduleFloorMs: Long? = null
         var scheduleTerminal: EdgeActivityPillState? = null
@@ -188,23 +224,30 @@ class EdgeActivityPillController(
         var scheduleGen: Long = 0L
 
         synchronized(lock) {
+            if (jobId in finishedJobIds) {
+                // Deduplicate terminal events: a finished or dismissed job can never trigger a second completion (#8374).
+                return
+            }
             rememberTrackedId(finishedJobIds, jobId)
             if (dismissedJobIds.remove(jobId)) {
-                // Explicitly dismissed while running -> NEVER resurrect the pill on completion (#8360).
+                // Explicitly dismissed while running -> NEVER resurrect the pill on completion (#8360, #8374).
                 return
             }
             val active = activeJobs.remove(jobId)
             val prev = currentState
             if (active == null) {
-                // Untracked/duplicate non-blocked finish -> ignore cleanly; still surface untracked BLOCKED.
-                if (outcome != EdgeActivityOutcome.BLOCKED) {
+                // Late/untracked completions (e.g. from a prior Mac before `reset()`) MUST NEVER pollute the current
+                // burst; ONLY explicit same-generation pre-probe denials (`allowUntracked = true`) may surface without `Started` (#8374).
+                if (!allowUntracked || outcomeSeverity(outcome) < 2) {
                     return
                 }
-                if (prev == null) {
+                if (prev == null || prev.phase != EdgePillPhase.RUNNING) {
                     latestNodeName = sanitizeNodeName(nodeName)
                     burstCount = 1
                     burstStartedAtMs = atMs
                     burstBestOutcome = null
+                } else {
+                    burstCount += 1
                 }
             }
 
@@ -246,9 +289,10 @@ class EdgeActivityPillController(
                     startedAtMs = burstStartedAtMs,
                     durationMs = null,
                     blockTag = null,
+                    isFailure = false,
                 )
-                currentState = updated
-                immediateState = updated
+                setStateLocked(updated)
+                shouldDispatch = true
                 timerToCancel = null
             } else {
                 timerToCancel = pendingTimerJob
@@ -263,12 +307,11 @@ class EdgeActivityPillController(
                 )
                 if (winner.outcome == EdgeActivityOutcome.CANCELED) {
                     // Entire burst was canceled without any succeeded/failed/blocked job -> clear cleanly instead of flashing DONE.
-                    emitImmediateClear = currentState != null
-                    currentState = null
+                    shouldDispatch = currentState != null
+                    if (shouldDispatch) setStateLocked(null)
                     burstCount = 0
                     burstStartedAtMs = 0L
                     burstBestOutcome = null
-                    immediateState = null
                 } else {
                     val isBadBurst = outcomeSeverity(winner.outcome) >= 2
                     val terminalPhase = if (isBadBurst) EdgePillPhase.BLOCKED else EdgePillPhase.DONE
@@ -285,6 +328,7 @@ class EdgeActivityPillController(
                         startedAtMs = burstStartedAtMs,
                         durationMs = winner.durationMs,
                         blockTag = terminalTag,
+                        isFailure = winner.outcome == EdgeActivityOutcome.FAILED,
                     )
                     val elapsedSinceBurstStart = (atMs - burstStartedAtMs).coerceAtLeast(0L)
                     val floorWaitMs = if (active != null && prev?.phase == EdgePillPhase.RUNNING) {
@@ -294,12 +338,9 @@ class EdgeActivityPillController(
                     }
                     val holdMs = if (terminalPhase == EdgePillPhase.BLOCKED) BLOCKED_HOLD_MS else DONE_HOLD_MS
 
-                    if (floorWaitMs > 0L) {
-                        // Keep RUNNING visible for the remainder of the 1.2s floor, then transition to terminal state.
-                        immediateState = null
-                    } else {
-                        currentState = terminalState
-                        immediateState = terminalState
+                    if (floorWaitMs == 0L) {
+                        setStateLocked(terminalState)
+                        shouldDispatch = true
                     }
                     scheduleFloorMs = floorWaitMs
                     scheduleTerminal = terminalState
@@ -310,11 +351,7 @@ class EdgeActivityPillController(
         }
 
         timerToCancel?.cancel()
-        if (emitImmediateClear) {
-            onStateChanged(null)
-            return
-        }
-        immediateState?.let(onStateChanged)
+        if (shouldDispatch) dispatchLatest()
 
         val terminal = scheduleTerminal ?: return
         val floorMs = scheduleFloorMs ?: 0L
@@ -327,26 +364,26 @@ class EdgeActivityPillController(
                         if (generation != myGen || activeJobs.isNotEmpty()) {
                             false
                         } else {
-                            currentState = terminal
+                            setStateLocked(terminal)
                             true
                         }
                     }
                     if (!emitTerminal) return@launch
-                    onStateChanged(terminal)
+                    dispatchLatest()
                 }
                 delayFn(scheduleHoldMs)
                 val emitClear = synchronized(lock) {
                     if (generation != myGen || activeJobs.isNotEmpty()) {
                         false
                     } else {
-                        currentState = null
+                        setStateLocked(null)
                         burstCount = 0
                         burstBestOutcome = null
                         pendingTimerJob = null
                         true
                     }
                 }
-                if (emitClear) onStateChanged(null)
+                if (emitClear) dispatchLatest()
             } catch (e: CancellationException) {
                 throw e
             }
@@ -373,13 +410,13 @@ class EdgeActivityPillController(
                 rememberTrackedId(dismissedJobIds, jobId)
             }
             activeJobs.clear()
-            currentState = null
+            if (wasVisible) setStateLocked(null)
             burstCount = 0
             burstStartedAtMs = 0L
             burstBestOutcome = null
         }
         timerToCancel?.cancel()
-        if (wasVisible) onStateChanged(null)
+        if (wasVisible) dispatchLatest()
     }
 
     /** Immediately clear all in-memory pill state & cancel pending timers (Mac switched, Edge off, locked, background). */
@@ -394,13 +431,13 @@ class EdgeActivityPillController(
             activeJobs.clear()
             dismissedJobIds.clear()
             finishedJobIds.clear()
-            currentState = null
+            if (wasVisible) setStateLocked(null)
             burstCount = 0
             burstStartedAtMs = 0L
             burstBestOutcome = null
         }
         timerToCancel?.cancel()
-        if (wasVisible) onStateChanged(null)
+        if (wasVisible) dispatchLatest()
     }
 
     private fun rememberTrackedId(set: LinkedHashSet<String>, id: String) {

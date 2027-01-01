@@ -1613,7 +1613,9 @@ class EdgeAutoApproveTests {
                 })
                 val store = MemoryEdgePartitionStore()
                 val api = AgentSwitchAPI(FixedEndpoint(lan), transport, token = "tok")
+                val seen = CopyOnWriteArrayList<com.agentswitch.kit.edge.EdgeActivityEvent>()
                 val co = EdgeCoordinator(
+                    onActivityEvent = { seen.add(it) },
                     store = store,
                     networkProvider = { fakeBinding(resolve = c.resolve) },
                     availabilityProvider = { avail to avail },
@@ -1636,6 +1638,15 @@ class EdgeAutoApproveTests {
                     assertEquals(listOf("deny" to c.expectedWireCode), denyCalls.toList(), "case ${c.id} must fast-fail once with expected errorCode")
                     if (c.denyStatus == 200 || c.denyStatus == 409) {
                         assertFalse(c.id in store.load(key).pendingJobs, "case ${c.id} must clear local pendingJobs")
+                    }
+                    val finals = seen.filterIsInstance<com.agentswitch.kit.edge.EdgeActivityEvent.Finished>()
+                    if (c.denyStatus == 200) {
+                        assertEquals(listOf(c.expectedWireCode), finals.map { it.errorCode }, "case ${c.id} must emit single terminal activity event")
+                        assertTrue(finals.single().preProbeDeny, "case ${c.id} must mark preProbeDeny=true")
+                        assertEquals("fp-mac", finals.single().nodeFingerprint)
+                        assertEquals("pe-1", finals.single().pairingEpoch)
+                    } else {
+                        assertTrue(finals.isEmpty(), "case ${c.id} (${c.denyStatus}) must NOT emit activity event")
                     }
                     if (c.expectSessionRevoked) {
                         assertEquals("offline", co.currentSnapshot().backhaulReady, "403 edge_disabled must invalidate active session")
@@ -1826,7 +1837,9 @@ class EdgeAutoApproveTests {
                 })
                 val store = MemoryEdgePartitionStore()
                 val api = AgentSwitchAPI(FixedEndpoint(lan), transport, token = "tok")
+                val seen = CopyOnWriteArrayList<com.agentswitch.kit.edge.EdgeActivityEvent>()
                 val co = EdgeCoordinator(
+                    onActivityEvent = { seen.add(it) },
                     store = store,
                     networkProvider = { fakeBinding { listOf(InetAddress.getByName("127.0.0.1")) } },
                     availabilityProvider = { avail to avail },
@@ -1882,7 +1895,9 @@ class EdgeAutoApproveTests {
                 })
                 val store = MemoryEdgePartitionStore()
                 val api = AgentSwitchAPI(FixedEndpoint(lan), transport, token = "tok")
+                val seen = CopyOnWriteArrayList<com.agentswitch.kit.edge.EdgeActivityEvent>()
                 val co = EdgeCoordinator(
+                    onActivityEvent = { seen.add(it) },
                     store = store,
                     networkProvider = { fakeBinding { listOf(InetAddress.getByName("127.0.0.1")) } },
                     availabilityProvider = { avail to avail },

@@ -311,7 +311,12 @@ class AndroidEdgeController(
             tunnelManager.closeAll(reason, notifyServer = false)
         },
         onActivityEvent = { event ->
-            if (isForeground && isAppUnlocked && isDeviceUnlocked && enabled) {
+            val curFp = activeNodeFingerprint?.let(EdgeNodeAllowList::normalizeFingerprint)
+            val curEpoch = snapshot.pairingEpoch
+            val eventFp = event.nodeFingerprint?.let(EdgeNodeAllowList::normalizeFingerprint)
+            val sameNode = eventFp == null || (curFp != null && eventFp == curFp)
+            val sameEpoch = event.pairingEpoch == null || (curEpoch != null && event.pairingEpoch == curEpoch)
+            if (isForeground && isAppUnlocked && isDeviceUnlocked && enabled && !disabledByMac && curEpoch != null && sameNode && sameEpoch) {
                 activityPillController.onEvent(event, nodeName = activeNodeName)
             }
         },
@@ -321,6 +326,7 @@ class AndroidEdgeController(
                 disabledByMac = false
             }
             if (next.pairingEpoch == null) {
+                activityPillController.reset()
                 activeApproval = null
                 verifiedIdentities = emptyMap()
             } else {
@@ -920,6 +926,7 @@ class AndroidEdgeController(
                 true
             }
             is EdgeNodeAllowList.PairingEpochOutcome.RotatedReset -> {
+                activityPillController.reset()
                 tunnelManager.closeAll("pairing_epoch_rotated", notifyServer = false)
                 disabledByMac = false
                 streamJob?.cancel()
@@ -1037,16 +1044,19 @@ class AndroidEdgeController(
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: APIError.Unauthorized) {
+                    activityPillController.reset()
                     revokedMobileApi = api
                     break
                 } catch (e: APIError.Http) {
                     if (e.status == 404) {
                         // Older Mac without Edge routes: stop cleanly for this API without spinning.
+                        activityPillController.reset()
                         unsupportedMobileApi = api
                         break
                     }
                     if (e.status == 403) {
                         // Mac temporarily disabled this phone: reflect `Paused by Mac` and probe gently so re-enabling on Mac recovers cleanly (#7191).
+                        activityPillController.reset()
                         disabledByMac = true
                         delay(mobileDisabledRetryMs)
                         continue
@@ -1065,6 +1075,7 @@ class AndroidEdgeController(
     }
 
     private fun stopStream() {
+        activityPillController.reset()
         tunnelManager.closeAll("stream_stopped", notifyServer = false)
         streamJob?.cancel()
         streamJob = null
