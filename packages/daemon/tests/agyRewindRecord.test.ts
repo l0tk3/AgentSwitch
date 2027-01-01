@@ -47,7 +47,15 @@ function openConvDb(home: string, id: string, wal = false): DatabaseSync {
 
 function seedSteps(db: DatabaseSync, count: number): void {
   const stmt = db.prepare("INSERT OR REPLACE INTO steps (idx, step_type, step_payload) VALUES (?, 1, NULL)");
-  for (let i = 0; i < count; i++) stmt.run(i);
+  // Commit each fixture in one batch to avoid thousands of disk syncs on CI.
+  db.exec("BEGIN");
+  try {
+    for (let i = 0; i < count; i++) stmt.run(i);
+    db.exec("COMMIT");
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
 }
 
 /** Minimal protobuf payload matching `agyErrorOf` (field 5 -> 1 timestamp, field 24 -> 3 -> 1 headline / 2 detail). */
