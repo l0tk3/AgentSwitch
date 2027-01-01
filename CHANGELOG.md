@@ -1,5 +1,20 @@
 # Changelog
 
+## v1.8.10
+
+- **Grok Full Parity & ACP Support (Daemon, macOS, iOS & Android)**:
+  - Adds native Grok ACP mode (`grok agent --no-leader stdio`) in Daemon and macOS `Settings › Agents` (with per-node `AcpRow` state isolation when switching nodes): enforces protected paths across every permission mode (including `bypass` / `--always-approve`) via a per-terminal `0600` `--plugin-dir` `PreToolUse` hook (guarding `hookCwd`, `spawn_subagent` `cwd` including ancestors, omitted-`path` `grep`/`list_dir`, and `use_tool` unwrapping), enforces approval cards in `manual` mode while overriding `always_approve = true` via `GROK_CONFIG`, passes the Chatroom Kit over ACP `mcpServers` without leaking hook tokens into sessions or mutating `GROK_HOME/hooks/agentswitch.json` or `config.toml`, and confirms runtime `/effort` switches via `AcpEffortResult` so unsupported models reject cleanly without mutating stored state.
+  - Completes Grok parity across Simple View, live context meter & Grok 1.0.122 working-line progress, Last Turn Changes diff views on macOS/iOS/Android (excluding failed/cancelled edits), Continue As & Batch Continue As with cross-`GROK_HOME` session migration and rollback, shared trusted-folder propagation (preserving explicit `trusted = false` across all TOML key styles), and in-place `/rewind` (`rewind_marker`) sync across paging, cold/hot search, and oversized-line boundaries.
+- **Mobile Edge Tools Activity Pill & Recent Activity Log (iOS & Android)**:
+  - Adds a privacy-minimized, zero-persistence foreground floating activity pill (Classic & Pixel themes) on iOS and Android displaying live Edge Tools execution, burst coalescing (`×n`), worst-outcome attribution (`BLOCKED > FAILED > SUCCEEDED > CANCELED`) bound to its originating capability, strict 7-capability allowlist sanitization, and immediate clearing on Mac switch, disable, revoke, lock, or backgrounding.
+  - Adds an in-memory `Settings › Edge` Recent Activity log (latest 30 entries, newest-first, in-place status upgrade, sanitized detail view, one-tap Clear suppressing late in-flight resurrection) and one-tap jump from the floating pill directly to the log section.
+- **Cross-Node Remote Seat Auto-Follow & Session Record Hardening (Daemon, macOS, iOS & Android)**:
+  - Cross-node Chat Room remote seats now automatically follow resumed sessions on peer nodes with lease-epoch fencing, multi-hop session ownership verification, persistent `pendingSessionId` across restarts and peer upgrades, and verified old-peer fallback rebinding.
+  - Reflects Antigravity (`agy`) in-place `/rewind` accurately in Simple View `readRecord` and `watchRecord` (including rewind-to-0 past 512 KiB), and hardens `earlier()` pagination across macOS, iOS, and Android with monotonic `pageEpoch`/request tokens and `ReadCoalescer` bypass on paginated `before != nil` reads while preserving active-turn in-place tail updates.
+- **UI Polish & CI Reliability (macOS, Daemon & Android)**:
+  - Eliminates hard holiday sky seams below the garland across macOS Rooms, Simple View, and Settings.
+  - Eliminates concurrency timing flakes in Android `EdgeV1bTunnelTests` and batches `agyRewindRecord` test seeding inside a SQLite transaction for reliable CI runs.
+
 ## v1.8.9
 
 - **Edge Tunnel Opt-In Cellular & Public Egress (Daemon, iOS & Android)**:
