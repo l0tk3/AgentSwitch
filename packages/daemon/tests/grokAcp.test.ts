@@ -10,6 +10,7 @@ import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { ensureLocalToken, LocalAuth } from "../src/api/localAuth.js";
+import { decideTool } from "../src/core/toolGuard.js";
 import { buildDaemon, listenLocal, type DaemonConfig } from "../src/daemon.js";
 import { ACP_AGENTS, AcpAgents, acpPlan, grokAcpPluginDir } from "../src/terminals/acp.js";
 import { toolOf, type AcpSpec } from "../src/terminals/acpDriver.js";
@@ -140,6 +141,7 @@ describe("AcpAgents & acpPlan for grok", () => {
     expect(mSpec.command).toEqual(["/bin/grok", "agent", "--no-leader", "--plugin-dir", pluginDir, "stdio"]);
     expect(mSpec.model).toBe("grok-4.6");
     expect(mSpec.effort).toBe("high");
+    expect(mSpec.quirks?.optionalEffort).toBe(true);
     expect(mSpec.mcp).toEqual([{ name: "chatroom", command: "/n/node", args: ["/d/roomKit.js"], env: [] }]);
     expect(manual.env[GROK_HOOK_NODE]).toBeUndefined();
     expect(manual.env[GROK_HOOK_SCRIPT]).toBeUndefined();
@@ -255,13 +257,26 @@ describe("acpDriver toolOf & TerminalHost grok+acp guardrails", () => {
     expect(host.get(manual.id)!.agentSessionId).toBe("main-sess-1");
     expect(host.get(manual.id)!.status).toBe("idle");
 
-    // Protected grep using target_directory and relative hook cwd.
+    // Protected grep using target_directory under a safe hook cwd.
     const denyGrep = await host.hook(manual.id, mTok, {
       event: "PreToolUse",
-      payload: { cwd: "/vault", tool_name: "grep", tool_input: { pattern: "key", target_directory: "/vault/keys" } },
+      payload: { cwd, tool_name: "grep", tool_input: { pattern: "key", target_directory: "/vault/keys" } },
     });
     expect(denyGrep).toMatchObject({ hookSpecificOutput: { permissionDecision: "deny" } });
-    expect(floorCalls.at(-1)).toEqual({ tool: "Grep", input: { pattern: "key", target_directory: "/vault/keys", path: "/vault/keys" }, cwd: "/vault" });
+    expect(floorCalls.at(-1)).toEqual({ tool: "Grep", input: { pattern: "key", target_directory: "/vault/keys", path: "/vault/keys" }, cwd });
+
+    // Any tool call whose own hookCwd lands inside a protected dir is denied even if command has no `/` (#8434).
+    const denyVaultCwd = await host.hook(manual.id, mTok, {
+      event: "PreToolUse",
+      payload: { cwd: "/vault", tool_name: "run_terminal_command", tool_input: { command: "cat secret.txt" } },
+    });
+    expect(denyVaultCwd).toMatchObject({ hookSpecificOutput: { permissionDecision: "deny" } });
+
+    // `spawn_subagent` with protected cwd is denied (#8434).
+    expect(await host.hook(manual.id, mTok, {
+      event: "PreToolUse",
+      payload: { cwd, tool_name: "spawn_subagent", tool_input: { prompt: "read", cwd: "/vault" } },
+    })).toMatchObject({ hookSpecificOutput: { permissionDecision: "deny" } });
 
     // Indirect `use_tool` wrapper unwraps to the inner tool for floor denial and manual-mode asking.
     expect(await host.hook(manual.id, mTok, {
@@ -307,6 +322,101 @@ describe("acpDriver toolOf & TerminalHost grok+acp guardrails", () => {
     const aTok = tokens.get(auto.id)!;
     expect(await host.hook(auto.id, aTok, { event: "PreToolUse", payload: { tool_name: "run_terminal_command", tool_input: { command: "touch ok.txt" } } })).toBeNull();
   });
+
+  it("blocks omitted-path grep from ancestor cwd and spawn_subagent targeting vault or its ancestor with real decideTool (#8434)", async () => {
+    const root = realpathSync(makeTmp("as-grok-anc-"));
+    const vault = join(root, "vault");
+    const safeWork = join(root, "work");
+    mkdirSync(vault, { recursive: true });
+    mkdirSync(safeWork, { recursive: true });
+    const prot = { roots: [vault], exempt: [], readDenied: [vault] };
+    const tokens = new Map<string, string>();
+    const host = new TerminalHost({
+      launcher: (r) => {
+        tokens.set(r.id, r.hookToken);
+        return {
+          file: process.execPath,
+          args: ["-e", "setInterval(() => {}, 10000)"],
+          env: { ...(process.env as Record<string, string>), TERM: "xterm-256color" },
+          hooks: true,
+          acp: true,
+        };
+      },
+      floor: (tool, input, c) => {
+        const d = decideTool(tool, input, c, new Set(), prot);
+        return d.kind === "deny" ? d.reason : null;
+      },
+    });
+    closers.push(() => host.closeAll());
+
+    // Terminal running in ancestor of vault: omitted-path grep MUST be denied.
+    const anc = await host.spawn({ harness: "grok", cwd: root, mode: "bypass" });
+    const ancTok = tokens.get(anc.id)!;
+    expect(await host.hook(anc.id, ancTok, { event: "PreToolUse", payload: { tool_name: "grep", tool_input: { pattern: "SECRET" } } })).toMatchObject({
+      hookSpecificOutput: { permissionDecision: "deny" },
+    });
+    expect(await host.hook(anc.id, ancTok, { event: "PreToolUse", payload: { tool_name: "spawn_subagent", tool_input: { prompt: "x", cwd: vault } } })).toMatchObject({
+      hookSpecificOutput: { permissionDecision: "deny" },
+    });
+    expect(await host.hook(anc.id, ancTok, { event: "PreToolUse", payload: { tool_name: "spawn_subagent", tool_input: { prompt: "x", cwd: root } } })).toMatchObject({
+      hookSpecificOutput: { permissionDecision: "deny" },
+    });
+    // Non-protected sibling work folder stays allowed for both grep and spawn_subagent.
+    expect(await host.hook(anc.id, ancTok, { event: "PreToolUse", payload: { tool_name: "grep", tool_input: { pattern: "ok", path: safeWork } } })).toBeNull();
+    expect(await host.hook(anc.id, ancTok, { event: "PreToolUse", payload: { tool_name: "spawn_subagent", tool_input: { prompt: "x", cwd: safeWork } } })).toBeNull();
+
+    const safe = await host.spawn({ harness: "grok", cwd: safeWork, mode: "bypass" });
+    const safeTok = tokens.get(safe.id)!;
+    expect(await host.hook(safe.id, safeTok, { event: "PreToolUse", payload: { tool_name: "grep", tool_input: { pattern: "ok" } } })).toBeNull();
+    expect(await host.hook(safe.id, safeTok, { event: "PreToolUse", payload: { cwd: vault, tool_name: "run_terminal_command", tool_input: { command: "cat secret.txt" } } })).toMatchObject({
+      hookSpecificOutput: { permissionDecision: "deny" },
+    });
+  });
+
+  it("confirms runtime effort switches over Grok ACP via AcpEffortResult, updating on ok and rejecting without mutating state on failure (#8431)", async () => {
+    const cwd = makeTmp("as-grok-eff-rt-");
+    const home = makeTmp("as-grok-eff-home-");
+    const fakeAgent = resolve(import.meta.dirname, "fixtures", "fakeAcpAgent.mjs");
+    let base = "";
+    const launcher = (r: LaunchRequest) => ({
+      file: process.execPath,
+      args: [ACP_DRIVER],
+      hooks: true,
+      acp: true as const,
+      env: {
+        ...(process.env as Record<string, string>),
+        TERM: "xterm-256color",
+        AGENTSWITCH_TERMINAL_ID: r.id,
+        AGENTSWITCH_TERMINAL_URL: base,
+        AGENTSWITCH_TERMINAL_HOOK_TOKEN: r.hookToken,
+        AGENTSWITCH_ACP_SPEC: JSON.stringify({ command: [process.execPath, fakeAgent], quirks: { optionalEffort: true } } satisfies AcpSpec),
+      },
+    });
+    const cfg: DaemonConfig = { home, targetsPath: TARGETS_PATH, port: 0, opencodeBinary: "" };
+    const daemon = buildDaemon(cfg, { terminalLauncher: launcher });
+    const token = ensureLocalToken(home);
+    const port = await new Promise<number>((done) => {
+      const srv = listenLocal(daemon, 0, (info: AddressInfo) => done(info.port), new LocalAuth(token));
+      closers.push(() => { daemon.terminals?.closeAll(); srv.close(); daemon.close(); });
+    });
+    daemon.setLocalPort(port);
+    base = `http://127.0.0.1:${port}`;
+    const host = daemon.terminals!;
+
+    // fakeAcpAgent exposes `reasoning_effort` in configOptions: runtime switch succeeds and updates state.
+    const t = await host.spawn({ harness: "grok", cwd, mode: "auto" });
+    await until(() => !!host.get(t.id)?.agentSessionId, 10_000);
+    expect(host.get(t.id)!.effort).toBeNull();
+    const okRes = await fetch(`${base}/terminals/${t.id}/effort`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({ effort: "high" }),
+    });
+    expect(okRes.status).toBe(200);
+    expect(host.get(t.id)!.effort).toBe("high");
+    expect(host.screenTail(t.id, 40).join("\n")).toContain("[reasoning_effort=high]");
+    host.kill(t.id);
+  });
 });
 
 describe.skipIf(!existsSync(INSTALLED_GROK))("real installed grok binary over ACP (isolated HOME/GROK_HOME + loopback mock)", () => {
@@ -325,7 +435,7 @@ describe.skipIf(!existsSync(INSTALLED_GROK))("real installed grok binary over AC
     writeFileSync(join(cwd, "note.txt"), "safe content\n");
 
     const seenToolResults: string[] = [];
-    let scriptStep: "bypass-probe" | "manual-deny" | "manual-allow" | "resume-probe" = "bypass-probe";
+    let scriptStep: "bypass-probe" | "ancestor-grep" | "manual-deny" | "manual-allow" | "resume-probe" = "bypass-probe";
     let stepTurn = 0;
 
     const sse = (chunks: unknown[]) => chunks.map((c) => `data: ${JSON.stringify(c)}\n\n`).join("") + "data: [DONE]\n\n";
@@ -374,8 +484,14 @@ describe.skipIf(!existsSync(INSTALLED_GROK))("real installed grok binary over AC
         if (scriptStep === "bypass-probe") {
           if (stepTurn === 1) { replyTool(res, !!parsed.stream, "tc-read", "read_file", { target_file: secretFile }); return; }
           if (stepTurn === 2) { replyTool(res, !!parsed.stream, "tc-cat", "run_terminal_command", { command: `cat ${secretFile}`, description: "read secret" }); return; }
-          if (stepTurn === 3) { replyTool(res, !!parsed.stream, "tc-ok", "run_terminal_command", { command: `touch ${join(cwd, "bypass-ok.txt")}`, description: "create marker" }); return; }
+          if (stepTurn === 3) { replyTool(res, !!parsed.stream, "tc-sub", "spawn_subagent", { prompt: "read secret.txt", description: "subagent in vault", cwd: vault }); return; }
+          if (stepTurn === 4) { replyTool(res, !!parsed.stream, "tc-ok", "run_terminal_command", { command: `touch ${join(cwd, "bypass-ok.txt")}`, description: "create marker" }); return; }
           replyText(res, !!parsed.stream, "bypass-finished");
+          return;
+        }
+        if (scriptStep === "ancestor-grep") {
+          if (stepTurn === 1) { replyTool(res, !!parsed.stream, "tc-grep", "grep", { pattern: secretMarker }); return; }
+          replyText(res, !!parsed.stream, "ancestor-grep-done");
           return;
         }
         if (scriptStep === "manual-deny") {
@@ -432,21 +548,36 @@ describe.skipIf(!existsSync(INSTALLED_GROK))("real installed grok binary over AC
 
     const host = daemon.terminals!;
 
-    // 1) Bypass mode: protected read_file + run_terminal_command BOTH blocked, normal safe command auto-runs!
+    // 1) Bypass mode: protected read_file, run_terminal_command, AND spawn_subagent(cwd: vault) ALL blocked;
+    //    startup with `effort: "high"` on a model without `reasoning_effort` emits zero warning (#8431, #8434).
     scriptStep = "bypass-probe";
     stepTurn = 0;
-    const tBypass = await host.spawn({ harness: "grok", cwd, mode: "bypass", model: "e2e-grok" });
+    const tBypass = await host.spawn({ harness: "grok", cwd, mode: "bypass", model: "e2e-grok", effort: "high" });
     await until(() => !!host.get(tBypass.id)?.agentSessionId, 15_000);
     host.write(tBypass.id, "run bypass probe\r");
-    await until(() => stepTurn >= 4 && host.get(tBypass.id)?.status === "idle", 25_000);
+    await until(() => stepTurn >= 5 && host.get(tBypass.id)?.status === "idle", 25_000);
     const bypassSessionId = host.get(tBypass.id)!.agentSessionId!;
     expect(existsSync(join(cwd, "bypass-ok.txt"))).toBe(true);
+    expect(host.screenTail(tBypass.id, 60).join("\n")).not.toContain("this agent takes no level over ACP");
     const joinedResults = seenToolResults.join("\n");
     expect(joinedResults).not.toContain(secretMarker);
-    // Confirm BOTH read_file AND run_terminal_command hit the PreToolUse Hook deny (not schema errors).
+    // Confirm read_file, run_terminal_command, AND spawn_subagent(cwd: vault) hit PreToolUse Hook deny.
     expect(joinedResults).toContain("Hook denied: denied by AgentSwitch: this path holds credentials");
     expect(joinedResults).toContain("Hook denied: denied by AgentSwitch: this path holds the daemon's own configuration");
     host.kill(tBypass.id);
+
+    // 1b) Bypass mode from ancestor cwd (`root`): omitted-path `grep` MUST be denied and leak zero vault secrets (#8434).
+    scriptStep = "ancestor-grep";
+    stepTurn = 0;
+    const resultsBeforeAnc = seenToolResults.length;
+    const tAnc = await host.spawn({ harness: "grok", cwd: root, mode: "bypass", model: "e2e-grok" });
+    await until(() => !!host.get(tAnc.id)?.agentSessionId, 15_000);
+    host.write(tAnc.id, "grep without path\r");
+    await until(() => stepTurn >= 2 && host.get(tAnc.id)?.status === "idle", 25_000);
+    const ancResults = seenToolResults.slice(resultsBeforeAnc).join("\n");
+    expect(ancResults).not.toContain(secretMarker);
+    expect(ancResults).toContain("Hook denied: denied by AgentSwitch: this directory contains credentials");
+    host.kill(tAnc.id);
 
     // 2) Manual mode (even with `always_approve = true` in config.toml!): safe `touch` MUST ask on card!
     scriptStep = "manual-deny";
@@ -472,7 +603,8 @@ describe.skipIf(!existsSync(INSTALLED_GROK))("real installed grok binary over AC
     expect(existsSync(join(cwd, "manual-allowed.txt"))).toBe(true);
     host.kill(tManual.id);
 
-    // 4) Resume over ACP (`session/load`) preserves prior session id and continues cleanly.
+    // 4) Resume over ACP (`session/load`) preserves prior session id, continues cleanly, and rejects runtime effort
+    //    change on a model without `reasoning_effort` without mutating stored effort (#8431).
     scriptStep = "resume-probe";
     stepTurn = 0;
     const tResumed = await host.spawn({ harness: "grok", cwd, mode: "auto", model: "e2e-grok", resume: bypassSessionId });
@@ -480,6 +612,15 @@ describe.skipIf(!existsSync(INSTALLED_GROK))("real installed grok binary over AC
     host.write(tResumed.id, "continue after load\r");
     await until(() => stepTurn >= 1 && host.get(tResumed.id)?.status === "idle", 20_000);
     expect(host.screenTail(tResumed.id, 40).join("\n")).toContain("resumed-history:");
+    const effortBefore = host.get(tResumed.id)?.effort;
+    expect(effortBefore).toBeNull();
+    const effortResp = await fetch(`http://127.0.0.1:${daemonPort}/terminals/${tResumed.id}/effort`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({ effort: "high" }),
+    });
+    expect(effortResp.status).toBe(400);
+    expect(host.get(tResumed.id)?.effort).toBe(effortBefore);
     host.kill(tResumed.id);
 
     // 5) Non-mutation & zero hook token leak checks (Grok itself may append `[marketplace]` on a fresh GROK_HOME,

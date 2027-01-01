@@ -386,7 +386,7 @@ export function acpPlan(req: LaunchRequest, plan: LaunchPlan, command: readonly 
   let cmd = [...command];
   let auth: string | undefined;
   let mode: string | undefined;
-  const quirks: { errorText?: string; emptyIsError?: boolean } = {};
+  const quirks: { errorText?: string; emptyIsError?: boolean; optionalEffort?: boolean } = {};
   let kitEnv = true;
   let sessionExtra: Record<string, unknown> | undefined;
   const keyed = (name: string) => { if (req.api) cmd = ["/bin/sh", "-c", ACP_KEYED, "sh", ctx.node, ctx.hookScript, name, ...cmd]; };
@@ -509,6 +509,9 @@ export function acpPlan(req: LaunchRequest, plan: LaunchPlan, command: readonly 
       }
       // Keep the hook token out of Grok's session store: the Chat Room MCP server inherits the terminal env directly.
       kitEnv = false;
+      // Non-reasoning/custom Grok models omit `reasoning_effort` from ACP `configOptions`, while reasoning models
+      // already receive `GROK_CONFIG.models.default_reasoning_effort` on startup (#8431).
+      quirks.optionalEffort = true;
       break;
     }
     default: break;

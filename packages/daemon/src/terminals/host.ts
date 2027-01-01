@@ -1166,6 +1166,8 @@ class Session {
   retrySending = false;
   /** The Retry the ACP driver was asked for and has not answered: its number, and who waits. */
   acpRetry: { readonly ask: string; readonly answer: (why: string | null) => void } | null = null;
+  /** In-flight runtime effort-change confirmations awaiting `AcpEffortResult` from `acpDriver` (#8431). */
+  readonly acpEffortAsks = new Map<string, (res: { readonly ok: boolean; readonly error?: string }) => void>();
   /** The screen whose size the terminal has (the last one a user acted on); null: none said, or it left. */
   sizedBy: string | null = null;
   /** Screens following the stream, by their id: the size goes back when its owner's last stream ends. */
@@ -1919,7 +1921,18 @@ export class TerminalHost {
   async askEffort(id: string, effort: string): Promise<void> {
     const s = this.need(id);
     if (s.companion?.setModel) { await this.switched(s, { variant: effort }); return; }
-    if (s.acp) { this.acpControl(s, { effort }); s.effort = effort; this.persist(s); return; }
+    if (s.acp) {
+      if (s.harness === "grok") {
+        if (s.status === "exited") throw new TerminalError("exited", `terminal ${id} has ended`);
+        if (!s.agentSessionId) throw new TerminalError("busy", "the agent is still starting");
+        const res = await this.askAcpEffort(s, effort);
+        if (!res.ok) throw new TerminalError("invalid", res.error ?? "this agent takes no level over ACP");
+        s.effort = effort;
+        this.persist(s);
+        return;
+      }
+      this.acpControl(s, { effort }); s.effort = effort; this.persist(s); return;
+    }
     if (!DIRECT.has(s.harness)) throw new TerminalError("invalid", "this agent chooses its level in its own picker");
     if (s.status === "exited") throw new TerminalError("exited", `terminal ${id} has ended`);
     if (s.status === "waiting" || s.pending.size) throw new TerminalError("busy", "the agent waits for an answer");
@@ -2159,8 +2172,25 @@ export class TerminalHost {
         const rawTool = typeof said.payload.tool_name === "string" ? said.payload.tool_name : typeof said.payload.toolName === "string" ? said.payload.toolName : "";
         const { tool, input } = grokTool(rawTool, said.payload.tool_input ?? said.payload.toolInput);
         const hookCwd = typeof said.payload.cwd === "string" && isAbsolute(said.payload.cwd) && said.payload.cwd.length < 4096 ? said.payload.cwd : s.cwd;
-        const refused = this.opts.floor?.(tool, input, hookCwd) ?? null;
-        if (refused) return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: refused } };
+        const deny = (reason: string) => ({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: reason } });
+        // 1) Block any tool call whose working directory itself lands inside a protected/read-denied root (#8434).
+        const cwdRefused = this.opts.floor?.("Read", { file_path: hookCwd }, hookCwd) ?? this.opts.floor?.("Edit", { file_path: hookCwd }, hookCwd) ?? null;
+        if (cwdRefused) return deny(cwdRefused);
+        // 2) Block `spawn_subagent` targeting a protected, read-denied, or read-denied-containing directory (#8434).
+        if (tool === "Task" && typeof input.cwd === "string" && input.cwd.trim()) {
+          const subCwd = input.cwd.trim();
+          const subRefused = this.opts.floor?.("Read", { file_path: subCwd }, hookCwd)
+            ?? this.opts.floor?.("Edit", { file_path: subCwd }, hookCwd)
+            ?? this.opts.floor?.("Grep", { pattern: ".", path: subCwd }, hookCwd)
+            ?? null;
+          if (subRefused) return deny(subRefused);
+        }
+        // 3) Default omitted `path` on `Grep`/`LS` to `hookCwd` so ancestor searches into protected roots are caught (#8434).
+        const effectiveInput = (tool === "Grep" || tool === "LS") && (typeof input.path !== "string" || !input.path.trim())
+          ? { ...input, path: hookCwd }
+          : input;
+        const refused = this.opts.floor?.(tool, effectiveInput, hookCwd) ?? null;
+        if (refused) return deny(refused);
         if (s.mode === "manual" && (tool === "Bash" || tool === "Edit" || tool === "Write" || tool === "WebFetch" || tool === "workflow" || tool === "scheduler_create" || tool === "scheduler_delete")) {
           return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "ask", permissionDecisionReason: "manual mode requires approval" } };
         }
@@ -2603,6 +2633,15 @@ export class TerminalHost {
       case "AcpTool": this.using(s, String(p.tool_name ?? ""), p.tool_input ?? null); this.setMainStatus(s, "working"); return null;
       case "AcpToolEnd": return null;
       case "AcpEffort": if (typeof p.effort === "string" && p.effort) { s.effort = p.effort.slice(0, 40); this.persist(s); } return null;
+      case "AcpEffortResult": {
+        const ask = typeof p.ask === "string" ? p.ask : "";
+        const done = ask ? s.acpEffortAsks.get(ask) : undefined;
+        if (done) {
+          s.acpEffortAsks.delete(ask);
+          done({ ok: p.ok === true, ...(typeof p.error === "string" && p.error ? { error: p.error } : {}) });
+        }
+        return null;
+      }
       case "AcpPermission": {
         const tool = String(p.tool_name ?? "tool");
         const input = p.tool_input ?? null;
@@ -2801,6 +2840,30 @@ export class TerminalHost {
     if (s.acpRetry?.ask === ask) s.acpRetry = null;
     if (why === SAY_BLOCK_REASONS.draft || why === SAY_BLOCK_REASONS.working) s.retried = null;
     return why;
+  }
+
+  /** Asks the ACP driver to switch reasoning effort and waits for explicit confirmation (`AcpEffortResult`, #8431). */
+  private async askAcpEffort(s: Session, effort: string): Promise<{ readonly ok: boolean; readonly error?: string }> {
+    const ask = randomUUID().slice(0, 8);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const res = await new Promise<{ readonly ok: boolean; readonly error?: string }>((resolve) => {
+      s.acpEffortAsks.set(ask, resolve);
+      timer = setTimeout(() => {
+        if (s.acpEffortAsks.delete(ask)) resolve({ ok: false, error: "timed out waiting for agent effort switch" });
+      }, ACP_RETRY_MS);
+      timer.unref?.();
+      this.acpControl(s, { effort, ask });
+    });
+    clearTimeout(timer);
+    s.acpEffortAsks.delete(ask);
+    return res;
+  }
+
+  private clearAcpEffortAsks(s: Session, error = "terminal has ended"): void {
+    for (const [ask, done] of s.acpEffortAsks) {
+      s.acpEffortAsks.delete(ask);
+      done({ ok: false, error });
+    }
   }
 
   /** Claude Code at work by its state, at rest on its own screen — its turn's end was lost (user #878: a member at
@@ -3036,6 +3099,7 @@ export class TerminalHost {
     if (s.idleTimer) clearTimeout(s.idleTimer);
     if (s.modePersistTimer) { clearTimeout(s.modePersistTimer); s.modePersistTimer = null; }
     if (s.grokMeterTimer) { clearTimeout(s.grokMeterTimer); s.grokMeterTimer = null; }
+    this.clearAcpEffortAsks(s);
     this.clearAgyRatingTimer(s);
     this.stopSubagentPoll(s);
     s.modesResumeQueue.length = 0;
@@ -3065,6 +3129,7 @@ export class TerminalHost {
         this.persist(s);
         s.companion?.detach?.();
         for (const pid of [...s.pending.keys()]) this.settle(s, pid, null);
+        this.clearAcpEffortAsks(s);
         for (const t of [s.idleTimer, s.killTimer, s.heldTimer, s.suggestTimer, s.compactTimer, s.choiceTimer, s.sentTimer, s.progressTimer, s.grokMeterTimer, s.daybreakTimer, s.modePersistTimer, s.agyRatingTimer]) if (t) clearTimeout(t);
         s.modePersistTimer = null;
         s.agyRatingTimer = null;
@@ -3194,6 +3259,7 @@ export class TerminalHost {
     s.exitCode = 129;
     s.companion?.detach?.();
     for (const pid of [...s.pending.keys()]) this.settle(s, pid, null);
+    this.clearAcpEffortAsks(s);
     this.noSubagents(s);
     this.setMainStatus(s, "exited");
     this.started(s);   // a message waiting for it is not written now: the route sees it ended
@@ -3208,6 +3274,7 @@ export class TerminalHost {
     if (s.idleTimer) clearTimeout(s.idleTimer);
     if (s.modePersistTimer) { clearTimeout(s.modePersistTimer); s.modePersistTimer = null; }
     if (s.grokMeterTimer) { clearTimeout(s.grokMeterTimer); s.grokMeterTimer = null; }
+    this.clearAcpEffortAsks(s);
     this.clearAgyRatingTimer(s);
     this.stopSubagentPoll(s);
     s.exitCode = code;
@@ -3227,6 +3294,7 @@ export class TerminalHost {
     }
     s.companion?.stop();
     for (const pid of [...s.pending.keys()]) this.settle(s, pid, null);
+    this.clearAcpEffortAsks(s);
     this.noSubagents(s);
     this.setMainStatus(s, "exited");
     this.started(s);   // a message waiting for it is not written now: the route sees it ended

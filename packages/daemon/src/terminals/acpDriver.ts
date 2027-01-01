@@ -42,6 +42,8 @@ export type AcpSpec = {
     /** The config options that are the model and the level, where their ids do not say so. */
     readonly modelOption?: string;
     readonly effortOption?: string;
+    /** Skip startup `set_config_option` for `effort` when the model exposes no effort option or already matches (#8431). */
+    readonly optionalEffort?: boolean;
     /** Lines of the agent's stderr not worth showing. */
     readonly quietStderr?: string;
   };
@@ -449,9 +451,10 @@ async function main(): Promise<void> {
   // What is typed is read from the start — a terminal not yet in raw mode cuts a long line and takes ^C for its own —
   // and kept until the session is there.
   const early: string[] = [];
+  const earlyControls: string[] = [];
   let submit = (text: string, _handoff?: string): void => { if (text.trim()) early.push(text); };
   let stopTurn = (): void => undefined;
-  let control = async (_body: string): Promise<void> => undefined;
+  let control = async (body: string): Promise<void> => { earlyControls.push(body); };
   let prompt = (): void => undefined;
   // What is typed.
   const keys = new Keys();
@@ -480,6 +483,11 @@ async function main(): Promise<void> {
       ? find((o) => o.category === "model") ?? find((o) => o.id === "model")
       : find((o) => o.category === "thought_level") ?? find((o) => typeof o.id === "string" && /effort|thought|reasoning|thinking/i.test(o.id));
     return typeof id === "string" ? id : null;
+  };
+  const currentOptionValue = (want: "model" | "effort"): string | null => {
+    const id = optionId(want);
+    const v = id ? options.find((o) => o.id === id)?.currentValue : undefined;
+    return typeof v === "string" ? v : null;
   };
   const setOption = async (want: "model" | "effort", value: string): Promise<void> => {
     const id = optionId(want);
@@ -513,7 +521,9 @@ async function main(): Promise<void> {
     const modes = (((made.modes ?? {}) as Json).availableModes ?? []) as Json[];
     if (spec.mode && modes.some((m) => m.id === spec.mode) && ((made.modes ?? {}) as Json).currentModeId !== spec.mode) await agent.call("session/set_mode", { sessionId, modeId: spec.mode });
     if (spec.model) await setOption("model", spec.model).catch((e: Error) => line(`${YELLOW}model ${plain(spec.model)}: ${plain(e.message)}${OFF}`));
-    if (spec.effort) await setOption("effort", spec.effort).catch((e: Error) => line(`${YELLOW}level ${plain(spec.effort)}: ${plain(e.message)}${OFF}`));
+    if (spec.effort && (!quirks.optionalEffort || (optionId("effort") !== null && currentOptionValue("effort") !== spec.effort))) {
+      await setOption("effort", spec.effort).catch((e: Error) => line(`${YELLOW}level ${plain(spec.effort)}: ${plain(e.message)}${OFF}`));
+    }
   } catch (e) {
     loading = false;
     const unsupportedCliDir = agent.stderrTail().some((l) => /flags provided but not defined:.*cli_dir_name/i.test(l));
@@ -632,11 +642,23 @@ async function main(): Promise<void> {
         return;
       }
       if (typeof c.model === "string") await setOption("model", c.model);
-      if (typeof c.effort === "string") await setOption("effort", c.effort);
+      if (typeof c.effort === "string") {
+        if (typeof c.ask === "string") {
+          try {
+            await setOption("effort", c.effort);
+            await tell("AcpEffortResult", { ask: c.ask, ok: true, effort: c.effort });
+          } catch (e) {
+            await tell("AcpEffortResult", { ask: c.ask, ok: false, error: plain(e instanceof Error ? e.message : e, 200) });
+          }
+          return;
+        }
+        await setOption("effort", c.effort);
+      }
       // (How it asks is set when the terminal is opened and not here: what can be written into a terminal must not
       // be able to lift it.)
     } catch (e) { line(`${YELLOW}${plain(e instanceof Error ? e.message : e)}${OFF}`); if (!running) prompt(); }
   };
+  for (const pending of earlyControls.splice(0)) void control(pending);
 
   // A room's messages for this session, while it sits in one: each a message to the agent, after the turn at work.
   void (async () => {
