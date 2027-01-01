@@ -26,7 +26,7 @@ import type { ModelOffer, Offers } from "../models/modelOffers.js";
 import { AGY_EFFORTS, CLAUDE_EFFORTS, EFFORT, effortsFor, GROK_EFFORTS, PI_THINKING, type EffortOffers } from "../harness/efforts.js";
 import { slashCommands, withCommand } from "../terminals/commands.js";
 import { BrowserError, YOU } from "../browser/types.js";
-import { moveClaudeSession, moveCodexSession } from "../profiles/context.js";
+import { findGrokSessionInRoot, moveClaudeSession, moveCodexSession, moveGrokSession, rollbackGrokMove, type MovedGrokSession } from "../profiles/context.js";
 import { codexFileOf } from "../sessions/monitor.js";
 import { DEFAULT_PROFILE, type ProfileAgent } from "../profiles/store.js";
 import type { Wire } from "../core/wire.js";
@@ -534,11 +534,28 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
     // A Codex thread's record goes along where one of the two profiles keeps its own sessions; its id stays.
     const sourceProfile = deps.profiles?.all()[body.data.harness].profiles.find((p) => p.id === previousProfile);
     const threadMove = crossing && body.data.harness === "codex" && Boolean(target?.isolated || sourceProfile?.isolated);
-    const transcript = (transfer || threadMove) && agentSessionId ? deps.sessions?.locate(transfer ? "claude-code" : "codex", agentSessionId) : null;
+    // A Grok session's folder goes from the previous profile's own GROK_HOME to the target's (never global `locate`, #8208).
+    // When resuming without `switchFrom` and with no noted profile, if the session already lives in `wanted`'s GROK_HOME
+    // there is nothing to move across homes.
+    let grokMove = crossing && body.data.harness === "grok";
+    if (grokMove && !resumed?.switchFrom && !noted && agentSessionId && deps.profiles) {
+      try {
+        if (findGrokSessionInRoot(deps.profiles.grokSessionsOf(wanted), agentSessionId)) grokMove = false;
+      } catch { /* target checked above */ }
+    }
+    let sourceGrokSessions: string | null = null;
+    if (grokMove && deps.profiles) {
+      try { sourceGrokSessions = deps.profiles.grokSessionsOf(previousProfile ?? DEFAULT_PROFILE); } catch { sourceGrokSessions = null; }
+    }
+    const transcript = (transfer || threadMove) && agentSessionId
+      ? deps.sessions?.locate(transfer ? "claude-code" : "codex", agentSessionId)
+      : grokMove && agentSessionId && sourceGrokSessions
+        ? findGrokSessionInRoot(sourceGrokSessions, agentSessionId)
+        : null;
     // No record to be found: where one of the two keeps its own sessions the agent could not go on with it there, so
     // nothing is started; between profiles that share their sessions it goes on as it is (a session that has written
     // nothing yet has nothing to take along).
-    if ((threadMove || (transfer && (target?.isolated || sourceProfile?.isolated))) && !transcript) return c.json({ error: "找不到要传递的会话记录；旧终端保持运行。" }, 409);
+    if ((threadMove || grokMove || (transfer && (target?.isolated || sourceProfile?.isolated))) && !transcript) return c.json({ error: "找不到要传递的会话记录；旧终端保持运行。" }, 409);
     // Continue As: the session goes on with the model chosen and how it asks now, whatever a screen sent (user #2273).
     let carried: ReturnType<typeof goesOnWith> | null = null;
     /** The profile, as the terminal gone on from was started with it. */
@@ -548,7 +565,7 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
       if (!previous || previous.harness !== resumed.harness || previous.agentSessionId !== agentSessionId || fork || (!resumed.profile && !isRestart))
         return c.json({ error: "the terminal and session must match, with a target profile and no fork" }, 409);
       if (!isRestart) {
-        if (previous.harness !== "claude-code" && previous.harness !== "codex" && previous.harness !== "agy") return c.json({ error: "this agent cannot switch profiles" }, 400);
+        if (previous.harness !== "claude-code" && previous.harness !== "codex" && previous.harness !== "agy" && previous.harness !== "grok") return c.json({ error: "this agent cannot switch profiles" }, 400);
         if (!deps.profiles?.all()[previous.harness].profiles.some((p) => p.id === resumed.profile)) return c.json({ error: "no such profile" }, 404);
         if ((previous.profile?.id ?? DEFAULT_PROFILE) === resumed.profile) return c.json({ terminal: previous, existing: true });
       } else if (!RESUMES.has(previous.harness)) return c.json({ error: `${previous.harness} cannot continue a session` }, 400);
@@ -692,6 +709,21 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
         deps.profiles!.noteSession("codex", agentSessionId!, wanted);
       } catch { return c.json({ error: "无法移动会话记录；原记录未改动。" }, 409); }
     }
+    if (grokMove && transcript) {
+      const id = agentSessionId!;
+      const wasUnder = deps.profiles!.sessionProfile("grok", id);
+      let moved: MovedGrokSession;
+      try { moved = moveGrokSession(transcript, deps.profiles!.grokSessionsOf(wanted)); }
+      catch { return c.json({ error: "无法移动会话记录；原记录未改动。" }, 409); }
+      undoMove = () => {
+        try { rollbackGrokMove(moved); }
+        catch { return `会话记录留在新配置下（会话 ${id}），可从历史会话恢复`; }
+        try { deps.profiles!.noteSession("grok", id, wasUnder); } catch { /* noted again when it next runs */ }
+        return "";
+      };
+      try { deps.profiles!.noteSession("grok", id, wanted); }
+      catch { const left = putBack(); return c.json({ error: left || "无法登记会话记录；原记录已还原。" }, 409); }
+    }
     // Its model only between profiles that offer the same (none that pays by a key: that one's are its address's).
     const byKey = (id: string | null | undefined) => deps.profiles?.kindOf(body.data.harness, id ?? DEFAULT_PROFILE) === "api";
     // Continue As: the one the service finds, whatever a screen sent (review #2287); a resume, the one asked for.
@@ -770,7 +802,7 @@ export function mountTerminals(app: Hono, deps: ApiDeps): void {
   // one still fit to move goes on under `to` through `/terminals/resume`, one after the other (the next is stopped
   // only once the one before has started again); each says how it went, a failed one keeps its old terminal.
   const BatchContinueAs = z.object({
-    harness: z.enum(["claude-code", "codex", "agy"]),
+    harness: z.enum(["claude-code", "codex", "agy", "grok"]),
     from: z.string().regex(/^[a-z0-9]{6,16}$|^default$/),
     to: z.string().regex(/^[a-z0-9]{6,16}$|^default$/),
     confirmed: z.boolean().optional(),

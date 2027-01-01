@@ -12,6 +12,8 @@ import type { IBuffer, IBufferCell, IBufferLine } from "@xterm/headless";
 import { AGY_RATING_SKIP_LABEL, AGY_RATING_TITLE, agyFirstTyped, agyInputEmpty, agyInputState, agyRatingOnScreen } from "./agy.js";
 import type { TerminalHarness } from "./host.js";
 import { inputMarkEnd } from "./inputLine.js";
+import type { TerminalMeter } from "./meter.js";
+import { pct } from "../sessions/usageLimits.js";
 import { asksAgyRating, asksYesOrNo, choicesOnScreen, type ScreenChoices } from "./screenChoices.js";
 import { setupOnScreen } from "./screenSetup.js";
 import { agyLoadingOnScreen, agyRelayNotice, retryOnScreen, type ScreenRetry } from "./screenTrouble.js";
@@ -106,6 +108,19 @@ export function screenRows(term: ScreenBufferSource, count = 10): ScreenRow[] {
     if (!line) continue;
     const row = lineRow(line, term.cols);
     if (row.text) out.unshift(row);
+  }
+  return out;
+}
+
+/** The first `count` non-empty visible rows from the top of the screen (used for Grok's top header context bar). */
+export function screenTopRows(term: ScreenBufferSource, count = 4): string[] {
+  const buffer = term.buffer.active;
+  const out: string[] = [];
+  for (let y = buffer.baseY; y < buffer.baseY + term.rows && out.length < count; y++) {
+    const line = buffer.getLine(y);
+    if (!line) continue;
+    const text = lineRow(line, term.cols).text;
+    if (text) out.push(text);
   }
   return out;
 }
@@ -391,6 +406,41 @@ export function workingOnScreen(lines: readonly string[]): TurnProgress | null {
     if (!said) return null;
     const scale = said[3] ? (said[3].toLowerCase() === "k" ? 1_000 : 1_000_000) : 1;
     return { tokens: Math.round(Number(said[2]) * scale), way: said[1] === "↑" ? "up" : "down" };
+  }
+  return null;
+}
+
+/** Grok's working status row (measured on Grok Build 1.0.77 & 1.0.92: `◆ Remove probe-file.txt… 1.5s   10s ⇣24.0k [↓][stop]`). */
+export function grokWorkingOnScreen(lines: readonly string[]): TurnProgress | null {
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const m = /^\s*◆\s+\S.*?(?:^|\s)([↑↓⇡⇣])\s*(\d+(?:\.\d+)?)\s*([kKmM])?\s+\[↓\]\[stop\]\s*$/u.exec(lines[i]!);
+    if (!m) continue;
+    const scale = m[3] ? (m[3].toLowerCase() === "k" ? 1_000 : 1_000_000) : 1;
+    const tokens = Math.round(Number(m[2]) * scale);
+    if (!Number.isFinite(tokens) || tokens <= 0) continue;
+    return { tokens, way: m[1] === "↑" || m[1] === "⇡" ? "up" : "down" };
+  }
+  return null;
+}
+
+/** Grok's top header context meter (measured on Grok Build 1.0.77: `<cwd>   24K / 256K │ [Dashboard]`). Only inspects
+ *  the top few rows passed in (`screenTopRows`) so chat body text never triggers false readings. */
+export function grokMeterOnScreen(lines: readonly string[], at: number = Date.now()): TerminalMeter | null {
+  const limit = Math.min(lines.length, 4);
+  const parseQty = (raw: string, unit?: string): number => {
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n < 0) return -1;
+    if (!unit) return n;
+    return unit.toLowerCase() === "m" ? n * 1_000_000 : n * 1_000;
+  };
+  for (let i = 0; i < limit; i++) {
+    const m = /(?:^|\s)(\d+(?:\.\d+)?)\s*([kKmM])?\s*\/\s*(\d+(?:\.\d+)?)\s*([kKmM])?\s*[│|]\s*\[Dashboard\]\s*$/u.exec(lines[i]!);
+    if (!m) continue;
+    const used = parseQty(m[1]!, m[2]);
+    const window = parseQty(m[3]!, m[4]);
+    if (used < 0 || window <= 0) continue;
+    const percent = pct((used / window) * 100);
+    return { context: { percent, used: Math.round(used), window: Math.round(window) }, limits: [], at };
   }
   return null;
 }

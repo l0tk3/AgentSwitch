@@ -55,8 +55,9 @@ export type TrustList = {
   readonly folders: readonly string[]; readonly only: readonly string[];
   /** Where else the agent keeps its folder records — the Mac's own and each profile's (user #500: a profile asked
    *  again about a folder the user had said yes to in another): a folder trusted in one of them is trusted wherever
-   *  the agent starts. Per agent, the files: Claude Code's `.claude.json`, Codex's `config.toml`, Antigravity's `settings.json`. */
-  readonly shared?: () => Readonly<Partial<Record<"claude-code" | "codex" | "agy", readonly string[]>>>;
+   *  the agent starts. Per agent, the files: Claude Code's `.claude.json`, Codex's `config.toml`, Grok's
+   *  `trusted_folders.toml`, Antigravity's `settings.json`. */
+  readonly shared?: () => Readonly<Partial<Record<"claude-code" | "codex" | "grok" | "agy", readonly string[]>>>;
   /** Every folder an agent is started in from AgentSwitch is trusted, by itself (user #501: 只要我在agentswitch里打开
    *  过的文件夹都默认信任) — but the home folder, one above it and `/`, which stay the agent's to ask about. */
   readonly opened?: boolean;
@@ -137,7 +138,7 @@ export function trustsFolder(cwd: string, trusted: readonly string[] | TrustList
  *  was said before. Then a start asks nothing, its box ticked or not (user #4186). */
 export function trustListed(cwd: string, list: TrustList, harness?: string): boolean {
   if (trustedRootOf(cwd, list.folders) !== null || trustedAlone(cwd, list.only)) return true;
-  return (harness === "claude-code" || harness === "codex" || harness === "agy") && trustedElsewhere(harness, cwd, list.shared?.()[harness] ?? []).length > 0;
+  return (harness === "claude-code" || harness === "codex" || harness === "grok" || harness === "agy") && trustedElsewhere(harness, cwd, list.shared?.()[harness] ?? []).length > 0;
 }
 
 /** The names the folder goes by in an agent's own list: as given and resolved (macOS: /tmp is /private/tmp), and its
@@ -180,19 +181,20 @@ export function pretrust(harness: TerminalHarness, cwd: string, env: Readonly<Re
     // A folder trusted by itself is its own root: nothing above it (its repository's root) is marked with it.
     const root = trustedRootOf(cwd, list.folders) ?? (trustedAlone(cwd, list.only) || (list.opened && isAbsolute(cwd) && trustRefusal(cwd) === null) ? cwd : null);
     if (!root) {
-      if (harness !== "claude-code" && harness !== "codex" && harness !== "agy") return null;
-      const own = harness === "claude-code" ? claudeConfigFile(env) : harness === "agy" ? agySettingsFile(env) : codexConfigFile(env);
+      if (harness !== "claude-code" && harness !== "codex" && harness !== "grok" && harness !== "agy") return null;
+      const own = harness === "claude-code" ? claudeConfigFile(env) : harness === "agy" ? agySettingsFile(env) : harness === "grok" ? grokTrustFile(env) : codexConfigFile(env);
       // Its own record already trusts it, or a folder above it as the agent looks: nothing to write.
       if (trustedElsewhere(harness, cwd, [own]).length) return "already";
       const keys = trustedElsewhere(harness, cwd, (list.shared?.()[harness] ?? []).filter((f) => target(f) !== target(own)));
       if (!keys.length) return null;
+      if (harness === "grok") return trustInGrok(dirname(own), keys);
       const out = harness === "claude-code" ? trustInClaude(own, keys) : harness === "agy" ? trustInAgy(own, keys) : trustInCodex(own, keys);
       if (out.note) log(`trusted folders: ${harness}: ${out.note}`);
       return out.outcome;
     }
     const keys = trustKeys(cwd, root);
     // Grok (1.0.92): `<GROK_HOME or ~/.grok>/trusted_folders.toml`.
-    if (harness === "grok") return trustInGrok(env.GROK_HOME || join(env.HOME || homedir(), ".grok"), keys);
+    if (harness === "grok") return trustInGrok(dirname(grokTrustFile(env)), keys);
     const out = harness === "claude-code" ? trustInClaude(claudeConfigFile(env), keys)
       // Antigravity lists the folder it is started in, as the system resolves it; the repository's root is not asked about.
       : harness === "agy" ? trustInAgy(agySettingsFile(env), [...new Set([safeReal(cwd), resolve(cwd)])])
@@ -205,23 +207,24 @@ export function pretrust(harness: TerminalHarness, cwd: string, env: Readonly<Re
   }
 }
 
-/** Every folder record of Claude Code's, Codex's and Antigravity's on this Mac: the Mac's own, then each profile's
- *  under the service's home `home` (`profiles/<agent>/<id>/home`). */
-export function sharedTrust(home: string, userHome: string = homedir()): Record<"claude-code" | "codex" | "agy", string[]> {
+/** Every folder record of Claude Code's, Codex's, Grok's and Antigravity's on this Mac: the Mac's own, then each
+ *  profile's under the service's home `home` (`profiles/<agent>/<id>/home`). */
+export function sharedTrust(home: string, userHome: string = homedir()): Record<"claude-code" | "codex" | "grok" | "agy", string[]> {
   const profiles = (agent: string, file: string): string[] => {
     try { return readdirSync(join(home, "profiles", agent)).map((id) => join(home, "profiles", agent, id, "home", file)).filter((f) => existsSync(f)); } catch { return []; }
   };
   return {
     "claude-code": [claudeConfigFile({ HOME: userHome }), ...profiles("claude-code", ".claude.json")],
     codex: [codexConfigFile({ HOME: userHome }), ...profiles("codex", "config.toml")],
+    grok: [grokTrustFile({ HOME: userHome }), ...profiles("grok", "trusted_folders.toml")],
     agy: [agySettingsFile({ HOME: userHome })],
   };
 }
 
 /** The folders the agent looks `cwd` up as — itself, as given and resolved, then each folder above it up to its
- *  repository's root (Claude Code and Codex; Antigravity checks the folder itself) — that one of `files` says the user
- *  trusted; what to mark, the folder itself included. None: trusted in none of them. */
-export function trustedElsewhere(harness: "claude-code" | "codex" | "agy", cwd: string, files: readonly string[]): string[] {
+ *  repository's root (Claude Code, Codex and Grok; Antigravity checks the folder itself) — that one of `files` says
+ *  the user trusted; what to mark, the folder itself included. None: trusted in none of them. */
+export function trustedElsewhere(harness: "claude-code" | "codex" | "grok" | "agy", cwd: string, files: readonly string[]): string[] {
   if (!isAbsolute(cwd) || !files.length) return [];
   const own = [resolve(cwd), safeReal(cwd)].map((f) => f.normalize("NFC"));
   const repo = harness === "agy" ? null : repositoryRoot(safeReal(cwd));
@@ -231,7 +234,10 @@ export function trustedElsewhere(harness: "claude-code" | "codex" | "agy", cwd: 
     let text: string | null;
     try { text = readOrNull(file); } catch { continue; }
     if (!text) continue;
-    const found = harness === "claude-code" ? claudeTrusted(text, looked) : harness === "agy" ? agyTrusted(text, own) : looked.filter((k) => codexTrusted(text!, k));
+    const found = harness === "claude-code" ? claudeTrusted(text, looked)
+      : harness === "agy" ? agyTrusted(text, own)
+      : harness === "grok" ? looked.filter((k) => grokTrusted(text!, k))
+      : looked.filter((k) => codexTrusted(text!, k));
     if (found.length) return [...new Set([...own, ...found])];
   }
   return [];
@@ -257,6 +263,19 @@ function codexTrusted(text: string, key: string): boolean {
   const lines = text.split("\n");
   const read = projectsIn(lines);
   return read !== null && levelOf(read, key)?.trusted === true;
+}
+
+function grokTrusted(text: string, key: string): boolean {
+  const lines = text.split("\n");
+  const read = tableLinesIn(lines, "folders");
+  if (!read) return false;
+  const at = read.find((e) => !e.header && e.path.length === 3 && e.path[1] === key && e.path[2] === "trusted");
+  return at ? /^true[ \t]*(?:#.*)?$/s.test(at.value ?? "") : false;
+}
+
+/** Grok's own trusted folders file for this environment (`<GROK_HOME or ~/.grok>/trusted_folders.toml`). */
+export function grokTrustFile(env: Readonly<Record<string, string | undefined>>): string {
+  return join(env.GROK_HOME?.trim() || join(env.HOME || homedir(), ".grok"), "trusted_folders.toml");
 }
 
 /** Claude Code's own file of settings and per-folder records for this environment (its `getGlobalClaudeFile`). */
@@ -465,6 +484,10 @@ function insideValues(lines: readonly string[]): boolean[] | null {
 }
 
 function projectsIn(lines: readonly string[]): ProjectsLine[] | null {
+  return tableLinesIn(lines, "projects");
+}
+
+function tableLinesIn(lines: readonly string[], rootTable: string): ProjectsLine[] | null {
   const inside = insideValues(lines);
   if (!inside) return null;
   const found: ProjectsLine[] = [];
@@ -480,20 +503,20 @@ function projectsIn(lines: readonly string[]): ProjectsLine[] | null {
       const key = tomlKeyAt(text, head[0].length + (many ? 1 : 0));
       const close = key ? text.slice(key.end).match(many ? /^\]\][ \t]*(?:#.*)?$/s : /^\][ \t]*(?:#.*)?$/s) : null;
       if (!key || !close) {
-        if (/projects/.test(text)) return null;
+        if (text.includes(rootTable)) return null;
         table = ["\0unread"];
         continue;
       }
-      if (key.parts[0] === "projects" && many) return null;
+      if (key.parts[0] === rootTable && many) return null;
       table = many ? ["\0array", ...key.parts] : key.parts;
-      if (key.parts[0] === "projects") found.push({ line: n, path: key.parts, table, header: true });
+      if (key.parts[0] === rootTable) found.push({ line: n, path: key.parts, table, header: true });
       continue;
     }
     const key = tomlKeyAt(text, 0);
     const value = key ? /^[ \t]*=[ \t]*(.*)$/s.exec(text.slice(key.end)) : null;
     if (!key || !value) continue;
     const path = [...table, ...key.parts];
-    if (path[0] === "projects") found.push({ line: n, path, table, header: false, value: value[1]! });
+    if (path[0] === rootTable) found.push({ line: n, path, table, header: false, value: value[1]! });
   }
   return found;
 }

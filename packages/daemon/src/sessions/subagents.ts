@@ -2,7 +2,7 @@
  *  OpenCode, Grok; #5887). Strictly scoped to direct and nested descendants of a parent session id so an arbitrary
  *  unrelated session id can never be resolved through a parent's subagent routes. */
 
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { OWN_OPENCODE_AGENTS } from "../core/probes.js";
@@ -873,16 +873,26 @@ export function openCodeSubagents(dbPath: string, rootId: string, cwd: string, n
 // 5. Grok (`<parentDir>/subagents/<childId>` → `<group>/<childId>/updates.jsonl` + `summary.json`)
 // ---------------------------------------------------------------------------------------------------------------------
 
-export function grokSubagents(parentPath: string, roots: readonly string[], rootId: string, cwd: string): ResolvedSubagent[] {
+export function grokSubagents(parentPath: string, _roots: readonly string[], rootId: string, cwd: string, now: number = Date.now(), parentBusy = false): ResolvedSubagent[] {
+  // Scope strictly to the parent's own GROK_HOME sessions root so two profiles with a colliding child ID never cross-read (#8208).
+  const parentSessionsRoot = dirname(dirname(dirname(parentPath)));
+  const isRealDir = (p: string): boolean => {
+    try { const st = lstatSync(p); return st.isDirectory() && !st.isSymbolicLink(); } catch { return false; }
+  };
+  const isRealFile = (p: string): boolean => {
+    try { const st = lstatSync(p); return st.isFile() && !st.isSymbolicLink(); } catch { return false; }
+  };
   const locateChild = (groupDir: string, childId: string): string | null => {
-    const sibling = join(groupDir, childId, GROK_RECORD);
-    if (existsSync(sibling)) return sibling;
-    for (const root of roots) {
-      for (const e of safeEntries(root)) {
-        if (!e.isDir) continue;
-        const p = join(root, e.name, childId, GROK_RECORD);
-        if (existsSync(p)) return p;
-      }
+    const siblingDir = join(groupDir, childId);
+    const sibling = join(siblingDir, GROK_RECORD);
+    if (isRealDir(siblingDir) && isRealFile(sibling)) return sibling;
+    for (const e of safeEntries(parentSessionsRoot)) {
+      if (!e.isDir) continue;
+      const gDir = join(parentSessionsRoot, e.name);
+      if (!isRealDir(gDir)) continue;
+      const cDir = join(gDir, childId);
+      const p = join(cDir, GROK_RECORD);
+      if (isRealDir(cDir) && isRealFile(p)) return p;
     }
     return null;
   };
@@ -907,44 +917,89 @@ export function grokSubagents(parentPath: string, roots: readonly string[], root
         try { st = statSync(childPath); } catch { continue; }
         const summaryJson = readJson(join(childDir, "summary.json"));
         const lines = tailLines(childPath).map(obj);
-        const last = [...lines].reverse();
         let steps = 0;
-        let lastText = "";
         let firstUser = "";
+        let lastAssistant = "";
+        let assistantRun = "";
+        let lastTool = "";
+        let finished = false;
+        let lastTurnError = "";
+        const inFlight = new Map<string, SubagentActivity>();
+        const flushAssistant = () => {
+          if (assistantRun.trim()) lastAssistant = assistantRun.trim();
+          assistantRun = "";
+        };
         for (const l of lines) {
           const u = obj(obj(l.params).update);
           const k = str(u.sessionUpdate);
-          if (k === "tool_call") steps++;
-          if (!firstUser && k === "user_message_chunk") {
-            const c = obj(u.content);
-            if (c.type === "text" && isTypedText(str(c.text).trim())) firstUser = str(c.text).trim();
-          }
-        }
-        for (const l of last) {
-          const u = obj(obj(l.params).update);
-          const k = str(u.sessionUpdate);
           if (k === "agent_message_chunk") {
+            finished = false;
+            lastTurnError = "";
             const c = obj(u.content);
-            if (c.type === "text" && str(c.text).trim()) { lastText = str(c.text).trim(); break; }
+            if (c.type === "text") assistantRun += str(c.text);
+            continue;
           }
+          flushAssistant();
           if (k === "tool_call") {
-            const tool = str(obj(obj(u._meta)["x.ai/tool"]).name) || str(u.title);
-            if (tool) { lastText = tool; break; }
+            finished = false;
+            lastTurnError = "";
+            steps++;
+            const tool = str(obj(obj(u._meta)["x.ai/tool"]).name) || str(u.title) || "tool";
+            lastTool = tool;
+            const rawInput = obj(u.rawInput);
+            const target = oneLine(str(rawInput.command) || str(rawInput.target_file) || str(rawInput.file_path) || str(rawInput.path) || str(rawInput.pattern) || str(rawInput.query) || str(u.title), 120);
+            const callId = str(u.toolCallId);
+            if (callId) inFlight.set(callId, { tool, target });
+          } else if (k === "tool_call_update") {
+            finished = false;
+            lastTurnError = "";
+            const callId = str(u.toolCallId);
+            const stText = str(u.status).toLowerCase();
+            if (callId && (stText === "completed" || stText === "done" || stText === "failed" || stText === "error")) inFlight.delete(callId);
+          } else if (k === "user_message_chunk") {
+            finished = false;
+            lastTurnError = "";
+            if (!firstUser) {
+              const c = obj(u.content);
+              if (c.type === "text" && isTypedText(str(c.text).trim())) firstUser = str(c.text).trim();
+            }
+          } else if (k === "agent_thought_chunk") {
+            finished = false;
+            lastTurnError = "";
+          } else if (k === "turn_completed") {
+            finished = true;
+            inFlight.clear();
+            const sr = str(u.stop_reason).toLowerCase();
+            const err = str(u.error).trim();
+            lastTurnError = err || sr === "error" || sr === "failed" ? (err || sr) : "";
           }
         }
+        flushAssistant();
         const info = obj(summaryJson.info);
         const startedAt = Math.round(time(summaryJson.created_at) || st.birthtimeMs || st.ctimeMs || st.mtimeMs);
         const updatedAt = Math.round(Math.max(time(summaryJson.updated_at), time(summaryJson.last_active_at), st.mtimeMs));
+        const liveWindow = parentBusy ? BUSY_LIVE_MS : DISK_LIVE_MS;
+        const activeTool = [...inFlight.values()].at(-1) ?? null;
+        let status: SubagentStatus = "done";
+        let lastText = lastAssistant || lastTool;
+        if (finished && lastTurnError) {
+          status = "error";
+          lastText = lastTurnError;
+        } else if (!finished && now - updatedAt < liveWindow && (activeTool !== null || parentBusy || lines.length > 0)) {
+          status = "running";
+        }
         const model = str(summaryJson.current_model_id);
+        const type = str(summaryJson.agent_name).trim() || "subagent";
         const name = clipName(str(summaryJson.generated_title) || str(summaryJson.session_summary) || firstUser, cid);
         out.push({
           path: childPath,
           cwd: str(info.cwd) || cwd,
           info: {
-            id: cid, parentId: pid, name, type: "subagent", status: "done",
+            id: cid, parentId: pid, name, type, status,
             startedAt: Math.min(startedAt, updatedAt), updatedAt,
             ...(steps > 0 ? { steps } : {}),
             ...summaryProp(lastText),
+            ...(status === "running" && activeTool ? { activity: activeTool } : {}),
             ...(model ? { model } : {}),
           },
         });

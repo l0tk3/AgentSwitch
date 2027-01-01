@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { cpSync, existsSync, mkdirSync, readdirSync, realpathSync, renameSync, rmSync, statSync, utimesSync } from "node:fs";
+import { cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
+import { GROK_RECORD, grokChildren } from "../sessions/grok.js";
 import { eachLine, LineWriter } from "../util/lines.js";
 
 /** A Claude Code session going on under another profile: its record goes to that profile and is given a new id there,
@@ -82,6 +83,198 @@ function same(a: string, b: string): boolean {
 }
 
 const SESSION_ID = /^[A-Za-z0-9-]{8,80}$/;
+const GROK_SESSION_ID = /^[A-Za-z0-9_-]{1,80}$/;
+const MAX_GROK_MOVE_DEPTH = 16;
+const MAX_GROK_MOVE_DIRS = 500;
+
+function entryPresent(path: string): boolean {
+  try { lstatSync(path); return true; } catch { return false; }
+}
+
+function isRealDirectory(path: string): boolean {
+  try { const st = lstatSync(path); return st.isDirectory() && !st.isSymbolicLink(); } catch { return false; }
+}
+
+function isRealFile(path: string): boolean {
+  try { const st = lstatSync(path); return st.isFile() && !st.isSymbolicLink(); } catch { return false; }
+}
+
+/** Rejects any symlink anywhere inside `dir` (recursively) before moving a session directory across profiles. */
+function assertNoSymlinksInside(dir: string, depth = 0): void {
+  if (depth > 32) throw new Error("session directory too deep");
+  const st = lstatSync(dir);
+  if (st.isSymbolicLink()) throw new Error("refusing to move symlink");
+  if (!st.isDirectory()) return;
+  for (const name of readdirSync(dir)) {
+    const child = join(dir, name);
+    const cst = lstatSync(child);
+    if (cst.isSymbolicLink()) throw new Error("refusing to move symlink inside session");
+    if (cst.isDirectory()) assertNoSymlinksInside(child, depth + 1);
+  }
+}
+
+/** Finds a Grok session's `updates.jsonl` strictly inside `sessionsRoot` (one profile's `<GROK_HOME>/sessions`),
+ *  ignoring symlinks and never crossing into any other profile's `GROK_HOME`. */
+export function findGrokSessionInRoot(sessionsRoot: string, id: string): string | null {
+  if (!GROK_SESSION_ID.test(id)) return null;
+  let groups: string[];
+  try { groups = readdirSync(sessionsRoot); } catch { return null; }
+  for (const group of groups) {
+    if (!group || group === "." || group === "..") continue;
+    const groupDir = join(sessionsRoot, group);
+    if (!isRealDirectory(groupDir)) continue;
+    const sessionDir = join(groupDir, id);
+    const record = join(sessionDir, GROK_RECORD);
+    if (isRealDirectory(sessionDir) && isRealFile(record)) return record;
+  }
+  return null;
+}
+
+export type MovedGrokSession = {
+  readonly items: readonly { readonly from: string; readonly to: string }[];
+  readonly copiedCwd: readonly string[];
+  readonly createdGroups: readonly string[];
+};
+
+/** A Grok session going on under another profile (`GROK_HOME`): moves `<fromSessions>/<group>/<id>/` and every
+ *  descendant sub-agent session referenced through `subagents/` inside the same `fromSessions` root to `targetSessions`,
+ *  keeping each group's `.cwd` file when present. Fails closed before moving anything if any symlink, path traversal,
+ *  or pre-existing destination (parent or descendant) is detected, and rolls back partial moves on I/O error. */
+export function moveGrokSession(sourceUpdatesPath: string, targetSessions: string): MovedGrokSession {
+  if (basename(sourceUpdatesPath) !== GROK_RECORD) throw new Error("not a grok session record");
+  const sessionDir = dirname(sourceUpdatesPath);
+  const id = basename(sessionDir);
+  const fromGroupDir = dirname(sessionDir);
+  const fromGroupName = basename(fromGroupDir);
+  const fromSessions = dirname(fromGroupDir);
+  if (!GROK_SESSION_ID.test(id) || !fromGroupName || fromGroupName === "." || fromGroupName === "..") {
+    throw new Error("not a grok session record");
+  }
+  if (!isRealDirectory(fromGroupDir) || !isRealDirectory(sessionDir) || !isRealFile(sourceUpdatesPath)) {
+    throw new Error("grok session source invalid or symlink");
+  }
+  if (same(fromSessions, targetSessions)) return { items: [], copiedCwd: [], createdGroups: [] };
+
+  // Locate child subagent sessions strictly within `fromSessions` (parent's group first, then other real group dirs).
+  const locateChild = (groupDir: string, childId: string): { groupName: string; dir: string } | null => {
+    const sameGroupDir = join(groupDir, childId);
+    if (isRealDirectory(sameGroupDir) && isRealFile(join(sameGroupDir, GROK_RECORD))) {
+      return { groupName: basename(groupDir), dir: sameGroupDir };
+    }
+    let groups: string[];
+    try { groups = readdirSync(fromSessions); } catch { return null; }
+    for (const group of groups) {
+      if (!group || group === "." || group === "..") continue;
+      const gDir = join(fromSessions, group);
+      if (!isRealDirectory(gDir)) continue;
+      const cDir = join(gDir, childId);
+      if (isRealDirectory(cDir) && isRealFile(join(cDir, GROK_RECORD))) return { groupName: group, dir: cDir };
+    }
+    return null;
+  };
+
+  // BFS collect parent + all nested descendant subagent dirs before mutating anything.
+  const planned: { fromGroupDir: string; groupName: string; from: string; to: string }[] = [];
+  const seen = new Set<string>([id]);
+  let frontier: { groupName: string; groupDir: string; dir: string }[] = [{ groupName: fromGroupName, groupDir: fromGroupDir, dir: sessionDir }];
+  planned.push({ fromGroupDir, groupName: fromGroupName, from: sessionDir, to: join(targetSessions, fromGroupName, id) });
+
+  for (let depth = 0; depth < MAX_GROK_MOVE_DEPTH && frontier.length && planned.length < MAX_GROK_MOVE_DIRS; depth++) {
+    const next: { groupName: string; groupDir: string; dir: string }[] = [];
+    for (const item of frontier) {
+      const subDir = join(item.dir, "subagents");
+      if (entryPresent(subDir) && !isRealDirectory(subDir)) throw new Error("refusing to traverse non-directory subagents");
+      const children = grokChildren(item.dir, (d) => {
+        try { return readdirSync(d); } catch { return []; }
+      });
+      for (const cid of children) {
+        if (!GROK_SESSION_ID.test(cid) || seen.has(cid)) continue;
+        const found = locateChild(item.groupDir, cid);
+        if (!found) continue;
+        seen.add(cid);
+        const foundGroupDir = join(fromSessions, found.groupName);
+        planned.push({ fromGroupDir: foundGroupDir, groupName: found.groupName, from: found.dir, to: join(targetSessions, found.groupName, cid) });
+        next.push({ groupName: found.groupName, groupDir: foundGroupDir, dir: found.dir });
+        if (planned.length >= MAX_GROK_MOVE_DIRS) break;
+      }
+      if (planned.length >= MAX_GROK_MOVE_DIRS) break;
+    }
+    frontier = next;
+  }
+
+  // Fail-closed pre-checks: verify zero symlinks in sources, zero collisions/symlinks at target.
+  if (entryPresent(targetSessions) && !isRealDirectory(targetSessions)) throw new Error("target sessions path is not a directory");
+  const distinctGroups = new Map<string, string>();
+  for (const p of planned) {
+    assertNoSymlinksInside(p.from);
+    const toGroupDir = join(targetSessions, p.groupName);
+    if (entryPresent(toGroupDir) && !isRealDirectory(toGroupDir)) throw new Error("target group path is not a directory");
+    if (entryPresent(p.to)) throw new Error("the target already has this session");
+    distinctGroups.set(p.groupName, p.fromGroupDir);
+  }
+  for (const [groupName, srcGroupDir] of distinctGroups) {
+    const srcCwd = join(srcGroupDir, ".cwd");
+    if (entryPresent(srcCwd) && !isRealFile(srcCwd)) throw new Error("refusing to copy non-regular .cwd");
+    const dstCwd = join(targetSessions, groupName, ".cwd");
+    if (entryPresent(dstCwd) && !isRealFile(dstCwd)) throw new Error("target .cwd is not a regular file");
+  }
+
+  // Execute moves, tracking every mutation so partial errors roll back cleanly.
+  const movedItems: { from: string; to: string }[] = [];
+  const copiedCwd: string[] = [];
+  const createdGroups: string[] = [];
+  try {
+    mkdirSync(targetSessions, { recursive: true, mode: 0o700 });
+    for (const [groupName, srcGroupDir] of distinctGroups) {
+      const toGroupDir = join(targetSessions, groupName);
+      if (!entryPresent(toGroupDir)) {
+        mkdirSync(toGroupDir, { recursive: true, mode: 0o700 });
+        createdGroups.push(toGroupDir);
+      }
+      const srcCwd = join(srcGroupDir, ".cwd");
+      const dstCwd = join(toGroupDir, ".cwd");
+      if (isRealFile(srcCwd) && !entryPresent(dstCwd)) {
+        writeFileSync(dstCwd, readFileSync(srcCwd), { mode: 0o600, flag: "wx" });
+        copiedCwd.push(dstCwd);
+      }
+    }
+    for (const p of planned) {
+      move(p.from, p.to);
+      movedItems.push({ from: p.from, to: p.to });
+    }
+    return { items: movedItems, copiedCwd, createdGroups };
+  } catch (err) {
+    try { rollbackGrokMove({ items: movedItems, copiedCwd, createdGroups }); } catch { /* best-effort rollback on mid-move failure */ }
+    throw err;
+  }
+}
+
+/** Puts a moved Grok session (and its moved sub-agents / newly created `.cwd` & empty group folders) back where it came from. */
+export function rollbackGrokMove(moved: MovedGrokSession): void {
+  let firstErr: unknown = null;
+  for (let i = moved.items.length - 1; i >= 0; i--) {
+    const item = moved.items[i]!;
+    if (!entryPresent(item.to)) continue;
+    try {
+      mkdirSync(dirname(item.from), { recursive: true, mode: 0o700 });
+      move(item.to, item.from);
+    } catch (err) {
+      if (!firstErr) firstErr = err;
+    }
+  }
+  if (firstErr) throw firstErr;
+  for (const cwdFile of moved.copiedCwd) {
+    try {
+      const groupDir = dirname(cwdFile);
+      const entries = readdirSync(groupDir);
+      // Only remove our newly copied `.cwd` when no other sessions live in that group dir.
+      if (entries.length === 1 && entries[0] === ".cwd") rmSync(cwdFile, { force: true });
+    } catch { /* best-effort cleanup */ }
+  }
+  for (let i = moved.createdGroups.length - 1; i >= 0; i--) {
+    try { rmdirSync(moved.createdGroups[i]!); } catch { /* non-empty or already removed */ }
+  }
+}
 
 /** `from` written to `to` with the session's id replaced wherever a line names it as its own (`"sessionId":"…"`):
  *  nothing else of a line is touched, and the file keeps its times (the list sorts by them). */

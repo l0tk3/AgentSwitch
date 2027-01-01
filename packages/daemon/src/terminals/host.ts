@@ -33,6 +33,8 @@ import {
   codexCompactingOnScreen,
   commandRows,
   compactingOnScreen,
+  grokMeterOnScreen,
+  grokWorkingOnScreen,
   inputEmpty,
   inputState,
   isAgentCommand,
@@ -43,6 +45,7 @@ import {
   retryOnScreen,
   screenAllRows,
   screenRows,
+  screenTopRows,
   setupOnScreen,
   shellOnScreen,
   suggestionOnScreen,
@@ -1255,6 +1258,7 @@ class Session {
   /** The turn so far, off its screen (`progressLooks`). */
   progress: TurnProgress | null = null;
   progressTimer: NodeJS.Timeout | null = null;
+  grokMeterTimer: NodeJS.Timeout | null = null;
   /** Codex's Daybreak switch as last read from its server; null: no switch, or not read yet. */
   daybreak: boolean | null = null;
   daybreakTimer: NodeJS.Timeout | null = null;
@@ -2247,6 +2251,7 @@ export class TerminalHost {
         // waiting on a permission card or prompt stays intact and keeps `takes = false` on `opts.mail` so receipts
         // still settle without taking new room mail (review #2883).
         this.settleMain(s); this.clearMainCalls(s); this.clearIdleSubagents(s); this.turnEnded(s, true, p.last_assistant_message); this.setMainStatus(s, "idle"); this.daybreakLooks(s);
+        if (s.harness === "grok") this.grokMeterReadNow(s);
         this.opts.turnSaid?.(s.id, p.last_assistant_message);
         // A room's messages that waited for this turn to end (docs/chatroom-v0.md §5, §12): it goes on with them
         // instead of stopping. Claude Code takes them as added context (no "stop hook" notice on its screen); Codex as
@@ -3013,6 +3018,7 @@ export class TerminalHost {
     this.sessions.delete(id);
     if (s.idleTimer) clearTimeout(s.idleTimer);
     if (s.modePersistTimer) { clearTimeout(s.modePersistTimer); s.modePersistTimer = null; }
+    if (s.grokMeterTimer) { clearTimeout(s.grokMeterTimer); s.grokMeterTimer = null; }
     this.clearAgyRatingTimer(s);
     this.stopSubagentPoll(s);
     s.modesResumeQueue.length = 0;
@@ -3042,7 +3048,7 @@ export class TerminalHost {
         this.persist(s);
         s.companion?.detach?.();
         for (const pid of [...s.pending.keys()]) this.settle(s, pid, null);
-        for (const t of [s.idleTimer, s.killTimer, s.heldTimer, s.suggestTimer, s.compactTimer, s.choiceTimer, s.sentTimer, s.progressTimer, s.daybreakTimer, s.modePersistTimer, s.agyRatingTimer]) if (t) clearTimeout(t);
+        for (const t of [s.idleTimer, s.killTimer, s.heldTimer, s.suggestTimer, s.compactTimer, s.choiceTimer, s.sentTimer, s.progressTimer, s.grokMeterTimer, s.daybreakTimer, s.modePersistTimer, s.agyRatingTimer]) if (t) clearTimeout(t);
         s.modePersistTimer = null;
         s.agyRatingTimer = null;
         this.stopSubagentPoll(s);
@@ -3128,7 +3134,7 @@ export class TerminalHost {
       if (seq > s.parsedSeq) s.parsedSeq = seq;
       if (endOffset !== undefined && endOffset > s.modesAt) s.modesAt = endOffset;
       if (s.acp) return;
-      this.suggests(s); this.compactLooks(s); this.progressLooks(s); this.choiceLooks(s);
+      this.suggests(s); this.compactLooks(s); this.progressLooks(s); this.grokMeterLooks(s); this.choiceLooks(s);
     });
     // Codex names its Daybreak switch on its screen when it is turned there and when a session begins with it on:
     // the word is only the cue, its server says how it stands.
@@ -3160,7 +3166,7 @@ export class TerminalHost {
    *  holder gone and forgets it), its companion's server is let go of, not stopped, and no failed turn is noted. */
   private lost(s: Session, replaced: boolean): void {
     console.error(`terminals: ${s.id} ${replaced ? "was taken up by a newer daemon" : "lost its holder"}; let go of here`);
-    for (const t of [s.idleTimer, s.killTimer, s.heldTimer, s.suggestTimer, s.compactTimer, s.choiceTimer, s.sentTimer, s.progressTimer, s.daybreakTimer, s.modePersistTimer, s.agyRatingTimer]) if (t) clearTimeout(t);
+    for (const t of [s.idleTimer, s.killTimer, s.heldTimer, s.suggestTimer, s.compactTimer, s.choiceTimer, s.sentTimer, s.progressTimer, s.grokMeterTimer, s.daybreakTimer, s.modePersistTimer, s.agyRatingTimer]) if (t) clearTimeout(t);
     s.modePersistTimer = null;
     s.agyRatingTimer = null;
     this.stopSubagentPoll(s);
@@ -3184,6 +3190,7 @@ export class TerminalHost {
     if (s.killTimer) clearTimeout(s.killTimer);
     if (s.idleTimer) clearTimeout(s.idleTimer);
     if (s.modePersistTimer) { clearTimeout(s.modePersistTimer); s.modePersistTimer = null; }
+    if (s.grokMeterTimer) { clearTimeout(s.grokMeterTimer); s.grokMeterTimer = null; }
     this.clearAgyRatingTimer(s);
     this.stopSubagentPoll(s);
     s.exitCode = code;
@@ -3797,20 +3804,39 @@ export class TerminalHost {
     s.compactTimer.unref();
   }
 
-  /** Claude Code's screen drew while it works: at most once a second it is read for how far the turn has come (the
-   *  tokens on its working line), and the screens are told when the count moved. Its spinner redraws many times a
-   *  second; the count is what says the model is still answering. */
+  /** Claude Code's or Grok's screen drew while it works: at most once a second it is read for how far the turn has
+   *  come (the tokens on its working line), and the screens are told when the count moved. Its spinner redraws many
+   *  times a second; the count is what says the model is still answering. */
   private progressLooks(s: Session): void {
-    if (s.harness !== "claude-code" || s.progressTimer || s.status !== "working") return;
+    if ((s.harness !== "claude-code" && s.harness !== "grok") || s.progressTimer || s.status !== "working") return;
     s.progressTimer = setTimeout(() => {
       s.progressTimer = null;
       if (!this.sessions.has(s.id) || s.status !== "working") return;
-      const now = workingOnScreen(this.screenTail(s.id, s.rows));
+      const rows = this.screenTail(s.id, s.rows);
+      const now = s.harness === "grok" ? grokWorkingOnScreen(rows) : workingOnScreen(rows);
       // A row without a count (a turn's first seconds, a tool running) leaves the last one standing: it only grows.
       if (!now || (now.tokens === s.progress?.tokens && now.way === s.progress?.way)) return;
       this.progressed(s, now);
     }, this.o.progressLookMs);
     s.progressTimer.unref();
+  }
+
+  /** Grok's top header row carries the live context fill (`24K / 256K │ [Dashboard]`, 1.0.77/1.0.92): read at most
+   *  once per second on output and immediately when a turn ends. */
+  private grokMeterReadNow(s: Session): void {
+    if (s.harness !== "grok" || s.acp || s.status === "exited") return;
+    const now = grokMeterOnScreen(screenTopRows(s.term, 4), this.o.now());
+    if (now) this.meterIs(s, now);
+  }
+
+  private grokMeterLooks(s: Session): void {
+    if (s.harness !== "grok" || s.grokMeterTimer || s.status === "exited") return;
+    s.grokMeterTimer = setTimeout(() => {
+      s.grokMeterTimer = null;
+      if (!this.sessions.has(s.id) || s.status === "exited") return;
+      this.grokMeterReadNow(s);
+    }, this.o.progressLookMs);
+    s.grokMeterTimer.unref();
   }
 
   /** A screen sent `text` to terminal `id` as a message (typed and entered): it is shown on the record's screens at

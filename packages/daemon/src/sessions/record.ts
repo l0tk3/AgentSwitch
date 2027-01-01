@@ -5,14 +5,15 @@
  *  An item's id is where its first line begins in the file (the files only grow), so a page ends where the next one
  *  starts and a run of work is found again by its id for its changes. */
 
-import { closeSync, openSync, readSync, statSync } from "node:fs";
+import { closeSync, openSync, readFileSync, readSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { agyDbSummary, agyDbSummaryState, agyErrors, agyPrompt, agyReadableTranscript, agyStepIndex, alignAgyLineBefore, pruneAgyLines, scanAgyStepsInRange, type AgyDbSummary } from "./agy.js";
 import { isTypedText, obj, str, time, unwrapPastes, type Json } from "./jsonl.js";
 import { codexLimits, type UsageLimit } from "./usageLimits.js";
 import { errorNote, type SessionMessage } from "./types.js";
+import { grokTool } from "../terminals/grokHooks.js";
 
 export type StepKind = "read" | "search" | "list" | "run" | "edit" | "write" | "web" | "agent" | "todo" | "think" | "tool";
 
@@ -75,7 +76,7 @@ export type SessionRecord = {
   readonly mode: string | null;
 };
 
-export type RecordHarness = "claude-code" | "codex" | "agy";
+export type RecordHarness = "claude-code" | "codex" | "agy" | "grok";
 
 export const TEXT_CHARS = 20_000;
 export const STEP_CHARS = 300;
@@ -130,8 +131,9 @@ type Step = { kind: StepKind; text: string; tool?: string; note?: string; out?: 
   images?: number;
   subagentId?: string;
   /** Where the step's pictures are, never in the record: the line its result is on and the result's id (Claude Code
-   *  keeps them there), the file it looked at (Codex), or the files its media array named (Antigravity). */
-  shots?: { at: number; id: string } | { file: string } | { files: readonly string[] } };
+   *  keeps them there), the file it looked at (Codex), the files its media array named (Antigravity), or a Grok
+   *  tool-call update stream (`grokAt`, `callId`). */
+  shots?: { at: number; id: string } | { file: string } | { files: readonly string[] } | { grokAt: number; callId: string } };
 type Built =
   | { type: "user"; at: number; ts: number; text: string; images: number; queued?: boolean; from?: string }
   | { type: "answer"; at: number; ts: number; text: string; thinking?: boolean; questions?: readonly RecordQuestion[]; files?: RecordFile[] }
@@ -677,14 +679,38 @@ function agyDbRevPart(db: AgyDbSummary): string {
   return `${base}.x${err}`;
 }
 
-/** Revision token for a session record file, incorporating `conversations/<id>.db` step bounds for `agy` so
- *  in-place `/rewind` step deletions and SQLite-only error steps immediately trigger record SSE & ETag updates. */
+/** Revision token for a session record file, incorporating `conversations/<id>.db` step bounds for `agy` and
+ *  sibling `summary.json` metadata for `grok` so sidecar mutations trigger record SSE & ETag updates. */
 export function recordRev(harness: string, path: string): { rev: string; size: number } {
   const effective = harness === "agy" ? agyReadableTranscript(path) : path;
   const { rev, size } = fileRevWithStamp(effective);
-  if (harness !== "agy") return { rev, size };
-  const db = agyDbSummary(effective);
-  return { rev: db ? `${rev}-${agyDbRevPart(db)}` : rev, size };
+  if (harness === "agy") {
+    const db = agyDbSummary(effective);
+    return { rev: db ? `${rev}-${agyDbRevPart(db)}` : rev, size };
+  }
+  if (harness === "grok") {
+    const sum = grokSummaryRevPart(effective);
+    return { rev: sum ? `${rev}-g${sum}` : rev, size };
+  }
+  return { rev, size };
+}
+
+function grokSummaryStamp(path: string): { readonly stamp: string; readonly revPart: string } {
+  const sumPath = join(dirname(path), "summary.json");
+  try {
+    const st = statSync(sumPath, { bigint: true });
+    const ms = Number(st.mtimeNs / 1_000_000n);
+    return {
+      stamp: `${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`,
+      revPart: `${Number(st.size).toString(36)}.${Math.round(ms).toString(36)}`,
+    };
+  } catch {
+    return { stamp: "", revPart: "" };
+  }
+}
+
+function grokSummaryRevPart(path: string): string {
+  return grokSummaryStamp(path).revPart;
 }
 
 function agyArgText(value: unknown): string {
@@ -921,9 +947,390 @@ function readAgyWorkSlice(effective: string, at: number, size: number, cwd: stri
   return agyBuild(pruned.kept, cwd, undefined, sliceEnd >= size, ceiling);
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// Grok Build (`updates.jsonl` + sibling `summary.json`, ACP-style session/update lines)
+// ---------------------------------------------------------------------------------------------------------------------
+
+function grokStamp(line: Json): number {
+  const ms = obj(obj(line.params)._meta).agentTimestampMs;
+  if (typeof ms === "number" && Number.isFinite(ms)) return ms;
+  return typeof line.timestamp === "number" && Number.isFinite(line.timestamp) ? line.timestamp * 1000 : 0;
+}
+
+type GrokImageRef = { readonly kind: "base64"; readonly type: string; readonly data: string } | { readonly kind: "file"; readonly path: string };
+
+function grokUriToFile(uri: string): string | null {
+  if (!uri) return null;
+  let file = uri;
+  if (uri.startsWith("file://")) {
+    try { file = fileURLToPath(uri); } catch { return null; }
+  }
+  return pictureType(file) ? file : null;
+}
+
+function grokExtractImagesFromBlock(block: Json, out: GrokImageRef[]): void {
+  const inner = block.type === "content" && block.content && typeof block.content === "object" ? obj(block.content) : block;
+  const type = str(inner.type);
+  if (type === "image") {
+    const data = str(inner.data) || str(obj(inner.source).data);
+    const mime = str(inner.mimeType) || str(inner.media_type) || str(obj(inner.source).media_type);
+    if (data && mime) {
+      out.push({ kind: "base64", type: mime, data });
+      return;
+    }
+    const url = str(inner.url) || str(inner.image_url) || str(inner.uri);
+    const inline = /^data:(image\/[a-z0-9.+-]+);base64,(.+)$/i.exec(url);
+    if (inline) {
+      out.push({ kind: "base64", type: inline[1]!, data: inline[2]! });
+      return;
+    }
+    const file = grokUriToFile(url || str(inner.path));
+    if (file) out.push({ kind: "file", path: file });
+    return;
+  }
+  if (type === "resource_link" || type === "resource") {
+    const res = type === "resource" ? obj(inner.resource) : inner;
+    const blob = str(res.blob);
+    const mime = str(res.mimeType);
+    if (blob && mime.toLowerCase().startsWith("image/")) {
+      out.push({ kind: "base64", type: mime, data: blob });
+      return;
+    }
+    const file = grokUriToFile(str(res.uri));
+    if (file) out.push({ kind: "file", path: file });
+  }
+}
+
+function grokContentBlocks(content: unknown): Json[] {
+  if (Array.isArray(content)) return content.map(obj);
+  if (content && typeof content === "object") return [obj(content)];
+  return [];
+}
+
+function grokTextDiffPatch(path: string, oldText: string, newText: string, cwd: string): Patch | null {
+  if (!oldText && !newText) return null;
+  const short = shortPath(path, cwd) || path;
+  if (!oldText) return patchOf(short, [{ header: "", lines: whole("+", newText) }]);
+  if (!newText) return patchOf(short, [{ header: "", lines: whole("-", oldText) }]);
+  const a = oldText.replace(/\r\n?/g, "\n").replace(/\n$/, "").split("\n");
+  const b = newText.replace(/\r\n?/g, "\n").replace(/\n$/, "").split("\n");
+  let pre = 0;
+  const minLen = Math.min(a.length, b.length);
+  while (pre < minLen && a[pre] === b[pre]) pre++;
+  let suf = 0;
+  while (suf < minLen - pre && a[a.length - 1 - suf] === b[b.length - 1 - suf]) suf++;
+  if (pre === a.length && pre === b.length) return null;
+  const ctxPre = Math.max(0, pre - 3);
+  const ctxSufEndA = Math.min(a.length, a.length - suf + 3);
+  const ctxSufEndB = Math.min(b.length, b.length - suf + 3);
+  const lines: string[] = [];
+  for (let i = ctxPre; i < pre; i++) lines.push(` ${a[i]!}`);
+  for (let i = pre; i < a.length - suf; i++) lines.push(`-${a[i]!}`);
+  for (let i = pre; i < b.length - suf; i++) lines.push(`+${b[i]!}`);
+  for (let i = a.length - suf; i < ctxSufEndA; i++) lines.push(` ${a[i]!}`);
+  const header = `@@ -${ctxPre + 1},${ctxSufEndA - ctxPre} +${ctxPre + 1},${ctxSufEndB - ctxPre} @@`;
+  return patchOf(short, [{ header, lines }]);
+}
+
+function grokAcpKind(kind: string): StepKind | null {
+  switch (kind.toLowerCase()) {
+    case "execute": return "run";
+    case "read": return "read";
+    case "edit": case "delete": case "move": return "edit";
+    case "search": return "search";
+    case "fetch": return "web";
+    case "think": return "think";
+    default: return null;
+  }
+}
+
+function grokStepOf(u: Json, cwd: string): { step: Step; plan?: PlanEntry[] } {
+  const rawName = str(obj(obj(u._meta)["x.ai/tool"]).name) || str(u.title);
+  const rawInput = obj(u.rawInput);
+  const { tool, input: mapped } = grokTool(rawName, rawInput);
+  const input = obj(mapped);
+  const locations = Array.isArray(u.locations) ? u.locations.map(obj) : [];
+  const locPath = str(locations[0]?.path);
+  const fileRaw = str(input.file_path) || str(input.target_file) || str(input.path) || locPath;
+  const file = shortPath(fileRaw, cwd);
+  const title = str(u.title);
+  let plan: PlanEntry[] | undefined;
+
+  if (tool === "Bash") {
+    const cmd = str(input.command) || str(input.cmd);
+    const note = firstLine(str(input.description));
+    return { step: { kind: "run", text: commandLine(cmd || title || rawName), ...(cmd ? { cmd } : {}), ...(note ? { note } : {}) } };
+  }
+  if (tool === "Read") {
+    return { step: { kind: "read", text: clip(file || title || rawName, STEP_CHARS) } };
+  }
+  if (tool === "Edit") {
+    const step: Step = { kind: "edit", text: clip(file || title || rawName, STEP_CHARS) };
+    const oldStr = typeof input.old_string === "string" ? input.old_string : (typeof input.old_str === "string" ? input.old_str : "");
+    const newStr = typeof input.new_string === "string" ? input.new_string : (typeof input.new_str === "string" ? input.new_str : "");
+    if ((oldStr || newStr) && fileRaw) {
+      const p = grokTextDiffPatch(fileRaw, oldStr, newStr, cwd);
+      if (p) { step.patches = [p]; step.added = p.added; step.removed = p.removed; }
+    }
+    return { step };
+  }
+  if (tool === "Write") {
+    const step: Step = { kind: "write", text: clip(file || title || rawName, STEP_CHARS) };
+    if (typeof input.content === "string" && fileRaw) {
+      const p = grokTextDiffPatch(fileRaw, "", input.content, cwd);
+      if (p) { step.patches = [p]; step.added = p.added; step.removed = p.removed; }
+    }
+    return { step };
+  }
+  if (tool === "Grep") {
+    const pat = str(input.pattern) || str(input.query);
+    const where = shortPath(str(input.path) || str(input.target_directory) || locPath, cwd);
+    return { step: { kind: "search", text: clip([pat, where].filter(Boolean).join(" · ") || title || rawName, STEP_CHARS) } };
+  }
+  if (tool === "LS") {
+    return { step: { kind: "list", text: clip(shortPath(str(input.path) || str(input.target_directory) || locPath, cwd) || title || rawName, STEP_CHARS) } };
+  }
+  if (tool === "WebSearch" || tool === "WebFetch") {
+    return { step: { kind: "web", text: clip(str(input.url) || str(input.query) || title || rawName, STEP_CHARS) } };
+  }
+  if (tool === "Task") {
+    const subType = str(input.subagent_type);
+    const desc = firstLine(str(input.description) || str(input.prompt) || title);
+    const label = [subType && subType !== "general-purpose" ? subType : "", desc].filter(Boolean).join(" · ");
+    return { step: { kind: "agent", text: clip(label || rawName, STEP_CHARS) } };
+  }
+  if (tool === "TodoWrite") {
+    const todos = Array.isArray(input.todos) ? input.todos.map(obj) : [];
+    if (todos.length) {
+      plan = todos.map((t) => ({ text: firstLine(str(t.content) || str(t.text)), state: todoState(str(t.status)) })).filter((t) => t.text);
+    }
+    const doing = todos.find((t) => t.status === "in_progress");
+    const done = todos.filter((t) => t.status === "completed").length;
+    return { step: { kind: "todo", text: firstLine(str(doing?.activeForm) || str(doing?.content) || (todos.length ? `${done}/${todos.length}` : title || rawName)) }, ...(plan ? { plan } : {}) };
+  }
+  const acpKind = grokAcpKind(str(u.kind) || str(obj(obj(u._meta)["x.ai/tool"]).kind));
+  const kind = acpKind ?? coarseKind(rawName);
+  const summary = inputLine(input) || title || rawName;
+  return {
+    step: {
+      kind,
+      text: kind === "run" ? commandLine(summary) : clip(summary, STEP_CHARS),
+      ...(kind === "tool" ? { tool: rawName.includes("__") ? mcpName(rawName.startsWith("mcp__") ? rawName : `mcp__${rawName}`) : (rawName || "tool") } : {}),
+    },
+  };
+}
+
+function grokRawOutputText(rawOutput: unknown): string {
+  if (typeof rawOutput === "string") return rawOutput;
+  if (!rawOutput || typeof rawOutput !== "object") return "";
+  const r = obj(rawOutput);
+  const parts: string[] = [];
+  for (const key of ["error", "stdout", "stderr", "output", "content", "text"]) {
+    const v = str(r[key]);
+    if (v.trim()) parts.push(v);
+  }
+  return parts.join("\n");
+}
+
+function grokApplyToolUpdate(step: Step, u: Json, at: number, callId: string, cwd: string): void {
+  const status = str(u.status).toLowerCase();
+  const rawOut = obj(u.rawOutput);
+  const failed = status === "failed" || status === "error" || u.isError === true
+    || (typeof rawOut.exit_code === "number" && rawOut.exit_code !== 0)
+    || (typeof rawOut.exitCode === "number" && rawOut.exitCode !== 0);
+  if (failed) step.failed = true;
+
+  const texts: string[] = [];
+  const diffs: Patch[] = [];
+  const imgs: GrokImageRef[] = [];
+  for (const block of grokContentBlocks(u.content)) {
+    const bType = str(block.type);
+    if (bType === "diff") {
+      const p = grokTextDiffPatch(str(block.path), str(block.oldText), str(block.newText), cwd);
+      if (p) diffs.push(p);
+      continue;
+    }
+    const inner = bType === "content" && block.content && typeof block.content === "object" ? obj(block.content) : block;
+    if (str(inner.type) === "text" && str(inner.text)) texts.push(str(inner.text));
+    grokExtractImagesFromBlock(block, imgs);
+  }
+
+  const rawText = grokRawOutputText(u.rawOutput);
+  const body = texts.length ? texts.join("\n") : rawText;
+  if (body.trim()) {
+    step.printed = body;
+    if (step.kind === "run" || step.failed) step.out = tail(body);
+  } else if (step.failed && !step.out && step.printed) {
+    step.out = tail(step.printed);
+  }
+
+  if (diffs.length) {
+    step.patches = diffs;
+    step.added = diffs.reduce((acc, p) => acc + p.added, 0);
+    step.removed = diffs.reduce((acc, p) => acc + p.removed, 0);
+  }
+
+  if (imgs.length) {
+    step.images = (step.images ?? 0) + imgs.length;
+    if (!step.shots) {
+      step.shots = callId ? { grokAt: at, callId } : { files: imgs.filter((x): x is Extract<GrokImageRef, { kind: "file" }> => x.kind === "file").map((x) => x.path) };
+    }
+  }
+
+  if (step.kind === "agent" && !step.subagentId) {
+    const sid = str(rawOut.subagent_id) || str(rawOut.subagentId) || str(rawOut.session_id) || str(rawOut.sessionId)
+      || /\b(?:subagent_?id|session_?id)\s*[:=]\s*"?([A-Za-z0-9_-]{6,80})"?/i.exec(body)?.[1] || "";
+    if (sid) step.subagentId = sid;
+  }
+}
+
+function grokBuild(lines: readonly Line[], cwd: string, path?: string, atTail = true): Builder {
+  const b = new Builder();
+  const byId = new Map<string, Step>();
+  let stream: { kind: "user" | "thought" | "answer"; at: number; ts: number; text: string; images: number } | null = null;
+
+  const flushStream = () => {
+    if (!stream) return;
+    const s = stream;
+    stream = null;
+    if (s.kind === "user") {
+      const trimmed = s.text.trim();
+      const typed = trimmed && isTypedText(trimmed) ? trimmed : "";
+      if (typed || s.images) b.user(s.at, s.ts, typed, s.images);
+    } else if (s.kind === "thought") {
+      const trimmed = s.text.trim();
+      if (trimmed) b.answer(s.at, s.ts, trimmed, true);
+    } else {
+      const trimmed = s.text.trim();
+      if (trimmed) b.answer(s.at, s.ts, trimmed);
+    }
+  };
+
+  for (const { at, value: line } of lines) {
+    const ts = grokStamp(line);
+    const u = obj(obj(line.params).update);
+    const kind = str(u.sessionUpdate);
+    if (!kind) continue;
+
+    if (kind === "user_message_chunk") {
+      const blocks = grokContentBlocks(u.content);
+      let text = "";
+      const imgs: GrokImageRef[] = [];
+      for (const blk of blocks) {
+        if (str(blk.type) === "text") text += str(blk.text);
+        grokExtractImagesFromBlock(blk, imgs);
+      }
+      if (!text && !imgs.length) continue;
+      if (stream?.kind === "user" && (stream.ts === 0 || ts === 0 || ts - stream.ts < 2000)) {
+        stream.text += text;
+        stream.images += imgs.length;
+        if (ts > stream.ts) stream.ts = ts;
+      } else {
+        flushStream();
+        stream = { kind: "user", at, ts, text, images: imgs.length };
+      }
+      continue;
+    }
+
+    if (kind === "agent_thought_chunk" || kind === "agent_message_chunk") {
+      const targetKind = kind === "agent_thought_chunk" ? "thought" : "answer";
+      const blocks = grokContentBlocks(u.content);
+      let text = "";
+      for (const blk of blocks) if (str(blk.type) === "text") text += str(blk.text);
+      if (!text) continue;
+      if (stream?.kind === targetKind) {
+        stream.text += text;
+        if (ts > stream.ts) stream.ts = ts;
+      } else {
+        flushStream();
+        stream = { kind: targetKind, at, ts, text, images: 0 };
+      }
+      continue;
+    }
+
+    flushStream();
+
+    if (kind === "tool_call") {
+      const callId = str(u.toolCallId);
+      const { step, plan } = grokStepOf(u, cwd);
+      const added = b.step(at, ts, step);
+      if (callId) byId.set(callId, added);
+      if (plan) b.plan = plan;
+      continue;
+    }
+
+    if (kind === "tool_call_update") {
+      const callId = str(u.toolCallId);
+      let step = callId ? byId.get(callId) : undefined;
+      if (!step) {
+        const created = grokStepOf(u, cwd);
+        step = b.step(at, ts, created.step);
+        if (callId) byId.set(callId, step);
+        if (created.plan) b.plan = created.plan;
+      }
+      grokApplyToolUpdate(step, u, at, callId, cwd);
+      b.touch(ts);
+      continue;
+    }
+
+    if (kind === "plan") {
+      const entries = Array.isArray(u.entries) ? u.entries.map(obj) : [];
+      b.plan = entries.map((e) => ({ text: firstLine(str(e.content) || str(e.text)), state: todoState(str(e.status)) })).filter((e) => e.text);
+      continue;
+    }
+
+    if (kind === "current_mode_update") {
+      const mode = str(u.currentModeId) || str(u.modeId) || str(u.mode);
+      if (mode) b.mode = mode;
+      continue;
+    }
+
+    if (kind === "usage_update") {
+      const used = Number(u.used ?? u.input_tokens) || 0;
+      const window = Number(u.size ?? u.context_window) || 0;
+      if (used || window) b.usage = { ...(b.usage ?? {}), ...(used ? { used } : {}), ...(window ? { window } : {}) };
+      continue;
+    }
+
+    if (kind === "turn_completed") {
+      const stopReason = str(u.stop_reason).toLowerCase();
+      const err = str(u.error).trim();
+      if (stopReason === "cancelled") b.note(at, ts, "Interrupted");
+      else if (err) b.note(at, ts, errorNote(err));
+      continue;
+    }
+
+    if (kind === "hook_execution") {
+      if (str(u.event_name) === "post_compact") b.note(at, ts, "Compacted");
+      continue;
+    }
+  }
+  flushStream();
+
+  // Fill latest model/effort/mode from sibling `summary.json` when reading the tail of a Grok session.
+  if (path && atTail) {
+    try {
+      const summary = obj(JSON.parse(readFileSync(join(dirname(path), "summary.json"), "utf8")));
+      const model = str(summary.current_model_id).trim();
+      const effort = str(summary.reasoning_effort).trim();
+      if (model || effort) {
+        b.usage = {
+          ...(b.usage ?? {}),
+          ...(model && !b.usage?.model ? { model } : {}),
+          ...(effort && !b.usage?.effort ? { effort } : {}),
+        };
+      }
+      const mode = str(summary.permission_mode).trim() || str(summary.mode).trim();
+      if (mode && !b.mode) b.mode = mode;
+    } catch { /* summary.json absent or being written */ }
+  }
+  return b;
+}
+
 function build(harness: RecordHarness, lines: readonly Line[], cwd: string, path?: string, atTail = true, includeSidechain = false): Builder | null {
   if (harness === "claude-code") return claudeBuild(lines, includeSidechain);
   if (harness === "agy") return agyBuild(lines, cwd, path, atTail);
+  if (harness === "grok") return grokBuild(lines, cwd, path, atTail);
   return hasItems(lines) ? codexBuild(lines, cwd) : null;
 }
 
@@ -944,17 +1351,18 @@ export function readRecord(harness: RecordHarness, path: string, o: { limit?: nu
   const limit = Math.max(1, Math.min(o.limit ?? RECORD_LIMIT, MAX_RECORD_LIMIT));
   const end = Math.max(0, Math.min(o.before ?? size, size));
   const dbState = harness === "agy" ? agyDbSummaryState(effective) : null;
-  const dbStamp = dbState?.stamp ?? "";
+  const grokSum = harness === "grok" ? grokSummaryStamp(effective) : null;
+  const sidecarStamp = harness === "agy" ? (dbState?.stamp ?? "") : (grokSum?.stamp ?? "");
   const db = dbState?.status === "ok" ? dbState.summary : null;
   const dbBusy = dbState?.status === "busy";
-  const cacheKey = `${harness}\0${effective}\0${stamp}\0${dbStamp}\0${limit}\0${o.before ?? ""}\0${o.cwd ?? ""}\0${o.includeSidechain === true ? 1 : 0}`;
+  const cacheKey = `${harness}\0${effective}\0${stamp}\0${sidecarStamp}\0${limit}\0${o.before ?? ""}\0${o.cwd ?? ""}\0${o.includeSidechain === true ? 1 : 0}`;
   if (!dbBusy && RECORD_CACHE.has(cacheKey)) {
     const cached = RECORD_CACHE.get(cacheKey) ?? null;
     RECORD_CACHE.delete(cacheKey);
     RECORD_CACHE.set(cacheKey, cached);
     return cached;
   }
-  const rev = db ? `${baseRev}-${agyDbRevPart(db)}` : baseRev;
+  const rev = db ? `${baseRev}-${agyDbRevPart(db)}` : grokSum?.revPart ? `${baseRev}-g${grokSum.revPart}` : baseRev;
   let built: Builder | null = null;
   let from = end;
   if (harness === "agy") {
@@ -1102,8 +1510,26 @@ export function readImage(harness: RecordHarness, path: string, item: string, n:
   const at = Number(item.split(".")[0]);
   const { size } = fileRev(effective);
   if (!Number.isInteger(at) || at < 0 || at >= size || !Number.isInteger(n) || n < 0) return null;
-  const line = readLines(effective, at, Math.min(size, at + IMAGE_LINE_BYTES)).lines.find((l) => l.at === at)?.value;
-  if (!line) return null;
+  const slice = readLines(effective, at, Math.min(size, at + IMAGE_LINE_BYTES)).lines;
+  const idx = slice.findIndex((l) => l.at === at);
+  if (idx < 0) return null;
+  if (harness === "grok") {
+    const imgs: GrokImageRef[] = [];
+    let prevTs = 0;
+    for (let i = idx; i < slice.length; i++) {
+      const line = slice[i]!.value;
+      const u = obj(obj(line.params).update);
+      if (str(u.sessionUpdate) !== "user_message_chunk") break;
+      const ts = grokStamp(line);
+      if (i > idx && prevTs > 0 && ts > 0 && ts - prevTs >= 2000) break;
+      if (ts > prevTs) prevTs = ts;
+      for (const blk of grokContentBlocks(u.content)) grokExtractImagesFromBlock(blk, imgs);
+    }
+    const hit = imgs[n];
+    if (!hit) return null;
+    return hit.kind === "base64" ? decoded(hit.type, hit.data) : file(hit.path);
+  }
+  const line = slice[idx]!.value;
   const pictures: Json[] = harness === "claude-code"
     ? (line.type === "attachment" ? (Array.isArray(obj(line.attachment).prompt) ? (obj(line.attachment).prompt as unknown[]).map(obj) : []) : parts(line)).filter((p) => p.type === "image")
     : (Array.isArray(obj(obj(line.payload).item).content) ? (obj(obj(line.payload).item).content as unknown[]).map(obj) : []).filter((p) => /image/i.test(str(p.type)));
@@ -1140,6 +1566,19 @@ export function readStepImage(harness: RecordHarness, path: string, o: { work: s
   if (!shots) return null;
   if ("file" in shots) return o.k === 0 ? file(shots.file) : null;
   if ("files" in shots) return shots.files[o.k] ? file(shots.files[o.k]!) : null;
+  if ("grokAt" in shots) {
+    const imgs: GrokImageRef[] = [];
+    for (const l of readLines(effective, shots.grokAt, Math.min(fileRev(effective).size, shots.grokAt + IMAGE_LINE_BYTES)).lines) {
+      const u = obj(obj(l.value.params).update);
+      const k = str(u.sessionUpdate);
+      if (k === "turn_completed" || (k === "tool_call" && str(u.toolCallId) === shots.callId)) break;
+      if (k !== "tool_call_update" || str(u.toolCallId) !== shots.callId) continue;
+      for (const blk of grokContentBlocks(u.content)) grokExtractImagesFromBlock(blk, imgs);
+    }
+    const hit = imgs[o.k];
+    if (!hit) return null;
+    return hit.kind === "base64" ? decoded(hit.type, hit.data) : file(hit.path);
+  }
   const line = readLines(effective, shots.at, Math.min(fileRev(effective).size, shots.at + IMAGE_LINE_BYTES)).lines.find((l) => l.at === shots.at)?.value;
   const result = line && parts(line).find((p) => p.type === "tool_result" && str(p.tool_use_id) === shots.id);
   const picture = (Array.isArray(result?.content) ? result.content.map(obj) : []).filter((p) => p.type === "image")[o.k];

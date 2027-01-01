@@ -594,6 +594,14 @@ export class ProfileStore {
     });
   }
 
+  /** Where Grok keeps the sessions that run under `id`: the profile's own `GROK_HOME/sessions`, else the Mac's own. */
+  grokSessionsOf(id: string): string {
+    if (id === DEFAULT_PROFILE) return join(this.grokOwnFolder(), "sessions");
+    const home = this.homeOf("grok", id);
+    if (!home) throw new ProfileError("not_found", "no such profile");
+    return join(home, "sessions");
+  }
+
   /** The folder of a Claude Code profile that has its own configuration (not one linked to `Default`'s). */
   private ownClaudeHome(id: string): string {
     const home = this.homeOf("claude-code", id);

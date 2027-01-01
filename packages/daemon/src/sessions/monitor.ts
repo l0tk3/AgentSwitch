@@ -238,7 +238,7 @@ export class SessionMonitor {
     const found = this.open(harness, id, ours);
     if (!found) return null;
     const { session, path } = found;
-    if (path && (harness === "claude-code" || harness === "codex" || (harness === "agy" && existsSync(path)))) {
+    if (path && (harness === "claude-code" || harness === "codex" || ((harness === "agy" || harness === "grok") && existsSync(path)))) {
       const record = readRecord(harness, path, { ...o, cwd: session.cwd });
       if (record) return { session, record };
     }
@@ -260,21 +260,21 @@ export class SessionMonitor {
   /** One step of a run of work, whole: its command as written and all it printed. */
   step(harness: SessionHarness, id: string, work: string, n: number, ours = false): StepDetail | null {
     const found = this.open(harness, id, ours);
-    if (!found?.path || (harness !== "claude-code" && harness !== "codex" && harness !== "agy")) return null;
+    if (!found?.path || (harness !== "claude-code" && harness !== "codex" && harness !== "agy" && harness !== "grok")) return null;
     try { return readStep(harness, found.path, { work, n, cwd: found.session.cwd }); } catch { return null; }
   }
 
   /** A picture a step brought back: the `k`-th of the `n`-th step of the run of work `work`. */
   stepImage(harness: SessionHarness, id: string, work: string, n: number, k: number, ours = false): RecordImage | null {
     const found = this.open(harness, id, ours);
-    if (!found?.path || (harness !== "claude-code" && harness !== "codex" && harness !== "agy")) return null;
+    if (!found?.path || (harness !== "claude-code" && harness !== "codex" && harness !== "agy" && harness !== "grok")) return null;
     try { return readStepImage(harness, found.path, { work, n, k, cwd: found.session.cwd }, this.sources.pictures?.seen); } catch { return null; }
   }
 
   /** A picture the user sent with a message of the session: the `n`-th of the record's item `item`. */
   image(harness: SessionHarness, id: string, item: string, n: number, ours = false): RecordImage | null {
     const found = this.open(harness, id, ours);
-    if (!found?.path || (harness !== "claude-code" && harness !== "codex")) return null;
+    if (!found?.path || (harness !== "claude-code" && harness !== "codex" && harness !== "grok")) return null;
     try { return readImage(harness, found.path, item, n, this.sources.pictures?.sent); } catch { return null; }
   }
 
@@ -301,7 +301,7 @@ export class SessionMonitor {
     const hit = this.findSubagent(harness, id, subId, ours, parentBusy);
     if (!hit) return null;
     const { info, path, cwd } = hit;
-    if (path && (harness === "claude-code" || harness === "codex" || (harness === "agy" && existsSync(path)))) {
+    if (path && (harness === "claude-code" || harness === "codex" || ((harness === "agy" || harness === "grok") && existsSync(path)))) {
       const record = readRecord(harness, path, { ...o, cwd, includeSidechain: harness === "claude-code" });
       if (record) return { subagent: info, record };
     }
@@ -313,14 +313,14 @@ export class SessionMonitor {
   /** One expanded step of a sub-agent's record, strictly scoped to verified descendants of `parentId`. */
   subagentStep(harness: SessionHarness, id: string, subId: string, work: string, n: number, ours = false): StepDetail | null {
     const hit = this.findSubagent(harness, id, subId, ours, false);
-    if (!hit?.path || (harness !== "claude-code" && harness !== "codex" && harness !== "agy")) return null;
+    if (!hit?.path || (harness !== "claude-code" && harness !== "codex" && harness !== "agy" && harness !== "grok")) return null;
     try { return readStep(harness, hit.path, { work, n, cwd: hit.cwd, includeSidechain: harness === "claude-code" }); } catch { return null; }
   }
 
   /** File diffs changed by a sub-agent, strictly scoped to verified descendants of `parentId`. */
   subagentChanges(harness: SessionHarness, id: string, subId: string, work?: string, ours = false): FileDiff[] | null {
     const hit = this.findSubagent(harness, id, subId, ours, false);
-    if (!hit?.path || (harness !== "claude-code" && harness !== "codex")) return null;
+    if (!hit?.path || (harness !== "claude-code" && harness !== "codex" && harness !== "grok")) return null;
     try { return readChanges(harness, hit.path, { ...(work !== undefined ? { work } : {}), cwd: hit.cwd, includeSidechain: harness === "claude-code" }); } catch { return null; }
   }
 
@@ -340,7 +340,7 @@ export class SessionMonitor {
     if (harness === "codex") return codexSubagents(this.codexRoots(), id, session.cwd, now, parentBusy, codexMaxAgeMs, codexShareTtlMs);
     if (harness === "agy") return this.sources.agyHome ? agySubagents(this.sources.agyHome, id, session.cwd, now, parentBusy) : [];
     if (harness === "opencode") return openCodeSubagents(this.sources.opencodeDb, id, session.cwd, now, parentBusy);
-    if (harness === "grok") return path ? grokSubagents(path, this.grokRoots(), id, session.cwd) : [];
+    if (harness === "grok") return path ? grokSubagents(path, this.grokRoots(), id, session.cwd, now, parentBusy) : [];
     return [];
   }
 
@@ -484,7 +484,7 @@ export class SessionMonitor {
    *  run is not there, or the agent's record carries no changes (OpenCode, pi). */
   changes(harness: SessionHarness, id: string, work?: string, ours = false): FileDiff[] | null {
     const found = this.open(harness, id, ours);
-    if (!found?.path || (harness !== "claude-code" && harness !== "codex")) return null;
+    if (!found?.path || (harness !== "claude-code" && harness !== "codex" && harness !== "grok")) return null;
     return readChanges(harness, found.path, { ...(work !== undefined ? { work } : {}), cwd: found.session.cwd });
   }
 
