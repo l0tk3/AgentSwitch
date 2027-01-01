@@ -1241,8 +1241,9 @@ class AndroidEdgeTunnelControllerTest {
             controller.updateAllowPublicTunnelEgress(true)
             controller.updateNodeEnabled(mac.fingerprint, mac.deviceId, true)
             controller.coordinator.updateGate(EdgeGateState(enabled = true, isForeground = true, isDeviceUnlocked = true, isAppUnlocked = true))
+            // `AndroidEdgeController` has `autoApproveNonCredentialed = true`, so `syncAndReconcile` automatically
+            // approves and executes `pub-rev-job` without calling manual `approveJob()` (#8542).
             controller.coordinator.syncAndReconcile(api, mac.fingerprint, mac.deviceId, scope)
-            controller.coordinator.approveJob("pub-rev-job", scope = scope)
             val outcome = kotlinx.coroutines.withTimeout(5_000L) { resultState.await() }
             assertEquals("failed:edge_denied", outcome, "revoked pure-public tcp_batch must fail closed with edge_denied")
             assertEquals(1, connects.get(), "second queued public dial must NEVER run after OFF -> ON toggle")

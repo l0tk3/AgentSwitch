@@ -276,40 +276,35 @@ class AndroidEdgeNetworkHotspotTest {
         assertFalse(AndroidEdgeNetwork.shouldDropVpnUpstreamForHotspot(rawChosenIsVpn = true, hasActiveHotspot = false, hasPinnedHandle = false))
         assertFalse(AndroidEdgeNetwork.shouldDropVpnUpstreamForHotspot(rawChosenIsVpn = true, hasActiveHotspot = true, hasPinnedHandle = true))
 
-        // 2) Broadcast-less hotspot start/stop rotates epoch, fires cancelables, and clears throttle timestamp immediately (#8535 ④, #8536)
+        // 2) Production HotspotLivenessTracker clears throttle timestamp & triggers drift callback immediately on broadcast-less stop (#8535 ④, #8536, #8544)
         var monoMs = 10_000L
         val hs = EdgeHotspotInfo(true, "ap0", "192.168.43.1", 24, "192.168.43.0/24")
-        var liveHotspot: EdgeHotspotInfo? = null
-        var epochChanges = 0
-        var canceledCount = 0
-        val drift = AndroidEdgeNetwork.HotspotDriftCoordinator(
+        var liveHotspot: EdgeHotspotInfo? = hs
+        var driftCalls = 0
+        val tracker = AndroidEdgeNetwork.HotspotLivenessTracker(
             nowMonoMs = { monoMs },
-            scanHotspot = { liveHotspot },
-            onEpochChanged = { epochChanges += 1 },
             rescanIntervalMs = 500L,
         )
 
-        val baseEpoch = drift.currentBindingEpoch()
-        assertNull(drift.hotspot)
+        tracker.recordScanNow()
+        assertFalse(tracker.needsRescan())
+        // Within throttle window, verify skips rescan and returns true
+        assertTrue(tracker.verifyOrTriggerDrift(hs, scanLive = { error("should stay throttled") }, onDrift = { driftCalls++ }))
+        assertEquals(0, driftCalls)
 
-        // Broadcast-less hotspot START detected after rescan interval -> rotates epoch
-        liveHotspot = hs
+        // After 500ms while hotspot still matches, verify refreshes throttle timestamp
         monoMs += 500L
-        val hsEpoch = drift.currentBindingEpoch()
-        assertNotEquals(baseEpoch, hsEpoch, "broadcast-less hotspot start must rotate networkEpoch")
-        assertEquals(hs, drift.hotspot)
-        assertEquals(1, epochChanges)
+        assertTrue(tracker.needsRescan())
+        assertTrue(tracker.verifyOrTriggerDrift(hs, scanLive = { liveHotspot }, onDrift = { driftCalls++ }))
+        assertFalse(tracker.needsRescan(), "matching live hotspot should refresh throttle window")
+        assertEquals(0, driftCalls)
 
-        drift.registerCancelable { canceledCount += 1 }
-
-        // Broadcast-less hotspot STOP detected by verifyHotspotStillPresent -> rotates epoch, fires cancelables,
-        // and leaves ZERO throttle lag for immediate currentBindingEpoch() check!
+        // After another 500ms when hotspot silently drops (no broadcast), verify clears throttle timestamp to 0L
+        // so immediate `currentBinding()` sees `needsRescan() == true` with 0ms lag AND invokes `onDrift()`!
         liveHotspot = null
         monoMs += 500L
-        assertFalse(drift.verifyHotspotStillPresent(hs), "stopped hotspot must fail verification")
-        assertEquals(1, canceledCount, "broadcast-less hotspot drop must cancel active cancelables")
-        assertEquals(2, epochChanges, "broadcast-less hotspot drop must notify epoch change")
-        assertEquals(baseEpoch, drift.currentBindingEpoch(), "immediate currentBindingEpoch() must see rotated epoch with 0ms lag")
-        assertNull(drift.hotspot)
+        assertFalse(tracker.verifyOrTriggerDrift(hs, scanLive = { liveHotspot }, onDrift = { driftCalls++ }))
+        assertEquals(1, driftCalls, "broadcast-less hotspot drop must trigger drift refresh")
+        assertTrue(tracker.needsRescan(), "dropped hotspot must NOT refresh throttle window so currentBinding() rescans immediately")
     }
 }

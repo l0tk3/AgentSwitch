@@ -74,7 +74,9 @@ class AndroidEdgeNetwork(
     private var callbackRegistered = false
     private var tetherReceiverRegistered = false
     private var userDeniedLocalNetwork = false
-    private val lastHotspotScanMonoMs = AtomicLong(0L)
+    private val hotspotLiveness = HotspotLivenessTracker(
+        nowMonoMs = { runCatching { SystemClock.elapsedRealtime() }.getOrDefault(System.nanoTime() / 1_000_000L) },
+    )
     private val asyncHotspotRefreshPending = AtomicBoolean(false)
 
     private val callback = object : ConnectivityManager.NetworkCallback() {
@@ -185,8 +187,7 @@ class AndroidEdgeNetwork(
         var epochChanged = false
         val toCancel = ArrayList<BoundAndroidNetwork>()
         val binding = synchronized(lock) {
-            val nowMono = runCatching { SystemClock.elapsedRealtime() }.getOrDefault(System.nanoTime() / 1_000_000L)
-            val staleHotspotScan = (nowMono - lastHotspotScanMonoMs.get()) >= HOTSPOT_RESCAN_INTERVAL_MS
+            val staleHotspotScan = hotspotLiveness.needsRescan()
             val hotspotFlagDropped = currentHotspot != null && currentBinding?.isHotspotFlagLost() == true
             if (currentBinding == null || currentBinding?.isLost() == true || hotspotFlagDropped || staleHotspotScan) {
                 val prevEpoch = currentEpoch
@@ -288,7 +289,7 @@ class AndroidEdgeNetwork(
         val rawChosen = selectFieldNetwork(cm)
         val wifiNet = selectPhysicalWifiNetwork(cm)
         val hotspot = if (forceHotspotScan || currentHotspot == null) {
-            lastHotspotScanMonoMs.set(runCatching { SystemClock.elapsedRealtime() }.getOrDefault(System.nanoTime() / 1_000_000L))
+            hotspotLiveness.recordScanNow()
             detectActiveHotspot(cm)
         } else {
             currentHotspot
@@ -359,21 +360,12 @@ class AndroidEdgeNetwork(
      * On drift, clears the throttle timestamp AND triggers coalesced async epoch rotation + socket cancellation (#8535 ④, #8536).
      */
     private fun verifyHotspotStillPresent(expected: EdgeHotspotInfo?): Boolean {
-        if (expected == null || !expected.available) return false
         val cm = connectivity ?: return false
-        val nowMono = runCatching { SystemClock.elapsedRealtime() }.getOrDefault(System.nanoTime() / 1_000_000L)
-        if ((nowMono - lastHotspotScanMonoMs.get()) < HOTSPOT_RESCAN_INTERVAL_MS) {
-            return true
-        }
-        val live = detectActiveHotspot(cm)
-        if (live == expected) {
-            lastHotspotScanMonoMs.set(nowMono)
-            return true
-        }
-        // Hotspot dropped or changed: clear throttle timestamp and schedule lock-free async epoch rotation + cancelAll()!
-        lastHotspotScanMonoMs.set(0L)
-        scheduleAsyncHotspotRefresh()
-        return false
+        return hotspotLiveness.verifyOrTriggerDrift(
+            expected = expected,
+            scanLive = { detectActiveHotspot(cm) },
+            onDrift = { scheduleAsyncHotspotRefresh() },
+        )
     }
 
     private fun scheduleAsyncHotspotRefresh() {
@@ -827,67 +819,38 @@ class AndroidEdgeNetwork(
     )
 
     /**
-     * Pure testable broadcast-less hotspot drift state machine matching [AndroidEdgeNetwork] (`#8535` ④, `#8536`):
-     * - Refreshes throttle timestamp ONLY when live hotspot still matches expected.
-     * - On drift/stop, clears throttle timestamp to `0L` (zero lag on subsequent `currentBinding()`), marks the
-     *   old binding lost, and triggers unified epoch rotation + cancelables + `onEpochChanged`.
+     * Production hotspot liveness & throttle tracker used directly by [AndroidEdgeNetwork] (`#8535` ④, `#8536`, `#8544`):
+     * - Refreshes throttle timestamp ONLY when live hotspot still matches `expected`.
+     * - On drift/stop, clears throttle timestamp to `0L` (zero lag for immediate `currentBinding()` rescan) and invokes
+     *   `onDrift()` to rotate `networkEpoch` + fire cancelables even when ROM omits AP/Tether broadcasts.
      */
-    internal class HotspotDriftCoordinator(
+    internal class HotspotLivenessTracker(
         private val nowMonoMs: () -> Long,
-        private val scanHotspot: () -> EdgeHotspotInfo?,
-        private val onEpochChanged: () -> Unit,
         private val rescanIntervalMs: Long = HOTSPOT_RESCAN_INTERVAL_MS,
     ) {
-        private val lastScanMono = AtomicLong(0L)
-        private var currentHotspot: EdgeHotspotInfo? = null
-        private var currentEpoch: String = computeNetworkEpochFromParts(1L, "cellular", "rmnet0", "10.0.0.2/32", hotspot = null)
-        private var hotspotFlagLost = false
-        private val cancelables = LinkedHashSet<() -> Unit>()
+        private val lastScanMonoMs = AtomicLong(0L)
 
-        val epoch: String get() = currentEpoch
-        val hotspot: EdgeHotspotInfo? get() = currentHotspot
-
-        fun registerCancelable(cancel: () -> Unit) {
-            cancelables.add(cancel)
+        fun recordScanNow() {
+            lastScanMonoMs.set(nowMonoMs())
         }
 
-        fun refreshNow(): Boolean {
-            val live = scanHotspot()
-            lastScanMono.set(nowMonoMs())
-            val nextEpoch = computeNetworkEpochFromParts(1L, "cellular", "rmnet0", "10.0.0.2/32", hotspot = live)
-            val changed = live != currentHotspot || nextEpoch != currentEpoch
-            if (changed) {
-                currentHotspot = live
-                currentEpoch = nextEpoch
-                hotspotFlagLost = live == null
-                val toCancel = cancelables.toList().also { cancelables.clear() }
-                for (c in toCancel) runCatching { c() }
-                onEpochChanged()
-            }
-            return changed
-        }
+        fun needsRescan(): Boolean = (nowMonoMs() - lastScanMonoMs.get()) >= rescanIntervalMs
 
-        fun currentBindingEpoch(): String {
-            val now = nowMonoMs()
-            val stale = (now - lastScanMono.get()) >= rescanIntervalMs
-            if (stale || (currentHotspot != null && hotspotFlagLost)) {
-                refreshNow()
-            }
-            return currentEpoch
-        }
-
-        fun verifyHotspotStillPresent(expected: EdgeHotspotInfo?): Boolean {
+        fun verifyOrTriggerDrift(
+            expected: EdgeHotspotInfo?,
+            scanLive: () -> EdgeHotspotInfo?,
+            onDrift: () -> Unit,
+        ): Boolean {
             if (expected == null || !expected.available) return false
             val now = nowMonoMs()
-            if ((now - lastScanMono.get()) < rescanIntervalMs) return true
-            val live = scanHotspot()
+            if ((now - lastScanMonoMs.get()) < rescanIntervalMs) return true
+            val live = scanLive()
             if (live == expected) {
-                lastScanMono.set(now)
+                lastScanMonoMs.set(now)
                 return true
             }
-            lastScanMono.set(0L)
-            hotspotFlagLost = true
-            refreshNow()
+            lastScanMonoMs.set(0L)
+            onDrift()
             return false
         }
     }

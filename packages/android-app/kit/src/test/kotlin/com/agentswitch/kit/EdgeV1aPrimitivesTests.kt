@@ -2060,6 +2060,72 @@ class EdgeV1aPrimitivesTests {
             assertEquals("blocked", mRows[0].jsonObject["status"]!!.jsonPrimitive.content)
             assertEquals("blocked", mRows[1].jsonObject["status"]!!.jsonPrimitive.content)
             assertEquals("open", mRows[2].jsonObject["status"]!!.jsonPrimitive.content, "private hotspot target must succeed unharmed")
+
+            // 3c) Banner -> TLS reconnect revocation window (#8543): OFF fired during fresh reconnect socket creation MUST block 2nd connect!
+            val tlsRevAllowed = AtomicBoolean(true)
+            val tlsRevCreated = AtomicInteger(0)
+            val tlsRevDialed = AtomicInteger(0)
+            var tlsRevCancel: (() -> Unit)? = null
+            val tlsRevFactory = object : SocketFactory() {
+                override fun createSocket(): Socket {
+                    val s = object : Socket(Proxy.NO_PROXY) {
+                        var peer: InetSocketAddress? = null
+                        var shut = false
+                        override fun connect(endpoint: java.net.SocketAddress?, timeout: Int) {
+                            if (shut) throw java.io.IOException("closed")
+                            peer = endpoint as InetSocketAddress
+                            tlsRevDialed.incrementAndGet()
+                        }
+                        override fun getInetAddress(): InetAddress? = peer?.address
+                        override fun getPort(): Int = peer?.port ?: -1
+                        override fun isConnected() = peer != null
+                        override fun isClosed() = shut
+                        override fun setSoTimeout(timeout: Int) {}
+                        override fun getInputStream() = java.io.ByteArrayInputStream(byteArrayOf(72))
+                        override fun close() { shut = true }
+                    }
+                    if (tlsRevCreated.incrementAndGet() == 2) {
+                        tlsRevAllowed.set(false)
+                        tlsRevCancel?.invoke()
+                    }
+                    return s
+                }
+                override fun createSocket(h: String?, p: Int): Socket = error("unused")
+                override fun createSocket(h: String?, p: Int, lh: InetAddress?, lp: Int): Socket = error("unused")
+                override fun createSocket(h: InetAddress?, p: Int): Socket = error("unused")
+                override fun createSocket(a: InetAddress?, p: Int, la: InetAddress?, lp: Int): Socket = error("unused")
+            }
+            val tlsRevBinding = object : EdgeNetworkBinding {
+                override val networkEpoch: String = "net:cellular:tls-rev"
+                override val socketFactory: SocketFactory = tlsRevFactory
+                override fun resolveAll(hostname: String): List<InetAddress> = emptyList()
+                override fun isLost(): Boolean = false
+                override fun isWifiLost(): Boolean = true
+                override fun isHotspotLost(): Boolean = true
+                override fun localInterfaceIps(): Set<String> = emptySet()
+                override fun observeNetPath(): JsonObject = buildJsonObject {}
+            }
+            val tlsRevErr = assertFailsWith<EdgeException> {
+                EdgeNetPrimitives.executeTcpBatch(
+                    params = buildJsonObject {
+                        put("targets", buildJsonArray { add(buildJsonObject { put("ip", JsonPrimitive("1.1.1.1")); put("port", JsonPrimitive(443)) }) })
+                        put("grabBannerBytes", JsonPrimitive(1))
+                        put("probeTls", JsonPrimitive(true))
+                    },
+                    binding = tlsRevBinding,
+                    policy = EdgeSsrfGuard.Policy(localInterfaceIps = emptySet()),
+                    deadlineMs = System.currentTimeMillis() + 5_000L,
+                    allowPublicTargets = true,
+                    publicEgressAuthorized = { tlsRevAllowed.get() },
+                    registerPublicEgressCancelable = { c ->
+                        tlsRevCancel = c
+                        val unreg: () -> Unit = { tlsRevCancel = null }
+                        unreg
+                    },
+                )
+            }
+            assertEquals(EdgeErrorCode.EDGE_DENIED, tlsRevErr.code)
+            assertEquals(1, tlsRevDialed.get(), "TLS reconnect after banner must not dial once public permission is revoked")
         } finally {
             httpRunning.set(false)
             httpServer.close()

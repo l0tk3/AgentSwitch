@@ -443,18 +443,51 @@ object EdgeNetPrimitives {
                                                         val fresh = createBoundSocket(targetFactory)
                                                         tlsBaseSocket = fresh
                                                         activeSockets.add(fresh)
-                                                        if (route == BatchTargetRoute.PUBLIC) activePublicSockets.add(fresh)
+                                                        if (route == BatchTargetRoute.PUBLIC) {
+                                                            activePublicSockets.add(fresh)
+                                                            // Re-check epoch & cancel flag AFTER registering fresh socket and BEFORE connect() (#8543).
+                                                            if (publicRevoked.get() || !publicEgressAuthorized()) {
+                                                                publicRevoked.set(true)
+                                                                resultsByIndex[idx] = buildJsonObject {
+                                                                    put("ip", JsonPrimitive(norm.ip))
+                                                                    put("port", JsonPrimitive(target.port))
+                                                                    put("status", JsonPrimitive("blocked"))
+                                                                }
+                                                                return@withPermit
+                                                            }
+                                                        }
                                                         fresh.soTimeout = tlsRem.toInt()
                                                         fresh.connect(InetSocketAddress(addr, target.port), tlsRem.toInt())
                                                         fresh
                                                     } else {
                                                         rawSocket
                                                     }
+                                                    if (route == BatchTargetRoute.PUBLIC && (publicRevoked.get() || !publicEgressAuthorized())) {
+                                                        publicRevoked.set(true)
+                                                        resultsByIndex[idx] = buildJsonObject {
+                                                            put("ip", JsonPrimitive(norm.ip))
+                                                            put("port", JsonPrimitive(target.port))
+                                                            put("status", JsonPrimitive("blocked"))
+                                                        }
+                                                        return@withPermit
+                                                    }
                                                     sslSocket = (sf.createSocket(base, norm.ip, target.port, true) as SSLSocket).apply {
                                                         soTimeout = tlsRem.toInt()
                                                     }
                                                     activeSockets.add(sslSocket)
-                                                    if (route == BatchTargetRoute.PUBLIC) activePublicSockets.add(sslSocket)
+                                                    if (route == BatchTargetRoute.PUBLIC) {
+                                                        activePublicSockets.add(sslSocket)
+                                                        // Re-check epoch & cancel flag AFTER registering SSLSocket and BEFORE startHandshake() (#8543).
+                                                        if (publicRevoked.get() || !publicEgressAuthorized()) {
+                                                            publicRevoked.set(true)
+                                                            resultsByIndex[idx] = buildJsonObject {
+                                                                put("ip", JsonPrimitive(norm.ip))
+                                                                put("port", JsonPrimitive(target.port))
+                                                                put("status", JsonPrimitive("blocked"))
+                                                            }
+                                                            return@withPermit
+                                                        }
+                                                    }
                                                     sslSocket.startHandshake()
                                                     val leaf = sslSocket.session.peerCertificates.firstOrNull() as? X509Certificate
                                                     tlsIdentity = leaf?.let { EdgeFieldTransport.tlsIdentityOf(it) }
