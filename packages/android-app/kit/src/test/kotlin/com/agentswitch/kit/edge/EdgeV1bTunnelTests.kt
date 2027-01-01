@@ -18,12 +18,14 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketAddress
 import java.security.MessageDigest
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import javax.net.SocketFactory
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
@@ -657,7 +659,7 @@ class EdgeV1bTunnelTests {
             // D) WINDOW delta == 0 and WINDOW overflow > 262_144 -> RST(protocol_error)
             ws.deliverFromServer(EdgeTunnelCodec.encodeRaw(EdgeTunnelCodec.TYPE_WINDOW, 3L, ByteArray(4)))
             var rst3: EdgeTunnelCodec.Frame.Rst? = null
-            for (i in 0 until 10) {
+            for (i in 0 until 32) {
                 val f = ws.awaitFrame(streamId = 3L)
                 if (f is EdgeTunnelCodec.Frame.Rst) {
                     rst3 = f
@@ -678,18 +680,22 @@ class EdgeV1bTunnelTests {
             ws.deliverFromServer(EdgeTunnelCodec.encodeOpen(5L, EdgeTunnelOpenPayload("127.0.0.1", holdServer.localPort, "ipv4")))
             assertIs<EdgeTunnelCodec.Frame.OpenOk>(ws.awaitFrame(streamId = 5L))
             val big32k = ByteArray(32_768) { 0x11 }
-            // Send 32KB + 32KB + 1B = 65537B synchronously before WINDOW -> 3rd frame exceeds credit (65536)!
-            ws.deliverFromServer(EdgeTunnelCodec.encodeData(5L, big32k))
-            ws.deliverFromServer(EdgeTunnelCodec.encodeData(5L, big32k))
-            ws.deliverFromServer(EdgeTunnelCodec.encodeData(5L, byteArrayOf(1)))
-            var sawCreditRst = false
-            repeat(5) {
-                val f = ws.pollFrame(streamId = 5L, timeoutMs = 500L) ?: return@repeat
-                if (f is EdgeTunnelCodec.Frame.Rst && f.reason == EdgeTunnelRstReason.PROTOCOL_ERROR) {
-                    sawCreditRst = true
-                }
+            // Hold stream writer while sending 32KB + 32KB + 1B = 65537B so loopback flush cannot replenish credit mid-burst (#8387).
+            val creditGate = CountDownLatch(1)
+            tracker.writeGate = creditGate
+            try {
+                ws.deliverFromServer(EdgeTunnelCodec.encodeData(5L, big32k))
+                ws.deliverFromServer(EdgeTunnelCodec.encodeData(5L, big32k))
+                ws.deliverFromServer(EdgeTunnelCodec.encodeData(5L, byteArrayOf(1)))
+                assertEquals(
+                    EdgeTunnelRstReason.PROTOCOL_ERROR,
+                    assertIs<EdgeTunnelCodec.Frame.Rst>(ws.awaitFrame(streamId = 5L)).reason,
+                    "expected RST(protocol_error) when DATA exceeds peer credit",
+                )
+            } finally {
+                tracker.writeGate = null
+                creditGate.countDown()
             }
-            assertTrue(sawCreditRst, "expected RST(protocol_error) when DATA exceeds peer credit")
             waitUntil { tracker.openCount.get() == 0 }
 
             // F) Non-reusable StreamId -> RST(protocol_error)
@@ -1994,12 +2000,28 @@ class EdgeV1bTunnelTests {
     private class TrackingSocketFactory : SocketFactory() {
         val openCount = AtomicInteger(0)
         val createdCount = AtomicInteger(0)
+        @Volatile var writeGate: CountDownLatch? = null
 
         private fun wrap(): Socket {
             createdCount.incrementAndGet()
             openCount.incrementAndGet()
             val closedFlag = AtomicBoolean(false)
             return object : Socket() {
+                override fun getOutputStream(): java.io.OutputStream {
+                    val base = super.getOutputStream()
+                    return object : java.io.FilterOutputStream(base) {
+                        override fun write(b: ByteArray, off: Int, len: Int) {
+                            writeGate?.await(5, TimeUnit.SECONDS)
+                            out.write(b, off, len)
+                        }
+
+                        override fun write(b: Int) {
+                            writeGate?.await(5, TimeUnit.SECONDS)
+                            out.write(b)
+                        }
+                    }
+                }
+
                 override fun close() {
                     if (closedFlag.compareAndSet(false, true)) {
                         openCount.decrementAndGet()
@@ -2206,10 +2228,10 @@ class EdgeV1bTunnelTests {
             try {
                 while (true) {
                     val remMs = ((deadline - System.nanoTime()) / 1_000_000L).coerceAtLeast(0L)
-                    if (remMs == 0L) return null
                     val f = sentFrames.poll(remMs, TimeUnit.MILLISECONDS) ?: return null
                     if (f.streamId == streamId) return f
                     deferred.add(f)
+                    if (remMs == 0L) return null
                 }
             } finally {
                 for (d in deferred) sentFrames.offer(d)
@@ -2218,11 +2240,21 @@ class EdgeV1bTunnelTests {
     }
 
     private class FakeWsConnector : EdgeTunnelWebSocketConnector {
+        private data class PendingWs(
+            val wsPath: String,
+            val headers: Map<String, String>,
+            val socket: FakeWsSocket,
+            val listener: EdgeTunnelWebSocketListener,
+        )
+
+        private val lock = Any()
+        // Publish wsPath/headers/socket/listener atomically BEFORE incrementing connectCount so callers waiting on
+        // connectCount, lastHeaders, or lastSocket never observe a half-published or previous socket (#8375, #8387).
+        private val lastPending = AtomicReference<PendingWs?>(null)
         val connectCount = AtomicInteger(0)
-        @Volatile var lastWsPath: String = ""
-        @Volatile var lastHeaders: Map<String, String> = emptyMap()
-        @Volatile var lastSocket: FakeWsSocket? = null
-        @Volatile private var lastListener: EdgeTunnelWebSocketListener? = null
+        val lastWsPath: String get() = lastPending.get()?.wsPath.orEmpty()
+        val lastHeaders: Map<String, String> get() = lastPending.get()?.headers.orEmpty()
+        val lastSocket: FakeWsSocket? get() = lastPending.get()?.socket
 
         override suspend fun connect(
             api: AgentSwitchAPI,
@@ -2231,19 +2263,19 @@ class EdgeV1bTunnelTests {
             connectTimeoutMs: Long,
             listener: EdgeTunnelWebSocketListener,
         ): EdgeTunnelWebSocket {
-            connectCount.incrementAndGet()
-            lastWsPath = wsPath
-            lastHeaders = headers
             val sock = FakeWsSocket(listener)
-            lastSocket = sock
-            lastListener = listener
+            val rec = PendingWs(wsPath, headers, sock, listener)
+            synchronized(lock) {
+                lastPending.set(rec)
+                connectCount.incrementAndGet()
+            }
             return sock
         }
 
         fun openLast(): FakeWsSocket {
-            val sock = lastSocket!!
-            lastListener!!.onOpen(sock)
-            return sock
+            val rec = lastPending.get() ?: error("openLast() called before any connect()")
+            rec.listener.onOpen(rec.socket)
+            return rec.socket
         }
     }
 
