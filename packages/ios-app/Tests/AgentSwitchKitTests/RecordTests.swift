@@ -466,6 +466,33 @@ final class RecordTests: XCTestCase {
         XCTAssertTrue(TerminalModelMenu.canFork("grok"))
         XCTAssertFalse(TerminalModelMenu.canFork("agy"))
         XCTAssertFalse(TerminalModelMenu.canFork("opencode"))
+        // Continue As support (#8203): claude-code, codex, agy, grok allowed; opencode, pi, unknown excluded.
+        XCTAssertTrue(TerminalModelMenu.canContinueAs("claude-code"))
+        XCTAssertTrue(TerminalModelMenu.canContinueAs("codex"))
+        XCTAssertTrue(TerminalModelMenu.canContinueAs("agy"))
+        XCTAssertTrue(TerminalModelMenu.canContinueAs("grok"))
+        XCTAssertFalse(TerminalModelMenu.canContinueAs("opencode"))
+        XCTAssertFalse(TerminalModelMenu.canContinueAs("pi"))
+        XCTAssertFalse(TerminalModelMenu.canContinueAs("unknown-agent"))
+        // Grok Continue As request payload preserves switchFrom/profile/allowContextTransfer.
+        let grokContinue = ResumeTerminalRequest(
+            harness: "grok",
+            cwd: "/w/project",
+            agentSessionId: "grok-sess-1",
+            title: "Grok work",
+            mode: "auto",
+            profile: "alt-grok",
+            switchFrom: "term-grok-1",
+            allowContextTransfer: true
+        )
+        let encoded = try JSONEncoder().encode(grokContinue)
+        let obj = try XCTUnwrap(try JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        XCTAssertEqual(obj["harness"] as? String, "grok")
+        XCTAssertEqual(obj["agentSessionId"] as? String, "grok-sess-1")
+        XCTAssertEqual(obj["profile"] as? String, "alt-grok")
+        XCTAssertEqual(obj["switchFrom"] as? String, "term-grok-1")
+        XCTAssertEqual(obj["allowContextTransfer"] as? Bool, true)
+        XCTAssertEqual(grokContinue.continuing(in: "/w/moved").switchFrom, "term-grok-1")
         let info = try JSONDecoder().decode(TerminalInfo.self, from: Data(#"{"id":"t1","harness":"codex","cwd":"/w","name":"a","status":"idle","createdAt":1,"sets":true}"#.utf8))
         XCTAssertEqual(info.sets, true)
         XCTAssertNil(try JSONDecoder().decode(TerminalInfo.self, from: Data(#"{"id":"t1","harness":"codex","cwd":"/w","name":"a","status":"idle","createdAt":1}"#.utf8)).sets)

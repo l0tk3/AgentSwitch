@@ -596,6 +596,11 @@ public enum TerminalModelMenu: Equatable, Sendable {
         ["claude-code", "codex", "pi", "grok"].contains(harness)
     }
 
+    /// Agents whose terminals support switching profiles via `Continue As` (aligned with Daemon `switchFrom`, #8203).
+    public static func canContinueAs(_ harness: String) -> Bool {
+        ["claude-code", "codex", "agy", "grok"].contains(harness)
+    }
+
     public static func offer(harness: String, sets: Bool?, exited: Bool, resting: Bool, options: [TerminalModelOption], daybreak: Bool?) -> TerminalModelMenu {
         if exited { return .ended }
         let offered = TerminalDaybreak.offered(options, on: daybreak)
