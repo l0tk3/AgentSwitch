@@ -1,5 +1,18 @@
 # Changelog
 
+## v1.8.9
+
+- **Edge Tunnel Opt-In Cellular & Public Egress (Daemon, iOS & Android)**:
+  - Adds a default-OFF Settings toggle (`Allow Jump Tunnels over Public / Cellular Networks`) on iOS and Android with two-layer explicit foreground consent and immediate epoch-based revocation of non-`lan_only` tunnels when turned off (without interrupting existing `lan_only` tunnels).
+  - Supports `egressMode` (`lan_only` | `public_only` | `lan_and_public`, defaulting to `lan_only` for full backward compatibility with `v1.8.8`): cellular requests clearly disclose public-egress scope and potential mobile data usage, Wi-Fi requests default to `lan_only` with a per-tunnel default-OFF public opt-in, and both Daemon and mobile clients independently enforce hard ACLs blocking loopback, link-local/cloud metadata, CGNAT (`100.64.0.0/10`), Fake-IP (`198.18.0.0/15`), multicast, phone local IPs across all interfaces, and paired Mac control ports.
+  - Surfaces clear, per-tunnel unacknowledged rejection notices (including against older `v1.8.8` Daemons returning HTTP 400 or omitting `egressMode`) across banners and Edge Settings without cross-tunnel mix-ups or post-dismissal resurfacing.
+- **Edge Tunnel Compliant Keep-Alive, Live Activity & IP-Literal TLS SNI Fix (iOS & Android)**:
+  - **Android**: Adds per-tunnel default-OFF opt-in background/screen-off keep-alive via `FollowService` (`FOREGROUND_SERVICE_CONNECTED_DEVICE` with bounded `PARTIAL_WAKE_LOCK`, zero terminal polling when idle, immediate fail-closed revocation on App Lock or service termination, and a privacy-minimized ongoing notification showing only active count, remaining TTL, and a scope-accurate `Stop` / `Stop All` action).
+  - **iOS**: Adds a ≤25s brief-background grace window for unlocked active tunnels (`beginBackgroundTask` + `CLOCK_MONOTONIC_RAW` inline deadline; zero grace on lock, App Lock, network change, or pending/in-flight requests), a per-tunnel default-OFF keep-screen-awake toggle, a dedicated privacy-minimized Dynamic Island / Lock Screen Live Activity (`EdgeTunnelLiveActivity`) with one-tap `agentswitch://edge-tunnel/stop`, and an RFC 6066 fix skipping TLS SNI for IPv4/IPv6 literals so pinned self-signed LAN TLS targets work reliably.
+- **New Year Fireworks Continuity & macOS Simulated Live Activity Avatar Fix (macOS & iOS)**:
+  - Replaces `beginTime` resets on window/app switching with Core Animation QA1673 pause/resume (`speed = 0` + `timeOffset`) plus a bounded continuous process phase and advancing seed, eliminating firework restarts from frame 0 while preserving zero-CPU pause, zero-size recovery, and existing holiday scheduling.
+  - Removes the outer `.clipShape(Circle())` around `RoomFaceView` in macOS `IslandAvatar` (keeping circle clipping strictly on `AgentLogo`) and disables holiday hats on 2×2 room mosaic tiles so New Year stars and Christmas hats render completely unclipped in the menu-bar simulated Live Activity.
+
 ## v1.8.8
 
 - **Edge Tools Composable Mobile Network Primitives (`v1a` — Daemon, iOS & Android)**:
