@@ -7,6 +7,8 @@ import com.agentswitch.kit.api.FixedEndpoint
 import com.agentswitch.kit.api.HTTPRequest
 import com.agentswitch.kit.api.HTTPResponse
 import com.agentswitch.kit.api.HTTPTransport
+import com.agentswitch.kit.api.subagentRecord
+import com.agentswitch.kit.storage.ReadCoalescer
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.flow.Flow
@@ -310,7 +312,7 @@ class SessionRecordModelTest {
             var tailJson = recordJson(sessionId = "s1", range = 140..199, cursor = 140, more = true, rev = "r1")
             var tailEtag = "\"r1\""
 
-            val api = makeApi { request ->
+            val api = makeApi(withCoalescer = true) { request ->
                 if ("before=140" in request.url) {
                     val call = ++earlierCallCount
                     if (call == 1) {
@@ -375,6 +377,7 @@ class SessionRecordModelTest {
             // 6) New earlier(C=140) returns -> merges ONCE cleanly with fresh items and clears loadingEarlier!
             newRelease.complete(Unit)
             newJob.join()
+            assertEquals(2, earlierCallCount, "ReadCoalescer MUST NOT coalesce before!=null earlier() calls (#8172/#8179)")
             assertFalse(model.loadingEarlier)
             assertNull(model.error)
             assertEquals(140, model.items.size)
@@ -383,19 +386,59 @@ class SessionRecordModelTest {
             assertFalse(model.more)
         }
 
-        // SubagentSheet mergeSubagentRecordWithReplaced parity (#8154 ②): replaced=true on rewind, replaced=false on normal growth
+        // Verify subagentRecord(..., before != null) also bypasses ReadCoalescer (#8179 ①)!
+        val subOldStarted = CompletableDeferred<Unit>()
+        val subOldRelease = CompletableDeferred<Unit>()
+        val subNewStarted = CompletableDeferred<Unit>()
+        val subNewRelease = CompletableDeferred<Unit>()
+        var subEarlierCalls = 0
+        val subApi = makeApi(withCoalescer = true) { _ ->
+            val call = ++subEarlierCalls
+            if (call == 1) {
+                subOldStarted.complete(Unit)
+                subOldRelease.await()
+                recordJson("s1", 60..139, cursor = 60, more = true, rev = "old", prefix = "stale-").toByteArray() to
+                    HTTPResponse(200, mapOf("Content-Type" to "application/json"))
+            } else {
+                subNewStarted.complete(Unit)
+                subNewRelease.await()
+                recordJson("s1", 60..139, cursor = 60, more = false, rev = "new", prefix = "fresh-").toByteArray() to
+                    HTTPResponse(200, mapOf("Content-Type" to "application/json"))
+            }
+        }
+        val subJob1 = launch(start = CoroutineStart.UNDISPATCHED) { subApi.subagentRecord("codex", "s1", "sub-1", limit = 80, before = 140) }
+        subOldStarted.await()
+        var subResult2: com.agentswitch.kit.api.SubagentRecord? = null
+        val subJob2 = launch(start = CoroutineStart.UNDISPATCHED) { subResult2 = subApi.subagentRecord("codex", "s1", "sub-1", limit = 80, before = 140) }
+        subNewStarted.await()
+        subOldRelease.complete(Unit)
+        subNewRelease.complete(Unit)
+        subJob1.join()
+        subJob2.join()
+        assertEquals(2, subEarlierCalls, "subagentRecord(before!=null) must not share in-flight ReadCoalescer result")
+        assertEquals("fresh-60", subResult2?.record?.items?.first()?.text)
+
+        // SubagentSheet mergeSubagentRecordWithReplaced parity (#8154 ②, #8179 ②):
+        // replaced=false on in-place tail update (same head id/at/cursor/more) & growth, replaced=true on rewind or head rewrite!
         val summary = com.agentswitch.kit.api.SessionSummary(harness = "codex", sessionId = "s1", cwd = "/w", title = "t", lastText = "", updatedAt = 1, active = true)
-        fun subRec(range: IntRange, cursor: Long, more: Boolean) = com.agentswitch.kit.api.SubagentRecord(
+        fun subRec(range: IntRange, cursor: Long, more: Boolean, tsShift: Long = 0L, textPrefix: String = "sub-") = com.agentswitch.kit.api.SubagentRecord(
             subagent = null,
             record = com.agentswitch.kit.api.SessionRecord(
                 session = summary,
-                items = range.map { com.agentswitch.kit.api.RecordItem(id = "$it", kind = com.agentswitch.kit.api.RecordItem.Kind.Answer, at = it.toLong(), text = "sub-$it") },
+                items = range.map { com.agentswitch.kit.api.RecordItem(id = "$it", kind = com.agentswitch.kit.api.RecordItem.Kind.Answer, at = it.toLong() + tsShift, text = "$textPrefix$it") },
                 more = more,
                 cursor = cursor,
                 rev = "r",
             ),
         )
         val initial = subRec(140..199, cursor = 140, more = true)
+        val (mergedInPlace, replacedInPlace) = mergeSubagentRecordWithReplaced(initial, subRec(140..199, cursor = 140, more = true, textPrefix = "updated-"))
+        assertFalse(replacedInPlace, "in-place tail update with same head id/at/cursor/more must not trigger full replacement")
+        assertEquals("updated-199", mergedInPlace.record.items.last().text)
+
+        val (_, replacedHeadAtChanged) = mergeSubagentRecordWithReplaced(initial, subRec(140..199, cursor = 140, more = true, tsShift = 500L))
+        assertTrue(replacedHeadAtChanged, "same offset with changed head timestamp must still trigger full replacement")
+
         val (mergedGrowth, replacedGrowth) = mergeSubagentRecordWithReplaced(initial, subRec(141..200, cursor = 141, more = true))
         assertFalse(replacedGrowth)
         assertEquals(61, mergedGrowth.record.items.size)
@@ -408,7 +451,82 @@ class SessionRecordModelTest {
         assertFalse(mergedRewind.record.more)
     }
 
-    private fun makeApi(handler: suspend (HTTPRequest) -> Pair<ByteArray, HTTPResponse>): AgentSwitchAPI =
+    @Test
+    fun firstEarlierSurvivesInPlaceTailUpdateWhileHeadRewriteStillDiscardsStale(): Unit = runBlocking {
+        // 1) Active session updates last item in place ([140..199] -> [140..199'], same head id/at/cursor/more) while first earlier(140) is in flight (#8168/#8179):
+        val started = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        var tailJson = recordJson(sessionId = "s1", range = 140..199, cursor = 140, more = true, rev = "r1")
+        var tailEtag = "\"r1\""
+        val api = makeApi(withCoalescer = true) { request ->
+            if ("before=140" in request.url) {
+                started.complete(Unit)
+                release.await()
+                recordJson(sessionId = "s1", range = 60..139, cursor = 60, more = true, rev = "r1").toByteArray() to
+                    HTTPResponse(200, mapOf("Content-Type" to "application/json"))
+            } else {
+                tailJson.toByteArray() to HTTPResponse(200, mapOf("Content-Type" to "application/json", "ETag" to tailEtag))
+            }
+        }
+        val model = SessionRecordModel()
+        model.follow("codex", "s1")
+        assertTrue(model.refresh(api))
+        val job = launch(start = CoroutineStart.UNDISPATCHED) { model.earlier(api) }
+        started.await()
+        assertTrue(model.loadingEarlier)
+
+        // Tail refreshes in place (item 199 text updated, same start anchor id="140", at=141, cursor=140, more=true)
+        tailJson = recordJson(sessionId = "s1", range = 140..199, cursor = 140, more = true, rev = "r2", prefix = "updated-")
+        tailEtag = "\"r2\""
+        assertTrue(model.refresh(api))
+        assertTrue(model.loadingEarlier, "in-place tail update must NOT clear loadingEarlier")
+        assertEquals("updated-199", model.items.last().text)
+
+        release.complete(Unit)
+        job.join()
+        assertFalse(model.loadingEarlier)
+        assertEquals(140, model.items.size)
+        assertEquals("60", model.items.first().id)
+        assertEquals("updated-199", model.items.last().text)
+        assertTrue(model.more)
+
+        // 2) Contrast: head item timestamp changed at same offset 140 -> treated as rewrite (full replacement), stale earlier(140) discarded!
+        val rwStarted = CompletableDeferred<Unit>()
+        val rwRelease = CompletableDeferred<Unit>()
+        var rwTail = recordJson(sessionId = "s2", range = 140..199, cursor = 140, more = true, rev = "r1", tsShift = 0L)
+        var rwEtag = "\"r1\""
+        val rwApi = makeApi(withCoalescer = true) { request ->
+            if ("before=140" in request.url) {
+                rwStarted.complete(Unit)
+                rwRelease.await()
+                recordJson(sessionId = "s2", range = 60..139, cursor = 60, more = true, rev = "r1").toByteArray() to
+                    HTTPResponse(200, mapOf("Content-Type" to "application/json"))
+            } else {
+                rwTail.toByteArray() to HTTPResponse(200, mapOf("Content-Type" to "application/json", "ETag" to rwEtag))
+            }
+        }
+        val rwModel = SessionRecordModel()
+        rwModel.follow("codex", "s2")
+        assertTrue(rwModel.refresh(rwApi))
+        val rwJob = launch(start = CoroutineStart.UNDISPATCHED) { rwModel.earlier(rwApi) }
+        rwStarted.await()
+
+        rwTail = recordJson(sessionId = "s2", range = 140..199, cursor = 140, more = true, rev = "r2", tsShift = 9999L, prefix = "rewritten-")
+        rwEtag = "\"r2\""
+        assertTrue(rwModel.refresh(rwApi))
+        assertFalse(rwModel.loadingEarlier)
+
+        rwRelease.complete(Unit)
+        rwJob.join()
+        assertEquals(60, rwModel.items.size)
+        assertEquals("rewritten-140", rwModel.items.first().text)
+        assertFalse(rwModel.loadingEarlier)
+    }
+
+    private fun makeApi(
+        withCoalescer: Boolean = false,
+        handler: suspend (HTTPRequest) -> Pair<ByteArray, HTTPResponse>,
+    ): AgentSwitchAPI =
         AgentSwitchAPI(
             endpoints = FixedEndpoint(APIEndpoint(host = "192.0.2.1", port = 4713, kind = EndpointKind.Lan)),
             transport = object : HTTPTransport {
@@ -416,7 +534,9 @@ class SessionRecordModelTest {
                 override suspend fun <T> stream(request: HTTPRequest, read: suspend (HTTPResponse, Flow<ByteArray>) -> T): T = error("unused")
             },
             token = "fake",
-        )
+        ).also {
+            if (withCoalescer) it.coalescer = ReadCoalescer()
+        }
 
     private fun recordJson(
         sessionId: String,
@@ -425,9 +545,10 @@ class SessionRecordModelTest {
         more: Boolean,
         rev: String,
         prefix: String = "item-",
+        tsShift: Long = 0L,
     ): String {
         val items = range.joinToString(",") { idx ->
-            """{"id":"$idx","type":"answer","ts":${idx + 1},"text":"$prefix$idx"}"""
+            """{"id":"$idx","type":"answer","ts":${idx + 1L + tsShift},"text":"$prefix$idx"}"""
         }
         return """{"session":{"harness":"codex","id":"$sessionId","cwd":"/w","title":"t","lastText":"","updatedAt":1,"active":true},"items":[$items],"more":$more,"cursor":$cursor,"rev":"$rev"}"""
     }

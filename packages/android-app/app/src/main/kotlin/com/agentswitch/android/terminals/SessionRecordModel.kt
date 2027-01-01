@@ -176,6 +176,17 @@ class SessionRecordModel(private val demo: ((harness: String, id: String) -> Ses
             val first = page.items.firstOrNull()?.offset
             val earliest = items.firstOrNull()?.offset
             val last = items.lastOrNull { it.offset != null }?.offset
+            val sameHeadInPlace = first != null &&
+                earliest == first &&
+                items.firstOrNull()?.id == page.items.firstOrNull()?.id &&
+                items.firstOrNull()?.at == page.items.firstOrNull()?.at &&
+                cursor == page.cursor &&
+                more == page.more
+            if (sameHeadInPlace) {
+                // In-place tail update on the same start anchor (#8168/#8179): update items without invalidating an in-flight first `earlier()`.
+                items = page.items
+                return
+            }
             if (first == null || earliest == null || earliest >= first || last == null || last < first) {
                 // Nothing earlier held (or a gap, or a record without places in a file): the page is the record.
                 pageEpoch += 1

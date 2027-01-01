@@ -49,7 +49,7 @@ suspend fun AgentSwitchAPI.sessionRecord(harness: String, id: String, limit: Int
     val query = mutableListOf(URLQueryItem("limit", limit.toString()))
     if (before != null) query.add(URLQueryItem("before", before.toString()))
     return try {
-        get(listOf("sessions", harness, id, "record"), SessionRecord.serializer(), query = query)
+        get(listOf("sessions", harness, id, "record"), SessionRecord.serializer(), query = query, alone = before != null)
     } catch (e: APIError.Http) {
         if (e.status == 404 && before == null) SessionRecord.coarse(session(harness, id, limit = 200)) else throw e
     }
@@ -112,7 +112,7 @@ suspend fun AgentSwitchAPI.subagentRecord(
     val query = mutableListOf(URLQueryItem("limit", limit.toString()))
     if (before != null) query.add(URLQueryItem("before", before.toString()))
     return try {
-        get(listOf("sessions", harness, id, "subagents", subId, "record"), SubagentRecord.serializer(), query = query)
+        get(listOf("sessions", harness, id, "subagents", subId, "record"), SubagentRecord.serializer(), query = query, alone = before != null)
     } catch (e: APIError.Http) {
         if (e.status == 404) null else throw e
     }

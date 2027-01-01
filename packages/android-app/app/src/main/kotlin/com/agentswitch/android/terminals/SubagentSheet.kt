@@ -740,6 +740,15 @@ internal fun mergeSubagentRecordWithReplaced(existing: SubagentRecord?, incoming
     val first = incoming.record.items.firstOrNull()?.offset
     val earliest = existing.record.items.firstOrNull()?.offset
     val last = existing.record.items.lastOrNull { it.offset != null }?.offset
+    val sameHeadInPlace = first != null &&
+        earliest == first &&
+        existing.record.items.firstOrNull()?.id == incoming.record.items.firstOrNull()?.id &&
+        existing.record.items.firstOrNull()?.at == incoming.record.items.firstOrNull()?.at &&
+        existing.record.cursor == incoming.record.cursor &&
+        existing.record.more == incoming.record.more
+    if (sameHeadInPlace) {
+        return incoming to false
+    }
     if (first == null || earliest == null || earliest >= first || last == null || last < first) {
         return incoming to true
     }
