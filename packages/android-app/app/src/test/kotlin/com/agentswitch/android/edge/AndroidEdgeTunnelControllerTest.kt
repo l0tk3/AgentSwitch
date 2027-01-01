@@ -1060,21 +1060,52 @@ class AndroidEdgeTunnelControllerTest {
             controller.clearActivityLog()
             assertTrue(controller.activityLog.isEmpty())
 
-            // 4) Brief unlocked background keeps log while clearing ephemeral pill; App Lock immediately wipes log!
-            controller.activityPillController.onStarted("l-bg", com.agentswitch.kit.edge.EdgeCapabilities.MOBILE_NET_DNS, "Mac mini", atMs = 4_000L)
-            controller.activityLogController.onStarted("l-bg", com.agentswitch.kit.edge.EdgeCapabilities.MOBILE_NET_DNS, "Mac mini", atMs = 4_000L)
+            // 4) Brief unlocked background keeps log while clearing ephemeral pill, AND lets in-flight same-node/same-epoch
+            // jobs finalize in-place (CANCELED / SUCCEEDED) without allowing new Started or preProbeDeny in background (#8412)!
+            val cbField = controller.coordinator.javaClass.getDeclaredField("onActivityEvent").apply { isAccessible = true }
+            @Suppress("UNCHECKED_CAST")
+            val emitEvent = cbField.get(controller.coordinator) as (com.agentswitch.kit.edge.EdgeActivityEvent) -> Unit
+            emitEvent(com.agentswitch.kit.edge.EdgeActivityEvent.Started("l-bg-c", com.agentswitch.kit.edge.EdgeCapabilities.MOBILE_NET_DNS, 4_000L, macA.fingerprint, "pe-1"))
+            emitEvent(com.agentswitch.kit.edge.EdgeActivityEvent.Started("l-bg-ok", com.agentswitch.kit.edge.EdgeCapabilities.MOBILE_NET_PATH, 4_010L, macA.fingerprint, "pe-1"))
+            assertNotNull(controller.activityPill)
+            assertEquals(2, controller.activityLog.size)
             controller.syncRuntime(api = api, profile = macA, connected = true, inFront = false, locked = false)
             assertNull(controller.activityPill)
-            assertEquals(1, controller.activityLog.size)
+            // Background finish updates tracked rows in-place; new Started / untracked preProbeDeny are rejected while backgrounded
+            emitEvent(com.agentswitch.kit.edge.EdgeActivityEvent.Finished("l-bg-c", com.agentswitch.kit.edge.EdgeCapabilities.MOBILE_NET_DNS, com.agentswitch.kit.edge.EdgeActivityOutcome.CANCELED, null, 4_045L, macA.fingerprint, "pe-1"))
+            emitEvent(com.agentswitch.kit.edge.EdgeActivityEvent.Finished("l-bg-ok", com.agentswitch.kit.edge.EdgeCapabilities.MOBILE_NET_PATH, com.agentswitch.kit.edge.EdgeActivityOutcome.SUCCEEDED, null, 4_060L, macA.fingerprint, "pe-1"))
+            emitEvent(com.agentswitch.kit.edge.EdgeActivityEvent.Started("l-bg-new", com.agentswitch.kit.edge.EdgeCapabilities.MOBILE_NET_HTTP, 4_070L, macA.fingerprint, "pe-1"))
+            emitEvent(com.agentswitch.kit.edge.EdgeActivityEvent.Finished("l-bg-pre", com.agentswitch.kit.edge.EdgeCapabilities.MOBILE_NET_HTTP, com.agentswitch.kit.edge.EdgeActivityOutcome.BLOCKED, com.agentswitch.kit.edge.EdgeErrorCode.EDGE_SSRF_BLOCKED.wire, 4_080L, macA.fingerprint, "pe-1", preProbeDeny = true))
+            controller.syncRuntime(api = api, profile = macA, connected = true, inFront = true, locked = false)
+            assertNull(controller.activityPill)
+            assertEquals(2, controller.activityLog.size)
+            assertEquals(com.agentswitch.kit.edge.EdgeActivityLogStatus.SUCCEEDED, controller.activityLog[0].status)
+            assertEquals(50L, controller.activityLog[0].durationMs)
+            assertEquals(com.agentswitch.kit.edge.EdgeActivityLogStatus.CANCELED, controller.activityLog[1].status)
+            assertEquals(45L, controller.activityLog[1].durationMs)
+            // App Lock immediately wipes log
             controller.syncRuntime(api = api, profile = macA, connected = true, inFront = false, locked = true)
             assertTrue(controller.activityLog.isEmpty(), "App Lock must clear in-memory activity log immediately")
 
-            // 5) Switching Mac immediately clears log
+            // 5) Switching Mac (even when target Mac B is ALSO enabled!) immediately clears both log & pendingActivityLogFocus (#8414)
+            controller.updateNodeEnabled(macB.fingerprint, macB.deviceId, true)
             controller.syncRuntime(api = api, profile = macA, connected = true, inFront = true, locked = false)
             controller.activityLogController.onStarted("l-sw", com.agentswitch.kit.edge.EdgeCapabilities.MOBILE_NET_TCP, "Mac mini", atMs = 5_000L)
+            controller.requestFocusActivityLog()
             assertEquals(1, controller.activityLog.size)
+            assertTrue(controller.pendingActivityLogFocus)
             controller.syncRuntime(api = api, profile = macB, connected = true, inFront = true, locked = false)
             assertTrue(controller.activityLog.isEmpty(), "Switching Mac must clear in-memory activity log immediately")
+            assertFalse(controller.pendingActivityLogFocus, "Switching to enabled Mac B must also clear pendingActivityLogFocus (#8414)")
+            assertFalse(controller.consumeActivityLogFocusRequest())
+
+            // 5b) Disconnecting also clears both log & pendingActivityLogFocus (#8414)
+            controller.syncRuntime(api = api, profile = macA, connected = true, inFront = true, locked = false)
+            controller.activityLogController.onStarted("l-disc", com.agentswitch.kit.edge.EdgeCapabilities.MOBILE_NET_TCP, "Mac mini", atMs = 5_500L)
+            controller.requestFocusActivityLog()
+            controller.syncRuntime(api = api, profile = macA, connected = false, inFront = true, locked = false)
+            assertTrue(controller.activityLog.isEmpty())
+            assertFalse(controller.pendingActivityLogFocus)
 
             // 6) Disabling Edge node clears log immediately & ZERO keys ever written to settings
             controller.syncRuntime(api = api, profile = macA, connected = true, inFront = true, locked = false)
