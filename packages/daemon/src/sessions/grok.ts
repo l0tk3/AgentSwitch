@@ -8,13 +8,13 @@
 
 import { existsSync, readFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
+import { GROK_RECORD, grokChildren } from "../util/grok.js";
 import { isTypedText, obj, str, tailLines, time, type Json } from "./jsonl.js";
 import { clipText, MESSAGE_CHARS, type SessionMessage } from "./types.js";
 
+export { GROK_RECORD, grokChildren };
 export type GrokFacts = { readonly id: string; readonly cwd: string; readonly title: string; readonly named?: true; readonly lastText: string; readonly updatedAt: number; readonly startedAt?: number; readonly model?: string };
 
-/** The file a session's conversation is in, which stands for the session here (its folder holds the rest). */
-export const GROK_RECORD = "updates.jsonl";
 const SUMMARY = "summary.json";
 
 /** Grok's own folder: `GROK_HOME`, else `~/.grok`. Null when there is no home to look under. */
@@ -115,10 +115,4 @@ function toolSummary(input: Json): string {
     if (str(input[key])) return str(input[key]);
   }
   return JSON.stringify(input);
-}
-
-/** The sessions of the sub-agents a session sent off, by their ids: Grok names each in the session's own
- *  `subagents/` folder and keeps its session among the others. */
-export function grokChildren(dir: string, names: (dir: string) => string[]): string[] {
-  return names(join(dir, "subagents")).filter((n) => /^[A-Za-z0-9_-]{1,80}$/.test(n));
 }

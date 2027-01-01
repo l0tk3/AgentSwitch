@@ -20,7 +20,6 @@
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
-import { trustInGrok } from "./grokHooks.js";
 import type { TerminalHarness } from "./host.js";
 import { agyHome } from "../sessions/agy.js";
 
@@ -187,14 +186,22 @@ export function pretrust(harness: TerminalHarness, cwd: string, env: Readonly<Re
       if (trustedElsewhere(harness, cwd, [own]).length) return "already";
       const keys = trustedElsewhere(harness, cwd, (list.shared?.()[harness] ?? []).filter((f) => target(f) !== target(own)));
       if (!keys.length) return null;
-      if (harness === "grok") return trustInGrok(dirname(own), keys);
+      if (harness === "grok") {
+        const out = trustInGrokFile(own, keys);
+        if (out.note) log(`trusted folders: ${harness}: ${out.note}`);
+        return out.outcome;
+      }
       const out = harness === "claude-code" ? trustInClaude(own, keys) : harness === "agy" ? trustInAgy(own, keys) : trustInCodex(own, keys);
       if (out.note) log(`trusted folders: ${harness}: ${out.note}`);
       return out.outcome;
     }
     const keys = trustKeys(cwd, root);
     // Grok (1.0.92): `<GROK_HOME or ~/.grok>/trusted_folders.toml`.
-    if (harness === "grok") return trustInGrok(dirname(grokTrustFile(env)), keys);
+    if (harness === "grok") {
+      const out = trustInGrokFile(grokTrustFile(env), keys);
+      if (out.note) log(`trusted folders: ${harness}: ${out.note}`);
+      return out.outcome;
+    }
     const out = harness === "claude-code" ? trustInClaude(claudeConfigFile(env), keys)
       // Antigravity lists the folder it is started in, as the system resolves it; the repository's root is not asked about.
       : harness === "agy" ? trustInAgy(agySettingsFile(env), [...new Set([safeReal(cwd), resolve(cwd)])])
@@ -265,12 +272,15 @@ function codexTrusted(text: string, key: string): boolean {
   return read !== null && levelOf(read, key)?.trusted === true;
 }
 
+function grokLevelOf(read: readonly ProjectsLine[], key: string): { readonly trusted: boolean } | null {
+  const at = read.find((e) => !e.header && e.path.length === 3 && e.path[1] === key && e.path[2] === "trusted");
+  return at ? { trusted: /^true[ \t]*(?:#.*)?$/s.test(at.value ?? "") } : null;
+}
+
 function grokTrusted(text: string, key: string): boolean {
   const lines = text.split("\n");
   const read = tableLinesIn(lines, "folders");
-  if (!read) return false;
-  const at = read.find((e) => !e.header && e.path.length === 3 && e.path[1] === key && e.path[2] === "trusted");
-  return at ? /^true[ \t]*(?:#.*)?$/s.test(at.value ?? "") : false;
+  return read !== null && grokLevelOf(read, key)?.trusted === true;
 }
 
 /** Grok's own trusted folders file for this environment (`<GROK_HOME or ~/.grok>/trusted_folders.toml`). */
@@ -568,4 +578,48 @@ export function trustInCodex(path: string, keys: readonly string[]): Change {
     const out = lines.join("\n");
     return out.endsWith("\n") ? out : `${out}${end}\n`;
   });
+}
+
+/** Folders trusted once in AgentSwitch, for Grok (`<GROK_HOME or ~/.grok>/trusted_folders.toml`): uses the shared TOML
+ *  table parser (`tableLinesIn(..., "folders")`) so headers with comments/spaces, quoted keys, and dotted keys with
+ *  `trusted = false` are never bypassed or duplicated (#8244). */
+export function trustInGrokFile(path: string, keys: readonly string[], now: number = Date.now()): Change {
+  if (!existsSync(dirname(path))) return { outcome: "skipped" };
+  return rewrite(path, (text) => {
+    const source = text ?? "";
+    const lines = source.split("\n");
+    const end = /\r\n/.test(source) ? "\r" : "";
+    const decidedAt = Math.floor(now / 1000);
+    let changed = false;
+    for (const key of keys) {
+      const read = tableLinesIn(lines, "folders");
+      if (!read) return { outcome: "skipped", note: `${path} has a folders table this cannot read; left alone` };
+      if (read.some((e) => !e.header && e.path.length === 1)) return { outcome: "skipped", note: `${path} keeps folders inline; left alone` };
+      const level = grokLevelOf(read, key);
+      if (level) {
+        if (level.trusted) continue;
+        return { outcome: "skipped", note: `${key} is marked otherwise in ${path}; left as the user set it` };
+      }
+      if (read.some((e) => !e.header && e.path[1] === key && e.table.length < 2)) {
+        return { outcome: "skipped", note: `${path} keeps ${key} some other way; left alone` };
+      }
+      const header = read.find((e) => e.header && e.path.length === 2 && e.path[1] === key);
+      if (header) {
+        lines.splice(header.line + 1, 0, `trusted = true${end}`, `decided_at = ${decidedAt}${end}`);
+        changed = true;
+        continue;
+      }
+      if (lines[lines.length - 1] === "") lines.pop();
+      lines.push(...(lines.length ? [end] : []), `[folders.${tomlKey(key)}]${end}`, `trusted = true${end}`, `decided_at = ${decidedAt}${end}`, "");
+      changed = true;
+    }
+    if (!changed) return { outcome: "already" };
+    const out = lines.join("\n");
+    return out.endsWith("\n") ? out : `${out}${end}\n`;
+  });
+}
+
+/** Convenience wrapper used by `grokHooks.ts` and tests. */
+export function trustInGrok(home: string, keys: readonly string[], now: number = Date.now()): TrustOutcome {
+  try { return trustInGrokFile(join(home, "trusted_folders.toml"), keys, now).outcome; } catch { return "skipped"; }
 }

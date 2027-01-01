@@ -3,14 +3,14 @@
  *  migration (`moveGrokSession` + `rollbackGrokMove`) with Continue As / Batch Continue As rollback, and shared
  *  trusted folders across Grok profiles. */
 
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Hono } from "hono";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { mountProfiles } from "../src/api/profiles.js";
 import type { ApiDeps } from "../src/api/shared.js";
-import { mountTerminals } from "../src/api/terminals.js";
+import { mountTerminals, watchRecord } from "../src/api/terminals.js";
 import { ExitPool } from "../src/browser/exits.js";
 import { findGrokSessionInRoot, moveGrokSession, rollbackGrokMove } from "../src/profiles/context.js";
 import { ProfileStore } from "../src/profiles/store.js";
@@ -18,7 +18,7 @@ import { SessionMonitor, type SessionSources } from "../src/sessions/monitor.js"
 import { readChanges, readImage, readRecord, readStep, readStepImage, recordRev } from "../src/sessions/record.js";
 import { grokSubagents } from "../src/sessions/subagents.js";
 import { TerminalHost, type LaunchRequest } from "../src/terminals/host.js";
-import { grokMeterOnScreen, grokWorkingOnScreen } from "../src/terminals/screenDetect.js";
+import { grokMeterOnScreen, grokWorkingOnScreen, screenTopRows } from "../src/terminals/screenDetect.js";
 import { grokTrustFile, pretrust, sharedTrust, trustListed, trustedElsewhere } from "../src/terminals/trustedFolders.js";
 
 const PNG_1X1 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2ioAAAAASUVORK5CYII=";
@@ -286,6 +286,81 @@ describe("Grok structured Simple View (record, step, changes, images, pagination
     expect(orphanRec.items).toHaveLength(1);
     expect(orphanRec.items[0]!.type).toBe("work");
   });
+
+  it("handles metadata mid-stream, failed/multi-update diffs, empty callId base64 step images, and sub-ms/rename summary rev (#8244/#8245/#8246)", () => {
+    const root = tmp("audit-record");
+    const sessions = join(root, "sessions");
+    const cwd = "/project";
+    const t0 = 1_700_000_000_000;
+    const { dir, updatesPath } = writeGrokSession(sessions, cwd, "grok-edge", {
+      updates: [
+        chunk("user_message_chunk", "Do edits", t0),
+        // Interleaved metadata must NOT split streaming text chunks (#8246 ①)
+        chunk("agent_message_chunk", "Hello ", t0 + 100),
+        { type: "usage_update", more: { used: 1000, size: 256000 }, at: t0 + 120 },
+        { type: "current_mode_update", more: { currentModeId: "auto" }, at: t0 + 140 },
+        chunk("agent_message_chunk", "world!", t0 + 160),
+        // Failed edit without ACP diff must NOT leak rawInput patch into Changes (#8244 ②)
+        { type: "tool_call", more: { toolCallId: "e-fail", rawInput: { file_path: `${cwd}/fail.ts`, old_string: "a", new_string: "b" }, _meta: { "x.ai/tool": { name: "search_replace" } } }, at: t0 + 200 },
+        { type: "tool_call_update", more: { toolCallId: "e-fail", status: "failed" }, at: t0 + 210 },
+        // Multi-update ACP diffs on one toolCallId keep distinct files & dedupe same file (#8244 ②)
+        { type: "tool_call", more: { toolCallId: "e-multi", rawInput: { file_path: `${cwd}/a.ts` }, _meta: { "x.ai/tool": { name: "search_replace" } } }, at: t0 + 300 },
+        { type: "tool_call_update", more: { toolCallId: "e-multi", status: "in_progress", content: [{ type: "diff", path: `${cwd}/a.ts`, oldText: "1\n", newText: "2\n" }] }, at: t0 + 310 },
+        { type: "tool_call_update", more: { toolCallId: "e-multi", status: "in_progress", content: [{ type: "diff", path: `${cwd}/b.ts`, oldText: "3\n", newText: "4\n" }] }, at: t0 + 320 },
+        { type: "tool_call_update", more: { toolCallId: "e-multi", status: "completed", content: [{ type: "diff", path: `${cwd}/a.ts`, oldText: "1\n", newText: "2b\n" }] }, at: t0 + 330 },
+        // Empty callId with inline base64 image must remain readable via readStepImage (#8246 ④)
+        { type: "tool_call_update", more: { title: "snap", status: "completed", content: [{ type: "image", data: PNG_1X1, mimeType: "image/png" }] }, at: t0 + 400 },
+      ],
+    });
+
+    const rec = readRecord("grok", updatesPath, { cwd })!;
+    const answers = rec.items.filter((i) => i.type === "answer");
+    expect(answers).toHaveLength(1);
+    expect(answers[0]!.type === "answer" && answers[0]!.text).toBe("Hello world!");
+
+    const work = rec.items.find((i) => i.type === "work")!;
+    expect(readChanges("grok", updatesPath, { work: work.id, cwd })?.map((f) => f.path)).toEqual(["a.ts", "b.ts"]);
+    expect(readChanges("grok", updatesPath, { cwd })?.map((f) => f.path)).toEqual(["a.ts", "b.ts"]);
+    expect(readStepImage("grok", updatesPath, { work: work.id, n: 2, k: 0, cwd })?.type).toBe("image/png");
+
+    // Sub-millisecond mtime change and atomic same-mtime rename must both change recordRev and trigger watchRecord (#8245)
+    const sum = join(dir, "summary.json");
+    const tSec = 1_700_000_000;
+    writeFileSync(sum, JSON.stringify({ current_model_id: "grok-1" }));
+    utimesSync(sum, tSec, tSec);
+    const rev1 = recordRev("grok", updatesPath).rev;
+
+    writeFileSync(sum, JSON.stringify({ current_model_id: "grok-2" }));
+    utimesSync(sum, tSec + 0.0003, tSec + 0.0003);
+    const rev2 = recordRev("grok", updatesPath).rev;
+    expect(rev2).not.toBe(rev1);
+
+    const tmpSum = `${sum}.tmp`;
+    writeFileSync(tmpSum, JSON.stringify({ current_model_id: "grok-3" }));
+    utimesSync(tmpSum, tSec + 0.0003, tSec + 0.0003);
+    renameSync(tmpSum, sum);
+    const rev3 = recordRev("grok", updatesPath).rev;
+    expect(rev3).not.toBe(rev2);
+
+    const events: string[] = [];
+    vi.useFakeTimers();
+    const off = watchRecord(
+      { get: () => ({ agentSessionId: "grok-edge", harness: "grok" }), recordFileOf: () => updatesPath } as unknown as Parameters<typeof watchRecord>[0],
+      { locate: () => updatesPath } as unknown as Parameters<typeof watchRecord>[1],
+      "term-1",
+      (r) => events.push(r),
+      50,
+    );
+    try {
+      writeFileSync(sum, JSON.stringify({ current_model_id: "grok-4" }));
+      utimesSync(sum, tSec + 0.0006, tSec + 0.0006);
+      vi.advanceTimersByTime(150);
+      expect(events).toHaveLength(2);
+    } finally {
+      off();
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("Grok subagents (status/activity, multi-turn, cross-profile isolation, monitor routes)", () => {
@@ -375,6 +450,30 @@ describe("Grok subagents (status/activity, multi-turn, cross-profile isolation, 
     ]);
     // Outsider in Profile B cannot be read through parent-1
     expect(monitor.subagentRecord("grok", "parent-1", "sub-only-in-b")).toBeNull();
+
+    // Array content blocks & cancelled/rejected tool updates clear inFlight (#8246 ②)
+    const parent2 = writeGrokSession(homeA, cwd, "parent-2", {
+      updates: [chunk("user_message_chunk", "Parent 2", now - 5_000)],
+      children: ["sub-arr"],
+    });
+    writeGrokSession(homeA, cwd, "sub-arr", {
+      summary: { session_kind: "subagent", updated_at: new Date(now - 1_000).toISOString() },
+      updates: [
+        { type: "user_message_chunk", more: { content: [{ type: "text", text: "Array prompt title" }] }, at: now - 4_000 },
+        { type: "tool_call", more: { toolCallId: "tc-cancel", rawInput: { command: "rm -rf /tmp/x" }, _meta: { "x.ai/tool": { name: "run_terminal_command" } } }, at: now - 3_000 },
+        { type: "tool_call_update", more: { toolCallId: "tc-cancel", status: "cancelled" }, at: now - 2_000 },
+        { type: "agent_message_chunk", more: { content: [{ type: "text", text: "Cancelled cleanly" }] }, at: now - 1_500 },
+      ],
+    });
+    const res2 = grokSubagents(parent2.updatesPath, [homeA], "parent-2", cwd, now, true);
+    expect(res2).toHaveLength(1);
+    expect(res2[0]!.info).toMatchObject({
+      id: "sub-arr",
+      name: "Array prompt title",
+      summary: "Cancelled cleanly",
+      status: "running",
+    });
+    expect(res2[0]!.info.activity).toBeUndefined();
   });
 });
 
@@ -447,6 +546,34 @@ describe("Grok TUI context meter & turn progress (screenDetect + live TerminalHo
     // Stop hook also reads updated header immediately
     await host.hook(info.id, token, { event: "Stop", payload: { last_assistant_message: "done" } });
     expect(host.get(info.id)?.meter?.context).toEqual({ used: 48_000, window: 256_000, percent: 18.75 });
+  });
+
+  it("bounds screenTopRows strictly to the physical top 4 rows so body lines below blank top rows cannot spoof meter (#8246 ③)", () => {
+    const fakeTerm = {
+      rows: 14,
+      cols: 80,
+      buffer: {
+        active: {
+          baseY: 0,
+          getLine: (y: number) => ({
+            getCell: (x: number) => {
+              const text = y === 11 ? "  /spoof   200K / 256K │ [Dashboard]" : "";
+              return {
+                getChars: () => (x < text.length ? text[x]! : ""),
+                getWidth: () => 1,
+                isDim: () => false,
+                isFgPalette: () => false,
+                isFgRGB: () => false,
+                getFgColor: () => 0,
+              };
+            },
+          }),
+        },
+      },
+    };
+    const top = screenTopRows(fakeTerm as unknown as Parameters<typeof screenTopRows>[0], 4);
+    expect(top).toEqual([]);
+    expect(grokMeterOnScreen(top, 1234)).toBeNull();
   });
 });
 
@@ -521,9 +648,46 @@ describe("Grok cross-profile migration, Continue As, and Batch Continue As (#820
     expect(() => moveGrokSession(parent.updatesPath, dstRoot)).toThrow(/\.cwd/);
     expect(existsSync(parent.updatesPath)).toBe(true);
 
-    // `findGrokSessionInRoot` rejects path traversal & symlinks
+    // `findGrokSessionInRoot` rejects path traversal & symlinks (including symlinked source root, #8242 ①)
     expect(findGrokSessionInRoot(srcRoot, "../evil")).toBeNull();
     expect(findGrokSessionInRoot(srcRoot, "p-1")).toBe(parent.updatesPath);
+    const symSessions = join(root, "sym-sessions");
+    symlinkSync(srcRoot, symSessions, "dir");
+    expect(findGrokSessionInRoot(symSessions, "p-1")).toBeNull();
+    expect(() => moveGrokSession(join(symSessions, "hash-main", "p-1", "updates.jsonl"), dstRoot)).toThrow();
+    rmSync(symSessions);
+    // Restore regular `.cwd` for subsequent conflict checks
+    rmSync(join(parent.groupDir, ".cwd"));
+    writeFileSync(join(parent.groupDir, ".cwd"), `${cwdMain}\n`);
+
+    // Cross-group target ID collision & conflicting `.cwd` fail closed (#8242 ③)
+    writeGrokSession(dstRoot, "/Users/u/work/other-place", "p-1", { groupName: "archive", updates: [chunk("user_message_chunk", "dup", 1_000)] });
+    expect(() => moveGrokSession(parent.updatesPath, dstRoot)).toThrow(/already has/);
+    expect(existsSync(parent.updatesPath)).toBe(true);
+    rmSync(dstRoot, { recursive: true, force: true });
+
+    writeGrokSession(dstRoot, "/Users/u/work/different", "other-1", { groupName: "hash-main", cwdFile: true, updates: [chunk("user_message_chunk", "x", 1_000)] });
+    expect(() => moveGrokSession(parent.updatesPath, dstRoot)).toThrow(/\.cwd conflicts/);
+    expect(existsSync(parent.updatesPath)).toBe(true);
+    rmSync(dstRoot, { recursive: true, force: true });
+
+    // Chain exceeding depth 16 fails closed intact without splitting (#8242 ②)
+    const deepSrc = join(root, "deep-src", "sessions");
+    const deepDst = join(root, "deep-dst", "sessions");
+    const chain = Array.from({ length: 18 }, (_, i) =>
+      writeGrokSession(deepSrc, cwdMain, `item${i}`, {
+        groupName: "main",
+        updates: [chunk("user_message_chunk", `n${i}`, 1_000 + i)],
+        ...(i < 17 ? { children: [`item${i + 1}`] } : {}),
+      }),
+    );
+    expect(() => moveGrokSession(chain[0]!.updatesPath, deepDst)).toThrow(/depth limit/);
+    expect(chain.every((c) => existsSync(c.updatesPath))).toBe(true);
+
+    // Rollback must throw when moved target disappeared and source was not restored (#8242 ④)
+    const movedForLoss = moveGrokSession(parent.updatesPath, dstRoot);
+    rmSync(movedForLoss.items[0]!.to, { recursive: true, force: true });
+    expect(() => rollbackGrokMove(movedForLoss)).toThrow(/missing during rollback/);
   });
 
   it("isolates Continue As source to previousProfile GROK_HOME, supports single & batch Continue As, and rolls back on batch startup timeout (#8208)", async () => {
@@ -748,5 +912,23 @@ describe("Grok shared trusted folders across profiles", () => {
     // Profile Refused with `trusted = false` must NOT be overwritten
     expect(pretrust("grok", sub, { GROK_HOME: profRefused }, list)).toBe("skipped");
     expect(readFileSync(grokTrustFile({ GROK_HOME: profRefused }), "utf8")).toContain("trusted = false");
+
+    // All valid TOML forms of `trusted = false` (header comment, spaces, quoted key, dotted key) are respected (#8244 ①)
+    const realRepo = realpathSync(repo);
+    const hdr = `folders.${JSON.stringify(realRepo)}`;
+    const variants: [string, string][] = [
+      ["header-comment", `[${hdr}] # repo\ntrusted = false\n`],
+      ["spaces", `[ folders . ${JSON.stringify(realRepo)} ]\ntrusted = false\n`],
+      ["quoted", `[${hdr}]\n"trusted" = false\n`],
+      ["dotted", `${hdr}.trusted = false\n`],
+    ];
+    for (const [label, body] of variants) {
+      const targetHome = join(root, `grok-${label}`);
+      mkdirSync(targetHome, { recursive: true });
+      const dstFile = grokTrustFile({ GROK_HOME: targetHome });
+      writeFileSync(dstFile, body);
+      expect(pretrust("grok", realRepo, { GROK_HOME: targetHome }, list)).toBe("skipped");
+      expect(readFileSync(dstFile, "utf8")).toBe(body);
+    }
   });
 });

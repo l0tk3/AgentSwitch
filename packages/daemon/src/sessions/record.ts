@@ -5,6 +5,7 @@
  *  An item's id is where its first line begins in the file (the files only grow), so a page ends where the next one
  *  starts and a run of work is found again by its id for its changes. */
 
+import { createHash } from "node:crypto";
 import { closeSync, openSync, readFileSync, readSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -13,7 +14,7 @@ import { agyDbSummary, agyDbSummaryState, agyErrors, agyPrompt, agyReadableTrans
 import { isTypedText, obj, str, time, unwrapPastes, type Json } from "./jsonl.js";
 import { codexLimits, type UsageLimit } from "./usageLimits.js";
 import { errorNote, type SessionMessage } from "./types.js";
-import { grokTool } from "../terminals/grokHooks.js";
+import { grokTool } from "../util/grok.js";
 
 export type StepKind = "read" | "search" | "list" | "run" | "edit" | "write" | "web" | "agent" | "todo" | "think" | "tool";
 
@@ -699,10 +700,10 @@ function grokSummaryStamp(path: string): { readonly stamp: string; readonly revP
   const sumPath = join(dirname(path), "summary.json");
   try {
     const st = statSync(sumPath, { bigint: true });
-    const ms = Number(st.mtimeNs / 1_000_000n);
+    const stamp = `${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
     return {
-      stamp: `${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`,
-      revPart: `${Number(st.size).toString(36)}.${Math.round(ms).toString(36)}`,
+      stamp,
+      revPart: createHash("sha256").update(stamp).digest("hex").slice(0, 12),
     };
   } catch {
     return { stamp: "", revPart: "" };
@@ -974,13 +975,13 @@ function grokExtractImagesFromBlock(block: Json, out: GrokImageRef[]): void {
   if (type === "image") {
     const data = str(inner.data) || str(obj(inner.source).data);
     const mime = str(inner.mimeType) || str(inner.media_type) || str(obj(inner.source).media_type);
-    if (data && mime) {
+    if (data && mime && SERVED.has(mime.toLowerCase())) {
       out.push({ kind: "base64", type: mime, data });
       return;
     }
     const url = str(inner.url) || str(inner.image_url) || str(inner.uri);
     const inline = /^data:(image\/[a-z0-9.+-]+);base64,(.+)$/i.exec(url);
-    if (inline) {
+    if (inline && SERVED.has(inline[1]!.toLowerCase())) {
       out.push({ kind: "base64", type: inline[1]!, data: inline[2]! });
       return;
     }
@@ -992,7 +993,7 @@ function grokExtractImagesFromBlock(block: Json, out: GrokImageRef[]): void {
     const res = type === "resource" ? obj(inner.resource) : inner;
     const blob = str(res.blob);
     const mime = str(res.mimeType);
-    if (blob && mime.toLowerCase().startsWith("image/")) {
+    if (blob && SERVED.has(mime.toLowerCase())) {
       out.push({ kind: "base64", type: mime, data: blob });
       return;
     }
@@ -1132,7 +1133,7 @@ function grokRawOutputText(rawOutput: unknown): string {
   return parts.join("\n");
 }
 
-function grokApplyToolUpdate(step: Step, u: Json, at: number, callId: string, cwd: string): void {
+function grokApplyToolUpdate(step: Step, u: Json, at: number, callId: string, cwd: string, hasAcpDiff: WeakSet<Step>): void {
   const status = str(u.status).toLowerCase();
   const rawOut = obj(u.rawOutput);
   const failed = status === "failed" || status === "error" || u.isError === true
@@ -1165,16 +1166,27 @@ function grokApplyToolUpdate(step: Step, u: Json, at: number, callId: string, cw
   }
 
   if (diffs.length) {
-    step.patches = diffs;
-    step.added = diffs.reduce((acc, p) => acc + p.added, 0);
-    step.removed = diffs.reduce((acc, p) => acc + p.removed, 0);
+    // Merge ACP diff blocks across sequential updates of one toolCallId: keep distinct paths, dedupe/replace same path (#8244).
+    const merged: Patch[] = hasAcpDiff.has(step) ? [...(step.patches ?? [])] : [];
+    for (const d of diffs) {
+      const existing = merged.findIndex((p) => p.path === d.path);
+      if (existing >= 0) merged[existing] = d;
+      else merged.push(d);
+    }
+    step.patches = merged;
+    step.added = merged.reduce((acc, p) => acc + p.added, 0);
+    step.removed = merged.reduce((acc, p) => acc + p.removed, 0);
+    hasAcpDiff.add(step);
+  } else if (step.failed && !hasAcpDiff.has(step)) {
+    // A failed edit/write that emitted no actual ACP diff must not leave speculative rawInput patches in Changes (#8244).
+    delete step.patches;
+    delete step.added;
+    delete step.removed;
   }
 
   if (imgs.length) {
     step.images = (step.images ?? 0) + imgs.length;
-    if (!step.shots) {
-      step.shots = callId ? { grokAt: at, callId } : { files: imgs.filter((x): x is Extract<GrokImageRef, { kind: "file" }> => x.kind === "file").map((x) => x.path) };
-    }
+    if (!step.shots) step.shots = { grokAt: at, callId };
   }
 
   if (step.kind === "agent" && !step.subagentId) {
@@ -1187,6 +1199,7 @@ function grokApplyToolUpdate(step: Step, u: Json, at: number, callId: string, cw
 function grokBuild(lines: readonly Line[], cwd: string, path?: string, atTail = true): Builder {
   const b = new Builder();
   const byId = new Map<string, Step>();
+  const hasAcpDiff = new WeakSet<Step>();
   let stream: { kind: "user" | "thought" | "answer"; at: number; ts: number; text: string; images: number } | null = null;
 
   const flushStream = () => {
@@ -1248,31 +1261,7 @@ function grokBuild(lines: readonly Line[], cwd: string, path?: string, atTail = 
       continue;
     }
 
-    flushStream();
-
-    if (kind === "tool_call") {
-      const callId = str(u.toolCallId);
-      const { step, plan } = grokStepOf(u, cwd);
-      const added = b.step(at, ts, step);
-      if (callId) byId.set(callId, added);
-      if (plan) b.plan = plan;
-      continue;
-    }
-
-    if (kind === "tool_call_update") {
-      const callId = str(u.toolCallId);
-      let step = callId ? byId.get(callId) : undefined;
-      if (!step) {
-        const created = grokStepOf(u, cwd);
-        step = b.step(at, ts, created.step);
-        if (callId) byId.set(callId, step);
-        if (created.plan) b.plan = created.plan;
-      }
-      grokApplyToolUpdate(step, u, at, callId, cwd);
-      b.touch(ts);
-      continue;
-    }
-
+    // Metadata-only updates must NOT flush an active streaming message/thought (#8246).
     if (kind === "plan") {
       const entries = Array.isArray(u.entries) ? u.entries.map(obj) : [];
       b.plan = entries.map((e) => ({ text: firstLine(str(e.content) || str(e.text)), state: todoState(str(e.status)) })).filter((e) => e.text);
@@ -1292,7 +1281,33 @@ function grokBuild(lines: readonly Line[], cwd: string, path?: string, atTail = 
       continue;
     }
 
+    if (kind === "tool_call") {
+      flushStream();
+      const callId = str(u.toolCallId);
+      const { step, plan } = grokStepOf(u, cwd);
+      const added = b.step(at, ts, step);
+      if (callId) byId.set(callId, added);
+      if (plan) b.plan = plan;
+      continue;
+    }
+
+    if (kind === "tool_call_update") {
+      flushStream();
+      const callId = str(u.toolCallId);
+      let step = callId ? byId.get(callId) : undefined;
+      if (!step) {
+        const created = grokStepOf(u, cwd);
+        step = b.step(at, ts, created.step);
+        if (callId) byId.set(callId, step);
+        if (created.plan) b.plan = created.plan;
+      }
+      grokApplyToolUpdate(step, u, at, callId, cwd, hasAcpDiff);
+      b.touch(ts);
+      continue;
+    }
+
     if (kind === "turn_completed") {
+      flushStream();
       const stopReason = str(u.stop_reason).toLowerCase();
       const err = str(u.error).trim();
       if (stopReason === "cancelled") b.note(at, ts, "Interrupted");
@@ -1301,7 +1316,10 @@ function grokBuild(lines: readonly Line[], cwd: string, path?: string, atTail = 
     }
 
     if (kind === "hook_execution") {
-      if (str(u.event_name) === "post_compact") b.note(at, ts, "Compacted");
+      if (str(u.event_name) === "post_compact") {
+        flushStream();
+        b.note(at, ts, "Compacted");
+      }
       continue;
     }
   }
@@ -1571,6 +1589,11 @@ export function readStepImage(harness: RecordHarness, path: string, o: { work: s
     for (const l of readLines(effective, shots.grokAt, Math.min(fileRev(effective).size, shots.grokAt + IMAGE_LINE_BYTES)).lines) {
       const u = obj(obj(l.value.params).update);
       const k = str(u.sessionUpdate);
+      if (!shots.callId) {
+        if (l.at !== shots.grokAt) break;
+        if (k === "tool_call_update") for (const blk of grokContentBlocks(u.content)) grokExtractImagesFromBlock(blk, imgs);
+        break;
+      }
       if (k === "turn_completed" || (k === "tool_call" && str(u.toolCallId) === shots.callId)) break;
       if (k !== "tool_call_update" || str(u.toolCallId) !== shots.callId) continue;
       for (const blk of grokContentBlocks(u.content)) grokExtractImagesFromBlock(blk, imgs);

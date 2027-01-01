@@ -886,6 +886,7 @@ export function grokSubagents(parentPath: string, _roots: readonly string[], roo
     const siblingDir = join(groupDir, childId);
     const sibling = join(siblingDir, GROK_RECORD);
     if (isRealDir(siblingDir) && isRealFile(sibling)) return sibling;
+    if (!isRealDir(parentSessionsRoot)) return null;
     for (const e of safeEntries(parentSessionsRoot)) {
       if (!e.isDir) continue;
       const gDir = join(parentSessionsRoot, e.name);
@@ -896,6 +897,15 @@ export function grokSubagents(parentPath: string, _roots: readonly string[], roo
     }
     return null;
   };
+  const grokTextOf = (content: unknown): string => {
+    const blocks = Array.isArray(content) ? content.map(obj) : (content && typeof content === "object" ? [obj(content)] : []);
+    let text = "";
+    for (const blk of blocks) {
+      if (str(blk.type) === "text") text += str(blk.text);
+    }
+    return text;
+  };
+  const TERMINAL_TOOL_STATUSES = new Set(["completed", "done", "failed", "error", "cancelled", "canceled", "rejected", "denied"]);
 
   const out: ResolvedSubagent[] = [];
   const seen = new Set<string>([rootId]);
@@ -935,8 +945,7 @@ export function grokSubagents(parentPath: string, _roots: readonly string[], roo
           if (k === "agent_message_chunk") {
             finished = false;
             lastTurnError = "";
-            const c = obj(u.content);
-            if (c.type === "text") assistantRun += str(c.text);
+            assistantRun += grokTextOf(u.content);
             continue;
           }
           flushAssistant();
@@ -955,13 +964,13 @@ export function grokSubagents(parentPath: string, _roots: readonly string[], roo
             lastTurnError = "";
             const callId = str(u.toolCallId);
             const stText = str(u.status).toLowerCase();
-            if (callId && (stText === "completed" || stText === "done" || stText === "failed" || stText === "error")) inFlight.delete(callId);
+            if (callId && TERMINAL_TOOL_STATUSES.has(stText)) inFlight.delete(callId);
           } else if (k === "user_message_chunk") {
             finished = false;
             lastTurnError = "";
             if (!firstUser) {
-              const c = obj(u.content);
-              if (c.type === "text" && isTypedText(str(c.text).trim())) firstUser = str(c.text).trim();
+              const txt = grokTextOf(u.content).trim();
+              if (txt && isTypedText(txt)) firstUser = txt;
             }
           } else if (k === "agent_thought_chunk") {
             finished = false;

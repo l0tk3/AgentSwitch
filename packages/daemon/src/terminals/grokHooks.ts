@@ -28,9 +28,12 @@
 
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { grokTool } from "../util/grok.js";
 import type { HookCall } from "./host.js";
+import { trustInGrok } from "./trustedFolders.js";
 
 export { grokHome } from "../sessions/grok.js";
+export { grokTool, trustInGrok };
 
 /** The events AgentSwitch listens to. `SessionEnd` is left out: the program's exit says the same. */
 export const GROK_HOOK_EVENTS = [
@@ -73,26 +76,6 @@ export function ensureGrokHooks(home: string | null, timeoutS: number, env: Node
   } catch {
     return false;
   }
-}
-
-/** Grok's built-in tools under the names the protected-path floor and the screens read (Claude Code's). Anything else —
- *  an MCP server's tool (`server__tool`), its scheduler, its image tools — goes as it is. */
-const GROK_TOOLS: Readonly<Record<string, string>> = {
-  run_terminal_command: "Bash", monitor: "Bash", read_file: "Read", search_replace: "Edit", hashline_edit: "Edit", write: "Write",
-  grep: "Grep", list_dir: "LS", web_search: "WebSearch", web_fetch: "WebFetch", spawn_subagent: "Task", todo_write: "TodoWrite",
-  ask_user_question: "AskUserQuestion",
-};
-
-/** A Grok tool call as the floor and the screens read one: Claude Code's name for the tool, and the file it names
- *  under `file_path` (Grok's `read_file` says `target_file`, its `list_dir` `target_directory`). */
-export function grokTool(name: string, input: unknown): { tool: string; input: Record<string, unknown> } {
-  const args = input && typeof input === "object" && !Array.isArray(input) ? { ...(input as Record<string, unknown>) } : {};
-  const tool = GROK_TOOLS[name] ?? name;
-  if (tool === "Read" && typeof args.file_path !== "string" && typeof args.target_file === "string") args.file_path = args.target_file;
-  if (tool === "LS" && typeof args.path !== "string" && typeof args.target_directory === "string") args.path = args.target_directory;
-  // What it sends a sub-agent to do is the sub-agent's name on the screens; Grok's are all of one kind unless it says.
-  if (tool === "Task" && typeof args.subagent_type !== "string") args.subagent_type = "general-purpose";
-  return { tool, input: args };
 }
 
 const text = (v: unknown): string => (typeof v === "string" ? v : "");
@@ -214,41 +197,5 @@ export function ensureGrokKit(home: string | null, node: string, script: string,
     return true;
   } catch {
     return false;
-  }
-}
-
-/** Folders trusted once in AgentSwitch, for Grok (terminals/trustedFolders.ts): `<home>/trusted_folders.toml`,
- *  `[folders."<path>"]` with `trusted = true` and when (seconds). One the user said no to (`trusted = false`) stays. */
-export function trustInGrok(home: string, keys: readonly string[], now: number = Date.now()): "written" | "already" | "skipped" {
-  const file = join(home, "trusted_folders.toml");
-  try {
-    if (!existsSync(home)) return "skipped";
-    const had = existsSync(file) ? readFileSync(file, "utf8") : "";
-    const lines = had.split("\n");
-    let changed = false;
-    for (const key of keys) {
-      const header = `[folders.${JSON.stringify(key)}]`;
-      const at = lines.findIndex((l) => l.trim() === header || l.trim() === `[folders.'${key}']`);
-      if (at >= 0) {
-        let end = at + 1;
-        while (end < lines.length && !/^\s*\[/.test(lines[end]!)) end++;
-        const said = lines.slice(at + 1, end).find((l) => /^\s*trusted\s*=/.test(l));
-        if (said && /=\s*true\b/.test(said)) continue;
-        if (said) return "skipped";
-        lines.splice(at + 1, 0, "trusted = true", `decided_at = ${Math.floor(now / 1000)}`);
-        changed = true;
-        continue;
-      }
-      if (lines[lines.length - 1] === "") lines.pop();
-      lines.push(...(lines.length ? [""] : []), header, "trusted = true", `decided_at = ${Math.floor(now / 1000)}`, "");
-      changed = true;
-    }
-    if (!changed) return "already";
-    const part = `${file}.agentswitch-${process.pid}.part`;
-    writeFileSync(part, lines.join("\n"), { mode: 0o600 });
-    renameSync(part, file);
-    return "written";
-  } catch {
-    return "skipped";
   }
 }

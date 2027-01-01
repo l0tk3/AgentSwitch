@@ -112,11 +112,13 @@ export function screenRows(term: ScreenBufferSource, count = 10): ScreenRow[] {
   return out;
 }
 
-/** The first `count` non-empty visible rows from the top of the screen (used for Grok's top header context bar). */
+/** The physical top `count` visible rows of the screen (non-empty lines only; never scans past row `count`, so
+ *  body text below a blank top region can never spoof Grok's top header context bar, #8246). */
 export function screenTopRows(term: ScreenBufferSource, count = 4): string[] {
   const buffer = term.buffer.active;
   const out: string[] = [];
-  for (let y = buffer.baseY; y < buffer.baseY + term.rows && out.length < count; y++) {
+  const end = Math.min(buffer.baseY + term.rows, buffer.baseY + Math.max(0, count));
+  for (let y = buffer.baseY; y < end; y++) {
     const line = buffer.getLine(y);
     if (!line) continue;
     const text = lineRow(line, term.cols).text;
