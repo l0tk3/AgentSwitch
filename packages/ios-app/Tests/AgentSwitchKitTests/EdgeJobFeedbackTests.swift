@@ -358,6 +358,15 @@ final class EdgeJobFeedbackTests: XCTestCase {
         // Covers #8367 ②: `http` SSRF block lingers red; a new `path` job starting during that 3.5s window
         // starts a fresh burst (`batchCount = 1`) and completes cleanly as `.done · path` instead of inheriting `blocked · SSRF`.
         var t = EdgeJobFeedbackTracker()
+        _ = t.ingest(
+            EdgeJobActivityEvent(
+                jobId: "blk-old",
+                capabilityId: EdgeMobileCapabilities.httpId,
+                phase: .started,
+                timestampMs: 975
+            ),
+            nodeName: "Mac mini"
+        )
         let blocked = t.ingest(
             EdgeJobActivityEvent(
                 jobId: "blk-old",
@@ -912,13 +921,19 @@ final class EdgeJobFeedbackTests: XCTestCase {
         let held = try XCTUnwrap(exec.held.withLock { $0 })
 
         var log = EdgeJobActivityLog()
+        var pillTracker = EdgeJobFeedbackTracker()
         let initial = emitted.withLock { $0 }
         XCTAssertEqual(initial.map(\.phase), [.started])
-        for ev in initial { _ = log.ingest(ev, nodeName: "Mac") }
+        for ev in initial {
+            _ = log.ingest(ev, nodeName: "Mac")
+            _ = pillTracker.ingest(ev, nodeName: "Mac")
+        }
         XCTAssertEqual(log.records.count, 1)
+        XCTAssertEqual(pillTracker.pill?.kind, .running)
 
         // Simulate background reset then returning to foreground before held job finishes
         log.reset()
+        pillTracker.reset()
         await rt.updateGate(EdgeExecutionGate(isForeground: false, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true))
         await rt.updateGate(EdgeExecutionGate(isForeground: true, isDeviceUnlocked: true, isAppUnlocked: true, edgeEnabled: true))
         held.resume()
@@ -926,7 +941,11 @@ final class EdgeJobFeedbackTests: XCTestCase {
 
         let late = emitted.withLock { $0 }.dropFirst()
         XCTAssertFalse(late.isEmpty)
-        for ev in late { _ = log.ingest(ev, nodeName: "Mac") }
+        for ev in late {
+            _ = log.ingest(ev, nodeName: "Mac")
+            _ = pillTracker.ingest(ev, nodeName: "Mac")
+        }
+        XCTAssertNil(pillTracker.pill, "Late normal completion after reset must not revive the floating pill")
         XCTAssertTrue(log.records.isEmpty, "Late normal completion after reset must not reappear")
     }
 
@@ -1370,16 +1389,35 @@ final class EdgeJobFeedbackTests: XCTestCase {
         XCTAssertEqual(freshDone?.commandSummary, "PATH")
         XCTAssertNil(freshDone?.reasonTag)
 
-        // Dismiss while running -> late `.succeeded` & `.canceled` MUST NOT resurrect pill or expanded card
+        // Dismiss while running -> late `.succeeded`, `.blocked`, `.failed`, & `.canceled` MUST NOT resurrect pill or expanded card (#8508 ①)
         tracker.reset()
         _ = tracker.ingest(EdgeJobActivityEvent(jobId: "d1", capabilityId: EdgeMobileCapabilities.tcpId, phase: .started, timestampMs: 20_000, commandSummary: "TCP 192.168.31.10:22"), nodeName: "Mac")
         _ = tracker.ingest(EdgeJobActivityEvent(jobId: "d2", capabilityId: EdgeMobileCapabilities.udpId, phase: .started, timestampMs: 20_010, commandSummary: "UDP 192.168.31.1:5353"), nodeName: "Mac")
+        _ = tracker.ingest(EdgeJobActivityEvent(jobId: "d3", capabilityId: EdgeMobileCapabilities.httpId, phase: .started, timestampMs: 20_015, commandSummary: "GET https://1.1.1.1/cdn-cgi/trace"), nodeName: "Mac")
+        _ = tracker.ingest(EdgeJobActivityEvent(jobId: "d4", capabilityId: EdgeMobileCapabilities.diagId, phase: .started, timestampMs: 20_018, commandSummary: "DIAG https://1.1.1.1"), nodeName: "Mac")
         _ = tracker.setExpanded(true, nowMs: 20_020)
         tracker.dismiss()
         XCTAssertNil(tracker.pill)
         XCTAssertNil(tracker.ingest(EdgeJobActivityEvent(jobId: "d1", capabilityId: EdgeMobileCapabilities.tcpId, phase: .succeeded, durationMs: 50, timestampMs: 20_050, commandSummary: "TCP 192.168.31.10:22"), nodeName: "Mac"))
         XCTAssertNil(tracker.ingest(EdgeJobActivityEvent(jobId: "d2", capabilityId: EdgeMobileCapabilities.udpId, phase: .canceled, durationMs: 60, timestampMs: 20_060, commandSummary: "UDP 192.168.31.1:5353"), nodeName: "Mac"))
+        XCTAssertNil(tracker.ingest(EdgeJobActivityEvent(jobId: "d3", capabilityId: EdgeMobileCapabilities.httpId, phase: .blocked, durationMs: 70, reasonCode: .edgeSSRFBlocked, timestampMs: 20_070, commandSummary: "GET https://1.1.1.1/cdn-cgi/trace"), nodeName: "Mac"))
+        XCTAssertNil(tracker.ingest(EdgeJobActivityEvent(jobId: "d4", capabilityId: EdgeMobileCapabilities.diagId, phase: .failed, durationMs: 80, reasonCode: .edgeExpired, timestampMs: 20_080, commandSummary: "DIAG https://1.1.1.1"), nodeName: "Mac"))
         XCTAssertNil(tracker.pill)
+
+        // Brand-new pre-probe rejection after dismiss/reset still surfaces cleanly (#8508 ②)
+        let freshPre = tracker.ingest(EdgeJobActivityEvent(jobId: "d-new-pre", capabilityId: EdgeMobileCapabilities.httpId, phase: .blocked, durationMs: nil, reasonCode: .edgeSSRFBlocked, timestampMs: 20_100, isPreProbeRejection: true), nodeName: "Mac")
+        XCTAssertEqual(freshPre?.kind, .blocked)
+        XCTAssertEqual(freshPre?.commandSummary, "HTTP")
+        XCTAssertEqual(freshPre?.isExpanded, false)
+
+        // Untracked ordinary terminals after reset() are dropped while explicit pre-probe still surfaces (#8508 ②)
+        for phase in [EdgeJobActivityEvent.Phase.succeeded, .blocked, .failed, .canceled] {
+            var t2 = EdgeJobFeedbackTracker()
+            _ = t2.ingest(EdgeJobActivityEvent(jobId: "old-bg", capabilityId: EdgeMobileCapabilities.httpId, phase: .started, timestampMs: 1_000), nodeName: "Mac")
+            t2.reset()
+            XCTAssertNil(t2.ingest(EdgeJobActivityEvent(jobId: "old-bg", capabilityId: EdgeMobileCapabilities.httpId, phase: phase, durationMs: 2_000, timestampMs: 3_000), nodeName: "Mac"))
+            XCTAssertNil(t2.pill)
+        }
     }
 
     func testExpandedBurstTracksWorstCommandSummaryCapAt8ItemsAndResetsCleanly() {
@@ -1421,6 +1459,103 @@ final class EdgeJobFeedbackTests: XCTestCase {
                 params: ["method": .string("GET")]
             ),
             "GET http://127.0.0.1:8080/"
+        )
+
+        // Exact executor raw un-trimmed validation parity (#8514 ②):
+        // 1) HTTP padded method `" GET "` rejected -> `"HTTP"`; omitted `params["method"]` defaults to `"GET"` even if `job.method` is `"DELETE"`.
+        XCTAssertEqual(
+            EdgeJobActivityEvent.buildCommandSummary(
+                capabilityId: EdgeMobileCapabilities.httpId,
+                targetOrigin: "https://1.1.1.1",
+                method: "GET",
+                params: ["method": .string(" GET "), "path": .string("/ok")]
+            ),
+            "HTTP"
+        )
+        XCTAssertEqual(
+            EdgeJobActivityEvent.buildCommandSummary(
+                capabilityId: EdgeMobileCapabilities.httpId,
+                targetOrigin: "https://1.1.1.1",
+                method: "DELETE",
+                params: ["path": .string("/ok")]
+            ),
+            "GET https://1.1.1.1/ok"
+        )
+        XCTAssertEqual(
+            EdgeJobActivityEvent.buildCommandSummary(
+                capabilityId: EdgeMobileCapabilities.httpId,
+                targetOrigin: "https://1.1.1.1",
+                method: "GET",
+                params: ["method": .string("GET"), "path": .string(" /ok ")]
+            ),
+            "HTTP"
+        )
+        // 2) TCP & UDP leading/trailing spaces rejected by `parseHostPort` -> fixed short label
+        XCTAssertEqual(
+            EdgeJobActivityEvent.buildCommandSummary(
+                capabilityId: EdgeMobileCapabilities.tcpId,
+                targetOrigin: " 192.168.31.10:22 ",
+                params: [:]
+            ),
+            "TCP"
+        )
+        XCTAssertEqual(
+            EdgeJobActivityEvent.buildCommandSummary(
+                capabilityId: EdgeMobileCapabilities.udpId,
+                targetOrigin: " 192.168.31.1:5353 ",
+                params: ["payloadBase64": .string("U0VDUkVU")]
+            ),
+            "UDP"
+        )
+        // 3) DNS `name` / `server` / `transport` / `recordTypes: null` & `tcp_batch` `ip` reject padded or over-length inputs
+        XCTAssertEqual(
+            EdgeJobActivityEvent.buildCommandSummary(
+                capabilityId: EdgeMobileCapabilities.dnsId,
+                params: ["name": .string(" example.com ")]
+            ),
+            "DNS"
+        )
+        XCTAssertEqual(
+            EdgeJobActivityEvent.buildCommandSummary(
+                capabilityId: EdgeMobileCapabilities.dnsId,
+                params: ["name": .string("example.com"), "server": .string(" 223.5.5.5 ")]
+            ),
+            "DNS"
+        )
+        XCTAssertEqual(
+            EdgeJobActivityEvent.buildCommandSummary(
+                capabilityId: EdgeMobileCapabilities.dnsId,
+                params: ["name": .string("example.com"), "transport": .string(" udp ")]
+            ),
+            "DNS"
+        )
+        XCTAssertEqual(
+            EdgeJobActivityEvent.buildCommandSummary(
+                capabilityId: EdgeMobileCapabilities.dnsId,
+                params: ["name": .string("example.com"), "recordTypes": .null]
+            ),
+            "DNS"
+        )
+        XCTAssertEqual(
+            EdgeJobActivityEvent.buildCommandSummary(
+                capabilityId: EdgeMobileCapabilities.dnsId,
+                params: ["name": .string(String(repeating: " ", count: 245) + "a.example")]
+            ),
+            "DNS"
+        )
+        XCTAssertEqual(
+            EdgeJobActivityEvent.buildCommandSummary(
+                capabilityId: EdgeMobileCapabilities.tcpBatchId,
+                params: ["targets": .array([.object(["ip": .string(" 192.168.31.10 "), "port": .int(22)])])]
+            ),
+            "TCP BATCH"
+        )
+        XCTAssertEqual(
+            EdgeJobActivityEvent.buildCommandSummary(
+                capabilityId: EdgeMobileCapabilities.tcpBatchId,
+                params: ["targets": .array([.object(["ip": .string(String(repeating: " ", count: 60) + "1.1.1.1"), "port": .int(22)])])]
+            ),
+            "TCP BATCH"
         )
 
         // Expand then reset (lock / background / Mac switch) -> immediately clears pill & isExpanded

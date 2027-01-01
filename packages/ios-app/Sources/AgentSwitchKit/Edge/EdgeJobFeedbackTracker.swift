@@ -169,19 +169,24 @@ public struct EdgeJobActivityEvent: Sendable, Equatable {
             return "PATH"
 
         case EdgeMobileCapabilities.httpId:
-            guard let rawOrigin = targetOrigin?.trimmingCharacters(in: .whitespacesAndNewlines),
+            guard let rawOrigin = targetOrigin,
                   !rawOrigin.isEmpty,
                   let parsedTarget = try? EdgeSSRF.parseStructuredTarget(origin: rawOrigin, relativePath: "/", allowHttp: true) else {
                 return "HTTP"
             }
             let resolvedMethod: String
-            if let methodVal = params?["method"] {
-                guard let mStr = methodVal.stringValue, let m = normalizedHttpMethod(mStr) else {
-                    return "HTTP"
+            if let params {
+                if let methodVal = params["method"] {
+                    guard let mStr = methodVal.stringValue, let m = strictHttpMethod(mStr) else {
+                        return "HTTP"
+                    }
+                    resolvedMethod = m
+                } else {
+                    // Exact alignment with `DefaultEdgeCapabilityExecutor.executeHTTP`: omitted `params["method"]` defaults strictly to `"GET"`, never `job.method` (#8514 ②).
+                    resolvedMethod = "GET"
                 }
-                resolvedMethod = m
             } else if let rawMethod = method {
-                guard let m = normalizedHttpMethod(rawMethod) else { return "HTTP" }
+                guard let m = strictHttpMethod(rawMethod) else { return "HTTP" }
                 resolvedMethod = m
             } else {
                 resolvedMethod = "GET"
@@ -201,7 +206,7 @@ public struct EdgeJobActivityEvent: Sendable, Equatable {
             return "\(resolvedMethod) \(formatCanonicalOrigin(parsedTarget))\(cleanPath)"
 
         case EdgeMobileCapabilities.diagId:
-            guard let rawOrigin = targetOrigin?.trimmingCharacters(in: .whitespacesAndNewlines),
+            guard let rawOrigin = targetOrigin,
                   !rawOrigin.isEmpty,
                   let parsedTarget = try? EdgeSSRF.parseStructuredTarget(origin: rawOrigin, relativePath: "/", allowHttp: true) else {
                 return "DIAG"
@@ -265,6 +270,15 @@ public struct EdgeJobActivityEvent: Sendable, Equatable {
                 useTLS = b
             } else {
                 useTLS = false
+            }
+            if let sniVal = params?["sni"] {
+                guard let s = sniVal.stringValue, s.count <= 253 else { return "TCP" }
+            }
+            if let expectedTlsVal = params?["expectedTlsIdentity"] {
+                guard let s = expectedTlsVal.stringValue, s.count <= 128 else { return "TCP" }
+            }
+            if let exVal = params?["exchanges"] {
+                guard let arr = exVal.arrayValue, arr.count <= 4 else { return "TCP" }
             }
             return useTLS ? "TCP \(hp) (TLS)" : "TCP \(hp)"
 
@@ -433,9 +447,10 @@ public struct EdgeJobActivityEvent: Sendable, Equatable {
         return "\(target.scheme)://\(host)"
     }
 
-    private static func normalizedHttpMethod(_ raw: String?) -> String? {
+    /// Strict un-trimmed HTTP method validation matching `DefaultEdgeCapabilityExecutor.executeHTTP` (#8514 ②).
+    private static func strictHttpMethod(_ raw: String?) -> String? {
         guard let raw else { return nil }
-        let upper = raw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let upper = raw.uppercased()
         return allowedHttpMethods.contains(upper) ? upper : nil
     }
 
@@ -548,18 +563,18 @@ public struct EdgeJobActivityEvent: Sendable, Equatable {
         return "\(scheme)://\(hostStr)"
     }
 
-    /// Sanitizes an HTTP relative path: strips query (`?`), fragment (`#`), matrix params (`;`), rejects traversal (`..`)
+    /// Sanitizes an HTTP relative path without trimming leading/trailing whitespace (exact executor parity, `#8514` ②):
+    /// strips query (`?`), fragment (`#`), matrix params (`;`), rejects whitespace, control chars, traversal (`..`),
     /// and percent-encoded delimiters (`%3F`/`%23`/`%40`/`%2F`/`%5C`/`%00`/`%0A`/`%0D` or any `%`), redacts unsafe/opaque
     /// segments (`=`/`:`/`@` or >24 chars) to `*`, and caps total length at 48 chars (`#8474`, `#8477`).
     private static func safeHttpPath(from raw: String) -> String? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.hasPrefix("/"), !trimmed.hasPrefix("//") else { return nil }
-        guard !trimmed.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
+        guard raw.hasPrefix("/"), !raw.hasPrefix("//") else { return nil }
+        guard !raw.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) || $0.value == 0x20 }) else {
             return nil
         }
-        // Strip query, fragment, matrix params, and whitespace.
-        let endIdx = trimmed.firstIndex(where: { $0 == "?" || $0 == "#" || $0 == ";" || $0 == " " || $0 == "\\" })
-        let basePath = String(endIdx.map { trimmed[..<$0] } ?? trimmed[...])
+        // Strip query, fragment, and matrix params.
+        let endIdx = raw.firstIndex(where: { $0 == "?" || $0 == "#" || $0 == ";" || $0 == "\\" })
+        let basePath = String(endIdx.map { raw[..<$0] } ?? raw[...])
         // Reject percent-encoded delimiters/sequences (`%3F`, `%23`, `%40`, `%2F`, `%5C`, `%0A`, etc.) outright -> fallback to fixed label.
         guard !basePath.contains("%") else { return nil }
         if basePath == "/" { return "/" }
@@ -598,19 +613,20 @@ public struct EdgeJobActivityEvent: Sendable, Equatable {
     }
 
     private static func safeHostPort(from raw: String?) -> String? {
-        guard let raw else { return nil }
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let parsed = try? EdgeSSRF.parseHostPort(trimmed) else { return nil }
+        guard let raw, !raw.isEmpty else { return nil }
+        // Exact executor parity (#8514 ②): never trim before `EdgeSSRF.parseHostPort`.
+        guard let parsed = try? EdgeSSRF.parseHostPort(raw) else { return nil }
         return parsed.canonical
     }
 
     private static func safeLiteralIp(from raw: String?) -> String? {
         guard let raw else { return nil }
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.count >= 3, trimmed.count <= 64,
-              !trimmed.contains("%"),
-              !EdgeSSRF.hasAmbiguousIpSpelling(trimmed),
-              let norm = EdgeSSRF.normalizeIp(trimmed) else {
+        // Exact executor parity (#8514 ②): enforce raw un-trimmed length `3...64` and reject whitespace/control/non-ASCII.
+        guard raw.count >= 3, raw.count <= 64,
+              !raw.unicodeScalars.contains(where: { $0.value <= 0x20 || $0.value >= 0x7F }),
+              !raw.contains("%"),
+              !EdgeSSRF.hasAmbiguousIpSpelling(raw),
+              let norm = EdgeSSRF.normalizeIp(raw) else {
             return nil
         }
         return norm.ip
@@ -623,11 +639,16 @@ public struct EdgeJobActivityEvent: Sendable, Equatable {
 
     private static func safeDnsName(from raw: String?) -> String? {
         guard let raw else { return nil }
-        var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.hasSuffix(".") {
-            trimmed.removeLast()
+        // Exact executor parity (#8514 ②): enforce raw un-trimmed length `1...253` and reject whitespace/control chars.
+        guard !raw.isEmpty, raw.count <= 253,
+              !raw.unicodeScalars.contains(where: { $0.value <= 0x20 || $0.value >= 0x7F }) else {
+            return nil
         }
-        return safeAsciiHostname(trimmed, allowUnderscore: true)
+        var candidate = raw
+        if candidate.hasSuffix(".") {
+            candidate.removeLast()
+        }
+        return safeAsciiHostname(candidate, allowUnderscore: true)
     }
 
     private static func safeAsciiHostname(_ raw: String, allowUnderscore: Bool) -> String? {
@@ -994,8 +1015,8 @@ public struct EdgeJobFeedbackTracker: Sendable, Equatable {
             return pill
 
         case .succeeded, .blocked, .failed:
-            let wasDismissedWhileActive = dismissedActiveJobIds.remove(event.jobId) != nil
-            if wasDismissedWhileActive && event.phase == .succeeded && activeCapabilities[event.jobId] == nil {
+            // Suppress ALL late terminal phases for a job the user already dismissed while active (#8508 ①).
+            if dismissedActiveJobIds.remove(event.jobId) != nil && activeCapabilities[event.jobId] == nil {
                 rememberFinished(event.jobId)
                 return pill
             }
@@ -1007,6 +1028,15 @@ public struct EdgeJobFeedbackTracker: Sendable, Equatable {
             let prevActiveCmd = activeCommandSummaries.removeValue(forKey: event.jobId)
             if prevActiveCap != nil {
                 activeJobOrder.removeAll { $0 == event.jobId }
+            }
+
+            // Align with `EdgeJobActivityLog` (#8508 ②): only tracked active jobs or explicit/startless pre-probe
+            // rejections may enter the pill; untracked ordinary terminals arriving after `reset()` are dropped.
+            let isDirectPreProbe = event.isPreProbeRejection
+                || (event.phase == .blocked && event.durationMs == nil && event.reasonCode != nil)
+            guard prevActiveCap != nil || isDirectPreProbe else {
+                rememberFinished(event.jobId)
+                return pill
             }
 
             if pill == nil {
@@ -1111,6 +1141,10 @@ public struct EdgeJobFeedbackTracker: Sendable, Equatable {
             let prevActiveCmd = activeCommandSummaries.removeValue(forKey: event.jobId)
             if prevActiveCap != nil {
                 activeJobOrder.removeAll { $0 == event.jobId }
+            }
+            guard prevActiveCap != nil else {
+                rememberFinished(event.jobId)
+                return pill
             }
             finishedJobIds.insert(event.jobId)
             rememberFinished(event.jobId)

@@ -144,14 +144,15 @@ struct EdgeJobFeedbackPill: View {
             }
         }
         .frame(maxWidth: .infinity)
-        .simultaneousGesture(
-            DragGesture(minimumDistance: 16)
-                .onEnded { value in
-                    if value.translation.height < -24 && abs(value.translation.height) > abs(value.translation.width) {
-                        onDismiss()
-                    }
+    }
+
+    private var swipeUpToDismissGesture: some Gesture {
+        DragGesture(minimumDistance: 16)
+            .onEnded { value in
+                if value.translation.height < -24 && abs(value.translation.height) > abs(value.translation.width) {
+                    onDismiss()
                 }
-        )
+            }
     }
 
     private var expandedCardContent: some View {
@@ -198,6 +199,7 @@ struct EdgeJobFeedbackPill: View {
             .buttonStyle(.plain)
             .accessibilityLabel("\(accessibilitySummary)，已展开")
             .accessibilityHint("轻点收起卡片，向上轻扫可关闭")
+            .simultaneousGesture(swipeUpToDismissGesture)
 
             ZStack(alignment: .leading) {
                 Rectangle()
@@ -209,12 +211,14 @@ struct EdgeJobFeedbackPill: View {
             }
 
             if rows.count > 5 {
+                // Keep 6+ row ScrollView free of swipe-up dismiss gesture so vertical scrolling never conflicts (#8508).
                 ScrollView(.vertical, showsIndicators: true) {
                     expandedItemRowsStack(rows)
                 }
                 .frame(maxHeight: 224)
             } else {
                 expandedItemRowsStack(rows)
+                    .simultaneousGesture(swipeUpToDismissGesture)
             }
 
             Rectangle()
@@ -252,6 +256,8 @@ struct EdgeJobFeedbackPill: View {
             }
             .padding(.horizontal, look.isClassic ? 14 : 12)
             .padding(.vertical, look.isClassic ? 8 : 7)
+            .contentShape(Rectangle())
+            .simultaneousGesture(swipeUpToDismissGesture)
         }
     }
 

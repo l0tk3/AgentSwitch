@@ -2212,8 +2212,12 @@ final class EdgeCoordinator {
             jobFeedbackPill = jobFeedbackTracker.setExpanded(true, nowMs: demoMono)
         } else if screen == "edgepillblocked" || screen == "edgepilltunnel" {
             jobFeedbackTracker.reset()
+            _ = jobFeedbackTracker.ingest(
+                EdgeJobActivityEvent(jobId: "dp-blk", capabilityId: EdgeMobileCapabilities.httpId, phase: .started, timestampMs: demoMono - 330, commandSummary: "GET https://192.168.31.1/status"),
+                nodeName: demoNodeName
+            )
             jobFeedbackPill = jobFeedbackTracker.ingest(
-                EdgeJobActivityEvent(jobId: "dp-blk", capabilityId: EdgeMobileCapabilities.httpId, phase: .blocked, durationMs: 30, reasonCode: .edgeSSRFBlocked, timestampMs: demoMono - 300, commandSummary: "GET https://169.254.169.254/latest/meta-data"),
+                EdgeJobActivityEvent(jobId: "dp-blk", capabilityId: EdgeMobileCapabilities.httpId, phase: .blocked, durationMs: 30, reasonCode: .edgeSSRFBlocked, timestampMs: demoMono - 300, commandSummary: "GET https://192.168.31.1/status"),
                 nodeName: demoNodeName
             )
             if screen == "edgepilltunnel" {
