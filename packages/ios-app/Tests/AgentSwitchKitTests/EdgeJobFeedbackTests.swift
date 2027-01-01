@@ -617,6 +617,231 @@ final class EdgeJobFeedbackTests: XCTestCase {
         XCTAssertEqual(events.first?.jobId, "fb-preprobe-ssrf")
         XCTAssertEqual(events.first?.capabilityId, EdgeMobileCapabilities.diagId)
         XCTAssertEqual(events.first?.reasonCode, .edgeSSRFBlocked)
+
+        // Feed directly into Plan C Recent Activity log and verify nil duration is preserved (never fabricated as 0ms).
+        var log = EdgeJobActivityLog()
+        for ev in events {
+            _ = log.ingest(ev, nodeName: "Mac mini")
+        }
+        XCTAssertEqual(log.records.count, 1)
+        XCTAssertEqual(log.records.first?.status, .blocked)
+        XCTAssertEqual(log.records.first?.capabilityId, EdgeMobileCapabilities.diagId)
+        XCTAssertEqual(log.records.first?.reasonTag, "SSRF")
+        XCTAssertNil(log.records.first?.durationMs)
+    }
+
+    // MARK: - 6. Plan C Pure In-Memory 30-Record Recent Activity Log (#8394)
+
+    func testActivityLogUpsertsInPlaceAndEnforces30RecordRingCap() {
+        var log = EdgeJobActivityLog()
+        XCTAssertEqual(log.maxRecords, 30)
+        XCTAssertTrue(log.records.isEmpty)
+
+        // Start -> finish updates same record ID in place (no duplicate row)
+        _ = log.ingest(
+            EdgeJobActivityEvent(jobId: "j0", capabilityId: EdgeMobileCapabilities.dnsId, phase: .started, timestampMs: 1_000),
+            nodeName: "Mac mini"
+        )
+        XCTAssertEqual(log.records.count, 1)
+        let firstId = log.records[0].id
+        XCTAssertEqual(log.records[0].status, .running)
+        XCTAssertNil(log.records[0].durationMs)
+
+        // Duplicate `.started` is idempotent
+        _ = log.ingest(
+            EdgeJobActivityEvent(jobId: "j0", capabilityId: EdgeMobileCapabilities.dnsId, phase: .started, timestampMs: 1_010),
+            nodeName: "Mac mini"
+        )
+        XCTAssertEqual(log.records.count, 1)
+        XCTAssertEqual(log.records[0].id, firstId)
+
+        _ = log.ingest(
+            EdgeJobActivityEvent(jobId: "j0", capabilityId: EdgeMobileCapabilities.dnsId, phase: .succeeded, durationMs: 42, timestampMs: 1_042),
+            nodeName: "Mac mini"
+        )
+        XCTAssertEqual(log.records.count, 1)
+        XCTAssertEqual(log.records[0].id, firstId)
+        XCTAssertEqual(log.records[0].status, .succeeded)
+        XCTAssertEqual(log.records[0].durationMs, 42)
+        XCTAssertEqual(log.records[0].startedAtMs, 1_000)
+        XCTAssertEqual(log.records[0].updatedAtMs, 1_042)
+
+        // Ingest 35 more jobs -> strictly capped at 30 newest-first
+        for i in 1...35 {
+            let cap = (i % 2 == 0) ? EdgeMobileCapabilities.tcpBatchId : EdgeMobileCapabilities.pathId
+            let t0 = Int64(2_000 + i * 100)
+            _ = log.ingest(EdgeJobActivityEvent(jobId: "j\(i)", capabilityId: cap, phase: .started, timestampMs: t0), nodeName: "Mac mini")
+            _ = log.ingest(EdgeJobActivityEvent(jobId: "j\(i)", capabilityId: cap, phase: .succeeded, durationMs: Int64(i), timestampMs: t0 + Int64(i)), nodeName: "Mac mini")
+        }
+        XCTAssertEqual(log.records.count, 30)
+        // Newest (j35, duration 35ms) at index 0, oldest retained (j6, duration 6ms) at index 29
+        XCTAssertEqual(log.records.first?.durationMs, 35)
+        XCTAssertEqual(log.records.last?.durationMs, 6)
+    }
+
+    func testActivityLogIgnoresOutOfOrderLateStartedAndDuplicateTerminals() {
+        for terminalPhase in [EdgeJobActivityEvent.Phase.succeeded, .blocked, .failed, .canceled] {
+            var log = EdgeJobActivityLog()
+            let code: EdgeErrorCode? = terminalPhase == .blocked ? .edgeSSRFBlocked : (terminalPhase == .failed ? .edgeExpired : nil)
+            _ = log.ingest(
+                EdgeJobActivityEvent(
+                    jobId: "ooo-log-1",
+                    capabilityId: EdgeMobileCapabilities.httpId,
+                    phase: terminalPhase,
+                    durationMs: terminalPhase == .blocked ? nil : 55,
+                    reasonCode: code,
+                    timestampMs: 5_000
+                ),
+                nodeName: "Mac mini"
+            )
+            XCTAssertEqual(log.records.count, 1)
+            let snapshot = log.records[0]
+
+            // Late `.started` must never overwrite terminal record or insert a duplicate `.running` row
+            _ = log.ingest(
+                EdgeJobActivityEvent(jobId: "ooo-log-1", capabilityId: EdgeMobileCapabilities.httpId, phase: .started, timestampMs: 5_010),
+                nodeName: "Mac mini"
+            )
+            XCTAssertEqual(log.records, [snapshot])
+
+            // Duplicate terminal with conflicting phase/duration must also be ignored
+            _ = log.ingest(
+                EdgeJobActivityEvent(
+                    jobId: "ooo-log-1",
+                    capabilityId: EdgeMobileCapabilities.dnsId,
+                    phase: .succeeded,
+                    durationMs: 999,
+                    timestampMs: 5_500
+                ),
+                nodeName: "Mac mini"
+            )
+            XCTAssertEqual(log.records, [snapshot])
+        }
+    }
+
+    func testActivityLogClearPreventsStaleResurrectionAndResetWipesAll() {
+        var log = EdgeJobActivityLog()
+
+        // j1 finishes, j2 is still running
+        _ = log.ingest(EdgeJobActivityEvent(jobId: "j1", capabilityId: EdgeMobileCapabilities.pathId, phase: .started, timestampMs: 1_000), nodeName: "Mac A")
+        _ = log.ingest(EdgeJobActivityEvent(jobId: "j1", capabilityId: EdgeMobileCapabilities.pathId, phase: .succeeded, durationMs: 12, timestampMs: 1_012), nodeName: "Mac A")
+        _ = log.ingest(EdgeJobActivityEvent(jobId: "j2", capabilityId: EdgeMobileCapabilities.tcpBatchId, phase: .started, timestampMs: 1_100), nodeName: "Mac A")
+        XCTAssertEqual(log.records.count, 2)
+
+        // Manual Clear empties list immediately
+        log.clear()
+        XCTAssertTrue(log.records.isEmpty)
+
+        // Duplicate terminal or late `.started` for already-finished j1, AND trailing completion for
+        // already-running j2, MUST NOT resurrect cleared rows after Clear
+        _ = log.ingest(EdgeJobActivityEvent(jobId: "j1", capabilityId: EdgeMobileCapabilities.pathId, phase: .blocked, reasonCode: .edgeSSRFBlocked, timestampMs: 1_200), nodeName: "Mac A")
+        _ = log.ingest(EdgeJobActivityEvent(jobId: "j1", capabilityId: EdgeMobileCapabilities.pathId, phase: .started, timestampMs: 1_210), nodeName: "Mac A")
+        _ = log.ingest(EdgeJobActivityEvent(jobId: "j2", capabilityId: EdgeMobileCapabilities.tcpBatchId, phase: .started, timestampMs: 1_220), nodeName: "Mac A")
+        _ = log.ingest(EdgeJobActivityEvent(jobId: "j2", capabilityId: EdgeMobileCapabilities.tcpBatchId, phase: .succeeded, durationMs: 180, timestampMs: 1_280), nodeName: "Mac A")
+        XCTAssertTrue(log.records.isEmpty)
+
+        // Brand-new job j3 after Clear records cleanly once
+        _ = log.ingest(EdgeJobActivityEvent(jobId: "j3", capabilityId: EdgeMobileCapabilities.tcpBatchId, phase: .blocked, durationMs: 180, reasonCode: .edgeSSRFBlocked, timestampMs: 1_300), nodeName: "Mac A")
+        XCTAssertEqual(log.records.count, 1)
+        XCTAssertEqual(log.records[0].status, .blocked)
+        XCTAssertEqual(log.records[0].capabilityId, EdgeMobileCapabilities.tcpBatchId)
+        XCTAssertEqual(log.records[0].durationMs, 180)
+        XCTAssertEqual(log.records[0].reasonTag, "SSRF")
+
+        // Reset (Mac switch / disable / lock) wipes everything cleanly
+        log.reset()
+        XCTAssertTrue(log.records.isEmpty)
+
+        // New Mac B starts fresh with strictly monotonic record IDs
+        _ = log.ingest(EdgeJobActivityEvent(jobId: "j1", capabilityId: EdgeMobileCapabilities.dnsId, phase: .started, timestampMs: 2_000), nodeName: "Mac B")
+        XCTAssertEqual(log.records.count, 1)
+        XCTAssertEqual(log.records[0].nodeName, "Mac B")
+        XCTAssertEqual(log.records[0].capabilityId, EdgeMobileCapabilities.dnsId)
+    }
+
+    func testActivityLogEvictedRunningJobCompletingLaterReinsertsAtTop() {
+        var log = EdgeJobActivityLog(maxRecords: 3)
+        _ = log.ingest(EdgeJobActivityEvent(jobId: "slow", capabilityId: EdgeMobileCapabilities.tcpBatchId, phase: .started, timestampMs: 1_000), nodeName: "Mac")
+        // Push 3 newer jobs so `slow` is evicted from the 3-item window while still active
+        for i in 1...3 {
+            _ = log.ingest(EdgeJobActivityEvent(jobId: "fast-\(i)", capabilityId: EdgeMobileCapabilities.pathId, phase: .started, timestampMs: Int64(1_100 + i)), nodeName: "Mac")
+            _ = log.ingest(EdgeJobActivityEvent(jobId: "fast-\(i)", capabilityId: EdgeMobileCapabilities.pathId, phase: .succeeded, durationMs: 10, timestampMs: Int64(1_110 + i)), nodeName: "Mac")
+        }
+        XCTAssertEqual(log.records.count, 3)
+        XCTAssertFalse(log.records.contains(where: { $0.capabilityId == EdgeMobileCapabilities.tcpBatchId }))
+
+        // Now `slow` finishes with failure -> surfaces at top (index 0) and keeps window <= 3
+        _ = log.ingest(EdgeJobActivityEvent(jobId: "slow", capabilityId: EdgeMobileCapabilities.tcpBatchId, phase: .failed, durationMs: 4_500, reasonCode: .edgeExpired, timestampMs: 5_500), nodeName: "Mac")
+        XCTAssertEqual(log.records.count, 3)
+        XCTAssertEqual(log.records[0].capabilityId, EdgeMobileCapabilities.tcpBatchId)
+        XCTAssertEqual(log.records[0].status, .failed)
+        XCTAssertEqual(log.records[0].durationMs, 4_500)
+        XCTAssertEqual(log.records[0].reasonTag, "超时")
+    }
+
+    func testActivityLogStrictlyAllowlistsCapabilitiesAndRedactsUntrustedInputs() {
+        var log = EdgeJobActivityLog()
+        let taintedJobId = "https://user:pass@192.168.1.1/admin?token=SECRET8394"
+        let taintedCap = "mobile.net.http?secret=LEAK8394&key=abc"
+
+        _ = log.ingest(
+            EdgeJobActivityEvent(
+                jobId: taintedJobId,
+                capabilityId: taintedCap,
+                phase: .blocked,
+                durationMs: -50,
+                reasonCode: .edgeDenied,
+                timestampMs: 3_000
+            ),
+            nodeName: "Mac\n\tOffice   "
+        )
+
+        XCTAssertEqual(log.records.count, 1)
+        let rec = log.records[0]
+        XCTAssertEqual(rec.nodeName, "MacOffice")
+        XCTAssertEqual(rec.capabilityId, "edge")
+        XCTAssertEqual(rec.capabilityLabel, "edge")
+        XCTAssertEqual(rec.capabilityTitle, "Edge Tool")
+        XCTAssertEqual(rec.status, .blocked)
+        XCTAssertEqual(rec.durationMs, 0)
+        XCTAssertEqual(rec.reasonTag, "策略拦截")
+        XCTAssertNotNil(EdgeJobActivityEvent.reasonDetail(rec.reasonCode))
+
+        let dump = "\(rec)"
+        XCTAssertFalse(dump.contains("SECRET8394"))
+        XCTAssertFalse(dump.contains("LEAK8394"))
+        XCTAssertFalse(dump.contains("192.168.1.1"))
+        XCTAssertFalse(dump.contains("user:pass"))
+
+        // All 7 fixed capabilities map to non-fallback IDs and titles
+        let allSeven = [
+            EdgeMobileCapabilities.pathId,
+            EdgeMobileCapabilities.tcpBatchId,
+            EdgeMobileCapabilities.tcpId,
+            EdgeMobileCapabilities.dnsId,
+            EdgeMobileCapabilities.udpId,
+            EdgeMobileCapabilities.diagId,
+            EdgeMobileCapabilities.httpId,
+        ]
+        for cap in allSeven {
+            XCTAssertEqual(EdgeJobActivityEvent.sanitizeCapabilityId(cap), cap)
+            XCTAssertNotEqual(EdgeJobActivityEvent.shortCapabilityLabel(cap), "edge")
+            XCTAssertNotEqual(EdgeJobActivityEvent.capabilityTitle(cap), "Edge Tool")
+        }
+    }
+
+    func testPillRunningMergeUsesFreshRunningPhaseStartTimestamp() {
+        // Covers #8378 non-blocking polish: merging a new job during green `.done` linger refreshes `startedAtMs`
+        // to the new running phase so the elapsed pill timer starts cleanly from 0.0s.
+        var tracker = EdgeJobFeedbackTracker()
+        _ = tracker.ingest(EdgeJobActivityEvent(jobId: "m1", capabilityId: EdgeMobileCapabilities.pathId, phase: .started, timestampMs: 1_000), nodeName: "Mac")
+        _ = tracker.ingest(EdgeJobActivityEvent(jobId: "m1", capabilityId: EdgeMobileCapabilities.pathId, phase: .succeeded, durationMs: 1_300, timestampMs: 2_300), nodeName: "Mac")
+        XCTAssertEqual(tracker.pill?.kind, .done)
+
+        let merged = tracker.ingest(EdgeJobActivityEvent(jobId: "m2", capabilityId: EdgeMobileCapabilities.dnsId, phase: .started, timestampMs: 3_100), nodeName: "Mac")
+        XCTAssertEqual(merged?.kind, .running)
+        XCTAssertEqual(merged?.batchCount, 2)
+        XCTAssertEqual(merged?.startedAtMs, 3_100)
     }
 }
 

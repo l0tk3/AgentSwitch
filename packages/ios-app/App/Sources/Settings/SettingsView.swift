@@ -242,8 +242,8 @@ struct SettingsView: View {
     private func consumeEdgeToolsRequestIfNeeded() {
         guard model.openEdgeToolsRequest > handledEdgeToolsRequest else { return }
         handledEdgeToolsRequest = model.openEdgeToolsRequest
-        if path.last != .edgeTools {
-            path.append(.edgeTools)
+        if path != [.edgeTools] {
+            path = [.edgeTools]
         }
     }
 

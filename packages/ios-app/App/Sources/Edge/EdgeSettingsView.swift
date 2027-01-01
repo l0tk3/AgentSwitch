@@ -6,18 +6,24 @@ import SwiftUI
 struct EdgeSettingsView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.interfaceLook) private var look
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.paletteSignature) private var paletteSignature
     @State private var showAddCredential = false
     @State private var newCredRef = ""
     @State private var newCredAccount = ""
     @State private var newCredSecret = ""
     @State private var credError: String?
+    @State private var pendingScrollToken = 0
+    @State private var selectedActivity: EdgeJobActivityRecord?
+
+    private static let recentActivityEmptyAnchorId = "edge-recent-activity-empty-anchor"
 
     private var edge: EdgeCoordinator { model.edge }
 
     var body: some View {
         let _ = paletteSignature
-        LookForm {
+        ScrollViewReader { proxy in
+            LookForm {
             Section {
                 if model.macs.servers.isEmpty {
                     Text("No paired Macs yet. Pair a Mac to configure Edge Tools access.")
@@ -179,6 +185,49 @@ struct EdgeSettingsView: View {
             }
 
             Section {
+                if edge.recentJobActivities.isEmpty {
+                    Text("暂无调用记录。已启用的 Mac 在前台调用本机 Edge Tools 时，最近 30 条脱敏记录会显示在这里。")
+                        .font(.footnote)
+                        .foregroundStyle(Theme.inkDim)
+                        .id(Self.recentActivityEmptyAnchorId)
+                } else {
+                    ForEach(edge.recentJobActivities) { record in
+                        Button {
+                            selectedActivity = record
+                        } label: {
+                            EdgeJobActivityRow(record: record)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            } header: {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    SectionLabel(recentActivityHeaderTitle)
+                    Spacer(minLength: 8)
+                    if !edge.recentJobActivities.isEmpty {
+                        Button {
+                            selectedActivity = nil
+                            edge.clearRecentJobActivities()
+                        } label: {
+                            if look.isClassic {
+                                Text("清空")
+                                    .font(.system(size: 12.5, weight: .medium))
+                                    .foregroundStyle(Theme.signal)
+                            } else {
+                                Text("[ 清空 ]")
+                                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(Theme.ink)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("清空最近调用记录")
+                    }
+                }
+            } footer: {
+                Text("仅驻留内存（最多保留最近 30 条脱敏记录，不含 URL 参数与凭据）；锁屏、退后台、切换或停用 Mac 时自动清空。")
+            }
+
+            Section {
                 HStack(spacing: 10) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Local Network (TN3179)")
@@ -312,12 +361,43 @@ struct EdgeSettingsView: View {
                     Text(err).font(.footnote).foregroundStyle(Theme.failed)
                 }
             }
+            }
+            .onAppear {
+                edge.reloadNodePermissions()
+                edge.reloadEnrolledCredentials()
+                consumeFocusRequestIfNeeded()
+                #if DEBUG
+                if selectedActivity == nil,
+                   UserDefaults.standard.bool(forKey: "uiDemo"),
+                   UserDefaults.standard.string(forKey: "uiDemoScreen") == "edgeactivitydetail" {
+                    selectedActivity = edge.recentJobActivities.first(where: { $0.status == .blocked }) ?? edge.recentJobActivities.first
+                }
+                #endif
+            }
+            .onChange(of: edge.recentActivityFocusToken) { _, _ in
+                consumeFocusRequestIfNeeded()
+            }
+            .task(id: pendingScrollToken) {
+                guard pendingScrollToken > 0 else { return }
+                try? await Task.sleep(for: .milliseconds(220))
+                guard !Task.isCancelled else { return }
+                scrollToRecentActivity(proxy: proxy)
+            }
+            .onChange(of: edge.recentJobActivities) { _, items in
+                if let current = selectedActivity {
+                    if let updated = items.first(where: { $0.id == current.id }) {
+                        if updated != current { selectedActivity = updated }
+                    } else {
+                        selectedActivity = nil
+                    }
+                }
+            }
         }
         .navigationTitle("Edge Tools")
         .navigationBarTitleDisplayMode(.inline)
-        .onAppear {
-            edge.reloadNodePermissions()
-            edge.reloadEnrolledCredentials()
+        .sheet(item: $selectedActivity) { record in
+            EdgeJobActivityDetailSheet(record: record)
+                .followsLook()
         }
         .sheet(isPresented: $showAddCredential) {
             NavigationStack {
@@ -364,6 +444,39 @@ struct EdgeSettingsView: View {
         }
         .refreshable {
             await edge.refreshPending()
+        }
+    }
+
+    private var recentActivityHeaderTitle: String {
+        let count = edge.recentJobActivities.count
+        return count == 0 ? "Recent Activity" : "Recent Activity · \(count)"
+    }
+
+    private func consumeFocusRequestIfNeeded() {
+        guard let token = edge.recentActivityFocusToken else { return }
+        edge.consumeFocusRecentActivity(token)
+        pendingScrollToken += 1
+    }
+
+    private func scrollToRecentActivity(proxy: ScrollViewProxy) {
+        let anchor = UnitPoint(x: 0.5, y: 0.16)
+        let animate = !reduceMotion
+        if let firstId = edge.recentJobActivities.first?.id {
+            if animate {
+                withAnimation(.easeInOut(duration: 0.25)) {
+                    proxy.scrollTo(firstId, anchor: anchor)
+                }
+            } else {
+                proxy.scrollTo(firstId, anchor: anchor)
+            }
+        } else {
+            if animate {
+                withAnimation(.easeInOut(duration: 0.25)) {
+                    proxy.scrollTo(Self.recentActivityEmptyAnchorId, anchor: anchor)
+                }
+            } else {
+                proxy.scrollTo(Self.recentActivityEmptyAnchorId, anchor: anchor)
+            }
         }
     }
 
@@ -512,5 +625,290 @@ private struct EdgePublicEgressToggleRow: View {
         .onChange(of: toggleOn) { _, next in
             if next != isEnabled { onToggle(next) }
         }
+    }
+}
+
+/// Strictly redacted row in `Settings › Edge Tools › Recent Activity` (Plan C, `#8394`).
+private struct EdgeJobActivityRow: View {
+    let record: EdgeJobActivityRecord
+
+    @Environment(\.interfaceLook) private var look
+    @Environment(\.paletteSignature) private var paletteSignature
+
+    var body: some View {
+        let _ = paletteSignature
+        HStack(alignment: .center, spacing: 10) {
+            leadingStatusMark
+            VStack(alignment: .leading, spacing: 2.5) {
+                Text(record.capabilityId)
+                    .mono(13, weight: .semibold)
+                    .foregroundStyle(Theme.ink)
+                    .lineLimit(1)
+                Text(subtitleText)
+                    .font(look.isClassic ? .footnote : .system(size: 11.5, design: .monospaced))
+                    .foregroundStyle(isAlertStatus ? Theme.failed : Theme.secondaryInk)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 8)
+            VStack(alignment: .trailing, spacing: 2) {
+                Text(primaryMetricText)
+                    .mono(12, weight: .semibold)
+                    .monospacedDigit()
+                    .foregroundStyle(statusColor)
+                    .lineLimit(1)
+                Text(secondaryMetricText)
+                    .mono(look.isClassic ? 10.5 : 10)
+                    .monospacedDigit()
+                    .foregroundStyle(Theme.inkDim)
+                    .lineLimit(1)
+            }
+            .fixedSize(horizontal: true, vertical: false)
+            .layoutPriority(1)
+            Image(systemName: "chevron.right")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(Theme.inkDim.opacity(0.75))
+                .fixedSize(horizontal: true, vertical: false)
+        }
+        .padding(.vertical, 2)
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(accessibilitySummary)
+        .accessibilityHint("轻点查看脱敏调用详情")
+    }
+
+    @ViewBuilder
+    private var leadingStatusMark: some View {
+        if look.isClassic {
+            ZStack {
+                if record.status == .running {
+                    Circle()
+                        .fill(statusColor.opacity(0.22))
+                        .frame(width: 14, height: 14)
+                }
+                Circle()
+                    .fill(statusColor)
+                    .frame(width: 7.5, height: 7.5)
+            }
+            .frame(width: 14, height: 14)
+        } else {
+            Rectangle()
+                .fill(statusColor)
+                .frame(width: 7, height: 7)
+                .frame(width: 12, height: 12)
+        }
+    }
+
+    private var isAlertStatus: Bool {
+        record.status == .blocked || record.status == .failed
+    }
+
+    private var statusColor: Color {
+        switch record.status {
+        case .running: Theme.busy
+        case .succeeded: Theme.done
+        case .blocked, .failed: Theme.failed
+        case .canceled: Theme.inkDim
+        }
+    }
+
+    private var subtitleText: String {
+        switch record.status {
+        case .running:
+            return "\(record.nodeName) · 执行中"
+        case .succeeded:
+            return "\(record.nodeName) · 已完成"
+        case .blocked:
+            if let tag = record.reasonTag {
+                return "\(record.nodeName) · 拦截 · \(tag)"
+            }
+            return "\(record.nodeName) · 已拦截"
+        case .failed:
+            if let tag = record.reasonTag {
+                return "\(record.nodeName) · 失败 · \(tag)"
+            }
+            return "\(record.nodeName) · 调用失败"
+        case .canceled:
+            return "\(record.nodeName) · 已取消"
+        }
+    }
+
+    private var primaryMetricText: String {
+        switch record.status {
+        case .running:
+            return "执行中"
+        case .succeeded:
+            return record.durationMs.map { EdgeJobFeedbackPillState.formatDuration(ms: $0) } ?? "已完成"
+        case .blocked:
+            return "已拦截"
+        case .failed:
+            return "失败"
+        case .canceled:
+            return "已取消"
+        }
+    }
+
+    private var secondaryMetricText: String {
+        let clock = EdgeJobActivityClock.format(ms: record.updatedAtMs)
+        if record.status != .succeeded && record.status != .running, let ms = record.durationMs {
+            return "\(EdgeJobFeedbackPillState.formatDuration(ms: ms)) · \(clock)"
+        }
+        return clock
+    }
+
+    private var accessibilitySummary: String {
+        let statusWord: String = switch record.status {
+        case .running: "执行中"
+        case .succeeded: "已完成"
+        case .blocked: "已拦截"
+        case .failed: "调用失败"
+        case .canceled: "已取消"
+        }
+        let reasonPart = record.reasonTag.map { "，原因 \($0)" } ?? ""
+        let durPart = record.durationMs.map { "，耗时 \(EdgeJobFeedbackPillState.formatDuration(ms: $0))" } ?? ""
+        let clock = EdgeJobActivityClock.format(ms: record.updatedAtMs)
+        return "\(record.nodeName) 调用 \(record.capabilityId)，\(statusWord)\(reasonPart)\(durPart)，时间 \(clock)"
+    }
+}
+
+/// Strictly redacted read-only detail sheet for a single in-memory Recent Activity record (Plan C, `#8394`).
+private struct EdgeJobActivityDetailSheet: View {
+    let record: EdgeJobActivityRecord
+
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.interfaceLook) private var look
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.paletteSignature) private var paletteSignature
+
+    private var dark: Bool { scheme == .dark }
+
+    var body: some View {
+        let _ = paletteSignature
+        NavigationStack {
+            LookForm {
+                Section {
+                    HStack(alignment: .center, spacing: 10) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(record.capabilityId)
+                                .mono(14, weight: .semibold)
+                                .foregroundStyle(Theme.ink)
+                            Text(record.capabilityTitle)
+                                .font(look.isClassic ? .footnote : .system(size: 11.5, design: .monospaced))
+                                .foregroundStyle(Theme.secondaryInk)
+                        }
+                        Spacer(minLength: 8)
+                        statusBadge
+                    }
+                    .padding(.vertical, 2)
+                } header: {
+                    SectionLabel("Capability")
+                }
+
+                Section {
+                    LabeledContent("来源节点") {
+                        Text(record.nodeName)
+                            .mono(13, weight: .medium)
+                            .foregroundStyle(Theme.ink)
+                    }
+                    LabeledContent("执行状态") {
+                        Text(statusWord)
+                            .mono(13, weight: .semibold)
+                            .foregroundStyle(statusColor)
+                    }
+                    if let tag = record.reasonTag {
+                        LabeledContent("原因分类") {
+                            Text(tag)
+                                .mono(13, weight: .semibold)
+                                .foregroundStyle(Theme.failed)
+                        }
+                    }
+                    if let detail = EdgeJobActivityEvent.reasonDetail(record.reasonCode) {
+                        Text(detail)
+                            .font(.footnote)
+                            .foregroundStyle(Theme.secondaryInk)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    if let ms = record.durationMs {
+                        LabeledContent("执行耗时") {
+                            Text(EdgeJobFeedbackPillState.formatDuration(ms: ms))
+                                .mono(13, weight: .medium)
+                                .monospacedDigit()
+                                .foregroundStyle(Theme.ink)
+                        }
+                    }
+                    LabeledContent("开始时间") {
+                        Text(EdgeJobActivityClock.format(ms: record.startedAtMs))
+                            .mono(13)
+                            .monospacedDigit()
+                            .foregroundStyle(Theme.secondaryInk)
+                    }
+                    if record.updatedAtMs != record.startedAtMs {
+                        LabeledContent("更新时间") {
+                            Text(EdgeJobActivityClock.format(ms: record.updatedAtMs))
+                                .mono(13)
+                                .monospacedDigit()
+                                .foregroundStyle(Theme.secondaryInk)
+                        }
+                    }
+                } header: {
+                    SectionLabel("Redacted Summary")
+                } footer: {
+                    Text("仅驻留内存，不保存 URL 参数、响应正文或凭据；退出 App、锁屏、退后台、切换或停用 Mac，或点击清空后立即销毁。")
+                }
+            }
+            .navigationTitle("调用详情")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("关闭") { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.fraction(0.72), .large])
+        .presentationDragIndicator(.visible)
+    }
+
+    @ViewBuilder
+    private var statusBadge: some View {
+        if look.isClassic {
+            Text(statusWord)
+                .mono(11, weight: .semibold)
+                .foregroundStyle(statusColor)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3.5)
+                .background(statusColor.opacity(dark ? 0.22 : 0.14), in: Capsule())
+        } else {
+            Text(statusWord)
+                .mono(11, weight: .semibold)
+                .foregroundStyle(dark ? Color.black : Color.white)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2.5)
+                .background(statusColor)
+        }
+    }
+
+    private var statusColor: Color {
+        switch record.status {
+        case .running: Theme.busy
+        case .succeeded: Theme.done
+        case .blocked, .failed: Theme.failed
+        case .canceled: Theme.inkDim
+        }
+    }
+
+    private var statusWord: String {
+        switch record.status {
+        case .running: "执行中"
+        case .succeeded: "已完成"
+        case .blocked: "已拦截"
+        case .failed: "调用失败"
+        case .canceled: "已取消"
+        }
+    }
+}
+
+private enum EdgeJobActivityClock {
+    static func format(ms: Int64) -> String {
+        let date = Date(timeIntervalSince1970: Double(max(0, ms)) / 1_000.0)
+        return date.formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits).second(.twoDigits))
     }
 }

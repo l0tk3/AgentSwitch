@@ -53,7 +53,7 @@ struct AgentSwitchApp: App {
             case "settings", "settingstopics", "settingsrooms", "safeguardrewind", "appearance", "holidaythemes", "customlight", "customdark", "about", "licenses", "mac", "offlinemac", "macappupdate", "macappchangelog", "sessions", "transcript", "transcriptfiles",
                  "clash", "clashservice", "clashrules", "clashcheck", "clashnodes", "clashtext", "clashsource", "clashsubscription", "clashallnodes", "clashhelp", "clashhelpzh", "proxybrowser", "proxyprofile", "profiles", "profile", "keyprofile", "storage", "storageroom",
                  "passwords", "passwordimport", "password", "passwordshown", "passwordedit": model.tab = .settings
-            case "edgesettings", "edgeapproval", "edgelocalapproval":
+            case "edgesettings", "edgeapproval", "edgelocalapproval", "edgeactivity", "edgeactivitydetail":
                 model.tab = .settings
                 model.edge.loadDemo(screen: screen ?? "edgesettings", servers: model.macs.servers, active: model.profile)
             case "edgepill", "edgepilldone", "edgepillmulti", "edgepillblocked", "edgepilltunnel":

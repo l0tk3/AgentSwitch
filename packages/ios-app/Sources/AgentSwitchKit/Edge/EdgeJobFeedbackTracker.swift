@@ -63,14 +63,30 @@ public struct EdgeJobActivityEvent: Sendable, Equatable {
         }
     }
 
-    private static let knownCapabilities: [String: (id: String, label: String)] = [
-        EdgeMobileCapabilities.pathId: (EdgeMobileCapabilities.pathId, "path"),
-        EdgeMobileCapabilities.tcpBatchId: (EdgeMobileCapabilities.tcpBatchId, "tcp_batch"),
-        EdgeMobileCapabilities.tcpId: (EdgeMobileCapabilities.tcpId, "tcp"),
-        EdgeMobileCapabilities.dnsId: (EdgeMobileCapabilities.dnsId, "dns"),
-        EdgeMobileCapabilities.udpId: (EdgeMobileCapabilities.udpId, "udp"),
-        EdgeMobileCapabilities.diagId: (EdgeMobileCapabilities.diagId, "diag"),
-        EdgeMobileCapabilities.httpId: (EdgeMobileCapabilities.httpId, "http"),
+    /// Fixed human-readable explanation derived strictly from `EdgeErrorCode` (never arbitrary error text).
+    public static func reasonDetail(_ code: EdgeErrorCode?) -> String? {
+        switch code {
+        case .edgeSSRFBlocked: return "目标地址命中安全拦截策略（回环/私网/云元数据或禁止端口）"
+        case .edgeRedirectBlocked: return "跨源或非安全重定向已被拦截"
+        case .edgePermissionDenied: return "本机本地网络权限未开启或已被拒绝"
+        case .edgeDenied, .edgeForbidden: return "请求未通过端侧安全策略或已被拒绝"
+        case .edgeWithheld: return "返回结果超出端侧安全限额，已中止回传"
+        case .edgeVpnLockdown: return "当前 VPN 策略限制局域网直连访问"
+        case .edgeWifiUnavailable: return "当前无可用 Wi-Fi 局域网连接"
+        case .edgeDisabled: return "该节点的 Edge Tools 已停用"
+        case .edgeExpired: return "任务执行或审批超时"
+        default: return nil
+        }
+    }
+
+    private static let knownCapabilities: [String: (id: String, label: String, title: String)] = [
+        EdgeMobileCapabilities.pathId: (EdgeMobileCapabilities.pathId, "path", "Network Path Snapshot"),
+        EdgeMobileCapabilities.tcpBatchId: (EdgeMobileCapabilities.tcpBatchId, "tcp_batch", "TCP Batch Probe"),
+        EdgeMobileCapabilities.tcpId: (EdgeMobileCapabilities.tcpId, "tcp", "TCP Connect Probe"),
+        EdgeMobileCapabilities.dnsId: (EdgeMobileCapabilities.dnsId, "dns", "DNS Resolve"),
+        EdgeMobileCapabilities.udpId: (EdgeMobileCapabilities.udpId, "udp", "UDP Probe"),
+        EdgeMobileCapabilities.diagId: (EdgeMobileCapabilities.diagId, "diag", "Network Diagnostic"),
+        EdgeMobileCapabilities.httpId: (EdgeMobileCapabilities.httpId, "http", "HTTP/HTTPS Request"),
     ]
 
     /// Maps strictly against the 7 fixed `EdgeMobileCapabilities` identifiers; any unknown or malformed string
@@ -84,6 +100,12 @@ public struct EdgeJobActivityEvent: Sendable, Equatable {
     public static func shortCapabilityLabel(_ raw: String) -> String {
         let key = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         return knownCapabilities[key]?.label ?? "edge"
+    }
+
+    /// Fixed human-readable capability title for the Plan C audit detail view (strictly allowlisted; unknown falls back to `"Edge Tool"`).
+    public static func capabilityTitle(_ raw: String) -> String {
+        let key = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return knownCapabilities[key]?.title ?? "Edge Tool"
     }
 
     /// Sanitizes a node display name for single-line pill rendering (strips control chars, caps length).
@@ -463,7 +485,7 @@ public struct EdgeJobFeedbackTracker: Sendable, Equatable {
             capabilityLabel: EdgeJobActivityEvent.shortCapabilityLabel(capId),
             activeCount: activeJobOrder.count,
             batchCount: count,
-            startedAtMs: burstStartedAtMs ?? 0,
+            startedAtMs: runningPhaseStartedAtMs ?? burstStartedAtMs ?? 0,
             durationMs: nil,
             reasonTag: nil
         )
@@ -518,5 +540,240 @@ public struct EdgeJobFeedbackTracker: Sendable, Equatable {
 
     private static func resolvedNodeName(_ raw: String?) -> String {
         EdgeJobActivityEvent.sanitizeNodeName(raw)
+    }
+}
+
+/// Strictly redacted, pure in-memory audit row for `Settings › Edge Tools › Recent Activity` (Plan C, `#8394`).
+///
+/// Privacy invariants:
+/// - Never conforms to `Codable` and is never persisted to disk, `UserDefaults`, Keychain, or logs.
+/// - Never exposes raw `jobId`, URLs, query parameters, IP addresses, credentials, or response payloads.
+/// - Capability identity, label, and title are strictly mapped from the 7-item `EdgeMobileCapabilities` allowlist.
+/// - Reason tag is derived strictly from the fixed `EdgeErrorCode` enum.
+public struct EdgeJobActivityRecord: Identifiable, Equatable, Sendable {
+    public enum Status: String, Equatable, Sendable {
+        case running
+        case succeeded
+        case blocked
+        case failed
+        case canceled
+    }
+
+    public let id: UInt64
+    public let nodeName: String
+    public let capabilityId: String
+    public let capabilityLabel: String
+    public let capabilityTitle: String
+    public let status: Status
+    public let durationMs: Int64?
+    public let reasonCode: EdgeErrorCode?
+    public let reasonTag: String?
+    public let startedAtMs: Int64
+    public let updatedAtMs: Int64
+
+    public init(
+        id: UInt64,
+        nodeName: String,
+        capabilityId: String,
+        capabilityLabel: String,
+        capabilityTitle: String,
+        status: Status,
+        durationMs: Int64? = nil,
+        reasonCode: EdgeErrorCode? = nil,
+        reasonTag: String? = nil,
+        startedAtMs: Int64,
+        updatedAtMs: Int64
+    ) {
+        self.id = id
+        self.nodeName = nodeName
+        self.capabilityId = capabilityId
+        self.capabilityLabel = capabilityLabel
+        self.capabilityTitle = capabilityTitle
+        self.status = status
+        self.durationMs = durationMs.map { max(0, min($0, 3_600_000)) }
+        self.reasonCode = reasonCode
+        self.reasonTag = reasonTag
+        self.startedAtMs = startedAtMs
+        self.updatedAtMs = updatedAtMs
+    }
+}
+
+/// Pure in-memory bounded ring log keeping the most recent 30 redacted Edge tool invocations (Plan C, `#8394`).
+///
+/// Invariants:
+/// - **Zero disk persistence**: volatile in-memory state only; wiped on Mac switch, disable, lock, background, or teardown.
+/// - **Bounded capacity**: retains at most `maxRecords` (default 30) newest-first entries and a bounded `terminalJobIds` ring set.
+/// - **In-place lifecycle updates**: `.started` inserts a `.running` row; its terminal event updates that row in place without duplicating.
+/// - **Order & duplicate safety**: late `.started` or duplicate terminal events for finalized jobs are ignored, including after manual `clear()`.
+/// - **Strict redaction**: strips raw `jobId`, clamps `durationMs` (never fabricating `0ms` when absent), and allowlists capability & error metadata.
+public struct EdgeJobActivityLog: Sendable, Equatable {
+    public static let defaultMaxRecords = 30
+    private static let terminalJobCapacity = 256
+
+    public let maxRecords: Int
+    public private(set) var records: [EdgeJobActivityRecord] = []
+
+    private var nextRecordId: UInt64 = 1
+    private var activeJobToRecordId: [String: UInt64] = [:]
+    private var activeRecordIdToJobId: [UInt64: String] = [:]
+    private var terminalJobOrder: [String] = []
+    private var terminalJobIds: Set<String> = []
+
+    public init(maxRecords: Int = defaultMaxRecords) {
+        self.maxRecords = max(1, maxRecords)
+    }
+
+    /// Ingests a redacted lifecycle event and returns the updated newest-first record list.
+    @discardableResult
+    public mutating func ingest(_ event: EdgeJobActivityEvent, nodeName: String?) -> [EdgeJobActivityRecord] {
+        let safeNode = EdgeJobActivityEvent.sanitizeNodeName(nodeName)
+        let safeCapId = EdgeJobActivityEvent.sanitizeCapabilityId(event.capabilityId)
+        let safeCapLabel = EdgeJobActivityEvent.shortCapabilityLabel(event.capabilityId)
+        let safeCapTitle = EdgeJobActivityEvent.capabilityTitle(event.capabilityId)
+        let ts = max(0, event.timestampMs)
+
+        switch event.phase {
+        case .started:
+            // Late `.started` for an already finalized/cleared job, or duplicate `.started` for an active job, is ignored.
+            if terminalJobIds.contains(event.jobId) || activeJobToRecordId[event.jobId] != nil {
+                return records
+            }
+            let recordId = allocateRecordId()
+            let row = EdgeJobActivityRecord(
+                id: recordId,
+                nodeName: safeNode,
+                capabilityId: safeCapId,
+                capabilityLabel: safeCapLabel,
+                capabilityTitle: safeCapTitle,
+                status: .running,
+                durationMs: nil,
+                reasonCode: nil,
+                reasonTag: nil,
+                startedAtMs: ts,
+                updatedAtMs: ts
+            )
+            records.insert(row, at: 0)
+            activeJobToRecordId[event.jobId] = recordId
+            activeRecordIdToJobId[recordId] = event.jobId
+            trimToCapacity()
+            return records
+
+        case .succeeded, .blocked, .failed, .canceled:
+            if terminalJobIds.contains(event.jobId) {
+                return records
+            }
+            let existingId = activeJobToRecordId.removeValue(forKey: event.jobId)
+            if let existingId {
+                activeRecordIdToJobId.removeValue(forKey: existingId)
+            }
+            rememberTerminal(event.jobId)
+
+            let status: EdgeJobActivityRecord.Status
+            let reasonCode: EdgeErrorCode?
+            let reasonTag: String?
+            switch event.phase {
+            case .succeeded:
+                status = .succeeded
+                reasonCode = nil
+                reasonTag = nil
+            case .blocked:
+                status = .blocked
+                reasonCode = event.reasonCode
+                reasonTag = EdgeJobActivityEvent.shortReasonTag(event.reasonCode) ?? "策略拦截"
+            case .failed:
+                status = .failed
+                reasonCode = event.reasonCode
+                reasonTag = EdgeJobActivityEvent.shortReasonTag(event.reasonCode)
+            case .canceled:
+                status = .canceled
+                reasonCode = nil
+                reasonTag = nil
+            case .started:
+                return records
+            }
+
+            if let existingId, let idx = records.firstIndex(where: { $0.id == existingId }) {
+                let prev = records[idx]
+                let resolvedCapId = safeCapId == "edge" ? prev.capabilityId : safeCapId
+                let resolvedCapLabel = safeCapId == "edge" ? prev.capabilityLabel : safeCapLabel
+                let resolvedCapTitle = safeCapId == "edge" ? prev.capabilityTitle : safeCapTitle
+                records[idx] = EdgeJobActivityRecord(
+                    id: prev.id,
+                    nodeName: prev.nodeName,
+                    capabilityId: resolvedCapId,
+                    capabilityLabel: resolvedCapLabel,
+                    capabilityTitle: resolvedCapTitle,
+                    status: status,
+                    durationMs: event.durationMs,
+                    reasonCode: reasonCode,
+                    reasonTag: reasonTag,
+                    startedAtMs: prev.startedAtMs,
+                    updatedAtMs: max(prev.startedAtMs, ts)
+                )
+            } else {
+                let recordId = allocateRecordId()
+                let row = EdgeJobActivityRecord(
+                    id: recordId,
+                    nodeName: safeNode,
+                    capabilityId: safeCapId,
+                    capabilityLabel: safeCapLabel,
+                    capabilityTitle: safeCapTitle,
+                    status: status,
+                    durationMs: event.durationMs,
+                    reasonCode: reasonCode,
+                    reasonTag: reasonTag,
+                    startedAtMs: ts,
+                    updatedAtMs: ts
+                )
+                records.insert(row, at: 0)
+                trimToCapacity()
+            }
+            return records
+        }
+    }
+
+    /// Manual user Clear ("清空"): empties visible records immediately and suppresses resurrection of both
+    /// already-finished and currently in-flight jobs, while allowing brand-new jobs started afterwards.
+    public mutating func clear() {
+        for jobId in activeJobToRecordId.keys {
+            rememberTerminal(jobId)
+        }
+        records.removeAll()
+        activeJobToRecordId.removeAll()
+        activeRecordIdToJobId.removeAll()
+    }
+
+    /// Hard wipe on Mac switch, Edge disable, pairingEpoch change, lock, background, or runtime teardown.
+    public mutating func reset() {
+        records.removeAll()
+        activeJobToRecordId.removeAll()
+        activeRecordIdToJobId.removeAll()
+        terminalJobOrder.removeAll()
+        terminalJobIds.removeAll()
+    }
+
+    private mutating func allocateRecordId() -> UInt64 {
+        let id = nextRecordId
+        nextRecordId &+= 1
+        if nextRecordId == 0 { nextRecordId = 1 }
+        return id
+    }
+
+    private mutating func trimToCapacity() {
+        while records.count > maxRecords {
+            let evicted = records.removeLast()
+            if let jobId = activeRecordIdToJobId.removeValue(forKey: evicted.id) {
+                activeJobToRecordId.removeValue(forKey: jobId)
+            }
+        }
+    }
+
+    private mutating func rememberTerminal(_ jobId: String) {
+        guard terminalJobIds.insert(jobId).inserted else { return }
+        terminalJobOrder.append(jobId)
+        if terminalJobOrder.count > Self.terminalJobCapacity {
+            let evicted = terminalJobOrder.removeFirst()
+            terminalJobIds.remove(evicted)
+        }
     }
 }

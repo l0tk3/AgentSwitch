@@ -618,7 +618,7 @@ enum DemoData {
         case "safeguardrewind": return [.safeguardRewind]
         case "appearance": return [.appearance]
         case "holidaythemes": return [.appearance, .holidayThemes]
-        case "edgesettings", "edgeapproval", "edgelocalapproval": return [.edgeTools]
+        case "edgesettings", "edgeapproval", "edgelocalapproval", "edgeactivity", "edgeactivitydetail": return [.edgeTools]
         case "storageroom": return [.storage, .storageRoom(DemoStorage.report.rooms[0], ticket: 0)]
         case "passwords", "passwordimport": return [.passwords]
         case "password", "passwordshown", "passwordedit": return [.passwords, .password(DemoPasswords.entries[0])]

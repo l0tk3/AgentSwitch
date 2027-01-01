@@ -64,8 +64,10 @@ struct RootView: View {
                                     state: pill,
                                     onTap: {
                                         model.filesShown = false
+                                        model.sheet = nil
                                         model.tab = .settings
                                         model.openEdgeToolsRequest += 1
+                                        edge.requestFocusRecentActivity()
                                         edge.dismissJobFeedbackPill()
                                     },
                                     onDismiss: {

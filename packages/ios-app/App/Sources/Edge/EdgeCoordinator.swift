@@ -42,6 +42,13 @@ final class EdgeCoordinator {
     /// Pure in-memory floating feedback pill state for active & recently finished Edge jobs (Plan A, `#8337`, `#8342`).
     private(set) var jobFeedbackPill: EdgeJobFeedbackPillState?
 
+    /// Pure in-memory ring buffer of the most recent 30 redacted Edge tool invocations (Plan C, `#8394`).
+    private(set) var recentJobActivities: [EdgeJobActivityRecord] = []
+
+    /// One-shot focus token set when tapping the Plan A pill to scroll `EdgeSettingsView` directly to Recent Activity (`#8394`).
+    /// Automatically cleared inside `clearJobFeedbackState()` on Mac switch, disable, lock, background, epoch change, or teardown.
+    private(set) var recentActivityFocusToken: UInt64?
+
     // MARK: - Strictly In-Memory Reverse Jump-Host Tunnel State (Edge v1b, Rev 5)
 
     private(set) var tunnelSnapshot = EdgeTunnelSnapshot()
@@ -147,6 +154,8 @@ final class EdgeCoordinator {
     @ObservationIgnored private var fullTeardownInFlightCount: Int = 0
     @ObservationIgnored private var tunnelNoticeTracker = EdgeTunnelNoticeTracker()
     @ObservationIgnored private var jobFeedbackTracker = EdgeJobFeedbackTracker()
+    @ObservationIgnored private var jobActivityLog = EdgeJobActivityLog()
+    @ObservationIgnored private var nextRecentActivityFocusToken: UInt64 = 1
     @ObservationIgnored private var jobFeedbackTimerTask: Task<Void, Never>?
     @ObservationIgnored private let jobActivityQueue = OSAllocatedUnfairLock(initialState: JobActivityQueueState())
     @ObservationIgnored private var pendingPublicEgressUpdates: [Bool] = []
@@ -274,7 +283,7 @@ final class EdgeCoordinator {
                 tunnelSnapshot = EdgeTunnelSnapshot()
                 presentedTunnelApproval = nil
                 presentedApproval = nil
-                clearJobFeedbackPill()
+                clearJobFeedbackState()
             }
             return
         }
@@ -290,7 +299,7 @@ final class EdgeCoordinator {
             boundFingerprint = nil
             boundDeviceId = nil
             snapshot = EdgeRuntimeSnapshot()
-            clearJobFeedbackPill()
+            clearJobFeedbackState()
         }
         syncGate()
     }
@@ -574,7 +583,7 @@ final class EdgeCoordinator {
             probingCertJobId = nil
             remoteLocalPollTask?.cancel()
             remoteLocalPollTask = nil
-            clearJobFeedbackPill()
+            clearJobFeedbackState()
         } else {
             if isActiveNodeEnabled, let rt = runtime, streamTask == nil {
                 startStreamLoop(runtime: rt, gen: bindingGen)
@@ -1519,7 +1528,7 @@ final class EdgeCoordinator {
         publicEgressSyncTask = nil
         pendingPublicEgressUpdates.removeAll()
         tunnelNoticeTracker.reset()
-        clearJobFeedbackPill()
+        clearJobFeedbackState()
         tunnelSnapshot = EdgeTunnelSnapshot()
         presentedTunnelApproval = nil
         busyTunnelId = nil
@@ -1540,6 +1549,7 @@ final class EdgeCoordinator {
     }
 
     private func applySnapshot(_ next: EdgeRuntimeSnapshot) {
+        let prevEpoch = snapshot.pairingEpoch
         snapshot = next
         let cur = pathSnapshot
         let updated = EdgeNetworkPathSnapshot(
@@ -1570,8 +1580,8 @@ final class EdgeCoordinator {
         if runtimeUnavailable {
             presentedTunnelApproval = nil
         }
-        if next.disabledByMac || next.pairingEpoch == nil {
-            clearJobFeedbackPill()
+        if next.disabledByMac || next.pairingEpoch == nil || (prevEpoch != nil && next.pairingEpoch != prevEpoch) {
+            clearJobFeedbackState()
         }
         if let shown = presentedApproval,
            (runtimeUnavailable || next.pairingEpoch != shown.pairingEpoch || !next.pendingApprovals.contains(where: { $0.jobId == shown.jobId })) {
@@ -1810,7 +1820,7 @@ final class EdgeCoordinator {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.isDeviceUnlocked = false
-                self.clearJobFeedbackPill()
+                self.clearJobFeedbackState()
                 self.keepAwakeTunnelIds.removeAll()
                 self.reconcileIdleTimer()
                 self.probeGen += 1
@@ -1882,6 +1892,7 @@ final class EdgeCoordinator {
     }
 
     /// User manually tapped or swiped the floating Edge feedback pill away.
+    /// Keeps `recentJobActivities` intact so tapping the pill lands on the exact recent invocations (`#8394`).
     func dismissJobFeedbackPill() {
         jobFeedbackTimerTask?.cancel()
         jobFeedbackTimerTask = nil
@@ -1889,7 +1900,28 @@ final class EdgeCoordinator {
         jobFeedbackPill = nil
     }
 
-    private func clearJobFeedbackPill() {
+    /// Requests `EdgeSettingsView` to scroll directly to Recent Activity on its next appearance or update (`#8394`).
+    func requestFocusRecentActivity() {
+        let token = nextRecentActivityFocusToken
+        nextRecentActivityFocusToken &+= 1
+        if nextRecentActivityFocusToken == 0 { nextRecentActivityFocusToken = 1 }
+        recentActivityFocusToken = token
+    }
+
+    /// Consumes a one-shot Recent Activity focus token once `EdgeSettingsView` handles it.
+    func consumeFocusRecentActivity(_ token: UInt64) {
+        if recentActivityFocusToken == token {
+            recentActivityFocusToken = nil
+        }
+    }
+
+    /// User manually tapped "清空" in `Settings › Edge Tools › Recent Activity` (`#8394`).
+    func clearRecentJobActivities() {
+        jobActivityLog.clear()
+        recentJobActivities = []
+    }
+
+    private func clearJobFeedbackState() {
         jobActivityQueue.withLock { state in
             state.events.removeAll()
         }
@@ -1897,6 +1929,9 @@ final class EdgeCoordinator {
         jobFeedbackTimerTask = nil
         jobFeedbackTracker.reset()
         jobFeedbackPill = nil
+        jobActivityLog.reset()
+        recentJobActivities = []
+        recentActivityFocusToken = nil
     }
 
     private func handleJobActivity(_ event: EdgeJobActivityEvent) {
@@ -1908,6 +1943,7 @@ final class EdgeCoordinator {
               snapshot.pairingEpoch != nil else {
             return
         }
+        let nodeName = activeProfile?.name
         // Normalize event timestamp onto monotonic uptime so NTP/DST wall-clock jumps cannot stall or prematurely dismiss timers (#8367 ③).
         let monotonicEvent = EdgeJobActivityEvent(
             jobId: event.jobId,
@@ -1917,8 +1953,20 @@ final class EdgeCoordinator {
             reasonCode: event.reasonCode,
             timestampMs: Self.monotonicNowMs()
         )
-        jobFeedbackPill = jobFeedbackTracker.ingest(monotonicEvent, nodeName: activeProfile?.name)
+        jobFeedbackPill = jobFeedbackTracker.ingest(monotonicEvent, nodeName: nodeName)
         scheduleJobFeedbackTimerIfNeeded()
+
+        // Record strictly redacted wall-clock entry in the pure in-memory 30-item Recent Activity log (Plan C, #8394).
+        let wallTs = event.timestampMs > 0 ? event.timestampMs : Int64(Date().timeIntervalSince1970 * 1_000)
+        let logEvent = EdgeJobActivityEvent(
+            jobId: event.jobId,
+            capabilityId: event.capabilityId,
+            phase: event.phase,
+            durationMs: event.durationMs,
+            reasonCode: event.reasonCode,
+            timestampMs: wallTs
+        )
+        recentJobActivities = jobActivityLog.ingest(logEvent, nodeName: nodeName)
     }
 
     private func scheduleJobFeedbackTimerIfNeeded() {
@@ -2040,13 +2088,45 @@ final class EdgeCoordinator {
             connectionEpoch: "conn-e19c420b",
             cursor: 14,
             pendingApprovals: [sampleJob],
-            activeJobs: [],
+            activeJobs: [
+                EdgeActiveJobRecord(
+                    jobId: "demo-r1",
+                    dispatchEpoch: 1,
+                    lastStep: .executing,
+                    resumable: false,
+                    reconciling: false,
+                    startedAtMs: now - 1_200
+                ),
+            ],
             pendingResultCount: 0,
             disabledByMac: false
         )
         remoteLocalNodeName = primary?.name ?? "Mac mini"
         remoteLocalNodeFingerprint = primary.map { EdgeNodeAllowList.normalizeFingerprint($0.fingerprint) }
         remoteLocalApprovals = [sampleLocal]
+
+        // Populate realistic strictly redacted in-memory Recent Activity sample rows via `EdgeJobActivityLog` (Plan C, #8394).
+        let demoNodeName = primary?.name ?? "Mac mini"
+        jobActivityLog.reset()
+        let demoEvents: [EdgeJobActivityEvent] = [
+            EdgeJobActivityEvent(jobId: "demo-c1", capabilityId: EdgeMobileCapabilities.tcpId, phase: .started, timestampMs: now - 240_000),
+            EdgeJobActivityEvent(jobId: "demo-c1", capabilityId: EdgeMobileCapabilities.tcpId, phase: .canceled, durationMs: 210, timestampMs: now - 239_790),
+            EdgeJobActivityEvent(jobId: "demo-f1", capabilityId: EdgeMobileCapabilities.diagId, phase: .started, timestampMs: now - 180_000),
+            EdgeJobActivityEvent(jobId: "demo-f1", capabilityId: EdgeMobileCapabilities.diagId, phase: .failed, durationMs: 10_000, reasonCode: .edgeExpired, timestampMs: now - 170_000),
+            EdgeJobActivityEvent(jobId: "demo-b1", capabilityId: EdgeMobileCapabilities.httpId, phase: .blocked, durationMs: nil, reasonCode: .edgeSSRFBlocked, timestampMs: now - 125_000),
+            EdgeJobActivityEvent(jobId: "demo-s1", capabilityId: EdgeMobileCapabilities.pathId, phase: .started, timestampMs: now - 62_000),
+            EdgeJobActivityEvent(jobId: "demo-s1", capabilityId: EdgeMobileCapabilities.pathId, phase: .succeeded, durationMs: 14, timestampMs: now - 61_986),
+            EdgeJobActivityEvent(jobId: "demo-s2", capabilityId: EdgeMobileCapabilities.dnsId, phase: .started, timestampMs: now - 24_000),
+            EdgeJobActivityEvent(jobId: "demo-s2", capabilityId: EdgeMobileCapabilities.dnsId, phase: .succeeded, durationMs: 42, timestampMs: now - 23_958),
+            EdgeJobActivityEvent(jobId: "demo-r1", capabilityId: EdgeMobileCapabilities.tcpBatchId, phase: .started, timestampMs: now - 1_200),
+        ]
+        for ev in demoEvents {
+            _ = jobActivityLog.ingest(ev, nodeName: demoNodeName)
+        }
+        recentJobActivities = jobActivityLog.records
+        if screen == "edgeactivity" || screen == "edgeactivitydetail" {
+            requestFocusRecentActivity()
+        }
 
         let demoMono = Self.monotonicNowMs()
         if screen == "edgeapproval" {
