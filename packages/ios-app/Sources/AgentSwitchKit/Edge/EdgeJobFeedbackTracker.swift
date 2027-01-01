@@ -63,34 +63,27 @@ public struct EdgeJobActivityEvent: Sendable, Equatable {
         }
     }
 
-    /// Sanitizes a capability identifier to safe ASCII identifier characters (max 48 chars).
+    private static let knownCapabilities: [String: (id: String, label: String)] = [
+        EdgeMobileCapabilities.pathId: (EdgeMobileCapabilities.pathId, "path"),
+        EdgeMobileCapabilities.tcpBatchId: (EdgeMobileCapabilities.tcpBatchId, "tcp_batch"),
+        EdgeMobileCapabilities.tcpId: (EdgeMobileCapabilities.tcpId, "tcp"),
+        EdgeMobileCapabilities.dnsId: (EdgeMobileCapabilities.dnsId, "dns"),
+        EdgeMobileCapabilities.udpId: (EdgeMobileCapabilities.udpId, "udp"),
+        EdgeMobileCapabilities.diagId: (EdgeMobileCapabilities.diagId, "diag"),
+        EdgeMobileCapabilities.httpId: (EdgeMobileCapabilities.httpId, "http"),
+    ]
+
+    /// Maps strictly against the 7 fixed `EdgeMobileCapabilities` identifiers; any unknown or malformed string
+    /// (including query parameters or arbitrary suffixes) falls back to `"edge"` without echoing untrusted text.
     public static func sanitizeCapabilityId(_ raw: String) -> String {
-        let filtered = raw.unicodeScalars.filter { scalar in
-            let v = scalar.value
-            return (v >= 0x30 && v <= 0x39) // 0-9
-                || (v >= 0x41 && v <= 0x5A) // A-Z
-                || (v >= 0x61 && v <= 0x7A) // a-z
-                || v == 0x2E // .
-                || v == 0x5F // _
-                || v == 0x2D // -
-        }
-        let clean = String(String.UnicodeScalarView(filtered)).prefix(48)
-        return clean.isEmpty ? "edge" : String(clean)
+        let key = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return knownCapabilities[key]?.id ?? "edge"
     }
 
-    /// Compact display label for the floating pill (e.g. `"mobile.net.tcp_batch"` -> `"tcp_batch"`).
+    /// Compact fixed display label for the floating pill (strictly allowlisted; unknown falls back to `"edge"`).
     public static func shortCapabilityLabel(_ raw: String) -> String {
-        let clean = sanitizeCapabilityId(raw)
-        let stripped: Substring
-        if clean.hasPrefix("mobile.net.") {
-            stripped = clean.dropFirst("mobile.net.".count)
-        } else if clean.hasPrefix("mobile.") {
-            stripped = clean.dropFirst("mobile.".count)
-        } else {
-            stripped = clean[...]
-        }
-        let bounded = stripped.prefix(24)
-        return bounded.isEmpty ? "edge" : String(bounded)
+        let key = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return knownCapabilities[key]?.label ?? "edge"
     }
 
     /// Sanitizes a node display name for single-line pill rendering (strips control chars, caps length).
@@ -179,9 +172,9 @@ public struct EdgeJobFeedbackTracker: Sendable, Equatable {
     public let alertLingerMs: Int64
 
     private enum WorstOutcome: Equatable, Sendable {
-        case done(durationMs: Int64?)
-        case failed(code: EdgeErrorCode?, durationMs: Int64?)
-        case blocked(code: EdgeErrorCode?, durationMs: Int64?)
+        case done(capabilityId: String, durationMs: Int64?)
+        case failed(capabilityId: String, code: EdgeErrorCode?, durationMs: Int64?)
+        case blocked(capabilityId: String, code: EdgeErrorCode?, durationMs: Int64?)
 
         var severity: Int {
             switch self {
@@ -192,15 +185,19 @@ public struct EdgeJobFeedbackTracker: Sendable, Equatable {
         }
     }
 
+    private static let recentFinishedCapacity = 128
+
     private var activeJobOrder: [String] = []
     private var activeCapabilities: [String: String] = [:]
     private var burstJobIds: Set<String> = []
     private var finishedJobIds: Set<String> = []
+    private var recentFinishedOrder: [String] = []
+    private var recentFinishedSet: Set<String> = []
     private var dismissedActiveJobIds: Set<String> = []
     private var burstNodeName: String = "Mac"
     private var burstStartedAtMs: Int64?
     private var runningPhaseStartedAtMs: Int64?
-    private var latestCapabilityId: String = "edge"
+    private var runningCapabilityId: String = "edge"
     private var worstOutcome: WorstOutcome?
     private var completedCount: Int = 0
     private var pendingTerminalAtMs: Int64?
@@ -238,12 +235,20 @@ public struct EdgeJobFeedbackTracker: Sendable, Equatable {
 
         switch event.phase {
         case .started:
+            // Out-of-order guard (#8367 ①): a late `.started` for a job that already reached any terminal phase
+            // must NEVER resurrect `.running` (prevents stuck `activeCount = 1, nextDeadlineMs = nil`).
+            if finishedJobIds.contains(event.jobId) || recentFinishedSet.contains(event.jobId) {
+                return pill
+            }
             dismissedActiveJobIds.remove(event.jobId)
             // Idempotent for duplicate `.started` on the same active jobId.
             if activeCapabilities[event.jobId] != nil {
                 return pill
             }
-            if pill == nil {
+            // If the visible pill is lingering on a terminal error/block (`.blocked`/`.failed`), start a fresh burst
+            // so a new healthy job is never contaminated by the earlier block/failure outcome (#8367 ②).
+            let shouldStartFresh = pill == nil || pill?.kind == .blocked || pill?.kind == .failed
+            if shouldStartFresh {
                 resetBurstFields()
                 burstNodeName = safeNode
                 burstStartedAtMs = now
@@ -251,7 +256,7 @@ public struct EdgeJobFeedbackTracker: Sendable, Equatable {
             } else {
                 burstNodeName = safeNode
                 if pill?.kind != .running || runningPhaseStartedAtMs == nil {
-                    // Re-entering `.running` from `.done`/`.blocked`/`.failed` linger seamlessly merges into the burst.
+                    // Re-entering `.running` from `.done` linger seamlessly merges into the burst.
                     runningPhaseStartedAtMs = now
                 }
             }
@@ -260,17 +265,18 @@ public struct EdgeJobFeedbackTracker: Sendable, Equatable {
             activeJobOrder.append(event.jobId)
             activeCapabilities[event.jobId] = safeCap
             burstJobIds.insert(event.jobId)
-            latestCapabilityId = safeCap
+            runningCapabilityId = safeCap
             publishRunningPill()
             return pill
 
         case .succeeded, .blocked, .failed:
             let wasDismissedWhileActive = dismissedActiveJobIds.remove(event.jobId) != nil
             if wasDismissedWhileActive && event.phase == .succeeded && activeCapabilities[event.jobId] == nil {
+                rememberFinished(event.jobId)
                 return pill
             }
-            // Ignore duplicate terminal events for a job already finalized in this burst.
-            if finishedJobIds.contains(event.jobId) && activeCapabilities[event.jobId] == nil {
+            // Ignore duplicate terminal events for a job already finalized.
+            if (finishedJobIds.contains(event.jobId) || recentFinishedSet.contains(event.jobId)) && activeCapabilities[event.jobId] == nil {
                 return pill
             }
             let wasActive = activeCapabilities.removeValue(forKey: event.jobId) != nil
@@ -290,34 +296,34 @@ public struct EdgeJobFeedbackTracker: Sendable, Equatable {
 
             burstJobIds.insert(event.jobId)
             finishedJobIds.insert(event.jobId)
+            rememberFinished(event.jobId)
             completedCount += 1
 
             let candidate: WorstOutcome
             switch event.phase {
             case .succeeded:
-                candidate = .done(durationMs: event.durationMs)
+                candidate = .done(capabilityId: safeCap, durationMs: event.durationMs)
             case .failed:
-                candidate = .failed(code: event.reasonCode, durationMs: event.durationMs)
+                candidate = .failed(capabilityId: safeCap, code: event.reasonCode, durationMs: event.durationMs)
             case .blocked:
-                candidate = .blocked(code: event.reasonCode, durationMs: event.durationMs)
+                candidate = .blocked(capabilityId: safeCap, code: event.reasonCode, durationMs: event.durationMs)
             default:
-                candidate = .done(durationMs: event.durationMs)
+                candidate = .done(capabilityId: safeCap, durationMs: event.durationMs)
             }
 
             if let existing = worstOutcome {
                 if candidate.severity >= existing.severity {
                     worstOutcome = candidate
-                    latestCapabilityId = safeCap
                 }
             } else {
                 worstOutcome = candidate
-                latestCapabilityId = safeCap
             }
 
             if !activeJobOrder.isEmpty {
-                // Other jobs are still actively executing in this burst: stay `.running` without flashing.
+                // Other jobs are still actively executing in this burst: keep `.running` showing an active job's
+                // capability without overwriting `worstOutcome`'s own attributed capability & duration.
                 if let currentId = activeJobOrder.last, let currentCap = activeCapabilities[currentId] {
-                    latestCapabilityId = currentCap
+                    runningCapabilityId = currentCap
                 }
                 publishRunningPill()
                 return pill
@@ -338,12 +344,13 @@ public struct EdgeJobFeedbackTracker: Sendable, Equatable {
                 publishRunningPill()
             } else {
                 pendingTerminalAtMs = nil
-                publishTerminalPill(outcome: worstOutcome ?? .done(durationMs: event.durationMs), nowMs: now)
+                publishTerminalPill(outcome: worstOutcome ?? .done(capabilityId: safeCap, durationMs: event.durationMs), nowMs: now)
             }
             return pill
 
         case .canceled:
             if dismissedActiveJobIds.remove(event.jobId) != nil && activeCapabilities[event.jobId] == nil {
+                rememberFinished(event.jobId)
                 return pill
             }
             let wasActive = activeCapabilities.removeValue(forKey: event.jobId) != nil
@@ -351,10 +358,11 @@ public struct EdgeJobFeedbackTracker: Sendable, Equatable {
                 activeJobOrder.removeAll { $0 == event.jobId }
             }
             finishedJobIds.insert(event.jobId)
+            rememberFinished(event.jobId)
 
             if !activeJobOrder.isEmpty {
                 if let currentId = activeJobOrder.last, let currentCap = activeCapabilities[currentId] {
-                    latestCapabilityId = currentCap
+                    runningCapabilityId = currentCap
                 }
                 publishRunningPill()
                 return pill
@@ -377,7 +385,7 @@ public struct EdgeJobFeedbackTracker: Sendable, Equatable {
                 publishRunningPill()
             } else {
                 pendingTerminalAtMs = nil
-                publishTerminalPill(outcome: worstOutcome ?? .done(durationMs: nil), nowMs: now)
+                publishTerminalPill(outcome: worstOutcome ?? .done(capabilityId: safeCap, durationMs: nil), nowMs: now)
             }
             return pill
         }
@@ -416,8 +424,19 @@ public struct EdgeJobFeedbackTracker: Sendable, Equatable {
     /// Hard wipe on Mac switch, Edge disable, lock, or runtime teardown (prevents cross-node bleed).
     public mutating func reset() {
         dismissedActiveJobIds.removeAll()
+        recentFinishedOrder.removeAll()
+        recentFinishedSet.removeAll()
         resetBurstFields()
         pill = nil
+    }
+
+    private mutating func rememberFinished(_ jobId: String) {
+        guard recentFinishedSet.insert(jobId).inserted else { return }
+        recentFinishedOrder.append(jobId)
+        if recentFinishedOrder.count > Self.recentFinishedCapacity {
+            let evicted = recentFinishedOrder.removeFirst()
+            recentFinishedSet.remove(evicted)
+        }
     }
 
     private mutating func resetBurstFields() {
@@ -427,6 +446,7 @@ public struct EdgeJobFeedbackTracker: Sendable, Equatable {
         finishedJobIds.removeAll()
         burstStartedAtMs = nil
         runningPhaseStartedAtMs = nil
+        runningCapabilityId = "edge"
         worstOutcome = nil
         completedCount = 0
         pendingTerminalAtMs = nil
@@ -435,7 +455,7 @@ public struct EdgeJobFeedbackTracker: Sendable, Equatable {
 
     private mutating func publishRunningPill() {
         let count = max(1, burstJobIds.count)
-        let capId = latestCapabilityId.isEmpty ? "edge" : latestCapabilityId
+        let capId = runningCapabilityId.isEmpty ? "edge" : runningCapabilityId
         pill = EdgeJobFeedbackPillState(
             kind: .running,
             nodeName: burstNodeName,
@@ -451,9 +471,8 @@ public struct EdgeJobFeedbackTracker: Sendable, Equatable {
 
     private mutating func publishTerminalPill(outcome: WorstOutcome, nowMs: Int64) {
         let count = max(1, burstJobIds.count)
-        let capId = latestCapabilityId.isEmpty ? "edge" : latestCapabilityId
         switch outcome {
-        case .done(let durationMs):
+        case .done(let capId, let durationMs):
             pill = EdgeJobFeedbackPillState(
                 kind: .done,
                 nodeName: burstNodeName,
@@ -467,7 +486,7 @@ public struct EdgeJobFeedbackTracker: Sendable, Equatable {
             )
             dismissAtMs = nowMs + doneLingerMs
 
-        case .failed(let code, let durationMs):
+        case .failed(let capId, let code, let durationMs):
             pill = EdgeJobFeedbackPillState(
                 kind: .failed,
                 nodeName: burstNodeName,
@@ -481,7 +500,7 @@ public struct EdgeJobFeedbackTracker: Sendable, Equatable {
             )
             dismissAtMs = nowMs + alertLingerMs
 
-        case .blocked(let code, let durationMs):
+        case .blocked(let capId, let code, let durationMs):
             pill = EdgeJobFeedbackPillState(
                 kind: .blocked,
                 nodeName: burstNodeName,

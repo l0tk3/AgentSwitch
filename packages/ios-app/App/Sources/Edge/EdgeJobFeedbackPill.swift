@@ -78,7 +78,7 @@ struct EdgeJobFeedbackPill: View {
     }
 
     private func updateElapsed() {
-        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let nowMs = Int64(ProcessInfo.processInfo.systemUptime * 1_000.0)
         let deltaMs = max(0, nowMs - state.startedAtMs)
         elapsedTenths = Int(min(deltaMs, 3_600_000) / 100)
     }
@@ -210,14 +210,20 @@ struct EdgeJobFeedbackPill: View {
                     .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
                     .foregroundStyle(Theme.busy)
                     .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .layoutPriority(1)
                 if state.batchCount > 1 {
                     countBadge
+                        .fixedSize(horizontal: true, vertical: false)
+                        .layoutPriority(1)
                 }
                 Text(runningElapsedText)
                     .font(.system(size: 11, weight: .medium, design: .monospaced))
                     .monospacedDigit()
                     .foregroundStyle(Theme.secondaryInk)
                     .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .layoutPriority(1)
 
             case .done:
                 Text(state.nodeName)
@@ -229,8 +235,12 @@ struct EdgeJobFeedbackPill: View {
                     .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
                     .foregroundStyle(Theme.ink)
                     .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .layoutPriority(1)
                 if state.batchCount > 1 {
                     countBadge
+                        .fixedSize(horizontal: true, vertical: false)
+                        .layoutPriority(1)
                 }
                 if let ms = state.durationMs {
                     Text(EdgeJobFeedbackPillState.formatDuration(ms: ms))
@@ -238,29 +248,41 @@ struct EdgeJobFeedbackPill: View {
                         .monospacedDigit()
                         .foregroundStyle(Theme.done)
                         .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .layoutPriority(1)
                 }
                 chevronCue
+                    .fixedSize(horizontal: true, vertical: false)
 
             case .blocked, .failed:
                 Text(state.kind == .blocked ? "已拦截" : "调用失败")
                     .font(look.isClassic ? .caption.weight(.semibold) : .system(size: 11.5, weight: .semibold, design: .monospaced))
                     .foregroundStyle(Theme.failed)
                     .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .layoutPriority(1)
                 separatorDot
                 Text(state.capabilityLabel)
                     .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
                     .foregroundStyle(Theme.ink)
                     .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .layoutPriority(1)
                 if state.batchCount > 1 {
                     countBadge
+                        .fixedSize(horizontal: true, vertical: false)
+                        .layoutPriority(1)
                 }
                 if let tag = state.reasonTag {
                     Text(tag)
                         .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                         .foregroundStyle(Theme.failed)
                         .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .layoutPriority(1)
                 }
                 chevronCue
+                    .fixedSize(horizontal: true, vertical: false)
             }
         }
     }

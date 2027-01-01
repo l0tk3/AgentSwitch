@@ -139,10 +139,16 @@ final class EdgeCoordinator {
     /// Per-request opted-in active tunnel IDs (always defaults to false per request, zero carryover, #8010 §2.2, #8016 ①).
     @ObservationIgnored private var keepAwakeTunnelIds: Set<String> = []
     @ObservationIgnored private var backgroundTaskReleaser: EdgeTunnelOneShotRelease<UIBackgroundTaskIdentifier>?
+    private struct JobActivityQueueState: Sendable {
+        var events: [(gen: Int, event: EdgeJobActivityEvent)] = []
+        var drainScheduled = false
+    }
+
     @ObservationIgnored private var fullTeardownInFlightCount: Int = 0
     @ObservationIgnored private var tunnelNoticeTracker = EdgeTunnelNoticeTracker()
     @ObservationIgnored private var jobFeedbackTracker = EdgeJobFeedbackTracker()
     @ObservationIgnored private var jobFeedbackTimerTask: Task<Void, Never>?
+    @ObservationIgnored private let jobActivityQueue = OSAllocatedUnfairLock(initialState: JobActivityQueueState())
     @ObservationIgnored private var pendingPublicEgressUpdates: [Bool] = []
     @ObservationIgnored private var publicEgressSyncTask: Task<Void, Never>?
     @ObservationIgnored private var backgroundGraceActiveDeadlineMonoMs: Int64?
@@ -538,10 +544,7 @@ final class EdgeCoordinator {
                 }
             },
             onJobActivity: { [weak self] event in
-                Task { @MainActor [weak self] in
-                    guard let self, self.bindingGen == gen else { return }
-                    self.handleJobActivity(event)
-                }
+                self?.enqueueJobActivity(event, gen: gen)
             }
         )
         runtime = rt
@@ -1841,6 +1844,43 @@ final class EdgeCoordinator {
         observers = [lockedObs, unlockedObs]
     }
 
+    /// Enqueues redacted activity events synchronously in strict FIFO actor-emission order so independent
+    /// MainActor tasks can never reorder `.started` behind `.succeeded`/`.blocked` (#8367 ①).
+    nonisolated private func enqueueJobActivity(_ event: EdgeJobActivityEvent, gen: Int) {
+        let shouldSchedule = jobActivityQueue.withLock { state -> Bool in
+            state.events.append((gen: gen, event: event))
+            if state.drainScheduled { return false }
+            state.drainScheduled = true
+            return true
+        }
+        guard shouldSchedule else { return }
+        Task { @MainActor [weak self] in
+            self?.drainJobActivityQueue()
+        }
+    }
+
+    private func drainJobActivityQueue() {
+        while true {
+            let batch = jobActivityQueue.withLock { state -> [(gen: Int, event: EdgeJobActivityEvent)] in
+                if state.events.isEmpty {
+                    state.drainScheduled = false
+                    return []
+                }
+                let items = state.events
+                state.events.removeAll(keepingCapacity: true)
+                return items
+            }
+            if batch.isEmpty { break }
+            for item in batch where item.gen == bindingGen {
+                handleJobActivity(item.event)
+            }
+        }
+    }
+
+    private static func monotonicNowMs() -> Int64 {
+        Int64(ProcessInfo.processInfo.systemUptime * 1_000.0)
+    }
+
     /// User manually tapped or swiped the floating Edge feedback pill away.
     func dismissJobFeedbackPill() {
         jobFeedbackTimerTask?.cancel()
@@ -1850,6 +1890,9 @@ final class EdgeCoordinator {
     }
 
     private func clearJobFeedbackPill() {
+        jobActivityQueue.withLock { state in
+            state.events.removeAll()
+        }
         jobFeedbackTimerTask?.cancel()
         jobFeedbackTimerTask = nil
         jobFeedbackTracker.reset()
@@ -1857,10 +1900,24 @@ final class EdgeCoordinator {
     }
 
     private func handleJobActivity(_ event: EdgeJobActivityEvent) {
-        guard isForeground && isAppUnlocked && isDeviceUnlocked && isActiveNodeEnabled else {
+        guard isForeground,
+              isAppUnlocked,
+              isDeviceUnlocked,
+              isActiveNodeEnabled,
+              !snapshot.disabledByMac,
+              snapshot.pairingEpoch != nil else {
             return
         }
-        jobFeedbackPill = jobFeedbackTracker.ingest(event, nodeName: activeProfile?.name)
+        // Normalize event timestamp onto monotonic uptime so NTP/DST wall-clock jumps cannot stall or prematurely dismiss timers (#8367 ③).
+        let monotonicEvent = EdgeJobActivityEvent(
+            jobId: event.jobId,
+            capabilityId: event.capabilityId,
+            phase: event.phase,
+            durationMs: event.durationMs,
+            reasonCode: event.reasonCode,
+            timestampMs: Self.monotonicNowMs()
+        )
+        jobFeedbackPill = jobFeedbackTracker.ingest(monotonicEvent, nodeName: activeProfile?.name)
         scheduleJobFeedbackTimerIfNeeded()
     }
 
@@ -1868,15 +1925,16 @@ final class EdgeCoordinator {
         jobFeedbackTimerTask?.cancel()
         jobFeedbackTimerTask = nil
         guard let deadlineMs = jobFeedbackTracker.nextDeadlineMs else { return }
-        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
-        let delayMs = max(0, deadlineMs - nowMs)
+        let nowMs = Self.monotonicNowMs()
+        let maxBoundMs = EdgeJobFeedbackTracker.defaultAlertLingerMs + EdgeJobFeedbackTracker.defaultMinRunningDisplayMs
+        let delayMs = min(max(0, deadlineMs - nowMs), maxBoundMs)
         let gen = bindingGen
         jobFeedbackTimerTask = Task { @MainActor [weak self] in
             if delayMs > 0 {
                 try? await Task.sleep(for: .milliseconds(delayMs))
             }
             guard !Task.isCancelled, let self, self.bindingGen == gen else { return }
-            let tickNow = Int64(Date().timeIntervalSince1970 * 1000)
+            let tickNow = Self.monotonicNowMs()
             self.jobFeedbackPill = self.jobFeedbackTracker.tick(nowMs: max(tickNow, deadlineMs))
             self.scheduleJobFeedbackTimerIfNeeded()
         }
@@ -1990,6 +2048,7 @@ final class EdgeCoordinator {
         remoteLocalNodeFingerprint = primary.map { EdgeNodeAllowList.normalizeFingerprint($0.fingerprint) }
         remoteLocalApprovals = [sampleLocal]
 
+        let demoMono = Self.monotonicNowMs()
         if screen == "edgeapproval" {
             presentedApproval = sampleJob
         } else if screen == "edgelocalapproval" {
@@ -2002,7 +2061,7 @@ final class EdgeCoordinator {
                 capabilityLabel: "tcp_batch",
                 activeCount: 1,
                 batchCount: 1,
-                startedAtMs: now - 400,
+                startedAtMs: demoMono - 400,
                 durationMs: 400,
                 reasonTag: nil
             )
@@ -2014,7 +2073,7 @@ final class EdgeCoordinator {
                 capabilityLabel: "tcp_batch",
                 activeCount: 0,
                 batchCount: 1,
-                startedAtMs: now - 1_500,
+                startedAtMs: demoMono - 1_500,
                 durationMs: 380,
                 reasonTag: nil
             )
@@ -2026,7 +2085,7 @@ final class EdgeCoordinator {
                 capabilityLabel: "tcp_batch",
                 activeCount: 2,
                 batchCount: 2,
-                startedAtMs: now - 600,
+                startedAtMs: demoMono - 600,
                 durationMs: 600,
                 reasonTag: nil
             )
@@ -2038,7 +2097,7 @@ final class EdgeCoordinator {
                 capabilityLabel: "http",
                 activeCount: 0,
                 batchCount: 1,
-                startedAtMs: now - 300,
+                startedAtMs: demoMono - 300,
                 durationMs: 30,
                 reasonTag: "SSRF"
             )

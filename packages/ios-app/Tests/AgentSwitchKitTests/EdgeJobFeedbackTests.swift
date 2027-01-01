@@ -203,6 +203,62 @@ final class EdgeJobFeedbackTests: XCTestCase {
         XCTAssertEqual(tracker.nextDeadlineMs, 13_610)
     }
 
+    func testWorstOutcomePreservesOriginatingCapabilityAndDurationAcrossAllCompletionOrders() {
+        // Covers #8364 ①: A (http) blocked/failed first, followed by B (dns) succeeding OR canceling —
+        // final pill must attribute capability & duration strictly to A, never overwritten by B.
+        for aFirst in [true, false] {
+            for failure in [EdgeJobActivityEvent.Phase.blocked, .failed] {
+                for bTerminal in [EdgeJobActivityEvent.Phase.succeeded, .canceled] {
+                    if !aFirst && bTerminal == .canceled {
+                        // Also test B canceled first, then A blocked/failed
+                    }
+                    var t = EdgeJobFeedbackTracker()
+                    func ingest(_ id: String, _ phase: EdgeJobActivityEvent.Phase, _ ms: Int64) {
+                        let cap = id == "a" ? EdgeMobileCapabilities.httpId : EdgeMobileCapabilities.dnsId
+                        let dur: Int64? = phase == .started ? nil : (id == "a" ? 21 : 39)
+                        let code: EdgeErrorCode? = phase == .blocked ? .edgeSSRFBlocked : (phase == .failed ? .edgeInternalError : nil)
+                        t.ingest(
+                            EdgeJobActivityEvent(jobId: id, capabilityId: cap, phase: phase, durationMs: dur, reasonCode: code, timestampMs: ms),
+                            nodeName: "Mac"
+                        )
+                    }
+                    ingest("a", .started, 100)
+                    ingest("b", .started, 102)
+                    if aFirst {
+                        ingest("a", failure, 121)
+                        // While B is still running, running pill shows active capability `dns`
+                        XCTAssertEqual(t.pill?.kind, .running)
+                        XCTAssertEqual(t.pill?.capabilityLabel, "dns")
+                        ingest("b", bTerminal, 141)
+                    } else {
+                        ingest("b", bTerminal, 141)
+                        XCTAssertEqual(t.pill?.kind, .running)
+                        XCTAssertEqual(t.pill?.capabilityLabel, "http")
+                        ingest("a", failure, 150)
+                    }
+                    XCTAssertEqual(t.pill?.kind, failure == .blocked ? .blocked : .failed)
+                    XCTAssertEqual(t.pill?.batchCount, 2)
+                    XCTAssertEqual(t.pill?.durationMs, 21)
+                    XCTAssertEqual(t.pill?.capabilityId, EdgeMobileCapabilities.httpId)
+                    XCTAssertEqual(t.pill?.capabilityLabel, "http")
+                }
+            }
+        }
+
+        // Also test A (http) succeeds first, then B (dns) is canceled -> final `.done` attributes to A (http, 21ms).
+        var tDoneCancel = EdgeJobFeedbackTracker()
+        _ = tDoneCancel.ingest(EdgeJobActivityEvent(jobId: "a", capabilityId: EdgeMobileCapabilities.httpId, phase: .started, timestampMs: 1_000), nodeName: "Mac")
+        _ = tDoneCancel.ingest(EdgeJobActivityEvent(jobId: "b", capabilityId: EdgeMobileCapabilities.dnsId, phase: .started, timestampMs: 1_010), nodeName: "Mac")
+        _ = tDoneCancel.ingest(EdgeJobActivityEvent(jobId: "a", capabilityId: EdgeMobileCapabilities.httpId, phase: .succeeded, durationMs: 21, timestampMs: 1_021), nodeName: "Mac")
+        XCTAssertEqual(tDoneCancel.pill?.kind, .running)
+        XCTAssertEqual(tDoneCancel.pill?.capabilityLabel, "dns")
+        _ = tDoneCancel.ingest(EdgeJobActivityEvent(jobId: "b", capabilityId: EdgeMobileCapabilities.dnsId, phase: .canceled, durationMs: 1_500, timestampMs: 2_510), nodeName: "Mac")
+        XCTAssertEqual(tDoneCancel.pill?.kind, .done)
+        XCTAssertEqual(tDoneCancel.pill?.capabilityId, EdgeMobileCapabilities.httpId)
+        XCTAssertEqual(tDoneCancel.pill?.capabilityLabel, "http")
+        XCTAssertEqual(tDoneCancel.pill?.durationMs, 21)
+    }
+
     // MARK: - 4. Canceled, Dismiss, Reset & Redaction boundaries
 
     func testSoleCanceledJobDismissesSilentlyWithoutFalseDoneOrError() {
@@ -258,15 +314,116 @@ final class EdgeJobFeedbackTests: XCTestCase {
         XCTAssertEqual(nextJob?.batchCount, 1)
     }
 
+    func testOutOfOrderLateStartedNeverResurrectsFinishedJob() {
+        // Covers #8367 ①: `.succeeded` / `.blocked` / `.canceled` arriving before a late `.started`
+        // must NEVER stick the tracker in `.running` with `nextDeadlineMs == nil`.
+        for terminalPhase in [EdgeJobActivityEvent.Phase.succeeded, .blocked, .failed, .canceled] {
+            var t = EdgeJobFeedbackTracker()
+            _ = t.ingest(
+                EdgeJobActivityEvent(
+                    jobId: "ooo-1",
+                    capabilityId: EdgeMobileCapabilities.pathId,
+                    phase: terminalPhase,
+                    durationMs: 18,
+                    reasonCode: terminalPhase == .blocked ? .edgeSSRFBlocked : nil,
+                    timestampMs: 1_000
+                ),
+                nodeName: "Mac mini"
+            )
+            let beforeLateStart = t.pill
+            let deadlineBefore = t.nextDeadlineMs
+
+            // Late `.started` while lingering (or after silent cancel) must be ignored
+            let afterLateStart = t.ingest(
+                EdgeJobActivityEvent(jobId: "ooo-1", capabilityId: EdgeMobileCapabilities.pathId, phase: .started, timestampMs: 1_020),
+                nodeName: "Mac mini"
+            )
+            XCTAssertEqual(afterLateStart, beforeLateStart)
+            XCTAssertEqual(t.nextDeadlineMs, deadlineBefore)
+            XCTAssertNotEqual(t.pill?.kind, .running)
+
+            // Even after full fade-out, a very late `.started` for `ooo-1` stays ignored via recent-finished set
+            if let dl = t.nextDeadlineMs {
+                XCTAssertNil(t.tick(nowMs: dl))
+            }
+            XCTAssertNil(t.ingest(
+                EdgeJobActivityEvent(jobId: "ooo-1", capabilityId: EdgeMobileCapabilities.pathId, phase: .started, timestampMs: 10_000),
+                nodeName: "Mac mini"
+            ))
+            XCTAssertNil(t.nextDeadlineMs)
+        }
+    }
+
+    func testNewJobDuringBlockedOrFailedLingerStartsFreshBurstWithoutContamination() {
+        // Covers #8367 ②: `http` SSRF block lingers red; a new `path` job starting during that 3.5s window
+        // starts a fresh burst (`batchCount = 1`) and completes cleanly as `.done · path` instead of inheriting `blocked · SSRF`.
+        var t = EdgeJobFeedbackTracker()
+        let blocked = t.ingest(
+            EdgeJobActivityEvent(
+                jobId: "blk-old",
+                capabilityId: EdgeMobileCapabilities.httpId,
+                phase: .blocked,
+                durationMs: 25,
+                reasonCode: .edgeSSRFBlocked,
+                timestampMs: 1_000
+            ),
+            nodeName: "Mac mini"
+        )
+        XCTAssertEqual(blocked?.kind, .blocked)
+        XCTAssertEqual(blocked?.capabilityLabel, "http")
+
+        // New healthy job starts during red linger at t = 1500
+        let freshStart = t.ingest(
+            EdgeJobActivityEvent(jobId: "ok-new", capabilityId: EdgeMobileCapabilities.pathId, phase: .started, timestampMs: 1_500),
+            nodeName: "Mac mini"
+        )
+        XCTAssertEqual(freshStart?.kind, .running)
+        XCTAssertEqual(freshStart?.batchCount, 1)
+        XCTAssertEqual(freshStart?.capabilityLabel, "path")
+
+        // Completes at t = 2800 (> 1.2s floor) -> cleanly green `.done · path · ×1`, zero SSRF bleed
+        let freshDone = t.ingest(
+            EdgeJobActivityEvent(jobId: "ok-new", capabilityId: EdgeMobileCapabilities.pathId, phase: .succeeded, durationMs: 1_300, timestampMs: 2_800),
+            nodeName: "Mac mini"
+        )
+        XCTAssertEqual(freshDone?.kind, .done)
+        XCTAssertEqual(freshDone?.batchCount, 1)
+        XCTAssertEqual(freshDone?.capabilityLabel, "path")
+        XCTAssertEqual(freshDone?.durationMs, 1_300)
+        XCTAssertNil(freshDone?.reasonTag)
+    }
+
     func testRedactionSanitizesNodeNamesCapabilitiesAndDurations() {
         XCTAssertEqual(EdgeJobActivityEvent.sanitizeNodeName(nil), "Mac")
         XCTAssertEqual(EdgeJobActivityEvent.sanitizeNodeName("   \n\t "), "Mac")
         XCTAssertEqual(EdgeJobActivityEvent.sanitizeNodeName("Mac\nMini\r\t"), "MacMini")
         XCTAssertEqual(EdgeJobActivityEvent.sanitizeNodeName(String(repeating: "A", count: 40)).count, 20)
 
-        XCTAssertEqual(EdgeJobActivityEvent.shortCapabilityLabel("mobile.net.tcp_batch"), "tcp_batch")
-        XCTAssertEqual(EdgeJobActivityEvent.shortCapabilityLabel("mobile.net.path?secret=123&token=abc"), "pathsecret123tokenabc")
+        XCTAssertEqual(EdgeJobActivityEvent.sanitizeCapabilityId(EdgeMobileCapabilities.pathId), EdgeMobileCapabilities.pathId)
+        XCTAssertEqual(EdgeJobActivityEvent.shortCapabilityLabel(EdgeMobileCapabilities.pathId), "path")
+        XCTAssertEqual(EdgeJobActivityEvent.shortCapabilityLabel(EdgeMobileCapabilities.tcpBatchId), "tcp_batch")
+        XCTAssertEqual(EdgeJobActivityEvent.shortCapabilityLabel(EdgeMobileCapabilities.tcpId), "tcp")
+        XCTAssertEqual(EdgeJobActivityEvent.shortCapabilityLabel(EdgeMobileCapabilities.dnsId), "dns")
+        XCTAssertEqual(EdgeJobActivityEvent.shortCapabilityLabel(EdgeMobileCapabilities.udpId), "udp")
+        XCTAssertEqual(EdgeJobActivityEvent.shortCapabilityLabel(EdgeMobileCapabilities.diagId), "diag")
+        XCTAssertEqual(EdgeJobActivityEvent.shortCapabilityLabel(EdgeMobileCapabilities.httpId), "http")
+
+        // Strict fixed allowlist (#8364 ②): unknown IDs or query-tainted strings MUST fall back to `"edge"` without echoing values.
+        let tainted = "mobile.net.path?secret=123&token=MARK8360"
+        XCTAssertEqual(EdgeJobActivityEvent.sanitizeCapabilityId(tainted), "edge")
+        XCTAssertEqual(EdgeJobActivityEvent.shortCapabilityLabel(tainted), "edge")
+        XCTAssertEqual(EdgeJobActivityEvent.shortCapabilityLabel("custom.untrusted.op"), "edge")
         XCTAssertEqual(EdgeJobActivityEvent.shortCapabilityLabel("///"), "edge")
+
+        var tracker = EdgeJobFeedbackTracker()
+        let p = tracker.ingest(
+            EdgeJobActivityEvent(jobId: "t1", capabilityId: tainted, phase: .started, timestampMs: 10),
+            nodeName: "Mac"
+        )
+        XCTAssertEqual(p?.capabilityId, "edge")
+        XCTAssertEqual(p?.capabilityLabel, "edge")
+        XCTAssertFalse(p?.capabilityId.contains("MARK8360") ?? true)
+        XCTAssertFalse(p?.capabilityLabel.contains("MARK8360") ?? true)
 
         XCTAssertEqual(EdgeJobFeedbackPillState.formatDuration(ms: -5), "0ms")
         XCTAssertEqual(EdgeJobFeedbackPillState.formatDuration(ms: 14), "14ms")

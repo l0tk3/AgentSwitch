@@ -2400,6 +2400,14 @@ public actor EdgeRuntime {
         nextState.inflightLeaseRequests.removeValue(forKey: job.jobId)
         try commit(nextState)
         emitSnapshot()
+
+        // §1.3: hard-reject any credentialed execution on raw L4 / DNS capabilities
+        if EdgeMobileCapabilities.isRawL4NoCredentialOnly(job.capabilityId),
+           job.resolvedCredentialRef != "none" || saved.snapshot.credentialRef != "none" {
+            throw EdgeFailure(.edgeDenied, localDetail: "credentials are forbidden for \(job.capabilityId)")
+        }
+
+        // Emit `.started` strictly AFTER §1.3 pre-task throw guards so synchronous rejections never leave an orphan running pill (#8367 ③).
         jobCapabilityById[job.jobId] = job.capabilityId
         jobStartedAtById[job.jobId] = activeRec.startedAtMs
         onJobActivity?(EdgeJobActivityEvent(
@@ -2410,12 +2418,6 @@ public actor EdgeRuntime {
             reasonCode: nil,
             timestampMs: activeRec.startedAtMs
         ))
-
-        // §1.3: hard-reject any credentialed execution on raw L4 / DNS capabilities
-        if EdgeMobileCapabilities.isRawL4NoCredentialOnly(job.capabilityId),
-           job.resolvedCredentialRef != "none" || saved.snapshot.credentialRef != "none" {
-            throw EdgeFailure(.edgeDenied, localDetail: "credentials are forbidden for \(job.capabilityId)")
-        }
 
         if EdgeMobileCapabilities.requiresNetworkBinding(capabilityId: job.capabilityId, targetOrigin: saved.snapshot.targetOrigin) {
             runningNetworkJobIds.insert(job.jobId)
