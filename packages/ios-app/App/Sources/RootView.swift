@@ -8,6 +8,7 @@ import SwiftUI
 struct RootView: View {
     @Environment(AppModel.self) private var model
     @Environment(AppLock.self) private var lock
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         // Only web links open from model output (Markdown.inline also drops other schemes): an agentswitch:// link
@@ -56,6 +57,27 @@ struct RootView: View {
             Group {
                 if model.isPaired {
                     MainTabs()
+                        .overlay(alignment: .top) {
+                            if let pill = edge.jobFeedbackPill {
+                                let hasTopBanner = !edge.tunnelSnapshot.activeTunnels.isEmpty || edge.tunnelNotice != nil
+                                EdgeJobFeedbackPill(
+                                    state: pill,
+                                    onTap: {
+                                        model.filesShown = false
+                                        model.tab = .settings
+                                        model.openEdgeToolsRequest += 1
+                                        edge.dismissJobFeedbackPill()
+                                    },
+                                    onDismiss: {
+                                        edge.dismissJobFeedbackPill()
+                                    }
+                                )
+                                .padding(.horizontal, Theme.Space.l)
+                                .padding(.top, hasTopBanner ? 10 : 50)
+                                .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
+                            }
+                        }
+                        .animation(reduceMotion ? .easeInOut(duration: 0.18) : .spring(response: 0.32, dampingFraction: 0.86), value: edge.jobFeedbackPill)
                 } else {
                     OnboardingView()
                 }

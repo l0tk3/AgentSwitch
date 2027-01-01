@@ -57,6 +57,7 @@ struct SettingsView: View {
     @State private var confirmForget = false
     @State private var addingMac = false
     @State private var customPaletteTarget: CustomPaletteTarget?
+    @State private var handledEdgeToolsRequest = 0
     @State private var path: [SettingsRoute] = SettingsView.initialPath
     /// Clash status on this Mac; read again when coming back from the Clash page.
     @State private var clash: ClashView?
@@ -100,19 +101,18 @@ struct SettingsView: View {
                 CustomPaletteSheet(initialDark: target.dark).followsLook()
             }
             .onChange(of: model.openEdgeToolsRequest) { _, _ in
-                if path.last != .edgeTools {
-                    path.append(.edgeTools)
-                }
+                consumeEdgeToolsRequestIfNeeded()
             }
-            #if DEBUG
             .onAppear {
+                consumeEdgeToolsRequestIfNeeded()
+                #if DEBUG
                 if customPaletteTarget == nil {
                     let screen = UserDefaults.standard.string(forKey: "uiDemoScreen")
                     if screen == "customlight" { customPaletteTarget = CustomPaletteTarget(dark: false) }
                     else if screen == "customdark" { customPaletteTarget = CustomPaletteTarget(dark: true) }
                 }
+                #endif
             }
-            #endif
             .task(id: Shown(ticket: model.rooms.turn.ticket, connected: connected)) { await loadClash(); await loadRoomSettings() }
             .refreshable { await loadClash(); await loadRoomSettings() }
             // Back from Clash: what it changed is on its row.
@@ -238,6 +238,14 @@ struct SettingsView: View {
     }
 
     private struct Shown: Hashable { let ticket: Int; let connected: Bool }
+
+    private func consumeEdgeToolsRequestIfNeeded() {
+        guard model.openEdgeToolsRequest > handledEdgeToolsRequest else { return }
+        handledEdgeToolsRequest = model.openEdgeToolsRequest
+        if path.last != .edgeTools {
+            path.append(.edgeTools)
+        }
+    }
 
     private func loadClash() async {
         guard let call = model.macCall else {

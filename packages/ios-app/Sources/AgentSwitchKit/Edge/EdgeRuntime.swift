@@ -86,6 +86,7 @@ public actor EdgeRuntime {
     private let onSnapshot: (@Sendable (EdgeRuntimeSnapshot) -> Void)?
     private let onLocalNetworkPolicyDenied: (@Sendable () -> Void)?
     private let onTunnelEvent: (@Sendable (_ eventType: String, _ payload: Data, _ pairingEpoch: String) -> Void)?
+    private let onJobActivity: (@Sendable (EdgeJobActivityEvent) -> Void)?
 
     private var gate: EdgeExecutionGate
     private var localNetwork: EdgeLocalNetworkAvailability
@@ -115,6 +116,9 @@ public actor EdgeRuntime {
     private var runningTasks: [String: Task<Void, Never>] = [:]
     private var runningNetworkJobIds: Set<String> = []
     private var runningTcpBatchJobIds: Set<String> = []
+    /// Strictly in-memory capability & start timestamps for emitting redacted foreground feedback events (`#8337`, `#8342`).
+    private var jobCapabilityById: [String: String] = [:]
+    private var jobStartedAtById: [String: Int64] = [:]
     private var inFlightSubmitJobIds: Set<String> = []
     /// Monotonic counter incremented whenever `gate.canAcceptNewJob` closes (lock/background/disable),
     /// ensuring an in-flight approval/claim or worker suspended across a lock→unlock / bg→fg cycle cannot resume execution (`#7422 ①`, `#7881`).
@@ -240,6 +244,8 @@ public actor EdgeRuntime {
         runningTasks.removeAll()
         runningNetworkJobIds.removeAll()
         runningTcpBatchJobIds.removeAll()
+        jobCapabilityById.removeAll()
+        jobStartedAtById.removeAll()
         autoApprovedJobIds.removeAll()
         sentJobIds.removeAll()
         cancelAllAutoApproveTasks(clearAttempted: true)
@@ -307,7 +313,8 @@ public actor EdgeRuntime {
         onVerifyPairingEpoch: (@Sendable (String) -> Bool)? = nil,
         onSnapshot: (@Sendable (EdgeRuntimeSnapshot) -> Void)? = nil,
         onLocalNetworkPolicyDenied: (@Sendable () -> Void)? = nil,
-        onTunnelEvent: (@Sendable (_ eventType: String, _ payload: Data, _ pairingEpoch: String) -> Void)? = nil
+        onTunnelEvent: (@Sendable (_ eventType: String, _ payload: Data, _ pairingEpoch: String) -> Void)? = nil,
+        onJobActivity: (@Sendable (EdgeJobActivityEvent) -> Void)? = nil
     ) {
         self.nodeFingerprint = nodeFingerprint.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         self.deviceId = deviceId
@@ -326,6 +333,7 @@ public actor EdgeRuntime {
         self.onSnapshot = onSnapshot
         self.onLocalNetworkPolicyDenied = onLocalNetworkPolicyDenied
         self.onTunnelEvent = onTunnelEvent
+        self.onJobActivity = onJobActivity
     }
 
     /// Synchronous immediate invalidation callable from any thread (e.g. `AppModel.forget()`),
@@ -349,6 +357,8 @@ public actor EdgeRuntime {
         runningTasks.removeAll()
         runningNetworkJobIds.removeAll()
         runningTcpBatchJobIds.removeAll()
+        jobCapabilityById.removeAll()
+        jobStartedAtById.removeAll()
     }
 
     public var currentSnapshot: EdgeRuntimeSnapshot {
@@ -1367,6 +1377,15 @@ public actor EdgeRuntime {
             dirtyStateNeedsPersist = true
         }
         emitSnapshot()
+        let code = EdgeErrorCode(rawValue: wireErrorCode)
+        onJobActivity?(EdgeJobActivityEvent(
+            jobId: job.jobId,
+            capabilityId: current.capabilityId,
+            phase: EdgeJobActivityEvent.classifyError(code),
+            durationMs: nil,
+            reasonCode: code,
+            timestampMs: nowMs()
+        ))
     }
 
     private func claimEligibleQueuedJobs() async {
@@ -2381,6 +2400,16 @@ public actor EdgeRuntime {
         nextState.inflightLeaseRequests.removeValue(forKey: job.jobId)
         try commit(nextState)
         emitSnapshot()
+        jobCapabilityById[job.jobId] = job.capabilityId
+        jobStartedAtById[job.jobId] = activeRec.startedAtMs
+        onJobActivity?(EdgeJobActivityEvent(
+            jobId: job.jobId,
+            capabilityId: job.capabilityId,
+            phase: .started,
+            durationMs: nil,
+            reasonCode: nil,
+            timestampMs: activeRec.startedAtMs
+        ))
 
         // §1.3: hard-reject any credentialed execution on raw L4 / DNS capabilities
         if EdgeMobileCapabilities.isRawL4NoCredentialOnly(job.capabilityId),
@@ -2759,6 +2788,12 @@ public actor EdgeRuntime {
             }
         }
 
+        let recordedAt = nowMs()
+        let activityCapabilityId = jobCapabilityById.removeValue(forKey: jobId)
+            ?? state.pendingJobs[jobId]?.capabilityId
+        let activityStartedAt = jobStartedAtById.removeValue(forKey: jobId)
+            ?? state.activeJobs[jobId]?.startedAtMs
+
         let record = EdgePendingResultRecord(
             jobId: jobId,
             dispatchEpoch: dispatchEpoch,
@@ -2766,7 +2801,7 @@ public actor EdgeRuntime {
             result: finalResult,
             errorCode: finalErrorCode,
             targetReachable: targetReachable,
-            recordedAtMs: nowMs()
+            recordedAtMs: recordedAt
         )
         var nextState = state
         nextState.activeJobs.removeValue(forKey: jobId)
@@ -2779,6 +2814,23 @@ public actor EdgeRuntime {
             dirtyStateNeedsPersist = true
         }
         emitSnapshot()
+        if let capId = activityCapabilityId {
+            let phase: EdgeJobActivityEvent.Phase
+            switch finalState {
+            case .succeeded: phase = .succeeded
+            case .canceled: phase = .canceled
+            default: phase = EdgeJobActivityEvent.classifyError(finalErrorCode)
+            }
+            let elapsed = activityStartedAt.map { max(0, recordedAt - $0) }
+            onJobActivity?(EdgeJobActivityEvent(
+                jobId: jobId,
+                capabilityId: capId,
+                phase: phase,
+                durationMs: elapsed,
+                reasonCode: finalState == .succeeded || finalState == .canceled ? nil : finalErrorCode,
+                timestampMs: recordedAt
+            ))
+        }
         await flushPendingResults()
     }
 

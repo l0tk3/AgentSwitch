@@ -39,6 +39,9 @@ final class EdgeCoordinator {
     /// Pending mobile approval currently presented as a foreground sheet.
     var presentedApproval: EdgePendingJob?
 
+    /// Pure in-memory floating feedback pill state for active & recently finished Edge jobs (Plan A, `#8337`, `#8342`).
+    private(set) var jobFeedbackPill: EdgeJobFeedbackPillState?
+
     // MARK: - Strictly In-Memory Reverse Jump-Host Tunnel State (Edge v1b, Rev 5)
 
     private(set) var tunnelSnapshot = EdgeTunnelSnapshot()
@@ -138,6 +141,8 @@ final class EdgeCoordinator {
     @ObservationIgnored private var backgroundTaskReleaser: EdgeTunnelOneShotRelease<UIBackgroundTaskIdentifier>?
     @ObservationIgnored private var fullTeardownInFlightCount: Int = 0
     @ObservationIgnored private var tunnelNoticeTracker = EdgeTunnelNoticeTracker()
+    @ObservationIgnored private var jobFeedbackTracker = EdgeJobFeedbackTracker()
+    @ObservationIgnored private var jobFeedbackTimerTask: Task<Void, Never>?
     @ObservationIgnored private var pendingPublicEgressUpdates: [Bool] = []
     @ObservationIgnored private var publicEgressSyncTask: Task<Void, Never>?
     @ObservationIgnored private var backgroundGraceActiveDeadlineMonoMs: Int64?
@@ -263,6 +268,7 @@ final class EdgeCoordinator {
                 tunnelSnapshot = EdgeTunnelSnapshot()
                 presentedTunnelApproval = nil
                 presentedApproval = nil
+                clearJobFeedbackPill()
             }
             return
         }
@@ -278,6 +284,7 @@ final class EdgeCoordinator {
             boundFingerprint = nil
             boundDeviceId = nil
             snapshot = EdgeRuntimeSnapshot()
+            clearJobFeedbackPill()
         }
         syncGate()
     }
@@ -529,6 +536,12 @@ final class EdgeCoordinator {
                     await tm.updatePairingEpoch(verifiedPairingEpoch)
                     await tm.handleSSEEvent(eventType: eventType, payload: payload)
                 }
+            },
+            onJobActivity: { [weak self] event in
+                Task { @MainActor [weak self] in
+                    guard let self, self.bindingGen == gen else { return }
+                    self.handleJobActivity(event)
+                }
             }
         )
         runtime = rt
@@ -558,6 +571,7 @@ final class EdgeCoordinator {
             probingCertJobId = nil
             remoteLocalPollTask?.cancel()
             remoteLocalPollTask = nil
+            clearJobFeedbackPill()
         } else {
             if isActiveNodeEnabled, let rt = runtime, streamTask == nil {
                 startStreamLoop(runtime: rt, gen: bindingGen)
@@ -1502,6 +1516,7 @@ final class EdgeCoordinator {
         publicEgressSyncTask = nil
         pendingPublicEgressUpdates.removeAll()
         tunnelNoticeTracker.reset()
+        clearJobFeedbackPill()
         tunnelSnapshot = EdgeTunnelSnapshot()
         presentedTunnelApproval = nil
         busyTunnelId = nil
@@ -1551,6 +1566,9 @@ final class EdgeCoordinator {
         }
         if runtimeUnavailable {
             presentedTunnelApproval = nil
+        }
+        if next.disabledByMac || next.pairingEpoch == nil {
+            clearJobFeedbackPill()
         }
         if let shown = presentedApproval,
            (runtimeUnavailable || next.pairingEpoch != shown.pairingEpoch || !next.pendingApprovals.contains(where: { $0.jobId == shown.jobId })) {
@@ -1789,6 +1807,7 @@ final class EdgeCoordinator {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.isDeviceUnlocked = false
+                self.clearJobFeedbackPill()
                 self.keepAwakeTunnelIds.removeAll()
                 self.reconcileIdleTimer()
                 self.probeGen += 1
@@ -1822,9 +1841,50 @@ final class EdgeCoordinator {
         observers = [lockedObs, unlockedObs]
     }
 
+    /// User manually tapped or swiped the floating Edge feedback pill away.
+    func dismissJobFeedbackPill() {
+        jobFeedbackTimerTask?.cancel()
+        jobFeedbackTimerTask = nil
+        jobFeedbackTracker.dismiss()
+        jobFeedbackPill = nil
+    }
+
+    private func clearJobFeedbackPill() {
+        jobFeedbackTimerTask?.cancel()
+        jobFeedbackTimerTask = nil
+        jobFeedbackTracker.reset()
+        jobFeedbackPill = nil
+    }
+
+    private func handleJobActivity(_ event: EdgeJobActivityEvent) {
+        guard isForeground && isAppUnlocked && isDeviceUnlocked && isActiveNodeEnabled else {
+            return
+        }
+        jobFeedbackPill = jobFeedbackTracker.ingest(event, nodeName: activeProfile?.name)
+        scheduleJobFeedbackTimerIfNeeded()
+    }
+
+    private func scheduleJobFeedbackTimerIfNeeded() {
+        jobFeedbackTimerTask?.cancel()
+        jobFeedbackTimerTask = nil
+        guard let deadlineMs = jobFeedbackTracker.nextDeadlineMs else { return }
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let delayMs = max(0, deadlineMs - nowMs)
+        let gen = bindingGen
+        jobFeedbackTimerTask = Task { @MainActor [weak self] in
+            if delayMs > 0 {
+                try? await Task.sleep(for: .milliseconds(delayMs))
+            }
+            guard !Task.isCancelled, let self, self.bindingGen == gen else { return }
+            let tickNow = Int64(Date().timeIntervalSince1970 * 1000)
+            self.jobFeedbackPill = self.jobFeedbackTracker.tick(nowMs: max(tickNow, deadlineMs))
+            self.scheduleJobFeedbackTimerIfNeeded()
+        }
+    }
+
     #if DEBUG
     /// Populates realistic sample per-node allow-list + remote Mac local approval + mobile approval state
-    /// for `-uiDemoScreen edgesettings|edgeapproval|edgelocalapproval`.
+    /// for `-uiDemoScreen edgesettings|edgeapproval|edgelocalapproval|edgepill*`.
     func loadDemo(screen: String, servers: [ServerProfile] = [], active: ServerProfile? = nil) {
         isDemoMode = true
         isForeground = true
@@ -1934,6 +1994,77 @@ final class EdgeCoordinator {
             presentedApproval = sampleJob
         } else if screen == "edgelocalapproval" {
             presentedRemoteLocalApproval = sampleLocal
+        } else if screen == "edgepill" {
+            jobFeedbackPill = EdgeJobFeedbackPillState(
+                kind: .running,
+                nodeName: primary?.name ?? "Mac mini",
+                capabilityId: EdgeMobileCapabilities.tcpBatchId,
+                capabilityLabel: "tcp_batch",
+                activeCount: 1,
+                batchCount: 1,
+                startedAtMs: now - 400,
+                durationMs: 400,
+                reasonTag: nil
+            )
+        } else if screen == "edgepilldone" {
+            jobFeedbackPill = EdgeJobFeedbackPillState(
+                kind: .done,
+                nodeName: primary?.name ?? "Mac mini",
+                capabilityId: EdgeMobileCapabilities.tcpBatchId,
+                capabilityLabel: "tcp_batch",
+                activeCount: 0,
+                batchCount: 1,
+                startedAtMs: now - 1_500,
+                durationMs: 380,
+                reasonTag: nil
+            )
+        } else if screen == "edgepillmulti" {
+            jobFeedbackPill = EdgeJobFeedbackPillState(
+                kind: .running,
+                nodeName: primary?.name ?? "Mac mini",
+                capabilityId: EdgeMobileCapabilities.tcpBatchId,
+                capabilityLabel: "tcp_batch",
+                activeCount: 2,
+                batchCount: 2,
+                startedAtMs: now - 600,
+                durationMs: 600,
+                reasonTag: nil
+            )
+        } else if screen == "edgepillblocked" || screen == "edgepilltunnel" {
+            jobFeedbackPill = EdgeJobFeedbackPillState(
+                kind: .blocked,
+                nodeName: primary?.name ?? "Mac mini",
+                capabilityId: EdgeMobileCapabilities.httpId,
+                capabilityLabel: "http",
+                activeCount: 0,
+                batchCount: 1,
+                startedAtMs: now - 300,
+                durationMs: 30,
+                reasonTag: "SSRF"
+            )
+            if screen == "edgepilltunnel" {
+                tunnelSnapshot = EdgeTunnelSnapshot(
+                    activeTunnels: [
+                        EdgeTunnelSummary(
+                            tunnelId: "tun_demo_01",
+                            state: .active,
+                            requesterName: primary?.name ?? "Mac mini",
+                            requesterLabel: "@agentswitch-dev-agy",
+                            allowedSubnet: "192.168.31.0/24",
+                            egressMode: .lanOnly,
+                            pairingEpoch: "pe-7b4d92a1",
+                            networkEpoch: "net-a94f10bc3e21",
+                            ttlSec: 180,
+                            idleTimeoutSec: 90,
+                            expiresAtWallMs: now + 180_000,
+                            activeStreams: 2,
+                            bytesIn: 4_096,
+                            bytesOut: 2_048,
+                            dnsServer: nil
+                        ),
+                    ]
+                )
+            }
         }
     }
     #endif

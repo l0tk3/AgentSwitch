@@ -1,0 +1,503 @@
+import Foundation
+
+/// Strictly privacy-minimized, in-memory lifecycle event emitted by `EdgeRuntime` for foreground UI feedback (`#8337`, `#8342`).
+/// Contains ONLY internal `jobId`, safe fixed `capabilityId`, outcome `phase`, `durationMs`, and fixed `EdgeErrorCode`.
+/// Never carries URLs, query parameters, IP addresses, credentials, or response payloads.
+public struct EdgeJobActivityEvent: Sendable, Equatable {
+    public enum Phase: String, Sendable, Equatable {
+        case started
+        case succeeded
+        case blocked
+        case failed
+        case canceled
+    }
+
+    public let jobId: String
+    public let capabilityId: String
+    public let phase: Phase
+    public let durationMs: Int64?
+    public let reasonCode: EdgeErrorCode?
+    public let timestampMs: Int64
+
+    public init(
+        jobId: String,
+        capabilityId: String,
+        phase: Phase,
+        durationMs: Int64? = nil,
+        reasonCode: EdgeErrorCode? = nil,
+        timestampMs: Int64
+    ) {
+        self.jobId = jobId
+        self.capabilityId = capabilityId
+        self.phase = phase
+        self.durationMs = durationMs.map { max(0, min($0, 3_600_000)) }
+        self.reasonCode = reasonCode
+        self.timestampMs = timestampMs
+    }
+
+    /// Classifies an `EdgeErrorCode` into `.blocked` (security/policy/permission refusal) vs `.failed`.
+    public static func classifyError(_ code: EdgeErrorCode?) -> Phase {
+        switch code {
+        case .edgeSSRFBlocked, .edgeRedirectBlocked, .edgeDenied, .edgeForbidden,
+             .edgePermissionDenied, .edgeWithheld, .edgeVpnLockdown, .edgeWifiUnavailable,
+             .edgeDisabled:
+            return .blocked
+        default:
+            return .failed
+        }
+    }
+
+    /// Fixed short display tag derived strictly from `EdgeErrorCode` (never arbitrary free-form error text).
+    public static func shortReasonTag(_ code: EdgeErrorCode?) -> String? {
+        switch code {
+        case .edgeSSRFBlocked: return "SSRF"
+        case .edgeRedirectBlocked: return "Redirect"
+        case .edgePermissionDenied: return "权限未开"
+        case .edgeDenied, .edgeForbidden: return "策略拦截"
+        case .edgeWithheld: return "结果超限"
+        case .edgeVpnLockdown: return "VPN 限制"
+        case .edgeWifiUnavailable: return "无 Wi-Fi"
+        case .edgeDisabled: return "已停用"
+        case .edgeExpired: return "超时"
+        default: return nil
+        }
+    }
+
+    /// Sanitizes a capability identifier to safe ASCII identifier characters (max 48 chars).
+    public static func sanitizeCapabilityId(_ raw: String) -> String {
+        let filtered = raw.unicodeScalars.filter { scalar in
+            let v = scalar.value
+            return (v >= 0x30 && v <= 0x39) // 0-9
+                || (v >= 0x41 && v <= 0x5A) // A-Z
+                || (v >= 0x61 && v <= 0x7A) // a-z
+                || v == 0x2E // .
+                || v == 0x5F // _
+                || v == 0x2D // -
+        }
+        let clean = String(String.UnicodeScalarView(filtered)).prefix(48)
+        return clean.isEmpty ? "edge" : String(clean)
+    }
+
+    /// Compact display label for the floating pill (e.g. `"mobile.net.tcp_batch"` -> `"tcp_batch"`).
+    public static func shortCapabilityLabel(_ raw: String) -> String {
+        let clean = sanitizeCapabilityId(raw)
+        let stripped: Substring
+        if clean.hasPrefix("mobile.net.") {
+            stripped = clean.dropFirst("mobile.net.".count)
+        } else if clean.hasPrefix("mobile.") {
+            stripped = clean.dropFirst("mobile.".count)
+        } else {
+            stripped = clean[...]
+        }
+        let bounded = stripped.prefix(24)
+        return bounded.isEmpty ? "edge" : String(bounded)
+    }
+
+    /// Sanitizes a node display name for single-line pill rendering (strips control chars, caps length).
+    public static func sanitizeNodeName(_ raw: String?) -> String {
+        guard let raw else { return "Mac" }
+        let scalars = raw.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) }
+        let trimmed = String(String.UnicodeScalarView(scalars)).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "Mac" }
+        if trimmed.count <= 20 { return trimmed }
+        return String(trimmed.prefix(19)) + "…"
+    }
+}
+
+/// Strictly redacted, pure in-memory view model for the Plan A floating Edge feedback pill (`#8337`, `#8342`).
+public struct EdgeJobFeedbackPillState: Equatable, Sendable {
+    public enum Kind: Equatable, Sendable {
+        case running
+        case done
+        case blocked
+        case failed
+    }
+
+    public let kind: Kind
+    public let nodeName: String
+    public let capabilityId: String
+    public let capabilityLabel: String
+    public let activeCount: Int
+    public let batchCount: Int
+    public let startedAtMs: Int64
+    public let durationMs: Int64?
+    public let reasonTag: String?
+
+    public init(
+        kind: Kind,
+        nodeName: String,
+        capabilityId: String,
+        capabilityLabel: String,
+        activeCount: Int,
+        batchCount: Int,
+        startedAtMs: Int64,
+        durationMs: Int64? = nil,
+        reasonTag: String? = nil
+    ) {
+        self.kind = kind
+        self.nodeName = nodeName
+        self.capabilityId = capabilityId
+        self.capabilityLabel = capabilityLabel
+        self.activeCount = activeCount
+        self.batchCount = batchCount
+        self.startedAtMs = startedAtMs
+        self.durationMs = durationMs
+        self.reasonTag = reasonTag
+    }
+
+    /// Formats a clamped elapsed duration cleanly (`14ms`, `380ms`, `1.4s`).
+    public static func formatDuration(ms: Int64) -> String {
+        let clamped = max(0, ms)
+        if clamped < 1_000 {
+            return "\(clamped)ms"
+        }
+        let tenths = (clamped + 50) / 100
+        let whole = tenths / 10
+        let frac = tenths % 10
+        return "\(whole).\(frac)s"
+    }
+}
+
+/// Pure in-memory, deterministic state machine driving the Plan A floating Edge activity pill (`#8337`, `#8342`).
+///
+/// Invariants:
+/// - **Zero disk persistence**: holds only volatile redacted metadata for the currently visible burst.
+/// - **1.2s minimum running dwell**: ultra-fast jobs (`mobile.net.path` / `dns`) keep `.running` visible for at least
+///   `minRunningDisplayMs` (1200ms) before transitioning to `.done`, preventing unreadable flicker.
+/// - **Burst / concurrent merging (`×n`)**: overlapping or rapid sequential jobs merge smoothly into one pill without
+///   re-animating layout or flashing between jobs.
+/// - **Terminal linger**: `.done` holds for `doneLingerMs` (2000ms) then auto-dismisses; `.blocked` / `.failed` surfaces
+///   immediately with severity precedence (`blocked > failed > done`) and holds for `alertLingerMs` (3500ms).
+/// - **Clean isolation**: `reset()` immediately wipes all state on Mac switch, disable, lock, or runtime teardown.
+public struct EdgeJobFeedbackTracker: Sendable, Equatable {
+    public static let defaultMinRunningDisplayMs: Int64 = 1_200
+    public static let defaultDoneLingerMs: Int64 = 2_000
+    public static let defaultAlertLingerMs: Int64 = 3_500
+
+    public let minRunningDisplayMs: Int64
+    public let doneLingerMs: Int64
+    public let alertLingerMs: Int64
+
+    private enum WorstOutcome: Equatable, Sendable {
+        case done(durationMs: Int64?)
+        case failed(code: EdgeErrorCode?, durationMs: Int64?)
+        case blocked(code: EdgeErrorCode?, durationMs: Int64?)
+
+        var severity: Int {
+            switch self {
+            case .done: 1
+            case .failed: 2
+            case .blocked: 3
+            }
+        }
+    }
+
+    private var activeJobOrder: [String] = []
+    private var activeCapabilities: [String: String] = [:]
+    private var burstJobIds: Set<String> = []
+    private var finishedJobIds: Set<String> = []
+    private var dismissedActiveJobIds: Set<String> = []
+    private var burstNodeName: String = "Mac"
+    private var burstStartedAtMs: Int64?
+    private var runningPhaseStartedAtMs: Int64?
+    private var latestCapabilityId: String = "edge"
+    private var worstOutcome: WorstOutcome?
+    private var completedCount: Int = 0
+    private var pendingTerminalAtMs: Int64?
+    private var dismissAtMs: Int64?
+
+    public private(set) var pill: EdgeJobFeedbackPillState?
+
+    public init(
+        minRunningDisplayMs: Int64 = defaultMinRunningDisplayMs,
+        doneLingerMs: Int64 = defaultDoneLingerMs,
+        alertLingerMs: Int64 = defaultAlertLingerMs
+    ) {
+        self.minRunningDisplayMs = max(0, minRunningDisplayMs)
+        self.doneLingerMs = max(0, doneLingerMs)
+        self.alertLingerMs = max(0, alertLingerMs)
+    }
+
+    /// Next monotonic wall-clock deadline (`ms`) when `tick(nowMs:)` should be called, or `nil` when idle/steady.
+    public var nextDeadlineMs: Int64? {
+        if let pending = pendingTerminalAtMs { return pending }
+        return dismissAtMs
+    }
+
+    /// Ingests a redacted lifecycle event from `EdgeRuntime`.
+    @discardableResult
+    public mutating func ingest(_ event: EdgeJobActivityEvent, nodeName: String?) -> EdgeJobFeedbackPillState? {
+        let now = event.timestampMs
+        // First advance any expired state before ingesting a new event so an already-faded burst doesn't inflate `batchCount`.
+        if let deadline = nextDeadlineMs, now >= deadline {
+            _ = tick(nowMs: now)
+        }
+
+        let safeNode = EdgeJobFeedbackTracker.resolvedNodeName(nodeName)
+        let safeCap = EdgeJobActivityEvent.sanitizeCapabilityId(event.capabilityId)
+
+        switch event.phase {
+        case .started:
+            dismissedActiveJobIds.remove(event.jobId)
+            // Idempotent for duplicate `.started` on the same active jobId.
+            if activeCapabilities[event.jobId] != nil {
+                return pill
+            }
+            if pill == nil {
+                resetBurstFields()
+                burstNodeName = safeNode
+                burstStartedAtMs = now
+                runningPhaseStartedAtMs = now
+            } else {
+                burstNodeName = safeNode
+                if pill?.kind != .running || runningPhaseStartedAtMs == nil {
+                    // Re-entering `.running` from `.done`/`.blocked`/`.failed` linger seamlessly merges into the burst.
+                    runningPhaseStartedAtMs = now
+                }
+            }
+            pendingTerminalAtMs = nil
+            dismissAtMs = nil
+            activeJobOrder.append(event.jobId)
+            activeCapabilities[event.jobId] = safeCap
+            burstJobIds.insert(event.jobId)
+            latestCapabilityId = safeCap
+            publishRunningPill()
+            return pill
+
+        case .succeeded, .blocked, .failed:
+            let wasDismissedWhileActive = dismissedActiveJobIds.remove(event.jobId) != nil
+            if wasDismissedWhileActive && event.phase == .succeeded && activeCapabilities[event.jobId] == nil {
+                return pill
+            }
+            // Ignore duplicate terminal events for a job already finalized in this burst.
+            if finishedJobIds.contains(event.jobId) && activeCapabilities[event.jobId] == nil {
+                return pill
+            }
+            let wasActive = activeCapabilities.removeValue(forKey: event.jobId) != nil
+            if wasActive {
+                activeJobOrder.removeAll { $0 == event.jobId }
+            }
+
+            if pill == nil {
+                // Direct terminal event (e.g. pre-probe SSRF rejection without `.started`).
+                resetBurstFields()
+                burstNodeName = safeNode
+                burstStartedAtMs = now
+                runningPhaseStartedAtMs = nil
+            } else {
+                burstNodeName = safeNode
+            }
+
+            burstJobIds.insert(event.jobId)
+            finishedJobIds.insert(event.jobId)
+            completedCount += 1
+
+            let candidate: WorstOutcome
+            switch event.phase {
+            case .succeeded:
+                candidate = .done(durationMs: event.durationMs)
+            case .failed:
+                candidate = .failed(code: event.reasonCode, durationMs: event.durationMs)
+            case .blocked:
+                candidate = .blocked(code: event.reasonCode, durationMs: event.durationMs)
+            default:
+                candidate = .done(durationMs: event.durationMs)
+            }
+
+            if let existing = worstOutcome {
+                if candidate.severity >= existing.severity {
+                    worstOutcome = candidate
+                    latestCapabilityId = safeCap
+                }
+            } else {
+                worstOutcome = candidate
+                latestCapabilityId = safeCap
+            }
+
+            if !activeJobOrder.isEmpty {
+                // Other jobs are still actively executing in this burst: stay `.running` without flashing.
+                if let currentId = activeJobOrder.last, let currentCap = activeCapabilities[currentId] {
+                    latestCapabilityId = currentCap
+                }
+                publishRunningPill()
+                return pill
+            }
+
+            // All active jobs finished: determine whether to surface immediately or honor 1.2s minimum running floor.
+            if let outcome = worstOutcome, outcome.severity >= 2 {
+                // Security blocks / failures surface immediately with full 3.5s alert linger.
+                pendingTerminalAtMs = nil
+                publishTerminalPill(outcome: outcome, nowMs: now)
+                return pill
+            }
+
+            // Successful completion: honor `minRunningDisplayMs` (1.2s) if we showed `.running` for < 1.2s.
+            if let runStart = runningPhaseStartedAtMs, now < runStart + minRunningDisplayMs {
+                pendingTerminalAtMs = runStart + minRunningDisplayMs
+                dismissAtMs = nil
+                publishRunningPill()
+            } else {
+                pendingTerminalAtMs = nil
+                publishTerminalPill(outcome: worstOutcome ?? .done(durationMs: event.durationMs), nowMs: now)
+            }
+            return pill
+
+        case .canceled:
+            if dismissedActiveJobIds.remove(event.jobId) != nil && activeCapabilities[event.jobId] == nil {
+                return pill
+            }
+            let wasActive = activeCapabilities.removeValue(forKey: event.jobId) != nil
+            if wasActive {
+                activeJobOrder.removeAll { $0 == event.jobId }
+            }
+            finishedJobIds.insert(event.jobId)
+
+            if !activeJobOrder.isEmpty {
+                if let currentId = activeJobOrder.last, let currentCap = activeCapabilities[currentId] {
+                    latestCapabilityId = currentCap
+                }
+                publishRunningPill()
+                return pill
+            }
+
+            // If no job completed/failed/blocked in this burst, dismiss silently (no false green/red toast on cancel).
+            if completedCount == 0 {
+                resetBurstFields()
+                pill = nil
+                return nil
+            }
+
+            // Earlier jobs in this burst completed: transition cleanly to their outcome.
+            if let outcome = worstOutcome, outcome.severity >= 2 {
+                pendingTerminalAtMs = nil
+                publishTerminalPill(outcome: outcome, nowMs: now)
+            } else if let runStart = runningPhaseStartedAtMs, now < runStart + minRunningDisplayMs {
+                pendingTerminalAtMs = runStart + minRunningDisplayMs
+                dismissAtMs = nil
+                publishRunningPill()
+            } else {
+                pendingTerminalAtMs = nil
+                publishTerminalPill(outcome: worstOutcome ?? .done(durationMs: nil), nowMs: now)
+            }
+            return pill
+        }
+    }
+
+    /// Advances scheduled transitions (1.2s running floor -> terminal, or terminal linger -> dismiss).
+    @discardableResult
+    public mutating func tick(nowMs: Int64) -> EdgeJobFeedbackPillState? {
+        if let pendingAt = pendingTerminalAtMs, nowMs >= pendingAt {
+            pendingTerminalAtMs = nil
+            if activeJobOrder.isEmpty {
+                if let outcome = worstOutcome {
+                    publishTerminalPill(outcome: outcome, nowMs: pendingAt)
+                } else {
+                    resetBurstFields()
+                    pill = nil
+                    return nil
+                }
+            }
+        }
+        if let dismissAt = dismissAtMs, nowMs >= dismissAt {
+            resetBurstFields()
+            pill = nil
+            return nil
+        }
+        return pill
+    }
+
+    /// User manually tapped or swiped the pill away.
+    public mutating func dismiss() {
+        dismissedActiveJobIds.formUnion(activeJobOrder)
+        resetBurstFields()
+        pill = nil
+    }
+
+    /// Hard wipe on Mac switch, Edge disable, lock, or runtime teardown (prevents cross-node bleed).
+    public mutating func reset() {
+        dismissedActiveJobIds.removeAll()
+        resetBurstFields()
+        pill = nil
+    }
+
+    private mutating func resetBurstFields() {
+        activeJobOrder.removeAll()
+        activeCapabilities.removeAll()
+        burstJobIds.removeAll()
+        finishedJobIds.removeAll()
+        burstStartedAtMs = nil
+        runningPhaseStartedAtMs = nil
+        worstOutcome = nil
+        completedCount = 0
+        pendingTerminalAtMs = nil
+        dismissAtMs = nil
+    }
+
+    private mutating func publishRunningPill() {
+        let count = max(1, burstJobIds.count)
+        let capId = latestCapabilityId.isEmpty ? "edge" : latestCapabilityId
+        pill = EdgeJobFeedbackPillState(
+            kind: .running,
+            nodeName: burstNodeName,
+            capabilityId: capId,
+            capabilityLabel: EdgeJobActivityEvent.shortCapabilityLabel(capId),
+            activeCount: activeJobOrder.count,
+            batchCount: count,
+            startedAtMs: burstStartedAtMs ?? 0,
+            durationMs: nil,
+            reasonTag: nil
+        )
+    }
+
+    private mutating func publishTerminalPill(outcome: WorstOutcome, nowMs: Int64) {
+        let count = max(1, burstJobIds.count)
+        let capId = latestCapabilityId.isEmpty ? "edge" : latestCapabilityId
+        switch outcome {
+        case .done(let durationMs):
+            pill = EdgeJobFeedbackPillState(
+                kind: .done,
+                nodeName: burstNodeName,
+                capabilityId: capId,
+                capabilityLabel: EdgeJobActivityEvent.shortCapabilityLabel(capId),
+                activeCount: 0,
+                batchCount: count,
+                startedAtMs: burstStartedAtMs ?? nowMs,
+                durationMs: durationMs,
+                reasonTag: nil
+            )
+            dismissAtMs = nowMs + doneLingerMs
+
+        case .failed(let code, let durationMs):
+            pill = EdgeJobFeedbackPillState(
+                kind: .failed,
+                nodeName: burstNodeName,
+                capabilityId: capId,
+                capabilityLabel: EdgeJobActivityEvent.shortCapabilityLabel(capId),
+                activeCount: 0,
+                batchCount: count,
+                startedAtMs: burstStartedAtMs ?? nowMs,
+                durationMs: durationMs,
+                reasonTag: EdgeJobActivityEvent.shortReasonTag(code)
+            )
+            dismissAtMs = nowMs + alertLingerMs
+
+        case .blocked(let code, let durationMs):
+            pill = EdgeJobFeedbackPillState(
+                kind: .blocked,
+                nodeName: burstNodeName,
+                capabilityId: capId,
+                capabilityLabel: EdgeJobActivityEvent.shortCapabilityLabel(capId),
+                activeCount: 0,
+                batchCount: count,
+                startedAtMs: burstStartedAtMs ?? nowMs,
+                durationMs: durationMs,
+                reasonTag: EdgeJobActivityEvent.shortReasonTag(code) ?? "策略拦截"
+            )
+            dismissAtMs = nowMs + alertLingerMs
+        }
+    }
+
+    private static func resolvedNodeName(_ raw: String?) -> String {
+        EdgeJobActivityEvent.sanitizeNodeName(raw)
+    }
+}

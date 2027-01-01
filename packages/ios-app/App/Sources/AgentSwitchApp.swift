@@ -56,6 +56,9 @@ struct AgentSwitchApp: App {
             case "edgesettings", "edgeapproval", "edgelocalapproval":
                 model.tab = .settings
                 model.edge.loadDemo(screen: screen ?? "edgesettings", servers: model.macs.servers, active: model.profile)
+            case "edgepill", "edgepilldone", "edgepillmulti", "edgepillblocked", "edgepilltunnel":
+                model.tab = .rooms
+                model.edge.loadDemo(screen: screen ?? "edgepill", servers: model.macs.servers, active: model.profile)
             case "terminals", "terminalsconnecting", "terminalmenu", "terminalmenuprofile", "terminaldelete", "terminalselect", "terminaldeletemany", "terminalsearch", "terminalprofiles", "sessionelsewhere", "sessiontakeover": model.tab = .terminals
             // A long tree read again as the Mac's is (TerminalsListProbe).
             case "terminalsmany": model.tab = .terminals; TerminalsListProbe.start(model)
