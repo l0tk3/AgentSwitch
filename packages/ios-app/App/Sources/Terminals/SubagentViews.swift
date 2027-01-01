@@ -235,7 +235,7 @@ struct SubagentSheet: View {
     }
 
     private var canShowChanges: Bool {
-        harness == "claude-code" || harness == "codex"
+        TerminalModelMenu.canShowChanges(harness)
     }
 
     private var shouldPoll: Bool {

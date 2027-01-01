@@ -264,7 +264,7 @@ struct TerminalPage: View {
                             }
                         }
                     }
-                    if record.hasSession, page.harness == "claude-code" || page.harness == "codex" {
+                    if record.hasSession, TerminalModelMenu.canShowChanges(page.harness) {
                         Button("Changes", systemImage: "plusminus") { lastTurnChanges = true }
                     }
                 }

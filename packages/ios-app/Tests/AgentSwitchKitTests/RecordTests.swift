@@ -474,6 +474,14 @@ final class RecordTests: XCTestCase {
         XCTAssertFalse(TerminalModelMenu.canContinueAs("opencode"))
         XCTAssertFalse(TerminalModelMenu.canContinueAs("pi"))
         XCTAssertFalse(TerminalModelMenu.canContinueAs("unknown-agent"))
+        // File-change diff support (#8221): claude-code, codex, grok allowed; agy, opencode, pi, unknown excluded.
+        XCTAssertTrue(TerminalModelMenu.canShowChanges("claude-code"))
+        XCTAssertTrue(TerminalModelMenu.canShowChanges("codex"))
+        XCTAssertTrue(TerminalModelMenu.canShowChanges("grok"))
+        XCTAssertFalse(TerminalModelMenu.canShowChanges("agy"))
+        XCTAssertFalse(TerminalModelMenu.canShowChanges("opencode"))
+        XCTAssertFalse(TerminalModelMenu.canShowChanges("pi"))
+        XCTAssertFalse(TerminalModelMenu.canShowChanges("unknown-agent"))
         // Grok Continue As request payload preserves switchFrom/profile/allowContextTransfer.
         let grokContinue = ResumeTerminalRequest(
             harness: "grok",

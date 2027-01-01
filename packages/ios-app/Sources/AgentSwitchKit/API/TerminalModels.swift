@@ -601,6 +601,11 @@ public enum TerminalModelMenu: Equatable, Sendable {
         ["claude-code", "codex", "agy", "grok"].contains(harness)
     }
 
+    /// Agents whose sessions expose file-change diffs (`Changes`, aligned with Daemon `readChanges`, #8221).
+    public static func canShowChanges(_ harness: String) -> Bool {
+        ["claude-code", "codex", "grok"].contains(harness)
+    }
+
     public static func offer(harness: String, sets: Bool?, exited: Bool, resting: Bool, options: [TerminalModelOption], daybreak: Bool?) -> TerminalModelMenu {
         if exited { return .ended }
         let offered = TerminalDaybreak.offered(options, on: daybreak)

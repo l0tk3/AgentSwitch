@@ -64,7 +64,7 @@ struct SessionTranscriptView: View {
     @State private var atEnd = true
 
     private var shown: SessionSummary { record.session ?? session }
-    private var hasChanges: Bool { session.harness == "claude-code" || session.harness == "codex" }
+    private var hasChanges: Bool { TerminalModelMenu.canShowChanges(session.harness) }
     private var isLiveReadOnly: Bool { elsewhereState != nil }
     private var isLivePollingActive: Bool { onScreen && scenePhase == .active && elsewhereState != nil && !isSwitched }
     private var shouldPollElsewhere: Bool {

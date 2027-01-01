@@ -175,7 +175,7 @@ struct TerminalRecordView: View {
     private var working: Bool { page.status == .working }
     /// The program waits on something it drew itself (a menu, a login): no card of ours says what.
     private var prompting: Bool { page.status == .waiting && page.permissions.isEmpty }
-    private var canShowChanges: Bool { terminal.agentSessionId != nil && (terminal.harness == "claude-code" || terminal.harness == "codex") }
+    private var canShowChanges: Bool { terminal.agentSessionId != nil && TerminalModelMenu.canShowChanges(terminal.harness) }
 
     private func follow(_ scroller: ScrollViewProxy, always: Bool = false) {
         if atEnd || always { withAnimation(.snappy(duration: 0.2)) { scroller.scrollTo(Self.end, anchor: .bottom) } } else { unseen = true }
