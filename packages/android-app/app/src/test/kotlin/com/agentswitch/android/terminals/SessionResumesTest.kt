@@ -8,8 +8,10 @@ import com.agentswitch.kit.api.HTTPRequest
 import com.agentswitch.kit.api.HTTPResponse
 import com.agentswitch.kit.api.HTTPTransport
 import com.agentswitch.kit.api.ProfileChoice
+import com.agentswitch.kit.api.ProfileChoices
 import com.agentswitch.kit.api.SessionSummary
 import com.agentswitch.kit.api.TerminalInfo
+import com.agentswitch.kit.api.TerminalProfile
 import com.agentswitch.kit.api.TerminalStatus
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -185,5 +187,45 @@ class SessionResumesTest {
         val second = assertNotNull(phone.resumes.elsewhere)
         assertEquals("another app", second.displayApp)
         assertEquals(false, second.canFork)
+    }
+
+    @Test
+    fun grokContinueAsEligibleAndSendsSwitchFromRequest(): Unit = run {
+        val defaultChoice = ProfileChoice("default", "Default")
+        val altChoice = ProfileChoice("grok-alt", "Work Grok")
+        val twoProfiles = ProfileChoices(current = "default", profiles = listOf(defaultChoice, altChoice))
+        val oneProfile = ProfileChoices(current = "default", profiles = listOf(defaultChoice))
+
+        // 1) Eligibility gate: claude-code, codex, agy, grok are continuable; opencode & pi remain excluded.
+        assertEquals(setOf("claude-code", "codex", "agy", "grok"), continuable)
+        val grokDefault = TerminalInfo(
+            id = "tg1", harness = "grok", cwd = "/w", mode = "bypass", name = "Grok",
+            status = TerminalStatus.Idle, createdAt = 1, lastOutputAt = 1, agentSessionId = "gs1",
+        )
+        assertEquals(listOf(altChoice), continueAsChoices(grokDefault, mapOf("grok" to twoProfiles)))
+        assertEquals(
+            listOf(defaultChoice),
+            continueAsChoices(grokDefault.copy(profile = TerminalProfile(name = "Work Grok", id = "grok-alt")), mapOf("grok" to twoProfiles)),
+        )
+        assertTrue(continueAsChoices(grokDefault.copy(agentSessionId = null), mapOf("grok" to twoProfiles)).isEmpty())
+        assertTrue(continueAsChoices(grokDefault, mapOf("grok" to oneProfile)).isEmpty())
+        assertTrue(continueAsChoices(grokDefault.copy(harness = "opencode"), mapOf("opencode" to twoProfiles)).isEmpty())
+        assertTrue(continueAsChoices(grokDefault.copy(harness = "pi"), mapOf("pi" to twoProfiles)).isEmpty())
+
+        // 2) End-to-end Continue As flow for a running grok terminal sends harness="grok" + switchFrom + allowContextTransfer.
+        val a = Mac(started)
+        val phone = Phone(a, this)
+        phone.resumes.continueAs(grokDefault, 1, altChoice)
+        val ask = assertNotNull(phone.resumes.ask)
+        assertTrue(ask.ends)
+        phone.resumes.goOn(ask.resuming)
+        phone.settled()
+        val body = a.bodies.single()
+        assertEquals(
+            listOf("grok", "tg1", "gs1", "grok-alt", "auto", "true"),
+            listOf("harness", "switchFrom", "agentSessionId", "profile", "mode", "allowContextTransfer").map { (body[it] as JsonPrimitive).content },
+        )
+        assertEquals(listOf<Pair<String, String?>>("new" to "tg1"), phone.opened)
+        assertTrue(phone.failures.isEmpty())
     }
 }

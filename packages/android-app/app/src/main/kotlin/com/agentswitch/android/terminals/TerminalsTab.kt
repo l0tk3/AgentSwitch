@@ -127,7 +127,17 @@ import kotlinx.coroutines.launch
 // picked) and sounds.
 
 /** The agents whose running terminal can go on under another profile (`Continue As`, as the iPhone/Mac). */
-private val continuable = setOf("claude-code", "codex", "agy")
+internal val continuable = setOf("claude-code", "codex", "agy", "grok")
+
+/** Other profiles a running terminal can continue under (`Continue As…`), or empty when unavailable. */
+internal fun continueAsChoices(
+    t: TerminalInfo,
+    profiles: Map<String, com.agentswitch.kit.api.ProfileChoices>,
+): List<ProfileChoice> {
+    if (t.harness !in continuable || t.agentSessionId == null) return emptyList()
+    val choices = profiles[t.harness]?.takeIf { it.several } ?: return emptyList()
+    return choices.profiles.filter { it.id != (t.profile?.id ?: "default") }
+}
 
 /** The sessions are read every this many rounds (20 s, as the web page). */
 private const val sessionsEvery = 5
@@ -460,10 +470,10 @@ private class TerminalsTabState(val model: AppModel, val nav: Nav, val settings:
         items.add(PixelBox.Action("Show in Files") { model.showInFiles(t.workdir) })
         // Its session going on under another profile (the iPhone's `Continue As`), where the agent has more than the
         // Mac's own: the profiles in a menu of their own, as the iPhone's submenu — their names whole, however many.
-        if (t.harness in continuable && t.agentSessionId != null) model.terminals.profiles[t.harness]?.takeIf { it.several }?.let { choices ->
-            val others = choices.profiles.filter { it.id != (t.profile?.id ?: "default") }
+        val others = continueAsChoices(t, model.terminals.profiles)
+        if (others.isNotEmpty()) {
             val turn = model.session
-            if (others.isNotEmpty()) items.add(PixelBox.Action("Continue As…") { pickProfile("Continue As", others, anchor) { resumes.continueAs(t, turn, it) } })
+            items.add(PixelBox.Action("Continue As…") { pickProfile("Continue As", others, anchor) { resumes.continueAs(t, turn, it) } })
         }
         // `Restart on New Version` whole (the usual menu cuts it).
         return RowMenu(items, anchor, if (items.size > 1) 240.dp else PixelBox.menuWidth)
