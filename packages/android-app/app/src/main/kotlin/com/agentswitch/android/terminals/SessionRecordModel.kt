@@ -51,6 +51,9 @@ class SessionRecordModel(private val demo: ((harness: String, id: String) -> Ses
     private var etag: String? = null
     private var harness = ""
     private var sessionId: String? = null
+    private var pageEpoch: Long = 0
+    private var earlierReqSeq: Long = 0
+    private var activeEarlierReqId: Long = 0
     private var reading = false
     private var again = false
 
@@ -60,6 +63,8 @@ class SessionRecordModel(private val demo: ((harness: String, id: String) -> Ses
      */
     fun follow(harness: String, session: String?) {
         if (harness == this.harness && session == sessionId) return
+        pageEpoch += 1
+        activeEarlierReqId = 0
         this.harness = harness
         sessionId = session
         items = emptyList()
@@ -71,6 +76,7 @@ class SessionRecordModel(private val demo: ((harness: String, id: String) -> Ses
         cursor = 0
         etag = null
         loaded = session == null
+        loadingEarlier = false
         error = null
     }
 
@@ -82,21 +88,23 @@ class SessionRecordModel(private val demo: ((harness: String, id: String) -> Ses
      */
     suspend fun refresh(api: AgentSwitchAPI?): Boolean {
         val id = sessionId ?: return false
+        val h = harness
         if (reading) { again = true; return false }
         reading = true
         var updated = false
         try {
             do {
                 again = false
+                if (h != harness || id != sessionId) return updated
                 if (api == null) {
-                    demo?.let { take(it(harness, id)); updated = true }
+                    demo?.let { take(it(h, id)); updated = true }
                     return updated
                 }
                 // The record as it was last time, while this read is on its way (ResponseCache).
-                if (!loaded) api.cached(listOf("sessions", harness, id, "record"), com.agentswitch.kit.api.SessionRecord.serializer())?.let { take(it.first) }
+                if (!loaded) api.cached(listOf("sessions", h, id, "record"), com.agentswitch.kit.api.SessionRecord.serializer())?.let { take(it.first) }
                 try {
-                    val reply = api.sessionRecordVersioned(harness, id, etag = etag)
-                    if (id != sessionId) return updated
+                    val reply = api.sessionRecordVersioned(h, id, etag = etag)
+                    if (h != harness || id != sessionId) return updated
                     if (reply == null) {
                         // 304 Not Modified: keep current items and clear any transient error.
                         loaded = true
@@ -111,9 +119,11 @@ class SessionRecordModel(private val demo: ((harness: String, id: String) -> Ses
                     throw e
                 } catch (e: APIError.Http) {
                     // Not listed yet (a session seconds old), or gone.
-                    if (e.status == 404) loaded = true else if (!loaded) error = e.message
+                    if (h == harness && id == sessionId) {
+                        if (e.status == 404) loaded = true else if (!loaded) error = e.message
+                    }
                 } catch (e: Exception) {
-                    if (!loaded) error = e.message ?: e.toString()
+                    if (h == harness && id == sessionId && !loaded) error = e.message ?: e.toString()
                 }
             } while (again)
         } finally {
@@ -125,11 +135,16 @@ class SessionRecordModel(private val demo: ((harness: String, id: String) -> Ses
     /** The page before the earliest shown. */
     suspend fun earlier(api: AgentSwitchAPI?) {
         val id = sessionId
+        val h = harness
         if (api == null || id == null || !more || loadingEarlier) return
+        val before = cursor
+        val epoch = pageEpoch
+        val reqId = ++earlierReqSeq
+        activeEarlierReqId = reqId
         loadingEarlier = true
         try {
-            val page = api.sessionRecord(harness, id, limit = 80, before = cursor)
-            if (id != sessionId) return
+            val page = api.sessionRecord(h, id, limit = 80, before = before)
+            if (h != harness || id != sessionId || epoch != pageEpoch || before != cursor || reqId != activeEarlierReqId) return
             val known = items.mapTo(HashSet()) { it.id }
             items = page.items.filter { it.id !in known } + items
             cursor = page.cursor
@@ -137,9 +152,14 @@ class SessionRecordModel(private val demo: ((harness: String, id: String) -> Ses
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            error = e.message ?: e.toString()
+            if (h == harness && id == sessionId && epoch == pageEpoch && before == cursor && reqId == activeEarlierReqId) {
+                error = e.message ?: e.toString()
+            }
         } finally {
-            loadingEarlier = false
+            if (epoch == pageEpoch && reqId == activeEarlierReqId) {
+                activeEarlierReqId = 0
+                loadingEarlier = false
+            }
         }
     }
 
@@ -158,6 +178,9 @@ class SessionRecordModel(private val demo: ((harness: String, id: String) -> Ses
             val last = items.lastOrNull { it.offset != null }?.offset
             if (first == null || earliest == null || earliest >= first || last == null || last < first) {
                 // Nothing earlier held (or a gap, or a record without places in a file): the page is the record.
+                pageEpoch += 1
+                activeEarlierReqId = 0
+                loadingEarlier = false
                 items = page.items
                 cursor = page.cursor
                 more = page.more

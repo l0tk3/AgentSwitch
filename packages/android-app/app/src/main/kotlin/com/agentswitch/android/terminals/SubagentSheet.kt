@@ -217,6 +217,9 @@ fun SubagentSheetOverlay(
 
     var activeId by remember(initialId) { mutableStateOf(initialId) }
     val records = remember(harness, sessionId) { mutableStateMapOf<String, SubagentRecord>() }
+    val pageEpochs = remember(harness, sessionId) { mutableStateMapOf<String, Long>() }
+    val activeEarlierReqIds = remember(harness, sessionId) { mutableStateMapOf<String, Long>() }
+    val earlierReqCounter = remember(harness, sessionId) { java.util.concurrent.atomic.AtomicLong(0L) }
     var loading by remember(activeId) { mutableStateOf(records[activeId] == null) }
     var loadingEarlier by remember(activeId) { mutableStateOf(false) }
     var error by remember(activeId) { mutableStateOf<String?>(null) }
@@ -277,7 +280,13 @@ fun SubagentSheetOverlay(
                 val res = api.subagentRecord(harness, sessionId, targetId)
                 if (res != null) {
                     val existing = records[targetId]
-                    records[targetId] = mergeSubagentRecord(existing, res)
+                    val (merged, replaced) = mergeSubagentRecordWithReplaced(existing, res)
+                    records[targetId] = merged
+                    if (replaced) {
+                        pageEpochs[targetId] = (pageEpochs[targetId] ?: 0L) + 1L
+                        activeEarlierReqIds[targetId] = 0L
+                        if (targetId == activeId) loadingEarlier = false
+                    }
                     error = null
                     unavailable404 = false
                     true
@@ -309,32 +318,51 @@ fun SubagentSheetOverlay(
 
     fun loadEarlier() {
         val api = model.api ?: return
-        val current = records[activeId] ?: return
-        if (!current.record.more || loadingEarlier) return
         val targetId = activeId
+        val current = records[targetId] ?: return
+        if (!current.record.more || loadingEarlier) return
+        val before = current.record.cursor
+        val epoch = pageEpochs[targetId] ?: 0L
+        val reqId = earlierReqCounter.incrementAndGet()
+        activeEarlierReqIds[targetId] = reqId
         loadingEarlier = true
         coroutineScope.launch {
             try {
-                val earlier = api.subagentRecord(harness, sessionId, targetId, limit = 80, before = current.record.cursor)
+                val earlier = api.subagentRecord(harness, sessionId, targetId, limit = 80, before = before)
                 if (earlier != null) {
-                    val latest = records[targetId] ?: current
-                    val known = latest.record.items.mapTo(HashSet()) { it.id }
-                    val mergedItems = earlier.record.items.filter { it.id !in known } + latest.record.items
-                    records[targetId] = latest.copy(
-                        subagent = earlier.subagent ?: latest.subagent,
-                        record = latest.record.copy(
-                            items = mergedItems,
-                            cursor = earlier.record.cursor,
-                            more = earlier.record.more,
-                        ),
-                    )
+                    val latest = records[targetId]
+                    if (latest != null &&
+                        (pageEpochs[targetId] ?: 0L) == epoch &&
+                        latest.record.cursor == before &&
+                        activeEarlierReqIds[targetId] == reqId
+                    ) {
+                        val known = latest.record.items.mapTo(HashSet()) { it.id }
+                        val mergedItems = earlier.record.items.filter { it.id !in known } + latest.record.items
+                        records[targetId] = latest.copy(
+                            subagent = earlier.subagent ?: latest.subagent,
+                            record = latest.record.copy(
+                                items = mergedItems,
+                                cursor = earlier.record.cursor,
+                                more = earlier.record.more,
+                            ),
+                        )
+                    }
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                error = e.message ?: e.toString()
+                if (targetId == activeId &&
+                    (pageEpochs[targetId] ?: 0L) == epoch &&
+                    records[targetId]?.record?.cursor == before &&
+                    activeEarlierReqIds[targetId] == reqId
+                ) {
+                    error = e.message ?: e.toString()
+                }
             } finally {
-                loadingEarlier = false
+                if ((pageEpochs[targetId] ?: 0L) == epoch && activeEarlierReqIds[targetId] == reqId) {
+                    activeEarlierReqIds[targetId] = 0L
+                    if (targetId == activeId) loadingEarlier = false
+                }
             }
         }
     }
@@ -706,14 +734,14 @@ private fun SubagentCloseGlyph(color: Color) {
     }
 }
 
-/** Keeps earlier pages already loaded while replacing the latest tail window cleanly. */
-private fun mergeSubagentRecord(existing: SubagentRecord?, incoming: SubagentRecord): SubagentRecord {
-    if (existing == null) return incoming
+/** Keeps earlier pages already loaded while replacing the latest tail window cleanly; returns `(merged, replaced)`. */
+internal fun mergeSubagentRecordWithReplaced(existing: SubagentRecord?, incoming: SubagentRecord): Pair<SubagentRecord, Boolean> {
+    if (existing == null) return incoming to true
     val first = incoming.record.items.firstOrNull()?.offset
     val earliest = existing.record.items.firstOrNull()?.offset
     val last = existing.record.items.lastOrNull { it.offset != null }?.offset
     if (first == null || earliest == null || earliest >= first || last == null || last < first) {
-        return incoming
+        return incoming to true
     }
     val mergedItems = existing.record.items.filter { (it.offset ?: Long.MAX_VALUE) < first } + incoming.record.items
     return incoming.copy(
@@ -722,5 +750,5 @@ private fun mergeSubagentRecord(existing: SubagentRecord?, incoming: SubagentRec
             cursor = existing.record.cursor,
             more = existing.record.more,
         ),
-    )
+    ) to false
 }
