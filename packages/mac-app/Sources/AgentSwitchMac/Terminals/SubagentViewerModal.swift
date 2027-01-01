@@ -351,14 +351,25 @@ final class SubagentViewerState {
             etag = answer.version
             let page = answer.value
             summary = page.subagent
+            let prevItems = items
             let (merged, replaced) = SessionRecord.merged(held: items, page: page.items)
             let itemsChanged = items != merged
             if itemsChanged { items = merged }
             if replaced {
                 let paginationChanged = itemsChanged || cursor != page.cursor || more != page.more
+                // In-place update on the same tail window while the first `loadEarlier()` is in flight
+                // is not a timeline replacement (#8168, #8178).
+                let sameTailWindow = prevItems.first?.offset != nil
+                    && prevItems.first?.offset == page.items.first?.offset
+                    && prevItems.first?.id == page.items.first?.id
+                    && prevItems.first?.at == page.items.first?.at
+                    && prevItems.first?.kind == page.items.first?.kind
+                    && page.items.count >= prevItems.count
+                    && cursor == page.cursor
+                    && more == page.more
                 cursor = page.cursor
                 more = page.more
-                if paginationChanged {
+                if paginationChanged && !sameTailWindow {
                     invalidateEarlier()
                 }
             }

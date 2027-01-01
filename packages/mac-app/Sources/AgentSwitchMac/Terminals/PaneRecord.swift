@@ -512,6 +512,7 @@ final class PaneRecord {
         if usage?.effort != page.usage?.effort, usage != nil { effortAsked = nil }
         if usage != page.usage { usage = page.usage }
         if mode != page.mode { mode = page.mode }
+        let prevItems = items
         let (next, replaced) = SessionRecord.merged(held: items, page: page.items)
         let itemsChanged = items != next
         if itemsChanged {
@@ -521,12 +522,22 @@ final class PaneRecord {
         }
         if replaced {
             let paginationChanged = itemsChanged || cursor != page.cursor || more != page.more
+            // An active turn updating the latest item in place on the first tail window (`earliest == first`,
+            // same offset/id/at/kind, non-shrinking, same cursor/more) is NOT a rewind/reset (#8168, #8178).
+            let sameTailWindow = prevItems.first?.offset != nil
+                && prevItems.first?.offset == page.items.first?.offset
+                && prevItems.first?.id == page.items.first?.id
+                && prevItems.first?.at == page.items.first?.at
+                && prevItems.first?.kind == page.items.first?.kind
+                && page.items.count >= prevItems.count
+                && cursor == page.cursor
+                && more == page.more
             cursor = page.cursor
             more = page.more
             if let currentStart = start, !items.contains(where: { $0.id == currentStart }) {
                 start = nil
             }
-            if paginationChanged {
+            if paginationChanged && !sameTailWindow {
                 invalidateEarlier()
             }
         }

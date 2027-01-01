@@ -25,16 +25,16 @@ final class PaneRecordEarlierTests: XCTestCase {
 
         func tailRequestCount() -> Int { tailHits }
 
-        func setTail(session: String, items: Range<Int>, cursor: Int64, more: Bool, prefix: String = "msg") {
-            tailResponses[session] = Self.encodeRecord(session: session, items: items, cursor: cursor, more: more, prefix: prefix)
+        func setTail(session: String, items: Range<Int>, cursor: Int64, more: Bool, prefix: String = "msg", lastItemText: String? = nil) {
+            tailResponses[session] = Self.encodeRecord(session: session, items: items, cursor: cursor, more: more, prefix: prefix, lastItemText: lastItemText)
         }
 
         func setEarlier(session: String, before: Int64, items: Range<Int>, cursor: Int64, more: Bool, prefix: String = "msg") {
             earlierResponses["\(session):\(before)"] = Self.encodeRecord(session: session, items: items, cursor: cursor, more: more, prefix: prefix)
         }
 
-        func setSubagentTail(subId: String, status: String = "running", items: Range<Int>, cursor: Int64, more: Bool, etag: String, prefix: String = "sub") {
-            subagentTailResponses[subId] = (Self.encodeSubagentRecord(subId: subId, status: status, items: items, cursor: cursor, more: more, prefix: prefix), etag)
+        func setSubagentTail(subId: String, status: String = "running", items: Range<Int>, cursor: Int64, more: Bool, etag: String, prefix: String = "sub", lastItemText: String? = nil) {
+            subagentTailResponses[subId] = (Self.encodeSubagentRecord(subId: subId, status: status, items: items, cursor: cursor, more: more, prefix: prefix, lastItemText: lastItemText), etag)
         }
 
         func setSubagentEarlier(subId: String, before: Int64, items: Range<Int>, cursor: Int64, more: Bool, prefix: String = "sub") {
@@ -164,18 +164,19 @@ final class PaneRecordEarlierTests: XCTestCase {
             return (data, HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!)
         }
 
-        private static func encodeItems(_ items: Range<Int>, prefix: String) -> [[String: Any]] {
-            items.map { idx in
+        private static func encodeItems(_ items: Range<Int>, prefix: String, lastItemText: String? = nil) -> [[String: Any]] {
+            let lastIdx = items.last
+            return items.map { idx in
                 [
                     "id": "\(idx)",
                     "type": idx % 2 == 0 ? "user" : "answer",
                     "ts": Double(1_700_000_000_000 + idx * 1000),
-                    "text": "\(prefix)-\(idx)"
+                    "text": (idx == lastIdx ? lastItemText : nil) ?? "\(prefix)-\(idx)"
                 ]
             }
         }
 
-        private static func encodeRecord(session: String, items: Range<Int>, cursor: Int64, more: Bool, prefix: String) -> Data {
+        private static func encodeRecord(session: String, items: Range<Int>, cursor: Int64, more: Bool, prefix: String, lastItemText: String? = nil) -> Data {
             let payload: [String: Any] = [
                 "session": [
                     "harness": "codex",
@@ -184,7 +185,7 @@ final class PaneRecordEarlierTests: XCTestCase {
                     "title": "Test session",
                     "updatedAt": Double(1_700_000_000_000)
                 ],
-                "items": encodeItems(items, prefix: prefix),
+                "items": encodeItems(items, prefix: prefix, lastItemText: lastItemText),
                 "plan": [],
                 "cursor": cursor,
                 "more": more,
@@ -193,7 +194,7 @@ final class PaneRecordEarlierTests: XCTestCase {
             return try! JSONSerialization.data(withJSONObject: payload)
         }
 
-        private static func encodeSubagentRecord(subId: String, status: String, items: Range<Int>, cursor: Int64, more: Bool, prefix: String) -> Data {
+        private static func encodeSubagentRecord(subId: String, status: String, items: Range<Int>, cursor: Int64, more: Bool, prefix: String, lastItemText: String? = nil) -> Data {
             let payload: [String: Any] = [
                 "subagent": [
                     "id": subId,
@@ -204,7 +205,7 @@ final class PaneRecordEarlierTests: XCTestCase {
                     "startedAt": Double(1_700_000_000_000),
                     "updatedAt": Double(1_700_000_010_000)
                 ],
-                "items": encodeItems(items, prefix: prefix),
+                "items": encodeItems(items, prefix: prefix, lastItemText: lastItemText),
                 "plan": [],
                 "cursor": cursor,
                 "more": more,
@@ -498,5 +499,75 @@ final class PaneRecordEarlierTests: XCTestCase {
         XCTAssertFalse(viewer.items.contains { $0.text.hasPrefix("stale-sgen1") })
         XCTAssertEqual(viewer.cursor, 60)
         XCTAssertTrue(viewer.more)
+    }
+
+    /// `#8178` / `#8168`: While the first `earlier(140)` is in flight (`earliest == first == 140`, `cursor == 140`, `more == true`),
+    /// an active session updating the latest item in place (`140..<200'`, same first offset/id/at/kind, same cursor/more)
+    /// must NOT cancel or discard the in-flight `earlier(140)` in either `PaneRecord` or `SubagentViewerState`.
+    func testFirstEarlierSurvivesInPlaceTailItemUpdateInPaneRecordAndSubagentViewer() async throws {
+        // 1) PaneRecord
+        do {
+            let transport = RecordRaceTransport()
+            await transport.setTail(session: "s1", items: 140..<200, cursor: 140, more: true, lastItemText: "step-1")
+            await transport.setEarlier(session: "s1", before: 140, items: 60..<140, cursor: 60, more: true)
+            await transport.holdEarlier(session: "s1", before: 140)
+
+            let client = DaemonClient(port: 4711, transport: transport)
+            let record = PaneRecord()
+            defer { record.stop() }
+
+            record.followReadOnly(harness: "codex", session: "s1", client: { client })
+            try await waitUntil { record.loaded && record.items.count == 60 }
+            XCTAssertEqual(record.items.last?.text, "step-1")
+
+            record.earlier()
+            XCTAssertTrue(record.loadingEarlier)
+            try await transport.waitHeld(session: "s1", before: 140)
+
+            // Active turn mutates tail item 199 in place while first earlier(140) is in flight.
+            await transport.setTail(session: "s1", items: 140..<200, cursor: 140, more: true, lastItemText: "step-2-updated")
+            record.refresh()
+            try await waitUntil { record.items.last?.text == "step-2-updated" }
+            XCTAssertTrue(record.loadingEarlier, "in-place tail update must not cancel in-flight first earlier()")
+
+            await transport.releaseEarlier(session: "s1", before: 140)
+            try await waitUntil { !record.loadingEarlier && record.items.count == 140 }
+            XCTAssertEqual(record.items.first?.id, "60")
+            XCTAssertEqual(record.items.last?.text, "step-2-updated")
+            XCTAssertTrue(record.more)
+        }
+
+        // 2) SubagentViewerState
+        do {
+            let transport = RecordRaceTransport()
+            await transport.setSubagentTail(subId: "sub-1", status: "running", items: 140..<200, cursor: 140, more: true, etag: "\"v1\"", lastItemText: "sub-step-1")
+            await transport.setSubagentEarlier(subId: "sub-1", before: 140, items: 60..<140, cursor: 60, more: true)
+            await transport.holdSubagentEarlier(subId: "sub-1", before: 140)
+
+            let client = DaemonClient(port: 4711, transport: transport)
+            let viewer = SubagentViewerState()
+            viewer.pollInterval = .milliseconds(25)
+            defer { viewer.stop() }
+
+            viewer.select("sub-1", harness: "codex", sessionId: "s1", client: { client })
+            try await waitUntil { !viewer.loading && viewer.items.count == 60 }
+            XCTAssertEqual(viewer.items.last?.text, "sub-step-1")
+
+            viewer.loadEarlier(harness: "codex", sessionId: "s1", client: { client })
+            XCTAssertTrue(viewer.loadingEarlier)
+            try await transport.waitSubagentHeld(subId: "sub-1", before: 140)
+
+            // Active subagent mutates tail item 199 in place while first loadEarlier(140) is in flight.
+            await transport.setSubagentTail(subId: "sub-1", status: "running", items: 140..<200, cursor: 140, more: true, etag: "\"v2\"", lastItemText: "sub-step-2-updated")
+            try await waitUntil { viewer.items.last?.text == "sub-step-2-updated" }
+            XCTAssertTrue(viewer.loadingEarlier, "in-place subagent tail update must not cancel in-flight first loadEarlier()")
+
+            await transport.releaseSubagentEarlier(subId: "sub-1", before: 140)
+            try await waitUntil { !viewer.loadingEarlier && viewer.items.count == 140 }
+            XCTAssertEqual(viewer.items.first?.id, "60")
+            XCTAssertEqual(viewer.items.last?.text, "sub-step-2-updated")
+            XCTAssertEqual(viewer.cursor, 60)
+            XCTAssertTrue(viewer.more)
+        }
     }
 }
