@@ -215,7 +215,7 @@ public enum EdgeMobileCapabilities {
                                 ]),
                             ]),
                         ]),
-                        "timeoutMs": .object(["type": .string("integer"), "minimum": .int(150), "maximum": .int(2000)]),
+                        "timeoutMs": .object(["type": .string("integer"), "minimum": .int(150), "maximum": .int(3000)]),
                         "concurrency": .object(["type": .string("integer"), "minimum": .int(1), "maximum": .int(32)]),
                         "grabBannerBytes": .object(["type": .string("integer"), "minimum": .int(0), "maximum": .int(512)]),
                         "probeTls": .object(["type": .string("boolean")]),
@@ -226,6 +226,7 @@ public enum EdgeMobileCapabilities {
                     "properties": .object([
                         "networkEpoch": .object(["type": .array([.string("string"), .string("null")])]),
                         "wifiCidr": .object(["type": .array([.string("string"), .string("null")])]),
+                        "hotspotCidr": .object(["type": .array([.string("string"), .string("null")])]),
                         "durationMs": .object(["type": .string("number")]),
                         "completedCount": .object(["type": .string("number")]),
                         "totalCount": .object(["type": .string("number")]),
@@ -679,7 +680,7 @@ public final class DefaultEdgeCapabilityExecutor: EdgeCapabilityExecuting {
         }
 
         let snap = pathProvider()
-        let timeoutMs = ctx.params["timeoutMs"]?.intValue ?? 800
+        let timeoutMs = ctx.params["timeoutMs"]?.intValue
         let concurrency = ctx.params["concurrency"]?.intValue ?? 16
         let grabBannerBytes = ctx.params["grabBannerBytes"]?.intValue ?? 0
         let probeTls = ctx.params["probeTls"]?.boolValue ?? false

@@ -248,8 +248,14 @@ public struct EdgeNetworkTopologyTracker: Sendable {
     public private(set) var lastSupportsIPv4: Bool = false
     public private(set) var lastSupportsIPv6: Bool = false
     public private(set) var lastTopologySignature: String = ""
+    public private(set) var currentEpoch: String? = nil
 
     public init() {}
+
+    /// Synchronizes `currentEpoch` when an external foreground recovery rotates the epoch directly (`#8583 ③`).
+    public mutating func syncCurrentEpoch(_ epoch: String?) {
+        currentEpoch = epoch
+    }
 
     public mutating func applyPathTransition(
         status: String,
@@ -283,7 +289,7 @@ public struct EdgeNetworkTopologyTracker: Sendable {
             localNetworkPermission: localNetworkPermission,
             vpnLockdown: vpnLockdown,
             nowMs: nowMs,
-            forceEpochRotation: true,
+            alwaysReturnSnapshot: true,
             makeEpoch: makeEpoch
         )!
     }
@@ -306,7 +312,7 @@ public struct EdgeNetworkTopologyTracker: Sendable {
             localNetworkPermission: localNetworkPermission,
             vpnLockdown: vpnLockdown,
             nowMs: nowMs,
-            forceEpochRotation: false,
+            alwaysReturnSnapshot: false,
             makeEpoch: makeEpoch
         )
     }
@@ -318,7 +324,7 @@ public struct EdgeNetworkTopologyTracker: Sendable {
         localNetworkPermission: EdgeLocalNetworkAvailability,
         vpnLockdown: Bool,
         nowMs: Int64,
-        forceEpochRotation: Bool,
+        alwaysReturnSnapshot: Bool,
         makeEpoch: () -> String
     ) -> EdgeNetworkPathSnapshot? {
         var types = lastRawTypes
@@ -335,15 +341,37 @@ public struct EdgeNetworkTopologyTracker: Sendable {
             wifi: wifi,
             hotspot: hotspot
         ) + "#up=\(rawUpstreamSig)#lock=\(vpnLockdown ? 1 : 0)"
-        guard forceEpochRotation || signature != lastTopologySignature else {
-            return nil
-        }
-        lastTopologySignature = signature
-
         let hasSatisfiedOrLan = (lastStatus == "satisfied")
             || (wifi?.available == true)
             || (hotspot?.available == true)
-        let newEpoch: String? = hasSatisfiedOrLan ? makeEpoch() : nil
+        let sameSignature = (signature == lastTopologySignature)
+        let newEpoch: String?
+        if hasSatisfiedOrLan {
+            if sameSignature, let existing = currentEpoch {
+                // Identical topology & non-nil epoch: preserve existing `networkEpoch` so metadata-only
+                // `NWPathMonitor` callbacks do not cancel in-flight probes or jump tunnels (`#8583 ③`).
+                guard alwaysReturnSnapshot else {
+                    return nil
+                }
+                newEpoch = existing
+            } else {
+                lastTopologySignature = signature
+                let rolled = makeEpoch()
+                currentEpoch = rolled
+                newEpoch = rolled
+            }
+        } else {
+            if sameSignature && currentEpoch == nil {
+                guard alwaysReturnSnapshot else {
+                    return nil
+                }
+                newEpoch = nil
+            } else {
+                lastTopologySignature = signature
+                currentEpoch = nil
+                newEpoch = nil
+            }
+        }
         return EdgeNetworkPathSnapshot(
             status: lastStatus,
             interfaceTypes: types,
@@ -1051,12 +1079,21 @@ public enum EdgeSSRF {
         return records
     }
 
-    /// Public POSIX `getifaddrs()` reader for active Wi-Fi (`en0`) subnet & VPN tunnel presence (§2.1, `#8485`).
-    /// Preserves active `en0` private RFC-1918/ULA LAN even when 5G cellular holds the default internet route (`hasWifiPath == false`).
-    /// Zero private APIs; NEVER reads SSID, BSSID, MAC addresses, or Location.
-    public static func collectWifiInterfaceInfo(hasWifiPath: Bool, hasOtherInterface: Bool) -> EdgeWifiInterfaceInfo? {
+    /// Public POSIX `getifaddrs()` reader for active Wi-Fi (`en0`) subnet & VPN tunnel presence (§2.1, `#8485`, `#8583`).
+    /// Preserves active `en0` private RFC-1918/ULA LAN when `hasWifiPath == false` ONLY if `allowCoexistingEn0` is true
+    /// and no Personal Hotspot (`bridge*`) is active. Zero private APIs; NEVER reads SSID, BSSID, MAC addresses, or Location.
+    public static func collectWifiInterfaceInfo(
+        hasWifiPath: Bool,
+        hasOtherInterface: Bool,
+        allowCoexistingEn0: Bool = true
+    ) -> EdgeWifiInterfaceInfo? {
         let records = collectRawInterfaceRecords()
-        return extractWifiInterfaceInfo(from: records, hasWifiPath: hasWifiPath, hasOtherInterface: hasOtherInterface)
+        return extractWifiInterfaceInfo(
+            from: records,
+            hasWifiPath: hasWifiPath,
+            hasOtherInterface: hasOtherInterface,
+            allowCoexistingEn0: allowCoexistingEn0
+        )
     }
 
     /// Public POSIX `getifaddrs()` reader for active iOS Personal Hotspot (`bridge*`, e.g. `bridge100`) (`#8485`, `#8533`).
@@ -1067,15 +1104,38 @@ public enum EdgeSSRF {
         return extractHotspotInterfaceInfo(from: records)
     }
 
-    /// Reads both Wi-Fi (`en0`) and Personal Hotspot (`bridge*`) from a single atomic `getifaddrs()` snapshot (`#8485`, `#8533`).
+    /// Pure testable extraction of both Wi-Fi (`en0`) and Personal Hotspot (`bridge*`) from one `getifaddrs()` snapshot (`#8485`, `#8533`, `#8583`).
+    /// When `hasWifiPath == false` and a `bridge*` hotspot is active, stale `en0` entries are suppressed so Personal Hotspot
+    /// over 5G never misreports an old Wi-Fi subnet or hijacks `edge_tunnel`.
+    internal static func extractLocalInterfaces(
+        from records: [EdgeRawInterfaceRecord],
+        hasWifiPath: Bool,
+        hasOtherInterface: Bool,
+        allowCoexistingEn0: Bool = true
+    ) -> (wifi: EdgeWifiInterfaceInfo?, hotspot: EdgeHotspotInterfaceInfo?) {
+        let hotspot = extractHotspotInterfaceInfo(from: records)
+        let wifi = extractWifiInterfaceInfo(
+            from: records,
+            hasWifiPath: hasWifiPath,
+            hasOtherInterface: hasOtherInterface,
+            allowCoexistingEn0: allowCoexistingEn0 && (hotspot?.available != true)
+        )
+        return (wifi, hotspot)
+    }
+
+    /// Reads both Wi-Fi (`en0`) and Personal Hotspot (`bridge*`) from a single atomic `getifaddrs()` snapshot (`#8485`, `#8533`, `#8583`).
     public static func collectLocalInterfaces(
         hasWifiPath: Bool,
-        hasOtherInterface: Bool
+        hasOtherInterface: Bool,
+        allowCoexistingEn0: Bool = true
     ) -> (wifi: EdgeWifiInterfaceInfo?, hotspot: EdgeHotspotInterfaceInfo?) {
         let records = collectRawInterfaceRecords()
-        let wifi = extractWifiInterfaceInfo(from: records, hasWifiPath: hasWifiPath, hasOtherInterface: hasOtherInterface)
-        let hotspot = extractHotspotInterfaceInfo(from: records)
-        return (wifi, hotspot)
+        return extractLocalInterfaces(
+            from: records,
+            hasWifiPath: hasWifiPath,
+            hasOtherInterface: hasOtherInterface,
+            allowCoexistingEn0: allowCoexistingEn0
+        )
     }
 
     private static func netmaskPrefixLength(_ sa: UnsafePointer<sockaddr>, family: Int32) -> Int? {
@@ -1189,7 +1249,10 @@ public enum EdgeSSRF {
             }
             requirePrivateLanOnly = false
         } else {
-            guard allowCoexistingEn0, !en0Records.isEmpty else { return nil }
+            // Suppress stale `en0` when `wifiMonitor` reports Wi-Fi unavailable (`allowCoexistingEn0 == false`)
+            // OR when an active `bridge*` Personal Hotspot is running under a non-Wi-Fi default route (`#8583 ①`).
+            let hotspotActive = extractHotspotInterfaceInfo(from: records)?.available == true
+            guard allowCoexistingEn0, !hotspotActive, !en0Records.isEmpty else { return nil }
             candidateIfaceName = "en0"
             wifiRecords = en0Records
             requirePrivateLanOnly = true

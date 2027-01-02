@@ -932,6 +932,18 @@ extension EdgeFieldClient {
         return cidr
     }
 
+    /// Resolves per-target `tcp_batch` timeout (`#8583 ②`):
+    /// - Omitted `timeoutMs` with any hotspot target defaults to `1500ms` (clears iOS's 1000ms first SYN retransmit on `bridge*`).
+    /// - Omitted `timeoutMs` without hotspot targets keeps `800ms`.
+    /// - Always clamped to `150...3000ms`.
+    internal static func resolveTcpBatchTimeoutMs(
+        requestedTimeoutMs: Int?,
+        hasHotspotTarget: Bool
+    ) -> Int {
+        let raw = requestedTimeoutMs ?? (hasHotspotTarget ? 1500 : 800)
+        return min(max(raw, 150), 3000)
+    }
+
     public func tcpBatch(
         targets: [EdgeTcpBatchTarget],
         wifi: EdgeWifiInterfaceInfo?,
@@ -944,7 +956,7 @@ extension EdgeFieldClient {
         networkEpoch: String?,
         localIps: Set<String>,
         forbiddenPorts: Set<Int>,
-        timeoutMs: Int,
+        timeoutMs: Int? = nil,
         concurrency: Int,
         grabBannerBytes: Int,
         probeTls: Bool,
@@ -954,7 +966,6 @@ extension EdgeFieldClient {
     ) async throws -> [String: EdgeJSONValue] {
         let start = ContinuousClock.now
         let overallDeadline = start + .milliseconds(max(1, Int((min(totalBudgetSec, 20.0) * 1000).rounded())))
-        let clampedTimeoutMs = min(max(timeoutMs, 150), 2000)
         // iOS hard concurrency cap: <= 20 (§2.2)
         let clampedConcurrency = min(max(concurrency, 1), 20)
         let clampedBanner = min(max(grabBannerBytes, 0), 512)
@@ -982,8 +993,25 @@ extension EdgeFieldClient {
         dialItems.reserveCapacity(targets.count)
         var publicTargetCount = 0
         var wifiVpnLockdownNeeded = false
+        var hasHotspotDialTarget = false
+        var hasWifiDialTarget = false
+        var hasHotspotSubnetTarget = false
+        var hasWifiSubnetTarget = false
 
         for (idx, t) in targets.enumerated() {
+            if !t.ip.contains("%"),
+               !EdgeSSRF.hasAmbiguousIpSpelling(t.ip),
+               let norm = EdgeSSRF.normalizeIp(t.ip),
+               !(t.ip.contains(":") && norm.family != 6) {
+                if hasPrivateWifi, let activeWifi,
+                   EdgeSSRF.isInActualPrivateSubnet(norm.ip, lanIpv4: activeWifi.ipv4, lanPrefixLength: activeWifi.prefixLength, lanIpv6s: activeWifi.ipv6) {
+                    hasWifiSubnetTarget = true
+                }
+                if hasPrivateHotspot, let activeHotspot,
+                   EdgeSSRF.isInActualPrivateSubnet(norm.ip, lanIpv4: activeHotspot.ipv4, lanPrefixLength: activeHotspot.prefixLength, lanIpv6s: activeHotspot.ipv6) {
+                    hasHotspotSubnetTarget = true
+                }
+            }
             let classified = Self.classifyTcpBatchTarget(
                 t,
                 wifi: activeWifi,
@@ -1006,9 +1034,16 @@ extension EdgeFieldClient {
                     tlsIdentity: nil
                 )
             case .dial(let binding):
+                if case .hotspot = binding { hasHotspotDialTarget = true }
+                if case .wifi = binding { hasWifiDialTarget = true }
                 dialItems.append((idx, binding, classified.isPublic))
             }
         }
+
+        let clampedTimeoutMs = Self.resolveTcpBatchTimeoutMs(
+            requestedTimeoutMs: timeoutMs,
+            hasHotspotTarget: hasHotspotDialTarget || hasHotspotSubnetTarget
+        )
 
         if testAllowLoopbackHosts.isEmpty {
             // VPN lockdown MUST refuse Wi-Fi AND public targets even when hotspot + public switch are ON (#8535 ④, #8536 ②, #8537 ②).
@@ -1035,11 +1070,24 @@ extension EdgeFieldClient {
             }
         }
 
+        let resolvedWifiCidr: String? = (hasPrivateWifi ? activeWifi : nil).flatMap {
+            Self.resolveLanCidrString(ipv4: $0.ipv4, prefixLength: $0.prefixLength, cidr: $0.cidr, ipv6: $0.ipv6)
+        }
+        let resolvedHotspotCidr: String? = (hasPrivateHotspot ? activeHotspot : nil).flatMap {
+            Self.resolveLanCidrString(ipv4: $0.ipv4, prefixLength: $0.prefixLength, cidr: $0.cidr, ipv6: $0.ipv6)
+        }
+        let isPureHotspotTargetBatch = resolvedHotspotCidr != nil
+            && (hasHotspotDialTarget || hasHotspotSubnetTarget)
+            && !hasWifiDialTarget
+            && !hasWifiSubnetTarget
         let effectiveCidr: String?
-        if hasPrivateWifi, let activeWifi {
-            effectiveCidr = Self.resolveLanCidrString(ipv4: activeWifi.ipv4, prefixLength: activeWifi.prefixLength, cidr: activeWifi.cidr, ipv6: activeWifi.ipv6)
-        } else if hasPrivateHotspot, let activeHotspot {
-            effectiveCidr = Self.resolveLanCidrString(ipv4: activeHotspot.ipv4, prefixLength: activeHotspot.prefixLength, cidr: activeHotspot.cidr, ipv6: activeHotspot.ipv6)
+        if isPureHotspotTargetBatch {
+            // Pure hotspot targets: report hotspot CIDR instead of an unrelated/stale Wi-Fi CIDR (`#8583 ②`).
+            effectiveCidr = resolvedHotspotCidr
+        } else if let resolvedWifiCidr {
+            effectiveCidr = resolvedWifiCidr
+        } else if let resolvedHotspotCidr {
+            effectiveCidr = resolvedHotspotCidr
         } else if !testAllowLoopbackHosts.isEmpty {
             effectiveCidr = wifi?.cidr ?? hotspot?.cidr ?? "127.0.0.0/24"
         } else {
@@ -1155,6 +1203,7 @@ extension EdgeFieldClient {
         var out: [String: EdgeJSONValue] = [
             "networkEpoch": networkEpoch.map { .string($0) } ?? .null,
             "wifiCidr": effectiveCidr.map { .string($0) } ?? .null,
+            "hotspotCidr": resolvedHotspotCidr.map { .string($0) } ?? .null,
             "durationMs": .int(Int64(Self.elapsedMs(since: start))),
             "completedCount": .int(Int64(completedResults.count)),
             "totalCount": .int(Int64(targets.count)),

@@ -182,6 +182,7 @@ final class EdgeCoordinator {
     @ObservationIgnored private var probeGen = 0
     @ObservationIgnored private var monitor: NWPathMonitor?
     @ObservationIgnored private var wifiMonitor: NWPathMonitor?
+    @ObservationIgnored private let wifiMonitorAvailableBox = OSAllocatedUnfairLock(initialState: false)
     @ObservationIgnored private var interfacePollTask: Task<Void, Never>?
     @ObservationIgnored private var topologyTracker = EdgeNetworkTopologyTracker()
     @ObservationIgnored private let pathBox: OSAllocatedUnfairLock<EdgeNetworkPathSnapshot>
@@ -489,6 +490,7 @@ final class EdgeCoordinator {
             allowPublicEgressProvider: { egressCtrl.snapshot.enabled },
             publicEgressController: egressCtrl
         )
+        let wifiAvailBox = wifiMonitorAvailableBox
         let tm = EdgeTunnelManager(
             deviceId: devId,
             api: api,
@@ -503,7 +505,13 @@ final class EdgeCoordinator {
             pairingEpoch: snapshot.pairingEpoch,
             allowPublicEgress: allowPublicTunnelEgress,
             forbiddenPorts: { pBox.withLock { $0 } },
-            liveInterfaceObserver: { EdgeSSRF.collectLocalInterfaces(hasWifiPath: false, hasOtherInterface: false) },
+            liveInterfaceObserver: {
+                EdgeSSRF.collectLocalInterfaces(
+                    hasWifiPath: false,
+                    hasOtherInterface: false,
+                    allowCoexistingEn0: wifiAvailBox.withLock { $0 }
+                )
+            },
             onLiveTopologyDrift: { [weak self] in
                 Task { @MainActor [weak self] in
                     self?.refreshLocalInterfacesIfChanged()
@@ -1776,6 +1784,7 @@ final class EdgeCoordinator {
         let cur = pathSnapshot
         let hasLan = cur.wifi?.available == true || cur.hotspot?.available == true
         let newEpoch: String? = (satisfied || hasLan) ? freshNetworkEpoch() : nil
+        topologyTracker.syncCurrentEpoch(newEpoch)
         probedCertByJob.removeAll()
         let updated = EdgeNetworkPathSnapshot(
             status: cur.status,
@@ -1817,10 +1826,29 @@ final class EdgeCoordinator {
         }
     }
 
+    private nonisolated static func isWifiMonitorInterfaceAvailable(_ path: NWPath) -> Bool {
+        path.status == .satisfied || path.availableInterfaces.contains { $0.type == .wifi }
+    }
+
     private func startPathMonitor() {
+        let queue = DispatchQueue(label: "com.agentswitch.edge.path")
+
+        // Start dedicated Wi-Fi monitor FIRST on the shared serial path queue so `wifiMonitorAvailableBox`
+        // reflects live Wi-Fi availability and filters stale `en0` entries when 5G + Personal Hotspot is active (`#8485`, `#8533`, `#8583`).
+        let wMon = NWPathMonitor(requiredInterfaceType: .wifi)
+        wifiMonitor = wMon
+        let wifiAvailBox = wifiMonitorAvailableBox
+        wMon.pathUpdateHandler = { [weak self] wPath in
+            let wifiAvailable = Self.isWifiMonitorInterfaceAvailable(wPath)
+            wifiAvailBox.withLock { $0 = wifiAvailable }
+            Task { @MainActor [weak self] in
+                await self?.pollObservedNetworkTopology()
+            }
+        }
+        wMon.start(queue: queue)
+
         let mon = NWPathMonitor()
         monitor = mon
-        let queue = DispatchQueue(label: "com.agentswitch.edge.path")
         mon.pathUpdateHandler = { [weak self] path in
             let rawTypes: [String] = [
                 path.usesInterfaceType(.wifi) ? "wifi" : nil,
@@ -1845,9 +1873,11 @@ final class EdgeCoordinator {
                 #if DEBUG
                 if self.isDemoMode { return }
                 #endif
+                let allowEn0 = self.wifiMonitorAvailableBox.withLock { $0 }
                 let localIfaces = EdgeSSRF.collectLocalInterfaces(
                     hasWifiPath: hasWifiPath,
-                    hasOtherInterface: hasOtherPath
+                    hasOtherInterface: hasOtherPath,
+                    allowCoexistingEn0: allowEn0
                 )
                 let updated = self.topologyTracker.applyPathTransition(
                     status: status,
@@ -1869,16 +1899,6 @@ final class EdgeCoordinator {
             }
         }
         mon.start(queue: queue)
-
-        // Independent Wi-Fi monitor catches no-internet field Wi-Fi (`en0`) attach/detach even when 5G holds the default route (#8485, #8533).
-        let wMon = NWPathMonitor(requiredInterfaceType: .wifi)
-        wifiMonitor = wMon
-        wMon.pathUpdateHandler = { [weak self] _ in
-            Task { @MainActor [weak self] in
-                await self?.pollObservedNetworkTopology()
-            }
-        }
-        wMon.start(queue: queue)
         ensureInterfacePollLoopRunning()
     }
 
@@ -1905,9 +1925,11 @@ final class EdgeCoordinator {
         #if DEBUG
         if isDemoMode { return }
         #endif
+        let allowEn0 = wifiMonitorAvailableBox.withLock { $0 }
         let localIfaces = EdgeSSRF.collectLocalInterfaces(
             hasWifiPath: topologyTracker.lastHasWifiPath,
-            hasOtherInterface: topologyTracker.lastHasOtherPath
+            hasOtherInterface: topologyTracker.lastHasOtherPath,
+            allowCoexistingEn0: allowEn0
         )
         guard let updated = topologyTracker.pollLocalInterfaces(
             wifi: localIfaces.wifi,
@@ -1923,12 +1945,15 @@ final class EdgeCoordinator {
     }
 
     private func commitObservedTopology(_ updated: EdgeNetworkPathSnapshot) async {
-        // Invalidate any cached certificate previews & cancel in-flight cert probe whenever network topology updates (#6725 ③, #6849)
-        probedCertByJob.removeAll()
-        probeGen += 1
-        probeTask?.cancel()
-        probeTask = nil
-        probingCertJobId = nil
+        let epochChanged = (pathSnapshot.networkEpoch != updated.networkEpoch)
+        if epochChanged {
+            // Invalidate any cached certificate previews & cancel in-flight cert probe whenever networkEpoch rotates (#6725 ③, #6849, #8583)
+            probedCertByJob.removeAll()
+            probeGen += 1
+            probeTask?.cancel()
+            probeTask = nil
+            probingCertJobId = nil
+        }
 
         pathSnapshot = updated
         pathBox.withLock { $0 = updated }

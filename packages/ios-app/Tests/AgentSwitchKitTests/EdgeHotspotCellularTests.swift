@@ -1495,7 +1495,338 @@ final class EdgeHotspotCellularTests: XCTestCase {
         XCTAssertNil(result.rttMs)
     }
 
-    // MARK: - 10. `edge_wifi_unavailable` Display Copy & Wire Code Parity
+    // MARK: - 10. Real-Device Hotspot Convergence (`#8583`): Stale `en0`, `hotspotCidr`/Timeout, & Same-Topology Epoch Stability
+
+    func testStaleEn0FilteredWhenWifiMonitorUnavailableOrHotspotActiveWhilePreservingOfflineFieldWifi() throws {
+        let staleEn0WithActiveHotspot: [EdgeRawInterfaceRecord] = [
+            EdgeRawInterfaceRecord(name: "pdp_ip0", isUp: true, isRunning: true, isLoopback: false, isPointToPoint: true, family: 4, address: "100.64.5.10", prefixLength: 24),
+            EdgeRawInterfaceRecord(name: "en0", isUp: true, isRunning: true, isLoopback: false, isPointToPoint: false, family: 4, address: "192.168.31.105", prefixLength: 24),
+            EdgeRawInterfaceRecord(name: "bridge100", isUp: true, isRunning: true, isLoopback: false, isPointToPoint: false, family: 4, address: "172.20.10.1", prefixLength: 28),
+        ]
+
+        // 1) 5G + active Personal Hotspot (`hasWifiPath == false`): stale `en0` MUST be suppressed even if `allowCoexistingEn0` is true,
+        //    so `mobile.net.path` does not misreport Wi-Fi and `edge_tunnel` binds `.hotspot` (`172.20.10.0/28`) instead of stale `en0`.
+        let extractedWithHotspot = EdgeSSRF.extractLocalInterfaces(
+            from: staleEn0WithActiveHotspot,
+            hasWifiPath: false,
+            hasOtherInterface: false,
+            allowCoexistingEn0: true
+        )
+        XCTAssertNil(extractedWithHotspot.wifi, "stale en0 must not be reported while Personal Hotspot is active under non-Wi-Fi default route")
+        XCTAssertEqual(extractedWithHotspot.hotspot?.cidr, "172.20.10.0/28")
+        let tunnelLan = try XCTUnwrap(EdgeTunnelACL.computeAllowedLanTarget(wifi: extractedWithHotspot.wifi, hotspot: extractedWithHotspot.hotspot))
+        XCTAssertEqual(tunnelLan.kind, .hotspot)
+        XCTAssertEqual(tunnelLan.subnet, "172.20.10.0/28")
+
+        // Direct `extractWifiInterfaceInfo` also rejects stale `en0` when an active `bridge*` hotspot coexists under `hasWifiPath == false`
+        XCTAssertNil(EdgeSSRF.extractWifiInterfaceInfo(
+            from: staleEn0WithActiveHotspot,
+            hasWifiPath: false,
+            hasOtherInterface: false,
+            allowCoexistingEn0: true
+        ))
+
+        // 2) No hotspot, `wifiMonitor` reports Wi-Fi unavailable (`allowCoexistingEn0 == false`): stale `en0` MUST be rejected
+        let staleEn0NoHotspot: [EdgeRawInterfaceRecord] = [
+            EdgeRawInterfaceRecord(name: "pdp_ip0", isUp: true, isRunning: true, isLoopback: false, isPointToPoint: true, family: 4, address: "100.64.5.10", prefixLength: 24),
+            EdgeRawInterfaceRecord(name: "en0", isUp: true, isRunning: true, isLoopback: false, isPointToPoint: false, family: 4, address: "192.168.31.105", prefixLength: 24),
+            EdgeRawInterfaceRecord(name: "bridge100", isUp: false, isRunning: false, isLoopback: false, isPointToPoint: false, family: 4, address: "172.20.10.1", prefixLength: 28),
+        ]
+        let rejectedByWifiMonitor = EdgeSSRF.extractLocalInterfaces(
+            from: staleEn0NoHotspot,
+            hasWifiPath: false,
+            hasOtherInterface: false,
+            allowCoexistingEn0: false
+        )
+        XCTAssertNil(rejectedByWifiMonitor.wifi, "stale en0 must be filtered when wifiMonitor reports Wi-Fi unavailable")
+        XCTAssertNil(rejectedByWifiMonitor.hotspot)
+
+        // 3) Real no-internet field Wi-Fi + 5G coexistence (`allowCoexistingEn0 == true`, no active hotspot): `en0` MUST remain preserved!
+        let preservedOfflineWifi = EdgeSSRF.extractLocalInterfaces(
+            from: staleEn0NoHotspot,
+            hasWifiPath: false,
+            hasOtherInterface: false,
+            allowCoexistingEn0: true
+        )
+        XCTAssertEqual(preservedOfflineWifi.wifi?.interfaceName, "en0")
+        XCTAssertEqual(preservedOfflineWifi.wifi?.cidr, "192.168.31.0/24")
+        XCTAssertNil(preservedOfflineWifi.hotspot)
+
+        // 4) True Wi-Fi default route (`hasWifiPath == true`) + active hotspot (e.g. USB/dual STA+AP): BOTH preserved
+        let dualStaAndHotspot = EdgeSSRF.extractLocalInterfaces(
+            from: staleEn0WithActiveHotspot,
+            hasWifiPath: true,
+            hasOtherInterface: false,
+            allowCoexistingEn0: false
+        )
+        XCTAssertEqual(dualStaAndHotspot.wifi?.cidr, "192.168.31.0/24")
+        XCTAssertEqual(dualStaAndHotspot.hotspot?.cidr, "172.20.10.0/28")
+    }
+
+    func testTcpBatchReportsHotspotCidrWithoutMisleadingWifiCidrAndRaisesHotspotTimeoutDefaultsAndCap() async throws {
+        // 1) Pure timeout resolver + manifest schema assertions
+        XCTAssertEqual(EdgeFieldClient.resolveTcpBatchTimeoutMs(requestedTimeoutMs: nil, hasHotspotTarget: true), 1500)
+        XCTAssertEqual(EdgeFieldClient.resolveTcpBatchTimeoutMs(requestedTimeoutMs: nil, hasHotspotTarget: false), 800)
+        XCTAssertEqual(EdgeFieldClient.resolveTcpBatchTimeoutMs(requestedTimeoutMs: 2600, hasHotspotTarget: true), 2600)
+        XCTAssertEqual(EdgeFieldClient.resolveTcpBatchTimeoutMs(requestedTimeoutMs: 3000, hasHotspotTarget: false), 3000)
+        XCTAssertEqual(EdgeFieldClient.resolveTcpBatchTimeoutMs(requestedTimeoutMs: 5000, hasHotspotTarget: true), 3000)
+        XCTAssertEqual(EdgeFieldClient.resolveTcpBatchTimeoutMs(requestedTimeoutMs: 400, hasHotspotTarget: true), 400)
+        XCTAssertEqual(EdgeFieldClient.resolveTcpBatchTimeoutMs(requestedTimeoutMs: 50, hasHotspotTarget: true), 150)
+
+        let manifests = EdgeMobileCapabilities.manifests(localNetwork: .granted)
+        let tcpBatchManifest = try XCTUnwrap(manifests.first { $0.id == EdgeMobileCapabilities.tcpBatchId })
+        let timeoutSchema = try XCTUnwrap(tcpBatchManifest.paramsSchema["properties"]?.objectValue?["timeoutMs"]?.objectValue)
+        XCTAssertEqual(timeoutSchema["maximum"], .int(3000))
+        let resultProps = try XCTUnwrap(tcpBatchManifest.resultSchema["properties"]?.objectValue)
+        XCTAssertNotNil(resultProps["hotspotCidr"])
+
+        // 2) End-to-end executor verification using virtual probe deadline observation (zero real sockets)
+        let observedBudgetsMs = LockedBox<[Int]>([])
+        let recordingClient = EdgeFieldClient(testTcpBatchProbeOverride: { target, _, deadline in
+            let rem = deadline - ContinuousClock.now
+            let remMs = Int(((Double(rem.components.seconds) + Double(rem.components.attoseconds) / 1e18) * 1000.0).rounded())
+            observedBudgetsMs.withLock { $0.append(remMs) }
+            return EdgeTcpBatchItemResult(ip: target.ip, port: target.port, status: "open", rttMs: 1, bannerBase64: nil, tlsIdentity: nil)
+        })
+
+        // Dual Wi-Fi + Hotspot snapshot with pure hotspot targets:
+        // - MUST report `hotspotCidr == "172.20.10.0/28"` AND MUST NOT mislead `wifiCidr` with `"192.168.31.0/24"`
+        // - Omitted `timeoutMs` MUST use ~1500ms default (clears 1000ms first SYN retransmit)
+        let dualSnap = makePathSnapshot(interfaceTypes: ["wifi", "hotspot"], wifi: sampleWifi, hotspot: sampleHotspot)
+        let dualExec = DefaultEdgeCapabilityExecutor(pathProvider: { dualSnap }, fieldClient: recordingClient, localInterfaceIps: { [] })
+
+        observedBudgetsMs.withLock { $0.removeAll() }
+        let pureHsOut = try await dualExec.execute(
+            EdgeExecutionContext(
+                jobId: "batch-pure-hs-dual",
+                capabilityId: EdgeMobileCapabilities.tcpBatchId,
+                targetOrigin: nil, targetIdentity: nil, credentialRef: "none", credentialVersion: "none",
+                allowApprovedPrivate: true,
+                params: ["targets": .array([
+                    .object(["ip": .string("172.20.10.2"), "port": .int(80)]),
+                    .object(["ip": .string("172.20.10.1"), "port": .int(80)]), // blocked own gateway
+                ])],
+                timeoutSec: 15,
+                networkEpoch: "net-hs-1"
+            ),
+            onStep: { _ in }
+        )
+        XCTAssertEqual(pureHsOut.result["hotspotCidr"], .string("172.20.10.0/28"))
+        XCTAssertEqual(pureHsOut.result["wifiCidr"], .string("172.20.10.0/28"), "pure hotspot target batch must not mislead with Wi-Fi CIDR")
+        let hsDefaultBudget = try XCTUnwrap(observedBudgetsMs.withLock { $0.first })
+        XCTAssertGreaterThan(hsDefaultBudget, 1100, "omitted timeoutMs for hotspot target must default to 1500ms (observed \(hsDefaultBudget)ms)")
+        XCTAssertLessThanOrEqual(hsDefaultBudget, 1650)
+
+        // Pure Wi-Fi targets on same dual snapshot: keeps Wi-Fi CIDR, still exposes `hotspotCidr`, defaults to ~800ms
+        observedBudgetsMs.withLock { $0.removeAll() }
+        let wifiOnlyOut = try await dualExec.execute(
+            EdgeExecutionContext(
+                jobId: "batch-wifi-dual",
+                capabilityId: EdgeMobileCapabilities.tcpBatchId,
+                targetOrigin: nil, targetIdentity: nil, credentialRef: "none", credentialVersion: "none",
+                allowApprovedPrivate: true,
+                params: ["targets": .array([.object(["ip": .string("192.168.31.10"), "port": .int(80)])])],
+                timeoutSec: 15,
+                networkEpoch: "net-hs-1"
+            ),
+            onStep: { _ in }
+        )
+        XCTAssertEqual(wifiOnlyOut.result["wifiCidr"], .string("192.168.31.0/24"))
+        XCTAssertEqual(wifiOnlyOut.result["hotspotCidr"], .string("172.20.10.0/28"))
+        let wifiDefaultBudget = try XCTUnwrap(observedBudgetsMs.withLock { $0.first })
+        XCTAssertGreaterThan(wifiDefaultBudget, 400)
+        XCTAssertLessThan(wifiDefaultBudget, 1100, "non-hotspot default timeoutMs must remain 800ms (observed \(wifiDefaultBudget)ms)")
+
+        // Explicit `timeoutMs: 2600` honored (above old 2000ms cap), and `timeoutMs: 9000` clamped to 3000ms
+        observedBudgetsMs.withLock { $0.removeAll() }
+        _ = try await dualExec.execute(
+            EdgeExecutionContext(
+                jobId: "batch-hs-2600",
+                capabilityId: EdgeMobileCapabilities.tcpBatchId,
+                targetOrigin: nil, targetIdentity: nil, credentialRef: "none", credentialVersion: "none",
+                allowApprovedPrivate: true,
+                params: [
+                    "targets": .array([.object(["ip": .string("172.20.10.2"), "port": .int(80)])]),
+                    "timeoutMs": .int(2600),
+                ],
+                timeoutSec: 15,
+                networkEpoch: "net-hs-1"
+            ),
+            onStep: { _ in }
+        )
+        let custom2600 = try XCTUnwrap(observedBudgetsMs.withLock { $0.first })
+        XCTAssertGreaterThan(custom2600, 2200)
+        XCTAssertLessThanOrEqual(custom2600, 2750)
+
+        observedBudgetsMs.withLock { $0.removeAll() }
+        _ = try await dualExec.execute(
+            EdgeExecutionContext(
+                jobId: "batch-hs-cap-3000",
+                capabilityId: EdgeMobileCapabilities.tcpBatchId,
+                targetOrigin: nil, targetIdentity: nil, credentialRef: "none", credentialVersion: "none",
+                allowApprovedPrivate: true,
+                params: [
+                    "targets": .array([.object(["ip": .string("172.20.10.2"), "port": .int(80)])]),
+                    "timeoutMs": .int(9000),
+                ],
+                timeoutSec: 15,
+                networkEpoch: "net-hs-1"
+            ),
+            onStep: { _ in }
+        )
+        let capped3000 = try XCTUnwrap(observedBudgetsMs.withLock { $0.first })
+        XCTAssertGreaterThan(capped3000, 2600)
+        XCTAssertLessThanOrEqual(capped3000, 3150)
+
+        // Pure Wi-Fi without hotspot reports `hotspotCidr: null`
+        let wifiOnlySnap = makePathSnapshot(interfaceTypes: ["wifi"], wifi: sampleWifi, hotspot: nil)
+        let wifiExec = DefaultEdgeCapabilityExecutor(pathProvider: { wifiOnlySnap }, fieldClient: recordingClient, localInterfaceIps: { [] })
+        let noHsOut = try await wifiExec.execute(
+            EdgeExecutionContext(
+                jobId: "batch-no-hs",
+                capabilityId: EdgeMobileCapabilities.tcpBatchId,
+                targetOrigin: nil, targetIdentity: nil, credentialRef: "none", credentialVersion: "none",
+                allowApprovedPrivate: true,
+                params: ["targets": .array([.object(["ip": .string("192.168.31.10"), "port": .int(80)])])],
+                timeoutSec: 15,
+                networkEpoch: "net-hs-1"
+            ),
+            onStep: { _ in }
+        )
+        XCTAssertEqual(noHsOut.result["wifiCidr"], .string("192.168.31.0/24"))
+        XCTAssertEqual(noHsOut.result["hotspotCidr"], .null)
+    }
+
+    func testApplyPathTransitionPreservesNetworkEpochOnSameTopologyMetadataRefreshAndRollsOnRealChange() {
+        var tracker = EdgeNetworkTopologyTracker()
+        var seq = 0
+        func nextEpoch() -> String {
+            seq += 1
+            return "net-stable-\(seq)"
+        }
+
+        // 1) Initial observation rolls epoch #1
+        let s1 = tracker.applyPathTransition(
+            status: "satisfied",
+            rawTypes: ["cellular"],
+            hasWifiPath: false,
+            hasOtherPath: false,
+            isExpensive: true,
+            isConstrained: false,
+            supportsIPv4: true,
+            supportsIPv6: false,
+            wifi: nil,
+            hotspot: sampleHotspot,
+            backhaulReady: .ready,
+            localNetworkPermission: .granted,
+            nowMs: 1_000,
+            makeEpoch: nextEpoch
+        )
+        XCTAssertEqual(s1.networkEpoch, "net-stable-1")
+        XCTAssertEqual(seq, 1)
+
+        // 2) Metadata-only `NWPathMonitor` callback with identical topology MUST keep `"net-stable-1"` (zero epoch churn!)
+        let s2 = tracker.applyPathTransition(
+            status: "satisfied",
+            rawTypes: ["cellular"],
+            hasWifiPath: false,
+            hasOtherPath: false,
+            isExpensive: false,
+            isConstrained: true,
+            supportsIPv4: true,
+            supportsIPv6: true,
+            wifi: nil,
+            hotspot: sampleHotspot,
+            backhaulReady: .ready,
+            localNetworkPermission: .granted,
+            nowMs: 2_000,
+            makeEpoch: nextEpoch
+        )
+        XCTAssertEqual(s2.networkEpoch, "net-stable-1", "same-topology path metadata refresh must preserve networkEpoch")
+        XCTAssertEqual(seq, 1, "makeEpoch must not be invoked when topology signature is unchanged")
+        XCTAssertEqual(s2.isConstrained, true)
+        XCTAssertEqual(s2.supportsIPv6, true)
+
+        // 3) Real topology drop (`unsatisfied`, no LAN) clears epoch immediately
+        let s3 = tracker.applyPathTransition(
+            status: "unsatisfied",
+            rawTypes: [],
+            hasWifiPath: false,
+            hasOtherPath: false,
+            isExpensive: false,
+            isConstrained: false,
+            supportsIPv4: false,
+            supportsIPv6: false,
+            wifi: nil,
+            hotspot: nil,
+            backhaulReady: .offline,
+            localNetworkPermission: .granted,
+            nowMs: 3_000,
+            makeEpoch: nextEpoch
+        )
+        XCTAssertNil(s3.networkEpoch)
+
+        // 4) Returning to the original topology (A -> B -> A) rolls a brand-new non-reusable epoch #2
+        let s4 = tracker.applyPathTransition(
+            status: "satisfied",
+            rawTypes: ["cellular"],
+            hasWifiPath: false,
+            hasOtherPath: false,
+            isExpensive: true,
+            isConstrained: false,
+            supportsIPv4: true,
+            supportsIPv6: false,
+            wifi: nil,
+            hotspot: sampleHotspot,
+            backhaulReady: .ready,
+            localNetworkPermission: .granted,
+            nowMs: 4_000,
+            makeEpoch: nextEpoch
+        )
+        XCTAssertEqual(s4.networkEpoch, "net-stable-2")
+        XCTAssertNotEqual(s4.networkEpoch, s1.networkEpoch)
+
+        // 5) Genuine topology change (hotspot turns OFF) rolls epoch #3 immediately
+        let s5 = tracker.applyPathTransition(
+            status: "satisfied",
+            rawTypes: ["cellular"],
+            hasWifiPath: false,
+            hasOtherPath: false,
+            isExpensive: true,
+            isConstrained: false,
+            supportsIPv4: true,
+            supportsIPv6: false,
+            wifi: nil,
+            hotspot: nil,
+            backhaulReady: .ready,
+            localNetworkPermission: .granted,
+            nowMs: 5_000,
+            makeEpoch: nextEpoch
+        )
+        XCTAssertEqual(s5.networkEpoch, "net-stable-3")
+
+        // 6) If `currentEpoch` was cleared externally (nil), next `applyPathTransition` with same signature rolls fresh epoch #4
+        tracker.syncCurrentEpoch(nil)
+        let s6 = tracker.applyPathTransition(
+            status: "satisfied",
+            rawTypes: ["cellular"],
+            hasWifiPath: false,
+            hasOtherPath: false,
+            isExpensive: true,
+            isConstrained: false,
+            supportsIPv4: true,
+            supportsIPv6: false,
+            wifi: nil,
+            hotspot: nil,
+            backhaulReady: .ready,
+            localNetworkPermission: .granted,
+            nowMs: 6_000,
+            makeEpoch: nextEpoch
+        )
+        XCTAssertEqual(s6.networkEpoch, "net-stable-4")
+    }
+
+    // MARK: - 11. `edge_wifi_unavailable` Display Copy & Wire Code Parity
 
     func testWifiUnavailableCopyUpdatedToNoLanWhileKeepingWireCode() {
         XCTAssertEqual(EdgeErrorCode.edgeWifiUnavailable.rawValue, "edge_wifi_unavailable")
