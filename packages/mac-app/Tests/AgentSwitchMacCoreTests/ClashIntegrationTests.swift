@@ -529,5 +529,111 @@ final class ClashIntegrationTests: XCTestCase {
         XCTAssertEqual(errHost.effectiveSettings.claude.nodes, ["C1", "C2", "C3"])
         XCTAssertEqual(errHost.effectiveSettings.openai.nodes, ["O2", "O1", "O3"])
         XCTAssertTrue(errHost.queue.isEmpty)
+
+        // 3. Unified FIFO for non-settings view actions (#8626, #8628, #8629):
+        // Suspended Select Exit / fetch / setTun / setController CANNOT overtake or clobber a concurrent reorder.
+        @MainActor
+        final class UnifiedProbe {
+            var inFlight = 0
+            var orderLog: [String] = []
+            var selectGate: CheckedContinuation<ClashView, Error>?
+            var selectStarted: CheckedContinuation<Void, Never>?
+
+            func waitSelectStart() async {
+                await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                    if selectGate != nil { cont.resume() } else { selectStarted = cont }
+                }
+            }
+
+            func runSelect() async throws -> ClashView {
+                orderLog.append("select:start")
+                return try await withCheckedThrowingContinuation { cont in
+                    selectGate = cont
+                    selectStarted?.resume()
+                    selectStarted = nil
+                }
+            }
+        }
+
+        let unifiedHost = MockHost(loaded: initial.withSettings(seedSettings))
+        let uProbe = UnifiedProbe()
+        let unifiedHooks: (Int) -> ClashSettingsMutationRunner.Hooks = { gen in
+            ClashSettingsMutationRunner.Hooks(
+                isCurrent: { unifiedHost.gen == gen },
+                readLoaded: { unifiedHost.loaded },
+                writeLoaded: { unifiedHost.loaded = $0 },
+                enqueueEdit: { unifiedHost.queue.enqueue($0) },
+                completeEdit: { unifiedHost.queue.complete(id: $0) },
+                readTail: { unifiedHost.tail },
+                writeTail: { unifiedHost.tail = $0 },
+                bumpMutationSeq: { unifiedHost.seq &+= 1 },
+                adjustInFlight: { uProbe.inFlight = max(0, uProbe.inFlight + $0) },
+                clearError: { unifiedHost.lastError = nil },
+                recordError: { unifiedHost.lastError = $0.localizedDescription }
+            )
+        }
+
+        let probe3 = GateProbe()
+
+        // Start a suspended `Select Exit` view action carrying old `seedSettings`
+        let selectTask = ClashSettingsMutationRunner.enqueueViewAction({
+            try await uProbe.runSelect()
+        }, hooks: unifiedHooks(0))
+
+        await uProbe.waitSelectStart()
+        XCTAssertEqual(uProbe.inFlight, 1, "in-flight view action must block concurrent load() polls")
+
+        // While Select Exit is held, drag Claude and then OpenAI, plus setController after pending
+        let seqBeforeDrag = unifiedHost.seq
+        let d1 = ClashSettingsMutationRunner.enqueue({ s in
+            s.claude.nodes = ["C2", "C1", "C3"]
+        }, hooks: unifiedHooks(0), save: { next in
+            await MainActor.run { uProbe.orderLog.append("save:claude") }
+            return try await probe3.save(next, template: initial)
+        })
+        let d2 = ClashSettingsMutationRunner.enqueue({ s in
+            s.openai.nodes = ["O2", "O1", "O3"]
+        }, hooks: unifiedHooks(0), save: { next in
+            await MainActor.run { uProbe.orderLog.append("save:openai") }
+            return try await probe3.save(next, template: initial)
+        })
+        let ctrlTask = Task { @MainActor in
+            try await ClashSettingsMutationRunner.runViewActionAfterPending({
+                await MainActor.run { uProbe.orderLog.append("controller") }
+                let latest = await MainActor.run { unifiedHost.loaded!.settings }
+                return initial.withSettings(latest)
+            }, hooks: unifiedHooks(0))
+        }
+        await Task.yield()
+        XCTAssertGreaterThan(unifiedHost.seq, seqBeforeDrag)
+        XCTAssertEqual(uProbe.inFlight, 4)
+        // Crucial: neither drag PUT has started yet while Select Exit is still in flight
+        XCTAssertEqual(probe3.sent.count, 0)
+
+        // Release Select Exit returning stale seedSettings (simulating pre-drag server response)
+        uProbe.selectGate?.resume(returning: initial.withSettings(seedSettings))
+        uProbe.selectGate = nil
+
+        // Wait for Claude PUT to start (probe3 suspends its 1st call), then release it
+        await probe3.waitForFirstCall()
+        XCTAssertEqual(probe3.sent.count, 1)
+        XCTAssertEqual(probe3.sent[0].claude.nodes, ["C2", "C1", "C3"])
+        probe3.gate?.resume(returning: initial.withSettings(probe3.sent[0]))
+        probe3.gate = nil
+
+        await selectTask.value
+        await d1.value
+        await d2.value
+        _ = try await ctrlTask.value
+
+        XCTAssertEqual(uProbe.orderLog, ["select:start", "save:claude", "save:openai", "controller"])
+        XCTAssertEqual(probe3.sent.count, 2)
+        // 2nd PUT (OpenAI) MUST preserve 1st PUT's Claude order [C2, C1, C3] — never clobbered by Select Exit!
+        XCTAssertEqual(probe3.sent[1].claude.nodes, ["C2", "C1", "C3"])
+        XCTAssertEqual(probe3.sent[1].openai.nodes, ["O2", "O1", "O3"])
+        XCTAssertEqual(unifiedHost.loaded?.settings.claude.nodes, ["C2", "C1", "C3"])
+        XCTAssertEqual(unifiedHost.loaded?.settings.openai.nodes, ["O2", "O1", "O3"])
+        XCTAssertEqual(uProbe.inFlight, 0)
+        XCTAssertTrue(unifiedHost.queue.isEmpty)
     }
 }

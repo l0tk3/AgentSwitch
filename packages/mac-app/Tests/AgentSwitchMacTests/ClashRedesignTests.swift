@@ -34,6 +34,7 @@ final class ClashRedesignTests: XCTestCase {
         state.allDelays = ["A": 100]
         state.checked = ClashView.demoCheck
         state.editQueue.enqueue { $0.ownRules = true }
+        state.inFlightMutations = 2
         let pendingSave = Task<Void, Never> { try? await Task.sleep(for: .seconds(60)) }
         state.saveTail = pendingSave
 
@@ -44,6 +45,7 @@ final class ClashRedesignTests: XCTestCase {
         XCTAssertNotNil(state.saveTail)
         XCTAssertFalse(pendingSave.isCancelled)
         XCTAssertEqual(state.editQueue.count, 1)
+        XCTAssertEqual(state.inFlightMutations, 2)
 
         // Switching A -> B resets all in-flight flags & cached state and invalidates genA.
         XCTAssertTrue(state.syncNode("mini"))
@@ -51,6 +53,7 @@ final class ClashRedesignTests: XCTestCase {
         XCTAssertTrue(pendingSave.isCancelled)
         XCTAssertNil(state.saveTail)
         XCTAssertTrue(state.editQueue.isEmpty)
+        XCTAssertEqual(state.inFlightMutations, 0)
         XCTAssertFalse(state.isCurrent(genA))
         XCTAssertTrue(state.isCurrent(genB))
         XCTAssertNil(state.loaded)

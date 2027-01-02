@@ -149,10 +149,14 @@ public struct ClashSettingsEditQueue: Sendable {
     }
 }
 
-/// Production FIFO async mutation runner for `ClashSettings` saves (#8610, #8611):
-/// - Optimistically records each edit intent immediately so UI never flashes back or loses edits across tabs.
-/// - Serializes `PUT /clash/settings` calls so each queued intent merges onto the latest server-confirmed state.
-/// - On error, removes the failed intent immediately (instant rollback) without clobbering subsequent queued intents.
+/// Production FIFO async mutation runner for ALL `ClashView`-returning writes (`PUT /clash/settings`,
+/// `POST /clash/select`, `POST /clash/tun`, `PUT /clash/controller`, subscription fetches/edits; #8610, #8611, #8626, #8628, #8629):
+/// - Optimistically records settings edit intents immediately so UI never flashes back or loses edits across tabs.
+/// - Serializes ALL `ClashView` mutations on one FIFO `saveTail` (aligned with iOS `OneAtATime` / Android `turn.withLock`)
+///   so delayed responses from `Select Exit`, `fetch`, `setTun`, or `setController` can never overtake or clobber a
+///   settings reorder, and each queued settings intent always merges onto the latest server-confirmed state.
+/// - Tracks `inFlightMutations` + `mutationSeq` so background `load()` polls never overwrite in-flight or newer writes.
+/// - On error, removes the failed settings intent immediately (instant rollback) without clobbering subsequent queued intents.
 @MainActor
 public enum ClashSettingsMutationRunner {
     public struct Hooks {
@@ -164,6 +168,7 @@ public enum ClashSettingsMutationRunner {
         public let readTail: @MainActor () -> Task<Void, Never>?
         public let writeTail: @MainActor (Task<Void, Never>?) -> Void
         public let bumpMutationSeq: @MainActor () -> Void
+        public let adjustInFlight: @MainActor (Int) -> Void
         public let clearError: @MainActor () -> Void
         public let recordError: @MainActor (Error) -> Void
 
@@ -176,6 +181,7 @@ public enum ClashSettingsMutationRunner {
             readTail: @escaping @MainActor () -> Task<Void, Never>?,
             writeTail: @escaping @MainActor (Task<Void, Never>?) -> Void,
             bumpMutationSeq: @escaping @MainActor () -> Void,
+            adjustInFlight: @escaping @MainActor (Int) -> Void = { _ in },
             clearError: @escaping @MainActor () -> Void,
             recordError: @escaping @MainActor (Error) -> Void
         ) {
@@ -187,6 +193,7 @@ public enum ClashSettingsMutationRunner {
             self.readTail = readTail
             self.writeTail = writeTail
             self.bumpMutationSeq = bumpMutationSeq
+            self.adjustInFlight = adjustInFlight
             self.clearError = clearError
             self.recordError = recordError
         }
@@ -199,11 +206,23 @@ public enum ClashSettingsMutationRunner {
         save: @escaping @Sendable (ClashSettings) async throws -> ClashView
     ) -> Task<Void, Never> {
         let entry = hooks.enqueueEdit(edit)
+        hooks.adjustInFlight(1)
         hooks.bumpMutationSeq()
         let previous = hooks.readTail()
         let task = Task { @MainActor in
+            defer {
+                if hooks.isCurrent() {
+                    hooks.adjustInFlight(-1)
+                }
+            }
             await previous?.value
-            guard !Task.isCancelled, hooks.isCurrent() else { return }
+            guard !Task.isCancelled, hooks.isCurrent() else {
+                if hooks.isCurrent() {
+                    hooks.completeEdit(entry.id)
+                    hooks.bumpMutationSeq()
+                }
+                return
+            }
             guard let base = hooks.readLoaded()?.settings else {
                 hooks.completeEdit(entry.id)
                 return
@@ -216,12 +235,22 @@ public enum ClashSettingsMutationRunner {
             }
             do {
                 let got = try await save(next)
-                guard hooks.isCurrent() else { return }
+                guard !Task.isCancelled, hooks.isCurrent() else {
+                    if hooks.isCurrent() {
+                        hooks.completeEdit(entry.id)
+                        hooks.bumpMutationSeq()
+                    }
+                    return
+                }
                 hooks.writeLoaded(got)
                 hooks.completeEdit(entry.id)
                 hooks.bumpMutationSeq()
                 hooks.clearError()
             } catch is CancellationError {
+                if hooks.isCurrent() {
+                    hooks.completeEdit(entry.id)
+                    hooks.bumpMutationSeq()
+                }
                 return
             } catch {
                 guard hooks.isCurrent() else { return }
@@ -234,7 +263,7 @@ public enum ClashSettingsMutationRunner {
         return task
     }
 
-    /// Waits for any queued edits ahead of a sheet save (rules/DNS text), then merges onto the latest server-confirmed
+    /// Waits for any queued mutations ahead of a sheet save (rules/DNS text), then merges onto the latest server-confirmed
     /// `ClashSettings` and saves in strict FIFO order so sheet edits never clobber an in-flight node drag (#8610).
     public static func saveAfterPending(
         _ edit: @escaping @Sendable (inout ClashSettings) -> Void,
@@ -243,10 +272,22 @@ public enum ClashSettingsMutationRunner {
     ) async throws {
         let previous = hooks.readTail()
         let entry = hooks.enqueueEdit(edit)
+        hooks.adjustInFlight(1)
         hooks.bumpMutationSeq()
         let work = Task<Error?, Never> { @MainActor in
+            defer {
+                if hooks.isCurrent() {
+                    hooks.adjustInFlight(-1)
+                }
+            }
             await previous?.value
-            guard !Task.isCancelled, hooks.isCurrent() else { return nil }
+            guard !Task.isCancelled, hooks.isCurrent() else {
+                if hooks.isCurrent() {
+                    hooks.completeEdit(entry.id)
+                    hooks.bumpMutationSeq()
+                }
+                return nil
+            }
             guard let base = hooks.readLoaded()?.settings else {
                 hooks.completeEdit(entry.id)
                 return nil
@@ -259,13 +300,23 @@ public enum ClashSettingsMutationRunner {
             }
             do {
                 let got = try await save(next)
-                guard hooks.isCurrent() else { return nil }
+                guard !Task.isCancelled, hooks.isCurrent() else {
+                    if hooks.isCurrent() {
+                        hooks.completeEdit(entry.id)
+                        hooks.bumpMutationSeq()
+                    }
+                    return nil
+                }
                 hooks.writeLoaded(got)
                 hooks.completeEdit(entry.id)
                 hooks.bumpMutationSeq()
                 hooks.clearError()
                 return nil
             } catch is CancellationError {
+                if hooks.isCurrent() {
+                    hooks.completeEdit(entry.id)
+                    hooks.bumpMutationSeq()
+                }
                 return nil
             } catch {
                 guard hooks.isCurrent() else { return nil }
@@ -278,6 +329,89 @@ public enum ClashSettingsMutationRunner {
         if let err = await work.value {
             throw err
         }
+    }
+
+    /// Serializes a non-settings `ClashView`-returning write (`select`, `fetch`, `setTun`, `remove`, etc.) on the same
+    /// FIFO `saveTail` as `enqueue`/`saveAfterPending` so delayed responses can never overtake or overwrite newer settings (#8626, #8628, #8629).
+    @discardableResult
+    public static func enqueueViewAction(
+        _ work: @escaping @Sendable () async throws -> ClashView,
+        hooks: Hooks,
+        onSuccess: (@MainActor () -> Void)? = nil,
+        onError: (@MainActor (Error) -> Void)? = nil,
+        onFinally: (@MainActor () -> Void)? = nil
+    ) -> Task<Void, Never> {
+        hooks.adjustInFlight(1)
+        hooks.bumpMutationSeq()
+        let previous = hooks.readTail()
+        let task = Task { @MainActor in
+            defer {
+                if hooks.isCurrent() {
+                    hooks.adjustInFlight(-1)
+                    onFinally?()
+                }
+            }
+            await previous?.value
+            guard !Task.isCancelled, hooks.isCurrent() else { return }
+            do {
+                let got = try await work()
+                guard !Task.isCancelled, hooks.isCurrent() else { return }
+                hooks.writeLoaded(got)
+                hooks.bumpMutationSeq()
+                if let onSuccess {
+                    onSuccess()
+                } else {
+                    hooks.clearError()
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                guard hooks.isCurrent() else { return }
+                hooks.bumpMutationSeq()
+                if let onError {
+                    onError(error)
+                } else {
+                    hooks.recordError(error)
+                }
+            }
+        }
+        hooks.writeTail(task)
+        return task
+    }
+
+    /// Awaits prior queued mutations and executes an async `ClashView`-returning write (e.g. `setController`) in FIFO order (#8628, #8629).
+    @discardableResult
+    public static func runViewActionAfterPending(
+        _ work: @escaping @Sendable () async throws -> ClashView,
+        hooks: Hooks
+    ) async throws -> ClashView? {
+        hooks.adjustInFlight(1)
+        hooks.bumpMutationSeq()
+        let previous = hooks.readTail()
+        let task = Task<Result<ClashView?, Error>, Never> { @MainActor in
+            defer {
+                if hooks.isCurrent() {
+                    hooks.adjustInFlight(-1)
+                }
+            }
+            await previous?.value
+            guard !Task.isCancelled, hooks.isCurrent() else { return .success(nil) }
+            do {
+                let got = try await work()
+                guard !Task.isCancelled, hooks.isCurrent() else { return .success(nil) }
+                hooks.writeLoaded(got)
+                hooks.bumpMutationSeq()
+                return .success(got)
+            } catch is CancellationError {
+                return .success(nil)
+            } catch {
+                guard hooks.isCurrent() else { return .success(nil) }
+                hooks.bumpMutationSeq()
+                return .failure(error)
+            }
+        }
+        hooks.writeTail(Task<Void, Never> { _ = await task.value })
+        return try await task.value.get()
     }
 }
 

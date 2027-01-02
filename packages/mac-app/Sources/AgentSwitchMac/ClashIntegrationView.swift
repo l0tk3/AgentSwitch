@@ -123,9 +123,11 @@ struct ClashNodeSessionState {
     var checking = false
     /// Pending `ClashSettings` edit intents for optimistic display + FIFO server merge (#8595, #8610, #8611).
     var editQueue = ClashSettingsEditQueue()
-    /// FIFO tail for serialized `PUT /clash/settings` saves so rapid consecutive drags/edits never overtake each other (#8595).
+    /// FIFO tail for serialized `ClashView`-returning writes (`settings`, `select`, `fetch`, `tun`, `controller`; #8595, #8628).
     var saveTail: Task<Void, Never>?
-    /// Monotonic counter bumped whenever a settings edit is queued or finishes, preventing stale polls from clobbering saves.
+    /// Count of serialized mutations currently queued or in flight (blocks concurrent `load()` polls from clobbering `loaded`).
+    var inFlightMutations: Int = 0
+    /// Monotonic counter bumped whenever any mutation is queued or finishes, preventing stale polls from clobbering writes.
     var mutationSeq: UInt64 = 0
 
     init(node: String? = nil) {
@@ -140,6 +142,7 @@ struct ClashNodeSessionState {
         saveTail?.cancel()
         saveTail = nil
         editQueue.clear()
+        inFlightMutations = 0
         mutationSeq &+= 1
         loaded = nil
         error = nil
@@ -669,13 +672,14 @@ struct ClashIntegrationView: View {
     // MARK: - Actions
 
     private var actions: ClashActions {
-        ClashActions(
+        let useSeveral = several
+        return ClashActions(
             change: { edit in changeSettings(edit) },
-            useLink: { link in fetch { several ? try await $0.addClashSubscription(link: link) : try await $0.setClashSource(link: link) } },
+            useLink: { link in fetch { useSeveral ? try await $0.addClashSubscription(link: link) : try await $0.setClashSource(link: link) } },
             chooseFile: chooseFile,
-            importFrom: { uid in fetch { several ? try await $0.addClashSubscription(verge: uid) : try await $0.setClashSource(verge: uid) } },
-            update: { id in fetch { several ? try await $0.updateClashSubscription(id) : try await $0.updateClash() } },
-            remove: { id in run { several ? try await $0.removeClashSubscription(id) : try await $0.removeClashSource() } },
+            importFrom: { uid in fetch { useSeveral ? try await $0.addClashSubscription(verge: uid) : try await $0.setClashSource(verge: uid) } },
+            update: { id in fetch { useSeveral ? try await $0.updateClashSubscription(id) : try await $0.updateClash() } },
+            remove: { id in run { useSeveral ? try await $0.removeClashSubscription(id) : try await $0.removeClashSource() } },
             rename: { id, name in run { try await $0.editClashSubscription(id, name: name) } },
             setHours: setHours,
             setNodeOff: { name, off in run { try await $0.setClashNode(name, off: off) } },
@@ -702,18 +706,13 @@ struct ClashIntegrationView: View {
         session.tunError = nil
         let gen = session.generation
         let api = client
-        Task {
-            do {
-                let updated = try await api.setClashTun(on)
-                guard session.isCurrent(gen) else { return }
-                session.loaded = updated
-                session.tunError = nil
-            } catch {
-                guard session.isCurrent(gen) else { return }
-                session.tunError = said(error)
-            }
-            session.togglingTun = false
-        }
+        ClashSettingsMutationRunner.enqueueViewAction(
+            { try await api.setClashTun(on) },
+            hooks: mutationHooks(for: gen),
+            onSuccess: { session.tunError = nil },
+            onError: { session.tunError = said($0) },
+            onFinally: { session.togglingTun = false }
+        )
     }
 
     private func setController(_ address: String?, _ secret: String??) async -> Bool {
@@ -722,17 +721,22 @@ struct ClashIntegrationView: View {
         session.controllerError = nil
         let gen = session.generation
         let api = client
+        defer {
+            if session.isCurrent(gen) {
+                session.savingController = false
+            }
+        }
         do {
-            let updated = try await api.setClashController(address: address, secret: secret)
-            guard session.isCurrent(gen) else { return false }
-            session.loaded = updated
+            let updated = try await ClashSettingsMutationRunner.runViewActionAfterPending(
+                { try await api.setClashController(address: address, secret: secret) },
+                hooks: mutationHooks(for: gen)
+            )
+            guard updated != nil, session.isCurrent(gen) else { return false }
             session.controllerError = nil
-            session.savingController = false
             return true
         } catch {
             guard session.isCurrent(gen) else { return false }
             session.controllerError = said(error)
-            session.savingController = false
             return false
         }
     }
@@ -846,7 +850,10 @@ struct ClashIntegrationView: View {
         let api = client
         do {
             let got = try await api.clash()
-            guard session.isCurrent(gen), session.mutationSeq == rev, session.editQueue.isEmpty else { return }
+            guard session.isCurrent(gen),
+                  session.mutationSeq == rev,
+                  session.inFlightMutations == 0,
+                  session.editQueue.isEmpty else { return }
             session.loaded = got
             session.error = nil
         } catch {
@@ -864,6 +871,7 @@ struct ClashIntegrationView: View {
             readTail: { session.saveTail },
             writeTail: { session.saveTail = $0 },
             bumpMutationSeq: { session.mutationSeq &+= 1 },
+            adjustInFlight: { delta in session.inFlightMutations = max(0, session.inFlightMutations + delta) },
             clearError: { session.error = nil },
             recordError: { session.error = said($0) }
         )
@@ -883,40 +891,26 @@ struct ClashIntegrationView: View {
         )
     }
 
-    private func run(_ work: @escaping (DaemonClient) async throws -> ClashView) {
+    private func run(_ work: @escaping @Sendable (DaemonClient) async throws -> ClashView) {
         guard demo == nil else { return }
         let gen = session.generation
         let api = client
-        Task {
-            do {
-                let got = try await work(api)
-                guard session.isCurrent(gen) else { return }
-                session.loaded = got
-                session.error = nil
-            } catch {
-                guard session.isCurrent(gen) else { return }
-                session.error = said(error)
-            }
-        }
+        ClashSettingsMutationRunner.enqueueViewAction(
+            { try await work(api) },
+            hooks: mutationHooks(for: gen)
+        )
     }
 
-    private func fetch(_ work: @escaping (DaemonClient) async throws -> ClashView) {
+    private func fetch(_ work: @escaping @Sendable (DaemonClient) async throws -> ClashView) {
         guard !session.fetching, demo == nil else { return }
         session.fetching = true
         let gen = session.generation
         let api = client
-        Task {
-            do {
-                let got = try await work(api)
-                guard session.isCurrent(gen) else { return }
-                session.loaded = got
-                session.error = nil
-            } catch {
-                guard session.isCurrent(gen) else { return }
-                session.error = said(error)
-            }
-            session.fetching = false
-        }
+        ClashSettingsMutationRunner.enqueueViewAction(
+            { try await work(api) },
+            hooks: mutationHooks(for: gen),
+            onFinally: { session.fetching = false }
+        )
     }
 
     private func test(_ service: ClashService, all: Bool) {
@@ -948,8 +942,8 @@ struct ClashIntegrationView: View {
             session.error = "这个文件读不了，或者太大了。"
             return
         }
-        let name = url.lastPathComponent, several = several
-        fetch { several ? try await $0.addClashSubscription(yaml: text, name: name) : try await $0.setClashSource(yaml: text, name: name) }
+        let name = url.lastPathComponent, useSeveral = several
+        fetch { useSeveral ? try await $0.addClashSubscription(yaml: text, name: name) : try await $0.setClashSource(yaml: text, name: name) }
     }
 
     private func said(_ error: Error) -> String { (error as? DaemonError)?.reason ?? error.localizedDescription }
