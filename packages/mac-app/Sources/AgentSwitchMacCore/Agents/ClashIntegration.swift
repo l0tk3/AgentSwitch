@@ -26,6 +26,81 @@ public struct ClashServiceNodes: Codable, Equatable, Sendable {
     public init(nodes: [String] = []) { self.nodes = nodes }
 }
 
+/// Stable `ForEach` identity slot for Clash node lists so unique nodes animate cleanly across drag-reorder
+/// while hypothetical duplicate names never collide or crash SwiftUI identity diffing (#8595).
+public struct ClashNodeSlot: Hashable, Sendable, Identifiable {
+    public let name: String
+    public let occurrence: Int
+    public var id: Self { self }
+
+    public init(name: String, occurrence: Int = 0) {
+        self.name = name
+        self.occurrence = occurrence
+    }
+}
+
+/// Pure, race-safe failover priority reorder helpers shared by Mac drag-and-drop and step buttons (#8595).
+public enum ClashNodeOrder {
+    /// Builds deterministic `ForEach` slots preserving list order and disambiguating duplicate names.
+    public static func indexedSlots(_ items: [String]) -> [ClashNodeSlot] {
+        var counts: [String: Int] = [:]
+        var out: [ClashNodeSlot] = []
+        out.reserveCapacity(items.count)
+        for name in items {
+            let occ = counts[name, default: 0]
+            counts[name] = occ + 1
+            out.append(ClashNodeSlot(name: name, occurrence: occ))
+        }
+        return out
+    }
+
+    /// Moves `source` to `target`'s current index for live drag preview; returns `nodes` unchanged on invalid/no-op input.
+    public static func previewMove(_ nodes: [String], dragging source: String, onto target: String) -> [String] {
+        guard nodes.count > 1, source != target,
+              let from = nodes.firstIndex(of: source),
+              let to = nodes.firstIndex(of: target) else {
+            return nodes
+        }
+        var next = nodes
+        let item = next.remove(at: from)
+        next.insert(item, at: to)
+        return next
+    }
+
+    /// Reconciles a dragged `draft` order against the latest authoritative `live` node list at drop commit time:
+    /// - If `movedNode` was removed concurrently, returns `live` unchanged (never resurrects deleted nodes).
+    /// - Preserves any nodes added concurrently to `live` and places `movedNode` before its first surviving successor in `draft`.
+    public static func applyReorder(live: [String], draft: [String], movedNode: String) -> [String] {
+        guard live.count > 1,
+              live.contains(movedNode),
+              let draftIdx = draft.firstIndex(of: movedNode) else {
+            return live
+        }
+        let liveSet = Set(live)
+        let successor = draft[(draftIdx + 1)...].first { $0 != movedNode && liveSet.contains($0) }
+        var next = live
+        next.removeAll { $0 == movedNode }
+        if let successor, let insertAt = next.firstIndex(of: successor) {
+            next.insert(movedNode, at: insertAt)
+        } else {
+            next.append(movedNode)
+        }
+        return next
+    }
+
+    /// Single-step keyboard/button reorder (`-1` up, `+1` down); no-op at bounds or missing node.
+    public static func moveStep(_ nodes: [String], node: String, by offset: Int) -> [String] {
+        guard offset != 0,
+              let i = nodes.firstIndex(of: node),
+              nodes.indices.contains(i + offset) else {
+            return nodes
+        }
+        var next = nodes
+        next.swapAt(i, i + offset)
+        return next
+    }
+}
+
 /// A rule template (docs/clash-v0.md §7.7): a set of rules that go one way, put on with a switch.
 public enum ClashTemplate: String, CaseIterable, Sendable {
     /// Domestic and local traffic goes direct.

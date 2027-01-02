@@ -1,9 +1,30 @@
 import AgentSwitchMacCore
+import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
+
+/// In-memory drag state for Clash service failover priority reordering (#8595).
+/// Kept strictly inside `ClashProxyGroupsPane` (paired with `.ownProcess` drag representation) so external drops
+/// from other apps are ignored and concurrent server refreshes reconcile cleanly.
+struct ClashNodeDragState: Equatable {
+    let service: ClashService
+    let node: String
+    var draft: [String]
+    var overNode: String?
+}
+
+/// Short-lived optimistic display order held between drag drop and `PUT /clash/settings` response
+/// so the grid does not flash back to the previous order for ~30ms (#8595).
+struct ClashPendingOrderCommit: Equatable {
+    let service: ClashService
+    let nodes: [String]
+    let token: UUID
+}
 
 /// Option B v2 main Proxy Groups view (v1.5.36):
 /// top horizontal group strip (`Manual`, AI services, live `Selector` groups) + focused single-group inspector with
-/// Automatic Failover bar, optional search (`> 8` nodes), adaptive 2–3 column node grid, and compact routing-check footer.
+/// Automatic Failover bar, optional search (`> 8` nodes), adaptive 2–3 column node grid, drag-to-reorder failover
+/// priority (#8595), and compact routing-check footer.
 struct ClashProxyGroupsPane: View {
     let view: ClashView
     let delays: [ClashService: [String: Int?]]
@@ -18,9 +39,40 @@ struct ClashProxyGroupsPane: View {
     @Binding var selectedTab: ClashGroupTab?
 
     @State private var search = ""
-    @State private var editingPriority = false
+    @State private var editingPriority: Bool
     @State private var addingFor: ClashService?
+    @State private var dragState: ClashNodeDragState?
+    @State private var pendingCommit: ClashPendingOrderCommit?
+    @State private var pendingCommitRevertTask: Task<Void, Never>?
     @Environment(\.interfaceLook) private var look
+
+    init(
+        view: ClashView,
+        delays: [ClashService: [String: Int?]],
+        allDelays: [String: Int?],
+        testing: Set<ClashService>,
+        testingAll: Bool,
+        checkRows: [ClashCheckRow]?,
+        checking: Bool,
+        actions: ClashActions,
+        openSubscriptions: @escaping () -> Void,
+        openDiagnostics: @escaping () -> Void,
+        selectedTab: Binding<ClashGroupTab?>,
+        initialEditingPriority: Bool = false
+    ) {
+        self.view = view
+        self.delays = delays
+        self.allDelays = allDelays
+        self.testing = testing
+        self.testingAll = testingAll
+        self.checkRows = checkRows
+        self.checking = checking
+        self.actions = actions
+        self.openSubscriptions = openSubscriptions
+        self.openDiagnostics = openDiagnostics
+        self._selectedTab = selectedTab
+        self._editingPriority = State(initialValue: initialEditingPriority)
+    }
 
     private var tabs: [ClashGroupTab] { view.proxyGroupTabs }
 
@@ -47,6 +99,11 @@ struct ClashProxyGroupsPane: View {
         return out
     }
 
+    private var activeServiceNodes: [String] {
+        guard case .service(let svc) = activeTab else { return [] }
+        return view.settings[svc].nodes
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             if tabs.isEmpty {
@@ -62,6 +119,12 @@ struct ClashProxyGroupsPane: View {
                     .padding(.top, 18)
                     .padding(.bottom, 18)
                 }
+                .onContinuousHover { _ in
+                    // If an AppKit drag ended outside the window or via ESC, clear leftover preview immediately.
+                    if dragState != nil && NSEvent.pressedMouseButtons == 0 {
+                        dragState = nil
+                    }
+                }
                 if view.running {
                     routingCheckFooter
                 }
@@ -71,9 +134,38 @@ struct ClashProxyGroupsPane: View {
         .onChange(of: selectedTab) { _, _ in
             search = ""
             editingPriority = false
+            dragState = nil
+            clearPendingCommit()
+        }
+        .onChange(of: editingPriority) { _, _ in
+            dragState = nil
+        }
+        .onChange(of: search) { _, _ in
+            dragState = nil
+        }
+        .onChange(of: activeServiceNodes) { _, newNodes in
+            if let pending = pendingCommit, case .service(let svc) = activeTab, pending.service == svc {
+                if newNodes == pending.nodes || Set(newNodes) != Set(pending.nodes) {
+                    clearPendingCommit()
+                }
+            }
+            guard let cur = dragState, case .service(let svc) = activeTab, cur.service == svc else {
+                dragState = nil
+                return
+            }
+            if !newNodes.contains(cur.node) {
+                dragState = nil
+            } else {
+                let reconciled = ClashNodeOrder.applyReorder(live: newNodes, draft: cur.draft, movedNode: cur.node)
+                dragState = ClashNodeDragState(service: svc, node: cur.node, draft: reconciled, overNode: cur.overNode)
+            }
+        }
+        .onDisappear {
+            dragState = nil
+            clearPendingCommit()
         }
         .sheet(item: $addingFor) { svc in
-            let current = view.settings[svc].nodes
+            let current = effectiveBaseNodes(for: svc)
             let svcDelays = mergedDelays(for: svc)
             ClashAddNodesSheet(
                 title: "Add Nodes to \(svc.title)",
@@ -82,9 +174,14 @@ struct ClashProxyGroupsPane: View {
                 testing: testing.contains(svc),
                 testAll: { actions.test(svc, true) }
             ) { picked in
+                dragState = nil
                 var next = view.settings
-                next[svc].nodes.append(contentsOf: picked)
-                if next != view.settings { actions.save(next) }
+                let merged = effectiveBaseNodes(for: svc) + picked.filter { !effectiveBaseNodes(for: svc).contains($0) }
+                next[svc].nodes = merged
+                if merged != view.settings[svc].nodes {
+                    stagePendingCommit(service: svc, nodes: merged)
+                    actions.save(next)
+                }
             }
             .environment(\.interfaceLook, look)
         }
@@ -453,25 +550,47 @@ struct ClashProxyGroupsPane: View {
                 searchBar(count: nodes.count)
             }
 
-            let filtered = filteredList(nodes)
+            let isFiltered = !search.trimmingCharacters(in: .whitespaces).isEmpty
+            let dragEnabled = nodes.count > 1 && !isFiltered
+            let activeNodes: [String] = {
+                if dragEnabled, let state = dragState, state.service == svc {
+                    return state.draft
+                }
+                if let pending = pendingCommit, pending.service == svc {
+                    return pending.nodes
+                }
+                return nodes
+            }()
+
+            if editingPriority && nodes.count > 1 {
+                priorityHintBar(dragEnabled: dragEnabled)
+            }
+
+            let filtered = filteredList(activeNodes)
             if filtered.isEmpty {
                 emptyMatches
             } else {
                 nodeGrid(items: filtered) { node in
-                    let idx = nodes.firstIndex(of: node)
+                    let idx = activeNodes.firstIndex(of: node)
                     let isChosen = live && (state?.automatic == true ? state?.autoNow == node : state?.now == node)
                     let isExplicit = live && state?.now == node && state?.automatic == false
-                    nodeCard(
+                    let isDraggingThis = dragState?.service == svc && dragState?.node == node
+                    let isDropTarget = dragState?.service == svc && dragState?.overNode == node && !isDraggingThis
+                    let card = nodeCard(
                         name: node,
-                        meta: metaLine(for: node, priority: idx.map { $0 + 1 }),
+                        meta: metaLine(for: node, priority: editingPriority ? nil : idx.map { $0 + 1 }),
+                        priorityRank: editingPriority ? idx.map { $0 + 1 } : nil,
                         delay: svcDelays[node],
                         selected: isChosen,
                         autoMatched: isChosen && !isExplicit,
                         gone: state?.missing.contains(node) ?? false,
-                        canSelect: live && view.running,
+                        canSelect: !editingPriority && live && view.running,
+                        dragGrip: dragEnabled ? (editingPriority ? .wholeCard : .handleOnly({ startDrag(node, in: svc) })) : .none,
+                        isDragging: isDraggingThis,
+                        isDropTarget: isDropTarget,
                         reorder: editingPriority ? (
                             canUp: (idx ?? 0) > 0,
-                            canDown: (idx ?? nodes.count) < nodes.count - 1,
+                            canDown: (idx ?? activeNodes.count) < activeNodes.count - 1,
                             up: { move(node, in: svc, by: -1) },
                             down: { move(node, in: svc, by: 1) },
                             remove: { remove(node, from: svc) }
@@ -479,7 +598,33 @@ struct ClashProxyGroupsPane: View {
                     ) {
                         actions.select(svc, node)
                     }
+                    if dragEnabled {
+                        card
+                            .modifier(ClashWholeCardDragModifier(enabled: editingPriority) {
+                                startDrag(node, in: svc)
+                            })
+                            .onDrop(
+                                of: [UTType.data],
+                                delegate: ClashNodeCardDropDelegate(
+                                    service: svc,
+                                    targetNode: node,
+                                    getDragState: { dragState },
+                                    setDragState: { dragState = $0 },
+                                    commitDrop: { commitDragDrop(for: svc) }
+                                )
+                            )
+                    } else {
+                        card
+                    }
                 }
+                .onDrop(
+                    of: [UTType.data],
+                    delegate: ClashNodeContainerDropDelegate(
+                        service: svc,
+                        getDragState: { dragState },
+                        commitDrop: { commitDragDrop(for: svc) }
+                    )
+                )
             }
         }
     }
@@ -637,62 +782,159 @@ struct ClashProxyGroupsPane: View {
         }
     }
 
+    private func priorityHintBar(dragEnabled: Bool) -> some View {
+        HStack(spacing: 6) {
+            dragGripGlyph(prominent: true)
+            Text(dragEnabled
+                 ? "Drag cards to reorder failover priority · #1 is tried first"
+                 : "Clear filter to drag-reorder · use ↑ / ↓ buttons below")
+                .font(.system(size: 11.5, design: look.isClassic ? .default : .monospaced))
+                .foregroundStyle(Look.ink2)
+                .lineLimit(1)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 2)
+    }
+
     private func nodeGrid<ItemView: View>(items: [String], @ViewBuilder content: @escaping (String) -> ItemView) -> some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 290, maximum: 460), spacing: 10)], spacing: 10) {
-            ForEach(Array(items.enumerated()), id: \.offset) { _, node in
-                content(node)
+        let slots = ClashNodeOrder.indexedSlots(items)
+        return LazyVGrid(columns: [GridItem(.adaptive(minimum: 290, maximum: 460), spacing: 10)], spacing: 10) {
+            ForEach(slots) { slot in
+                content(slot.name)
             }
         }
+    }
+
+    private enum DragGripMode {
+        case none
+        case handleOnly(() -> NSItemProvider)
+        case wholeCard
+    }
+
+    @ViewBuilder
+    private func dragGripGlyph(prominent: Bool) -> some View {
+        if look.isClassic {
+            Image(systemName: "line.3.horizontal")
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(prominent ? Look.ink2 : Look.faint)
+        } else {
+            Text("::")
+                .font(.system(size: 11, weight: .bold, design: .monospaced))
+                .foregroundStyle(prominent ? Look.ink2 : Look.faint)
+        }
+    }
+
+    private func priorityBadge(_ rank: Int) -> some View {
+        Text("#\(rank)")
+            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+            .monospacedDigit()
+            .foregroundStyle(rank == 1 ? Color.signal : Look.ink2)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 2)
+            .background(
+                Group {
+                    if look.isClassic {
+                        RoundedRectangle(cornerRadius: Look.controlRadius, style: .continuous)
+                            .fill(rank == 1 ? Color.signal.opacity(0.12) : Look.raised)
+                    } else {
+                        Rectangle().fill(rank == 1 ? Color.signal.opacity(0.15) : Look.raised)
+                    }
+                }
+            )
+            .overlay(
+                Group {
+                    if look.isClassic {
+                        RoundedRectangle(cornerRadius: Look.controlRadius, style: .continuous)
+                            .strokeBorder(rank == 1 ? Color.signal.opacity(0.45) : Look.line, lineWidth: 0.5)
+                    } else {
+                        Rectangle().strokeBorder(rank == 1 ? Color.signal : Look.line, lineWidth: 1)
+                    }
+                }
+            )
+            .fixedSize()
     }
 
     private func nodeCard(
         name: String,
         meta: String,
+        priorityRank: Int? = nil,
         delay: Int??,
         selected: Bool,
         autoMatched: Bool,
         gone: Bool,
         canSelect: Bool,
+        dragGrip: DragGripMode = .none,
+        isDragging: Bool = false,
+        isDropTarget: Bool = false,
         reorder: (canUp: Bool, canDown: Bool, up: () -> Void, down: () -> Void, remove: () -> Void)?,
         pick: @escaping () -> Void
     ) -> some View {
         let delayText = ClashText.delay(delay)
         let delayTone = ClashText.delayTone(delay)
-        return HStack(spacing: 10) {
-            Button(action: pick) {
-                HStack(spacing: 10) {
+        let strokeColor: Color = isDropTarget || isDragging ? Color.signal : (selected ? Color.signal : Look.line)
+        let strokeWidth: CGFloat = (isDropTarget || isDragging || selected) ? (look.isClassic ? 1.5 : 1.5) : (look.isClassic ? 0.5 : 1)
+        return HStack(spacing: 8) {
+            switch dragGrip {
+            case .none:
+                EmptyView()
+            case .handleOnly(let makeProvider):
+                dragGripGlyph(prominent: false)
+                    .frame(width: 18, height: 28)
+                    .contentShape(Rectangle())
+                    .help("Drag to reorder failover priority")
+                    .onDrag(makeProvider)
+            case .wholeCard:
+                dragGripGlyph(prominent: true)
+                    .frame(width: 16, height: 24)
+                    .help("Drag to reorder failover priority")
+            }
+
+            if let priorityRank {
+                priorityBadge(priorityRank)
+            }
+
+            let cardBody = HStack(spacing: 10) {
+                if priorityRank == nil {
                     LookChoice(on: selected, multi: false, size: 13)
                         .foregroundStyle(selected ? Color.signal : Look.ink2)
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 6) {
-                            Text(name)
-                                .font(.system(size: 12.5, weight: selected ? .semibold : .regular))
-                                .foregroundStyle(gone ? Look.faint : Look.ink)
-                                .lineLimit(1)
-                                .truncationMode(.tail)
-                            if gone {
-                                Text("Gone").mono(10.5).foregroundStyle(Color.waiting)
-                            } else if autoMatched {
-                                Text("Auto").mono(10).foregroundStyle(Color.signal)
-                            }
-                        }
-                        if !meta.isEmpty {
-                            Text(meta)
-                                .font(.system(size: 11, design: .monospaced))
-                                .foregroundStyle(Look.faint)
-                                .lineLimit(1)
-                                .truncationMode(.tail)
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(name)
+                            .font(.system(size: 12.5, weight: selected ? .semibold : .regular))
+                            .foregroundStyle(gone ? Look.faint : Look.ink)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        if gone {
+                            Text("Gone").mono(10.5).foregroundStyle(Color.waiting)
+                        } else if autoMatched {
+                            Text("Auto").mono(10).foregroundStyle(Color.signal)
                         }
                     }
-                    Spacer(minLength: 6)
-                    if !delayText.isEmpty {
-                        latencyPill(text: delayText, tone: delayTone)
+                    if !meta.isEmpty {
+                        Text(meta)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(Look.faint)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
                     }
                 }
-                .contentShape(Rectangle())
+                Spacer(minLength: 6)
+                if !delayText.isEmpty {
+                    latencyPill(text: delayText, tone: delayTone)
+                }
             }
-            .buttonStyle(.plain)
-            .disabled(!canSelect)
+            .contentShape(Rectangle())
+
+            if priorityRank != nil {
+                cardBody
+            } else {
+                Button(action: pick) {
+                    cardBody
+                }
+                .buttonStyle(.plain)
+                .disabled(!canSelect)
+            }
 
             if let reorder {
                 HStack(spacing: 4) {
@@ -714,9 +956,9 @@ struct ClashProxyGroupsPane: View {
             Group {
                 if look.isClassic {
                     RoundedRectangle(cornerRadius: Look.cardRadius, style: .continuous)
-                        .fill(selected ? Color.signal.opacity(0.08) : Look.panel)
+                        .fill(isDropTarget ? Color.signal.opacity(0.12) : (selected ? Color.signal.opacity(0.08) : Look.panel))
                 } else {
-                    Rectangle().fill(selected ? Color.signal.opacity(0.12) : Look.panel)
+                    Rectangle().fill(isDropTarget ? Color.signal.opacity(0.16) : (selected ? Color.signal.opacity(0.12) : Look.panel))
                 }
             }
         )
@@ -724,12 +966,13 @@ struct ClashProxyGroupsPane: View {
             Group {
                 if look.isClassic {
                     RoundedRectangle(cornerRadius: Look.cardRadius, style: .continuous)
-                        .strokeBorder(selected ? Color.signal : Look.line, lineWidth: selected ? 1.5 : 0.5)
+                        .strokeBorder(strokeColor, lineWidth: strokeWidth)
                 } else {
-                    Rectangle().strokeBorder(selected ? Color.signal : Look.line, lineWidth: 1)
+                    Rectangle().strokeBorder(strokeColor, lineWidth: strokeWidth)
                 }
             }
         )
+        .opacity(isDragging ? 0.45 : 1)
     }
 
     private func latencyPill(text: String, tone: ClashDelayTone) -> some View {
@@ -901,17 +1144,152 @@ struct ClashProxyGroupsPane: View {
         }
     }
 
-    private func move(_ node: String, in svc: ClashService, by offset: Int) {
+    private func clearPendingCommit() {
+        pendingCommitRevertTask?.cancel()
+        pendingCommitRevertTask = nil
+        pendingCommit = nil
+    }
+
+    private func stagePendingCommit(service: ClashService, nodes: [String]) {
+        pendingCommitRevertTask?.cancel()
+        let token = UUID()
+        pendingCommit = ClashPendingOrderCommit(service: service, nodes: nodes, token: token)
+        pendingCommitRevertTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(2500))
+            guard !Task.isCancelled, pendingCommit?.token == token else { return }
+            pendingCommit = nil
+            pendingCommitRevertTask = nil
+        }
+    }
+
+    private func effectiveBaseNodes(for svc: ClashService) -> [String] {
+        if let pending = pendingCommit, pending.service == svc {
+            return pending.nodes
+        }
+        return view.settings[svc].nodes
+    }
+
+    private func startDrag(_ node: String, in svc: ClashService) -> NSItemProvider {
+        let base = effectiveBaseNodes(for: svc)
+        dragState = ClashNodeDragState(service: svc, node: node, draft: base, overNode: node)
+        let provider = NSItemProvider()
+        // Process-local opaque token only: never leaks text to other apps and never trusts external pasteboard strings.
+        provider.registerDataRepresentation(forTypeIdentifier: UTType.data.identifier, visibility: .ownProcess) { completion in
+            completion(Data(), nil)
+            return nil
+        }
+        return provider
+    }
+
+    private func commitDragDrop(for svc: ClashService) -> Bool {
+        guard let state = dragState, state.service == svc else { return false }
+        dragState = nil
+        let base = effectiveBaseNodes(for: svc)
+        let reordered = ClashNodeOrder.applyReorder(live: base, draft: state.draft, movedNode: state.node)
+        guard reordered != base else { return true }
         var next = view.settings
-        guard let i = next[svc].nodes.firstIndex(of: node), next[svc].nodes.indices.contains(i + offset) else { return }
-        next[svc].nodes.swapAt(i, i + offset)
-        if next != view.settings { actions.save(next) }
+        next[svc].nodes = reordered
+        stagePendingCommit(service: svc, nodes: reordered)
+        actions.save(next)
+        return true
+    }
+
+    private func move(_ node: String, in svc: ClashService, by offset: Int) {
+        dragState = nil
+        let base = effectiveBaseNodes(for: svc)
+        let reordered = ClashNodeOrder.moveStep(base, node: node, by: offset)
+        guard reordered != base else { return }
+        var next = view.settings
+        next[svc].nodes = reordered
+        stagePendingCommit(service: svc, nodes: reordered)
+        actions.save(next)
     }
 
     private func remove(_ node: String, from svc: ClashService) {
+        dragState = nil
+        let base = effectiveBaseNodes(for: svc)
+        let nextNodes = base.filter { $0 != node }
+        guard nextNodes != base else { return }
         var next = view.settings
-        next[svc].nodes.removeAll { $0 == node }
-        if next != view.settings { actions.save(next) }
+        next[svc].nodes = nextNodes
+        stagePendingCommit(service: svc, nodes: nextNodes)
+        actions.save(next)
+    }
+}
+
+/// Conditionally enables whole-card `.onDrag` in `Edit Priority` mode without affecting `Select Exit` clicks.
+private struct ClashWholeCardDragModifier: ViewModifier {
+    let enabled: Bool
+    let makeProvider: () -> NSItemProvider
+
+    func body(content: Content) -> some View {
+        if enabled {
+            content.onDrag(makeProvider)
+        } else {
+            content
+        }
+    }
+}
+
+/// Live grid drop delegate for a single service node card: previews moves smoothly on hover and commits once on drop.
+@MainActor
+private struct ClashNodeCardDropDelegate: DropDelegate {
+    let service: ClashService
+    let targetNode: String
+    let getDragState: () -> ClashNodeDragState?
+    let setDragState: (ClashNodeDragState?) -> Void
+    let commitDrop: () -> Bool
+
+    func validateDrop(info: DropInfo) -> Bool {
+        guard let state = getDragState(), state.service == service else { return false }
+        return true
+    }
+
+    func dropEntered(info: DropInfo) {
+        guard var state = getDragState(), state.service == service else { return }
+        state.overNode = targetNode
+        if state.node != targetNode {
+            let nextDraft = ClashNodeOrder.previewMove(state.draft, dragging: state.node, onto: targetNode)
+            if nextDraft != state.draft {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    state.draft = nextDraft
+                    setDragState(state)
+                }
+                return
+            }
+        }
+        setDragState(state)
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        guard let state = getDragState(), state.service == service else { return DropProposal(operation: .forbidden) }
+        return DropProposal(operation: .move)
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        commitDrop()
+    }
+}
+
+/// Grid-container fallback drop delegate so dropping in the spacing between cards commits the previewed order cleanly.
+@MainActor
+private struct ClashNodeContainerDropDelegate: DropDelegate {
+    let service: ClashService
+    let getDragState: () -> ClashNodeDragState?
+    let commitDrop: () -> Bool
+
+    func validateDrop(info: DropInfo) -> Bool {
+        guard let state = getDragState(), state.service == service else { return false }
+        return true
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        guard let state = getDragState(), state.service == service else { return DropProposal(operation: .forbidden) }
+        return DropProposal(operation: .move)
+    }
+
+    func performDrop(info: DropInfo) -> Bool {
+        commitDrop()
     }
 }
 

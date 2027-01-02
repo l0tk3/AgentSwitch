@@ -305,4 +305,61 @@ final class ClashIntegrationTests: XCTestCase {
         XCTAssertTrue(bodies[4]["secret"] is NSNull, "explicit .some(nil) must serialize secret as JSON null")
         XCTAssertTrue(bodies[5]["address"] is NSNull, "resetting to auto must serialize address as JSON null")
     }
+
+    /// Drag-and-drop failover priority ordering helpers (#8595): preview moves, race-safe concurrent commit,
+    /// step fallback, and duplicate-safe `ForEach` slots.
+    func testClashNodeOrderDragPreviewConcurrentCommitAndStep() {
+        let base = ["JP-1", "SG-2", "US-3", "HK-4"]
+
+        // Live preview move: forward, backward, to head, to tail, no-ops
+        XCTAssertEqual(ClashNodeOrder.previewMove(base, dragging: "JP-1", onto: "US-3"), ["SG-2", "US-3", "JP-1", "HK-4"])
+        XCTAssertEqual(ClashNodeOrder.previewMove(base, dragging: "HK-4", onto: "JP-1"), ["HK-4", "JP-1", "SG-2", "US-3"])
+        XCTAssertEqual(ClashNodeOrder.previewMove(base, dragging: "SG-2", onto: "HK-4"), ["JP-1", "US-3", "HK-4", "SG-2"])
+        XCTAssertEqual(ClashNodeOrder.previewMove(base, dragging: "SG-2", onto: "SG-2"), base)
+        XCTAssertEqual(ClashNodeOrder.previewMove(base, dragging: "NOPE", onto: "SG-2"), base)
+        XCTAssertEqual(ClashNodeOrder.previewMove(["ONLY"], dragging: "ONLY", onto: "ONLY"), ["ONLY"])
+
+        // Atomic commit: standard drop
+        let draftHead = ClashNodeOrder.previewMove(base, dragging: "US-3", onto: "JP-1")
+        XCTAssertEqual(ClashNodeOrder.applyReorder(live: base, draft: draftHead, movedNode: "US-3"), ["US-3", "JP-1", "SG-2", "HK-4"])
+
+        // Atomic commit: concurrent deletion of another node never resurrects deleted node
+        XCTAssertEqual(
+            ClashNodeOrder.applyReorder(live: ["JP-1", "US-3", "HK-4"], draft: ["SG-2", "US-3", "JP-1", "HK-4"], movedNode: "US-3"),
+            ["US-3", "JP-1", "HK-4"]
+        )
+
+        // Atomic commit: concurrent addition of a new node preserves it while placing moved node before its successor
+        XCTAssertEqual(
+            ClashNodeOrder.applyReorder(live: ["JP-1", "SG-2", "US-3", "HK-4", "TW-5"], draft: ["US-3", "JP-1", "SG-2", "HK-4"], movedNode: "US-3"),
+            ["US-3", "JP-1", "SG-2", "HK-4", "TW-5"]
+        )
+
+        // Atomic commit: moving to tail when all successors removed appends cleanly
+        XCTAssertEqual(
+            ClashNodeOrder.applyReorder(live: ["JP-1", "SG-2"], draft: ["SG-2", "JP-1", "US-3"], movedNode: "JP-1"),
+            ["SG-2", "JP-1"]
+        )
+
+        // Atomic commit: if the dragged node itself was concurrently removed, returns live untouched
+        XCTAssertEqual(
+            ClashNodeOrder.applyReorder(live: ["JP-1", "SG-2"], draft: ["US-3", "JP-1", "SG-2"], movedNode: "US-3"),
+            ["JP-1", "SG-2"]
+        )
+
+        // Step fallback bounds
+        XCTAssertEqual(ClashNodeOrder.moveStep(base, node: "JP-1", by: -1), base)
+        XCTAssertEqual(ClashNodeOrder.moveStep(base, node: "HK-4", by: 1), base)
+        XCTAssertEqual(ClashNodeOrder.moveStep(base, node: "SG-2", by: -1), ["SG-2", "JP-1", "US-3", "HK-4"])
+        XCTAssertEqual(ClashNodeOrder.moveStep(base, node: "SG-2", by: 1), ["JP-1", "US-3", "SG-2", "HK-4"])
+
+        // Slot disambiguation
+        let slots = ClashNodeOrder.indexedSlots(["A", "B", "A"])
+        XCTAssertEqual(slots, [
+            ClashNodeSlot(name: "A", occurrence: 0),
+            ClashNodeSlot(name: "B", occurrence: 0),
+            ClashNodeSlot(name: "A", occurrence: 1),
+        ])
+        XCTAssertEqual(Set(slots.map(\.id)).count, 3)
+    }
 }

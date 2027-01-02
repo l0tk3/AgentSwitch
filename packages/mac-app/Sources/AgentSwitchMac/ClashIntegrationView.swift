@@ -120,6 +120,8 @@ struct ClashNodeSessionState {
     var testingAll = false
     var checked: [ClashCheckRow]?
     var checking = false
+    /// FIFO tail for serialized `PUT /clash/settings` saves so rapid consecutive drags/edits never overtake each other (#8595).
+    var saveTail: Task<Void, Never>?
 
     init(node: String? = nil) {
         self.activeNode = node
@@ -130,6 +132,8 @@ struct ClashNodeSessionState {
         guard activeNode != next else { return false }
         activeNode = next
         generation &+= 1
+        saveTail?.cancel()
+        saveTail = nil
         loaded = nil
         error = nil
         tunError = nil
@@ -655,7 +659,7 @@ struct ClashIntegrationView: View {
 
     private var actions: ClashActions {
         ClashActions(
-            save: { next in run { try await $0.saveClash(next) } },
+            save: { next in saveQueued(next) },
             useLink: { link in fetch { several ? try await $0.addClashSubscription(link: link) : try await $0.setClashSource(link: link) } },
             chooseFile: chooseFile,
             importFrom: { uid in fetch { several ? try await $0.addClashSubscription(verge: uid) : try await $0.setClashSource(verge: uid) } },
@@ -827,6 +831,29 @@ struct ClashIntegrationView: View {
         } catch {
             if session.isCurrent(gen), session.loaded == nil { session.error = said(error) }
         }
+    }
+
+    private func saveQueued(_ next: ClashSettings) {
+        guard demo == nil else { return }
+        let gen = session.generation
+        let api = client
+        let previous = session.saveTail
+        let task = Task {
+            await previous?.value
+            guard !Task.isCancelled, session.isCurrent(gen) else { return }
+            do {
+                let got = try await api.saveClash(next)
+                guard session.isCurrent(gen) else { return }
+                session.loaded = got
+                session.error = nil
+            } catch is CancellationError {
+                return
+            } catch {
+                guard session.isCurrent(gen) else { return }
+                session.error = said(error)
+            }
+        }
+        session.saveTail = task
     }
 
     private func run(_ work: @escaping (DaemonClient) async throws -> ClashView) {

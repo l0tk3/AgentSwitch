@@ -33,15 +33,21 @@ final class ClashRedesignTests: XCTestCase {
         state.delays = [.claude: ["A": 100]]
         state.allDelays = ["A": 100]
         state.checked = ClashView.demoCheck
+        let pendingSave = Task<Void, Never> { try? await Task.sleep(for: .seconds(60)) }
+        state.saveTail = pendingSave
 
         // Same-node sync must be a no-op (preserve in-flight state and generation).
         XCTAssertFalse(state.syncNode(nil))
         XCTAssertTrue(state.isCurrent(genA))
         XCTAssertTrue(state.togglingTun)
+        XCTAssertNotNil(state.saveTail)
+        XCTAssertFalse(pendingSave.isCancelled)
 
         // Switching A -> B resets all in-flight flags & cached state and invalidates genA.
         XCTAssertTrue(state.syncNode("mini"))
         let genB = state.generation
+        XCTAssertTrue(pendingSave.isCancelled)
+        XCTAssertNil(state.saveTail)
         XCTAssertFalse(state.isCurrent(genA))
         XCTAssertTrue(state.isCurrent(genB))
         XCTAssertNil(state.loaded)
@@ -101,6 +107,29 @@ final class ClashRedesignTests: XCTestCase {
 
             try render(groupsView, size: NSSize(width: 1120, height: 700), appearance: appearance,
                        to: shotsDir.map { URL(fileURLWithPath: $0).appendingPathComponent("clash-\(cfg.prefix)-groups.png") })
+
+            // 1b. Proxy Groups in Edit Priority (drag-to-reorder) mode (#8595)
+            let editPriorityView = ClashProxyGroupsPane(
+                view: .demo,
+                delays: Dictionary(uniqueKeysWithValues: ClashService.allCases.map { ($0, ClashView.demoDelays) }),
+                allDelays: ClashView.demoDelays,
+                testing: [],
+                testingAll: false,
+                checkRows: ClashView.demoCheck,
+                checking: false,
+                actions: ClashActions(),
+                openSubscriptions: {},
+                openDiagnostics: {},
+                selectedTab: .constant(.service(.agy)),
+                initialEditingPriority: true
+            )
+            .environment(model)
+            .environment(\.interfaceLook, cfg.look)
+            .frame(width: 920, height: 640)
+            .background(Look.ground)
+
+            try render(editPriorityView, size: NSSize(width: 920, height: 640), appearance: appearance,
+                       to: shotsDir.map { URL(fileURLWithPath: $0).appendingPathComponent("clash-\(cfg.prefix)-edit-priority.png") })
 
             // 2. Diagnostics (Routing Check + Controller Connection)
             if !cfg.dark {
