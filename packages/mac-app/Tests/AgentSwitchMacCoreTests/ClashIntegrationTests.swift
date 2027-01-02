@@ -362,4 +362,172 @@ final class ClashIntegrationTests: XCTestCase {
         ])
         XCTAssertEqual(Set(slots.map(\.id)).count, 3)
     }
+
+    /// Regression for #8610 / #8611: delayed first PUT (Claude drag) followed by cross-service drag (OpenAI),
+    /// settings toggle (ownRules + direct), and sheet text save merges onto latest server-confirmed settings;
+    /// failure rolls back immediately without clobbering subsequent queued edits.
+    @MainActor
+    func testMutationRunnerMergesCrossServiceAndSettingsUnderDelayedResponseAndRollsBackOnError() async throws {
+        let base = #""found":true,"running":true,"version":"v1.19.31","tun":true,"active":true,"upToDate":true"#
+        let initial = try view(base)
+        let seedSettings = ClashSettings(
+            claude: .init(nodes: ["C1", "C2", "C3"]),
+            openai: .init(nodes: ["O1", "O2", "O3"]),
+            direct: ["existing.local"],
+            ownRules: false
+        )
+
+        @MainActor
+        final class MockHost {
+            var gen = 0
+            var loaded: ClashView?
+            var queue = ClashSettingsEditQueue()
+            var tail: Task<Void, Never>?
+            var seq: UInt64 = 0
+            var lastError: String?
+
+            init(loaded: ClashView) { self.loaded = loaded }
+
+            var effectiveSettings: ClashSettings {
+                let s = loaded!.settings
+                return queue.isEmpty ? s : queue.optimisticSettings(base: s)
+            }
+
+            func hooks(for expectedGen: Int) -> ClashSettingsMutationRunner.Hooks {
+                ClashSettingsMutationRunner.Hooks(
+                    isCurrent: { [self] in self.gen == expectedGen },
+                    readLoaded: { [self] in self.loaded },
+                    writeLoaded: { [self] in self.loaded = $0 },
+                    enqueueEdit: { [self] in self.queue.enqueue($0) },
+                    completeEdit: { [self] in self.queue.complete(id: $0) },
+                    readTail: { [self] in self.tail },
+                    writeTail: { [self] in self.tail = $0 },
+                    bumpMutationSeq: { [self] in self.seq &+= 1 },
+                    clearError: { [self] in self.lastError = nil },
+                    recordError: { [self] in self.lastError = $0.localizedDescription }
+                )
+            }
+        }
+
+        @MainActor
+        final class GateProbe {
+            var sent: [ClashSettings] = []
+            var gate: CheckedContinuation<ClashView, Error>?
+            var started: CheckedContinuation<Void, Never>?
+            var callCount = 0
+
+            func waitForFirstCall() async {
+                await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                    if gate != nil { cont.resume() } else { started = cont }
+                }
+            }
+
+            func save(_ next: ClashSettings, template: ClashView) async throws -> ClashView {
+                callCount += 1
+                sent.append(next)
+                if callCount == 1 {
+                    return try await withCheckedThrowingContinuation { cont in
+                        gate = cont
+                        started?.resume()
+                        started = nil
+                    }
+                }
+                return template.withSettings(next)
+            }
+        }
+
+        // 1. Cross-service drag + rule toggle + sheet save while first PUT is suspended
+        let host = MockHost(loaded: initial.withSettings(seedSettings))
+        let probe1 = GateProbe()
+        let saveDelayed: @Sendable (ClashSettings) async throws -> ClashView = { next in
+            try await probe1.save(next, template: initial)
+        }
+
+        // Enqueue Claude reorder (C3 -> head)
+        let t1 = ClashSettingsMutationRunner.enqueue({ s in
+            s.claude.nodes = ClashNodeOrder.applyReorder(live: s.claude.nodes, draft: ["C3", "C1", "C2"], movedNode: "C3")
+        }, hooks: host.hooks(for: 0), save: saveDelayed)
+
+        await probe1.waitForFirstCall()
+
+        // While Claude PUT is still in flight, drag OpenAI (O3 -> head) and toggle ownRules + add direct
+        let t2 = ClashSettingsMutationRunner.enqueue({ s in
+            s.openai.nodes = ClashNodeOrder.applyReorder(live: s.openai.nodes, draft: ["O3", "O1", "O2"], movedNode: "O3")
+        }, hooks: host.hooks(for: 0), save: saveDelayed)
+        let t3 = ClashSettingsMutationRunner.enqueue({ s in
+            s.ownRules = true
+            s.direct.append("corp.internal")
+        }, hooks: host.hooks(for: 0), save: saveDelayed)
+
+        // Optimistic view reflects ALL three edits immediately (even across tabs, before first PUT finishes)
+        XCTAssertEqual(host.effectiveSettings.claude.nodes, ["C3", "C1", "C2"])
+        XCTAssertEqual(host.effectiveSettings.openai.nodes, ["O3", "O1", "O2"])
+        XCTAssertTrue(host.effectiveSettings.ownRules)
+        XCTAssertEqual(host.effectiveSettings.direct, ["existing.local", "corp.internal"])
+        XCTAssertEqual(probe1.sent.count, 1, "FIFO queue must hold 2nd and 3rd PUTs until 1st completes")
+
+        // Also queue a sheet DNS edit behind the pending saves
+        let sheetTask = Task { @MainActor in
+            try await ClashSettingsMutationRunner.saveAfterPending({ s in
+                s.dns.text = "nameserver: [1.1.1.1]"
+            }, hooks: host.hooks(for: 0), save: saveDelayed)
+        }
+
+        // Release first PUT
+        let firstSent = try XCTUnwrap(probe1.sent.first)
+        probe1.gate?.resume(returning: initial.withSettings(firstSent))
+        probe1.gate = nil
+
+        await t1.value
+        await t2.value
+        await t3.value
+        try await sheetTask.value
+
+        XCTAssertEqual(probe1.sent.count, 4)
+        // Crucial assertion (#8610): 2nd PUT (OpenAI) MUST preserve 1st PUT's Claude order!
+        XCTAssertEqual(probe1.sent[1].claude.nodes, ["C3", "C1", "C2"])
+        XCTAssertEqual(probe1.sent[1].openai.nodes, ["O3", "O1", "O2"])
+        // 3rd PUT preserves both Claude & OpenAI
+        XCTAssertEqual(probe1.sent[2].claude.nodes, ["C3", "C1", "C2"])
+        XCTAssertEqual(probe1.sent[2].openai.nodes, ["O3", "O1", "O2"])
+        XCTAssertTrue(probe1.sent[2].ownRules)
+        // 4th PUT (sheet save) preserves all prior edits
+        XCTAssertEqual(host.loaded?.settings.claude.nodes, ["C3", "C1", "C2"])
+        XCTAssertEqual(host.loaded?.settings.openai.nodes, ["O3", "O1", "O2"])
+        XCTAssertTrue(host.loaded?.settings.ownRules == true)
+        XCTAssertEqual(host.loaded?.settings.direct, ["existing.local", "corp.internal"])
+        XCTAssertEqual(host.loaded?.settings.dns.text, "nameserver: [1.1.1.1]")
+        XCTAssertTrue(host.queue.isEmpty)
+
+        // 2. Failure rollback (#8611 ②): failing 1st PUT rolls back immediately and 2nd PUT uses true server state
+        let errHost = MockHost(loaded: initial.withSettings(seedSettings))
+        let probe2 = GateProbe()
+        struct Boom: Error {}
+
+        let saveFailFirst: @Sendable (ClashSettings) async throws -> ClashView = { next in
+            try await probe2.save(next, template: initial)
+        }
+
+        let f1 = ClashSettingsMutationRunner.enqueue({ s in
+            s.claude.nodes = ["C3", "C1", "C2"]
+        }, hooks: errHost.hooks(for: 0), save: saveFailFirst)
+        await probe2.waitForFirstCall()
+
+        let f2 = ClashSettingsMutationRunner.enqueue({ s in
+            s.openai.nodes = ["O2", "O1", "O3"]
+        }, hooks: errHost.hooks(for: 0), save: saveFailFirst)
+
+        // Fail 1st PUT -> Claude MUST immediately revert, OpenAI MUST save on top of true server Claude ["C1","C2","C3"]
+        probe2.gate?.resume(throwing: Boom())
+        probe2.gate = nil
+        await f1.value
+        await f2.value
+
+        XCTAssertEqual(probe2.sent.count, 2)
+        XCTAssertEqual(probe2.sent[1].claude.nodes, ["C1", "C2", "C3"], "2nd PUT must not inherit failed 1st optimistic state")
+        XCTAssertEqual(probe2.sent[1].openai.nodes, ["O2", "O1", "O3"])
+        XCTAssertEqual(errHost.effectiveSettings.claude.nodes, ["C1", "C2", "C3"])
+        XCTAssertEqual(errHost.effectiveSettings.openai.nodes, ["O2", "O1", "O3"])
+        XCTAssertTrue(errHost.queue.isEmpty)
+    }
 }

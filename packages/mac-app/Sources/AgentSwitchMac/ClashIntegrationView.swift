@@ -78,7 +78,8 @@ enum ClashSection: String, CaseIterable, Identifiable, Sendable {
 
 /// What the page's parts ask for; each is one call to the service, and what it answers is shown.
 struct ClashActions {
-    var save: (ClashSettings) -> Void = { _ in }
+    /// Queues a partial `ClashSettings` edit intent (applied FIFO onto the latest confirmed settings; #8610).
+    var change: (@escaping @Sendable (inout ClashSettings) -> Void) -> Void = { _ in }
     var useLink: (String) -> Void = { _ in }
     var chooseFile: () -> Void = {}
     var importFrom: (String) -> Void = { _ in }
@@ -120,8 +121,12 @@ struct ClashNodeSessionState {
     var testingAll = false
     var checked: [ClashCheckRow]?
     var checking = false
+    /// Pending `ClashSettings` edit intents for optimistic display + FIFO server merge (#8595, #8610, #8611).
+    var editQueue = ClashSettingsEditQueue()
     /// FIFO tail for serialized `PUT /clash/settings` saves so rapid consecutive drags/edits never overtake each other (#8595).
     var saveTail: Task<Void, Never>?
+    /// Monotonic counter bumped whenever a settings edit is queued or finishes, preventing stale polls from clobbering saves.
+    var mutationSeq: UInt64 = 0
 
     init(node: String? = nil) {
         self.activeNode = node
@@ -134,6 +139,8 @@ struct ClashNodeSessionState {
         generation &+= 1
         saveTail?.cancel()
         saveTail = nil
+        editQueue.clear()
+        mutationSeq &+= 1
         loaded = nil
         error = nil
         tunError = nil
@@ -210,7 +217,11 @@ struct ClashIntegrationView: View {
         _showingHowItWorks = State(initialValue: initialHowItWorks)
     }
 
-    private var view: ClashView? { session.loaded ?? demo }
+    private var view: ClashView? {
+        guard let base = session.loaded ?? demo else { return nil }
+        guard !session.editQueue.isEmpty else { return base }
+        return base.withSettings(session.editQueue.optimisticSettings(base: base.settings))
+    }
 
     var body: some View {
         Group {
@@ -659,7 +670,7 @@ struct ClashIntegrationView: View {
 
     private var actions: ClashActions {
         ClashActions(
-            save: { next in saveQueued(next) },
+            change: { edit in changeSettings(edit) },
             useLink: { link in fetch { several ? try await $0.addClashSubscription(link: link) : try await $0.setClashSource(link: link) } },
             chooseFile: chooseFile,
             importFrom: { uid in fetch { several ? try await $0.addClashSubscription(verge: uid) : try await $0.setClashSource(verge: uid) } },
@@ -728,9 +739,7 @@ struct ClashIntegrationView: View {
 
     private func setHours(_ id: String, _ hours: Int) {
         if several { run { try await $0.editClashSubscription(id, hours: hours) }; return }
-        guard var next = view?.settings else { return }
-        next.autoUpdateHours = hours
-        run { try await $0.saveClash(next) }
+        changeSettings { $0.autoUpdateHours = hours }
     }
 
     private func testAll() {
@@ -804,15 +813,26 @@ struct ClashIntegrationView: View {
     }
 
     private func saveEdited(_ template: ClashTemplate?, text: String?) async -> String? {
-        guard var next = view?.settings else { return "还没有读到设置。" }
-        if let template { next.templates[template].rules = text.map(ClashText.lines) } else { next.dns.text = text }
+        guard view != nil else { return "还没有读到设置。" }
+        let edit: @Sendable (inout ClashSettings) -> Void = { settings in
+            if let template {
+                settings.templates[template].rules = text.map(ClashText.lines)
+            } else {
+                settings.dns.text = text
+            }
+        }
+        if demo != nil {
+            session.editQueue.enqueue(edit)
+            return nil
+        }
         let gen = session.generation
         let api = client
         do {
-            let saved = try await api.saveClash(next)
-            guard session.isCurrent(gen) else { return nil }
-            session.loaded = saved
-            session.error = nil
+            try await ClashSettingsMutationRunner.saveAfterPending(
+                edit,
+                hooks: mutationHooks(for: gen),
+                save: { next in try await api.saveClash(next) }
+            )
             return nil
         } catch {
             guard session.isCurrent(gen) else { return nil }
@@ -822,10 +842,11 @@ struct ClashIntegrationView: View {
 
     private func load() async {
         let gen = session.generation
+        let rev = session.mutationSeq
         let api = client
         do {
             let got = try await api.clash()
-            guard session.isCurrent(gen) else { return }
+            guard session.isCurrent(gen), session.mutationSeq == rev, session.editQueue.isEmpty else { return }
             session.loaded = got
             session.error = nil
         } catch {
@@ -833,27 +854,33 @@ struct ClashIntegrationView: View {
         }
     }
 
-    private func saveQueued(_ next: ClashSettings) {
-        guard demo == nil else { return }
+    private func mutationHooks(for gen: Int) -> ClashSettingsMutationRunner.Hooks {
+        ClashSettingsMutationRunner.Hooks(
+            isCurrent: { session.isCurrent(gen) },
+            readLoaded: { session.loaded },
+            writeLoaded: { session.loaded = $0 },
+            enqueueEdit: { session.editQueue.enqueue($0) },
+            completeEdit: { session.editQueue.complete(id: $0) },
+            readTail: { session.saveTail },
+            writeTail: { session.saveTail = $0 },
+            bumpMutationSeq: { session.mutationSeq &+= 1 },
+            clearError: { session.error = nil },
+            recordError: { session.error = said($0) }
+        )
+    }
+
+    private func changeSettings(_ edit: @escaping @Sendable (inout ClashSettings) -> Void) {
+        if demo != nil {
+            session.editQueue.enqueue(edit)
+            return
+        }
         let gen = session.generation
         let api = client
-        let previous = session.saveTail
-        let task = Task {
-            await previous?.value
-            guard !Task.isCancelled, session.isCurrent(gen) else { return }
-            do {
-                let got = try await api.saveClash(next)
-                guard session.isCurrent(gen) else { return }
-                session.loaded = got
-                session.error = nil
-            } catch is CancellationError {
-                return
-            } catch {
-                guard session.isCurrent(gen) else { return }
-                session.error = said(error)
-            }
-        }
-        session.saveTail = task
+        ClashSettingsMutationRunner.enqueue(
+            edit,
+            hooks: mutationHooks(for: gen),
+            save: { next in try await api.saveClash(next) }
+        )
     }
 
     private func run(_ work: @escaping (DaemonClient) async throws -> ClashView) {

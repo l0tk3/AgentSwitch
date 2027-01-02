@@ -369,18 +369,16 @@ struct ClashDeliveryCard: View {
             if let fetched = view.fetchedAt {
                 ClashFact(name: "\(view.clientDisplayName) Fetched") { Text(TimeText.moment(Date(timeIntervalSince1970: fetched / 1000))) }
             }
-            ClashSwitch(title: "Apply Changes at Once", detail: "订阅有改动时由 AgentSwitch 直接让内核载入，不等 Clash 客户端定时刷新", isOn: setting(\.applyNow))
+            ClashSwitch(title: "Apply Changes at Once", detail: "订阅有改动时由 AgentSwitch 直接让内核载入，不等 Clash 客户端定时刷新", isOn: setting(\.applyNow) { $0.applyNow = $1 })
             if let group = view.defaultGroup, !view.ownRules {
-                ClashSwitch(title: "Rename “\(group)” to Manual", detail: nil, isOn: setting(\.renameDefault))
+                ClashSwitch(title: "Rename “\(group)” to Manual", detail: nil, isOn: setting(\.renameDefault) { $0.renameDefault = $1 })
             }
         }
     }
 
-    private func setting(_ path: WritableKeyPath<ClashSettings, Bool>) -> Binding<Bool> {
+    private func setting(_ path: KeyPath<ClashSettings, Bool>, set: @escaping @Sendable (inout ClashSettings, Bool) -> Void) -> Binding<Bool> {
         Binding(get: { view.settings[keyPath: path] }, set: { value in
-            var next = view.settings
-            next[keyPath: path] = value
-            actions.save(next)
+            actions.change { set(&$0, value) }
         })
     }
 }
@@ -645,10 +643,11 @@ struct ClashServiceCard: View {
         }
     }
 
-    private func change(_ edit: (inout [String]) -> Void) {
-        var next = view.settings
-        edit(&next[service].nodes)
-        if next != view.settings { actions.save(next) }
+    private func change(_ edit: @escaping @Sendable (inout [String]) -> Void) {
+        let svc = service
+        actions.change { settings in
+            edit(&settings[svc].nodes)
+        }
     }
 }
 
@@ -932,29 +931,25 @@ struct ClashRulesCard: View {
             if view.together == true {
                 ClashSwitch(title: "Only My Rules", detail: "有多份订阅时，分组和规则都由 AgentSwitch 生成", isOn: .constant(true), held: true)
             } else {
-                ClashSwitch(title: "Only My Rules", detail: view.settings.ownRules ? "订阅的分组和规则都不用了，只留它的节点" : "订阅自己的分组和规则排在这些后面", isOn: setting(\.ownRules))
+                ClashSwitch(title: "Only My Rules", detail: view.settings.ownRules ? "订阅的分组和规则都不用了，只留它的节点" : "订阅自己的分组和规则排在这些后面", isOn: setting(\.ownRules) { $0.ownRules = $1 })
             }
             ForEach(ClashTemplate.allCases, id: \.self) { template in
                 // The domestic template is on while only these rules are: without it everything at home goes by Manual.
                 let held = template == .domestic && view.ownRules
                 ClashSwitch(title: template.title, detail: detail(template), isOn: Binding(get: { held || view.settings.templates[template].on }, set: { on in
-                    var next = view.settings
-                    next.templates[template].on = on
-                    actions.save(next)
+                    actions.change { $0.templates[template].on = on }
                 }), held: held) { ClashButton("Edit…") { actions.edit(template) } }
             }
-            ClashSwitch(title: "DNS", detail: view.dns.custom ? "Edited" : "Template", isOn: setting(\.dns.on)) { ClashButton("Edit…", action: actions.editDNS) }
+            ClashSwitch(title: "DNS", detail: view.dns.custom ? "Edited" : "Template", isOn: setting(\.dns.on) { $0.dns.on = $1 }) { ClashButton("Edit…", action: actions.editDNS) }
             if view.dns.on, view.dns.overridden {
                 ClashNote(text: "\(view.clientDisplayName) 自己的“DNS 覆写”开着：内核用的是它那一份，这里的 DNS 不起作用。").clashRow()
             }
         }
     }
 
-    private func setting(_ path: WritableKeyPath<ClashSettings, Bool>) -> Binding<Bool> {
+    private func setting(_ path: KeyPath<ClashSettings, Bool>, set: @escaping @Sendable (inout ClashSettings, Bool) -> Void) -> Binding<Bool> {
         Binding(get: { view.settings[keyPath: path] }, set: { on in
-            var next = view.settings
-            next[keyPath: path] = on
-            actions.save(next)
+            actions.change { set(&$0, on) }
         })
     }
 
@@ -994,10 +989,8 @@ struct ClashDirectCard: View {
         change { if !$0.contains(item) { $0.append(item) } }
     }
 
-    private func change(_ edit: (inout [String]) -> Void) {
-        var next = view.settings
-        edit(&next.direct)
-        if next != view.settings { actions.save(next) }
+    private func change(_ edit: @escaping @Sendable (inout [String]) -> Void) {
+        actions.change { edit(&$0.direct) }
     }
 }
 

@@ -33,6 +33,7 @@ final class ClashRedesignTests: XCTestCase {
         state.delays = [.claude: ["A": 100]]
         state.allDelays = ["A": 100]
         state.checked = ClashView.demoCheck
+        state.editQueue.enqueue { $0.ownRules = true }
         let pendingSave = Task<Void, Never> { try? await Task.sleep(for: .seconds(60)) }
         state.saveTail = pendingSave
 
@@ -42,12 +43,14 @@ final class ClashRedesignTests: XCTestCase {
         XCTAssertTrue(state.togglingTun)
         XCTAssertNotNil(state.saveTail)
         XCTAssertFalse(pendingSave.isCancelled)
+        XCTAssertEqual(state.editQueue.count, 1)
 
         // Switching A -> B resets all in-flight flags & cached state and invalidates genA.
         XCTAssertTrue(state.syncNode("mini"))
         let genB = state.generation
         XCTAssertTrue(pendingSave.isCancelled)
         XCTAssertNil(state.saveTail)
+        XCTAssertTrue(state.editQueue.isEmpty)
         XCTAssertFalse(state.isCurrent(genA))
         XCTAssertTrue(state.isCurrent(genB))
         XCTAssertNil(state.loaded)

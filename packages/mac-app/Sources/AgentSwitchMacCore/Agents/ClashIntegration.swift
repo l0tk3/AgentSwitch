@@ -101,6 +101,186 @@ public enum ClashNodeOrder {
     }
 }
 
+/// Pure FIFO queue of pending `ClashSettings` edit intents for optimistic UI + race-safe sequential saves
+/// (#8595, #8610, #8611). Every edit mutates only its own target field(s) when its turn arrives on top of the
+/// latest server-confirmed `ClashSettings`, preventing cross-service drags or rule toggles from overwriting each other.
+public struct ClashSettingsEditQueue: Sendable {
+    public struct Entry: Sendable {
+        public let id: UInt64
+        public let apply: @Sendable (inout ClashSettings) -> Void
+
+        public init(id: UInt64, apply: @escaping @Sendable (inout ClashSettings) -> Void) {
+            self.id = id
+            self.apply = apply
+        }
+    }
+
+    private var nextId: UInt64 = 0
+    private var entries: [Entry] = []
+
+    public init() {}
+
+    public var isEmpty: Bool { entries.isEmpty }
+    public var count: Int { entries.count }
+
+    @discardableResult
+    public mutating func enqueue(_ apply: @escaping @Sendable (inout ClashSettings) -> Void) -> Entry {
+        nextId &+= 1
+        let entry = Entry(id: nextId, apply: apply)
+        entries.append(entry)
+        return entry
+    }
+
+    public mutating func complete(id: UInt64) {
+        entries.removeAll { $0.id == id }
+    }
+
+    public mutating func clear() {
+        entries.removeAll()
+    }
+
+    /// Replays all still-pending edit intents in FIFO order on top of the latest server-confirmed `base`.
+    public func optimisticSettings(base: ClashSettings) -> ClashSettings {
+        var out = base
+        for entry in entries {
+            entry.apply(&out)
+        }
+        return out
+    }
+}
+
+/// Production FIFO async mutation runner for `ClashSettings` saves (#8610, #8611):
+/// - Optimistically records each edit intent immediately so UI never flashes back or loses edits across tabs.
+/// - Serializes `PUT /clash/settings` calls so each queued intent merges onto the latest server-confirmed state.
+/// - On error, removes the failed intent immediately (instant rollback) without clobbering subsequent queued intents.
+@MainActor
+public enum ClashSettingsMutationRunner {
+    public struct Hooks {
+        public let isCurrent: @MainActor () -> Bool
+        public let readLoaded: @MainActor () -> ClashView?
+        public let writeLoaded: @MainActor (ClashView) -> Void
+        public let enqueueEdit: @MainActor (@escaping @Sendable (inout ClashSettings) -> Void) -> ClashSettingsEditQueue.Entry
+        public let completeEdit: @MainActor (UInt64) -> Void
+        public let readTail: @MainActor () -> Task<Void, Never>?
+        public let writeTail: @MainActor (Task<Void, Never>?) -> Void
+        public let bumpMutationSeq: @MainActor () -> Void
+        public let clearError: @MainActor () -> Void
+        public let recordError: @MainActor (Error) -> Void
+
+        public init(
+            isCurrent: @escaping @MainActor () -> Bool,
+            readLoaded: @escaping @MainActor () -> ClashView?,
+            writeLoaded: @escaping @MainActor (ClashView) -> Void,
+            enqueueEdit: @escaping @MainActor (@escaping @Sendable (inout ClashSettings) -> Void) -> ClashSettingsEditQueue.Entry,
+            completeEdit: @escaping @MainActor (UInt64) -> Void,
+            readTail: @escaping @MainActor () -> Task<Void, Never>?,
+            writeTail: @escaping @MainActor (Task<Void, Never>?) -> Void,
+            bumpMutationSeq: @escaping @MainActor () -> Void,
+            clearError: @escaping @MainActor () -> Void,
+            recordError: @escaping @MainActor (Error) -> Void
+        ) {
+            self.isCurrent = isCurrent
+            self.readLoaded = readLoaded
+            self.writeLoaded = writeLoaded
+            self.enqueueEdit = enqueueEdit
+            self.completeEdit = completeEdit
+            self.readTail = readTail
+            self.writeTail = writeTail
+            self.bumpMutationSeq = bumpMutationSeq
+            self.clearError = clearError
+            self.recordError = recordError
+        }
+    }
+
+    @discardableResult
+    public static func enqueue(
+        _ edit: @escaping @Sendable (inout ClashSettings) -> Void,
+        hooks: Hooks,
+        save: @escaping @Sendable (ClashSettings) async throws -> ClashView
+    ) -> Task<Void, Never> {
+        let entry = hooks.enqueueEdit(edit)
+        hooks.bumpMutationSeq()
+        let previous = hooks.readTail()
+        let task = Task { @MainActor in
+            await previous?.value
+            guard !Task.isCancelled, hooks.isCurrent() else { return }
+            guard let base = hooks.readLoaded()?.settings else {
+                hooks.completeEdit(entry.id)
+                return
+            }
+            var next = base
+            entry.apply(&next)
+            guard next != base else {
+                hooks.completeEdit(entry.id)
+                return
+            }
+            do {
+                let got = try await save(next)
+                guard hooks.isCurrent() else { return }
+                hooks.writeLoaded(got)
+                hooks.completeEdit(entry.id)
+                hooks.bumpMutationSeq()
+                hooks.clearError()
+            } catch is CancellationError {
+                return
+            } catch {
+                guard hooks.isCurrent() else { return }
+                hooks.completeEdit(entry.id)
+                hooks.bumpMutationSeq()
+                hooks.recordError(error)
+            }
+        }
+        hooks.writeTail(task)
+        return task
+    }
+
+    /// Waits for any queued edits ahead of a sheet save (rules/DNS text), then merges onto the latest server-confirmed
+    /// `ClashSettings` and saves in strict FIFO order so sheet edits never clobber an in-flight node drag (#8610).
+    public static func saveAfterPending(
+        _ edit: @escaping @Sendable (inout ClashSettings) -> Void,
+        hooks: Hooks,
+        save: @escaping @Sendable (ClashSettings) async throws -> ClashView
+    ) async throws {
+        let previous = hooks.readTail()
+        let entry = hooks.enqueueEdit(edit)
+        hooks.bumpMutationSeq()
+        let work = Task<Error?, Never> { @MainActor in
+            await previous?.value
+            guard !Task.isCancelled, hooks.isCurrent() else { return nil }
+            guard let base = hooks.readLoaded()?.settings else {
+                hooks.completeEdit(entry.id)
+                return nil
+            }
+            var next = base
+            entry.apply(&next)
+            guard next != base else {
+                hooks.completeEdit(entry.id)
+                return nil
+            }
+            do {
+                let got = try await save(next)
+                guard hooks.isCurrent() else { return nil }
+                hooks.writeLoaded(got)
+                hooks.completeEdit(entry.id)
+                hooks.bumpMutationSeq()
+                hooks.clearError()
+                return nil
+            } catch is CancellationError {
+                return nil
+            } catch {
+                guard hooks.isCurrent() else { return nil }
+                hooks.completeEdit(entry.id)
+                hooks.bumpMutationSeq()
+                return error
+            }
+        }
+        hooks.writeTail(Task<Void, Never> { _ = await work.value })
+        if let err = await work.value {
+            throw err
+        }
+    }
+}
+
 /// A rule template (docs/clash-v0.md §7.7): a set of rules that go one way, put on with a switch.
 public enum ClashTemplate: String, CaseIterable, Sendable {
     /// Domestic and local traffic goes direct.
@@ -510,7 +690,7 @@ public struct ClashView: Decodable, Equatable, Sendable {
     public let together: Bool?
     /// Clash Verge's own subscriptions, to import one.
     public let profiles: [ClashProfile]
-    public let settings: ClashSettings
+    public var settings: ClashSettings
     private let services: [String: ClashServiceState]
     private let templates: [String: ClashTemplateState]
     /// The subscription's default group, which can be called `Manual`; nil: it has none such, or has a `Manual`.
@@ -536,6 +716,13 @@ public struct ClashView: Decodable, Equatable, Sendable {
     public let groups: [ClashSelectorGroup]?
 
     public func state(_ service: ClashService) -> ClashServiceState? { services[service.rawValue] }
+
+    /// Returns a copy with `settings` replaced (used to overlay pending optimistic edits cleanly; #8610).
+    public func withSettings(_ settings: ClashSettings) -> ClashView {
+        var copy = self
+        copy.settings = settings
+        return copy
+    }
 
     /// Live `Selector` groups to show; empty when omitted by an older service.
     public var selectorGroups: [ClashSelectorGroup] { groups ?? [] }

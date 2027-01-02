@@ -13,14 +13,6 @@ struct ClashNodeDragState: Equatable {
     var overNode: String?
 }
 
-/// Short-lived optimistic display order held between drag drop and `PUT /clash/settings` response
-/// so the grid does not flash back to the previous order for ~30ms (#8595).
-struct ClashPendingOrderCommit: Equatable {
-    let service: ClashService
-    let nodes: [String]
-    let token: UUID
-}
-
 /// Option B v2 main Proxy Groups view (v1.5.36):
 /// top horizontal group strip (`Manual`, AI services, live `Selector` groups) + focused single-group inspector with
 /// Automatic Failover bar, optional search (`> 8` nodes), adaptive 2–3 column node grid, drag-to-reorder failover
@@ -42,8 +34,6 @@ struct ClashProxyGroupsPane: View {
     @State private var editingPriority: Bool
     @State private var addingFor: ClashService?
     @State private var dragState: ClashNodeDragState?
-    @State private var pendingCommit: ClashPendingOrderCommit?
-    @State private var pendingCommitRevertTask: Task<Void, Never>?
     @Environment(\.interfaceLook) private var look
 
     init(
@@ -135,7 +125,6 @@ struct ClashProxyGroupsPane: View {
             search = ""
             editingPriority = false
             dragState = nil
-            clearPendingCommit()
         }
         .onChange(of: editingPriority) { _, _ in
             dragState = nil
@@ -144,11 +133,6 @@ struct ClashProxyGroupsPane: View {
             dragState = nil
         }
         .onChange(of: activeServiceNodes) { _, newNodes in
-            if let pending = pendingCommit, case .service(let svc) = activeTab, pending.service == svc {
-                if newNodes == pending.nodes || Set(newNodes) != Set(pending.nodes) {
-                    clearPendingCommit()
-                }
-            }
             guard let cur = dragState, case .service(let svc) = activeTab, cur.service == svc else {
                 dragState = nil
                 return
@@ -162,10 +146,9 @@ struct ClashProxyGroupsPane: View {
         }
         .onDisappear {
             dragState = nil
-            clearPendingCommit()
         }
         .sheet(item: $addingFor) { svc in
-            let current = effectiveBaseNodes(for: svc)
+            let current = view.settings[svc].nodes
             let svcDelays = mergedDelays(for: svc)
             ClashAddNodesSheet(
                 title: "Add Nodes to \(svc.title)",
@@ -175,12 +158,11 @@ struct ClashProxyGroupsPane: View {
                 testAll: { actions.test(svc, true) }
             ) { picked in
                 dragState = nil
-                var next = view.settings
-                let merged = effectiveBaseNodes(for: svc) + picked.filter { !effectiveBaseNodes(for: svc).contains($0) }
-                next[svc].nodes = merged
-                if merged != view.settings[svc].nodes {
-                    stagePendingCommit(service: svc, nodes: merged)
-                    actions.save(next)
+                guard !picked.isEmpty else { return }
+                actions.change { settings in
+                    for item in picked where !settings[svc].nodes.contains(item) {
+                        settings[svc].nodes.append(item)
+                    }
                 }
             }
             .environment(\.interfaceLook, look)
@@ -555,9 +537,6 @@ struct ClashProxyGroupsPane: View {
             let activeNodes: [String] = {
                 if dragEnabled, let state = dragState, state.service == svc {
                     return state.draft
-                }
-                if let pending = pendingCommit, pending.service == svc {
-                    return pending.nodes
                 }
                 return nodes
             }()
@@ -1144,33 +1123,8 @@ struct ClashProxyGroupsPane: View {
         }
     }
 
-    private func clearPendingCommit() {
-        pendingCommitRevertTask?.cancel()
-        pendingCommitRevertTask = nil
-        pendingCommit = nil
-    }
-
-    private func stagePendingCommit(service: ClashService, nodes: [String]) {
-        pendingCommitRevertTask?.cancel()
-        let token = UUID()
-        pendingCommit = ClashPendingOrderCommit(service: service, nodes: nodes, token: token)
-        pendingCommitRevertTask = Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(2500))
-            guard !Task.isCancelled, pendingCommit?.token == token else { return }
-            pendingCommit = nil
-            pendingCommitRevertTask = nil
-        }
-    }
-
-    private func effectiveBaseNodes(for svc: ClashService) -> [String] {
-        if let pending = pendingCommit, pending.service == svc {
-            return pending.nodes
-        }
-        return view.settings[svc].nodes
-    }
-
     private func startDrag(_ node: String, in svc: ClashService) -> NSItemProvider {
-        let base = effectiveBaseNodes(for: svc)
+        let base = view.settings[svc].nodes
         dragState = ClashNodeDragState(service: svc, node: node, draft: base, overNode: node)
         let provider = NSItemProvider()
         // Process-local opaque token only: never leaks text to other apps and never trusts external pasteboard strings.
@@ -1184,36 +1138,31 @@ struct ClashProxyGroupsPane: View {
     private func commitDragDrop(for svc: ClashService) -> Bool {
         guard let state = dragState, state.service == svc else { return false }
         dragState = nil
-        let base = effectiveBaseNodes(for: svc)
-        let reordered = ClashNodeOrder.applyReorder(live: base, draft: state.draft, movedNode: state.node)
-        guard reordered != base else { return true }
-        var next = view.settings
-        next[svc].nodes = reordered
-        stagePendingCommit(service: svc, nodes: reordered)
-        actions.save(next)
+        let draft = state.draft
+        let movedNode = state.node
+        let preview = ClashNodeOrder.applyReorder(live: view.settings[svc].nodes, draft: draft, movedNode: movedNode)
+        guard preview != view.settings[svc].nodes else { return true }
+        actions.change { settings in
+            settings[svc].nodes = ClashNodeOrder.applyReorder(live: settings[svc].nodes, draft: draft, movedNode: movedNode)
+        }
         return true
     }
 
     private func move(_ node: String, in svc: ClashService, by offset: Int) {
         dragState = nil
-        let base = effectiveBaseNodes(for: svc)
-        let reordered = ClashNodeOrder.moveStep(base, node: node, by: offset)
-        guard reordered != base else { return }
-        var next = view.settings
-        next[svc].nodes = reordered
-        stagePendingCommit(service: svc, nodes: reordered)
-        actions.save(next)
+        let preview = ClashNodeOrder.moveStep(view.settings[svc].nodes, node: node, by: offset)
+        guard preview != view.settings[svc].nodes else { return }
+        actions.change { settings in
+            settings[svc].nodes = ClashNodeOrder.moveStep(settings[svc].nodes, node: node, by: offset)
+        }
     }
 
     private func remove(_ node: String, from svc: ClashService) {
         dragState = nil
-        let base = effectiveBaseNodes(for: svc)
-        let nextNodes = base.filter { $0 != node }
-        guard nextNodes != base else { return }
-        var next = view.settings
-        next[svc].nodes = nextNodes
-        stagePendingCommit(service: svc, nodes: nextNodes)
-        actions.save(next)
+        guard view.settings[svc].nodes.contains(node) else { return }
+        actions.change { settings in
+            settings[svc].nodes.removeAll { $0 == node }
+        }
     }
 }
 
