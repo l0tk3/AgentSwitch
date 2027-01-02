@@ -199,4 +199,90 @@ class ClashModelTest {
             }
         }
     }
+
+    @Test
+    fun reorderNodesSavesAtomicallyInOnePutPausesPollAndRollsBackOnError() {
+        val mac = Keeping(refused = setOf(2))
+        val initialNodes = listOf("HK-1", "JP-2", "US-3")
+        mac.settings = mac.settings.with(ClashService.Claude, com.agentswitch.kit.api.ClashServiceNodes(initialNodes))
+        keeping(mac) { clash ->
+            assertEquals(initialNodes, clash.displayNodes(ClashService.Claude))
+            assertFalse(clash.busy)
+
+            // 1) Dragging pauses 15s poll via `busy`
+            clash.beginReorder()
+            kotlin.test.assertTrue(clash.busy, "busy must be true while user is actively dragging")
+            clash.endReorder()
+            assertFalse(clash.busy)
+
+            // 2) No-op reorder sends 0 requests
+            clash.reorderNodes(ClashService.Claude, initialNodes)
+            settle()
+            assertEquals(0, mac.changes)
+
+            // 3) Atomic reorder (move US-3 -> #1): optimistic display updates immediately, sends EXACTLY 1 PUT
+            val reordered = listOf("US-3", "HK-1", "JP-2")
+            clash.reorderNodes(ClashService.Claude, reordered)
+            assertEquals(reordered, clash.displayNodes(ClashService.Claude))
+            kotlin.test.assertTrue(clash.busy)
+            settle()
+            assertEquals(1, mac.changes, "whole-list drag reorder must issue exactly 1 PUT /clash/settings")
+            mac.hold.complete(Unit)
+            until { !clash.busy }
+            assertEquals(reordered, mac.settings[ClashService.Claude].nodes)
+            assertEquals(reordered, clash.displayNodes(ClashService.Claude))
+            assertEquals(null, clash.error)
+
+            // 4) Refused reorder (#2) rolls back optimistic display cleanly to server's authoritative order
+            val rejectedOrder = listOf("JP-2", "US-3", "HK-1")
+            clash.reorderNodes(ClashService.Claude, rejectedOrder)
+            assertEquals(rejectedOrder, clash.displayNodes(ClashService.Claude))
+            until { !clash.busy }
+            assertEquals("refused 2", clash.error)
+            assertEquals(reordered, clash.displayNodes(ClashService.Claude), "failed PUT must roll back optimistic order")
+            assertEquals(reordered, mac.settings[ClashService.Claude].nodes)
+        }
+    }
+
+    @Test
+    fun reorderNodesReconcilesConcurrentRemovalAndBackToBackDropsAndDemoMode() {
+        val mac = Keeping()
+        mac.settings = mac.settings.with(ClashService.Openai, com.agentswitch.kit.api.ClashServiceNodes(listOf("A", "B", "C")))
+        keeping(mac) { clash ->
+            // Queue remove("B") (held at change #1), then reorder with stale snapshot containing "B":
+            // "B" must NEVER be resurrected when reconciled inside turn.withLock!
+            clash.removeNode(ClashService.Openai, "B")
+            clash.reorderNodes(ClashService.Openai, listOf("C", "B", "A"))
+            settle()
+            assertEquals(1, mac.changes)
+            mac.hold.complete(Unit)
+            until { !clash.busy }
+            assertEquals(listOf("C", "A"), mac.settings[ClashService.Openai].nodes)
+            assertEquals(listOf("C", "A"), clash.displayNodes(ClashService.Openai))
+        }
+
+        // Back-to-back reorders: second optimistic order stays visible until second PUT completes
+        val mac2 = Keeping()
+        mac2.settings = mac2.settings.with(ClashService.Grok, com.agentswitch.kit.api.ClashServiceNodes(listOf("N1", "N2", "N3")))
+        keeping(mac2) { clash ->
+            clash.reorderNodes(ClashService.Grok, listOf("N3", "N1", "N2"))
+            clash.reorderNodes(ClashService.Grok, listOf("N2", "N3", "N1"))
+            assertEquals(listOf("N2", "N3", "N1"), clash.displayNodes(ClashService.Grok))
+            mac2.hold.complete(Unit)
+            until { !clash.busy }
+            assertEquals(listOf("N2", "N3", "N1"), mac2.settings[ClashService.Grok].nodes)
+            assertEquals(listOf("N2", "N3", "N1"), clash.displayNodes(ClashService.Grok))
+        }
+
+        // Demo mode (api == null) updates view immediately without network
+        runBlocking {
+            val demoModel = ClashModel(this, api = null, failed = {}, demo = true)
+            demoModel.load()
+            val before = demoModel.displayNodes(ClashService.Claude)
+            kotlin.test.assertTrue(before.size >= 2)
+            val flipped = before.reversed()
+            demoModel.reorderNodes(ClashService.Claude, flipped)
+            assertEquals(flipped, demoModel.displayNodes(ClashService.Claude))
+        }
+    }
 }

@@ -63,6 +63,7 @@ internal fun ProxyPage(
     back: String,
     modifier: Modifier = Modifier,
     scroll: ScrollState = rememberScrollState(),
+    scrollEnabled: Boolean = true,
     subtitle: (@Composable () -> Unit)? = null,
     leading: (@Composable androidx.compose.foundation.layout.RowScope.() -> Unit)? = null,
     trailing: @Composable androidx.compose.foundation.layout.RowScope.() -> Unit = {},
@@ -72,7 +73,7 @@ internal fun ProxyPage(
     Column(modifier.fillMaxSize().background(Theme.base)) {
         NavBar(title, subtitle = subtitle, leading = leading ?: { BarBack(goBack, back) }, trailing = trailing)
         Column(
-            Modifier.fillMaxSize().verticalScroll(scroll).windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom))
+            Modifier.fillMaxSize().verticalScroll(scroll, enabled = scrollEnabled).windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom))
                 .padding(horizontal = 16.dp, vertical = 8.dp),
             content = content,
         )
@@ -183,7 +184,7 @@ internal fun ChoiceMark(on: Boolean, box: Boolean) {
  */
 @OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
-internal fun SwipeRow(onDelete: () -> Unit, content: @Composable () -> Unit) {
+internal fun SwipeRow(onDelete: () -> Unit, enabled: Boolean = true, content: @Composable () -> Unit) {
     val state = androidx.compose.material3.rememberSwipeToDismissBoxState(
         confirmValueChange = {
             if (it == androidx.compose.material3.SwipeToDismissBoxValue.EndToStart) onDelete()
@@ -192,6 +193,7 @@ internal fun SwipeRow(onDelete: () -> Unit, content: @Composable () -> Unit) {
     )
     androidx.compose.material3.SwipeToDismissBox(
         state,
+        gesturesEnabled = enabled,
         enableDismissFromStartToEnd = false,
         backgroundContent = {
             Box(Modifier.fillMaxSize().background(Theme.failed).padding(end = 18.dp), contentAlignment = Alignment.CenterEnd) {

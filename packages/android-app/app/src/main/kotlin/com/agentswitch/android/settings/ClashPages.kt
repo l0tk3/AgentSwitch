@@ -229,13 +229,15 @@ internal fun ClashServiceScreen(clash: ClashModel, service: ClashService) {
     val nav = com.agentswitch.android.LocalNav.current
     val view = clash.view
     val state = view?.state(service)
-    val nodes = view?.settings?.get(service)?.nodes ?: emptyList()
+    val nodes = clash.displayNodes(service)
     val delays = clash.delays[service] ?: emptyMap()
     val testing = service in clash.testing
     val allGone = nodes.isNotEmpty() && state != null && nodes.all { it in state.missing }
+    val dragState = rememberClashDragReorderState(clash, service)
 
     ProxyPage(
         service.title, "Clash",
+        scrollEnabled = !dragState.isDragging,
         trailing = {
             if (testing) BrailleSpinner(Modifier.padding(horizontal = 12.dp))
             else BarWord("Test", { clash.test(service, all = false) }, enabled = !testing && nodes.isNotEmpty() && view?.running == true)
@@ -258,7 +260,9 @@ internal fun ClashServiceScreen(clash: ClashModel, service: ClashService) {
                 )
             }
         }
-        FormSection {
+        FormSection(
+            footer = if (nodes.size > 1) "拖动右侧手柄调整优先级（#1 最高），Automatic 会按从上到下优先使用第一个可用节点" else null,
+        ) {
             var first = true
             if (state != null && state.live && nodes.isNotEmpty()) {
                 ServiceRow(
@@ -267,23 +271,38 @@ internal fun ClashServiceScreen(clash: ClashModel, service: ClashService) {
                     chosen = state.automatic,
                     gone = false,
                     first = true,
-                ) { clash.select(service, null) }
+                ) { if (!dragState.isDragging) clash.select(service, null) }
                 first = false
             }
-            nodes.forEachIndexed { i, node ->
-                val isFirst = first && i == 0
-                SwipeRow({ clash.removeNode(service, node) }) {
-                    ServiceRow(
-                        node,
-                        ClashText.delay(delays, node),
-                        chosen = if (state != null && state.live) state.now == node else null,
-                        gone = state?.missing?.contains(node) ?: false,
+            if (nodes.isNotEmpty()) {
+                ClashDraggableNodesColumn(
+                    nodes = nodes,
+                    dragState = dragState,
+                    firstSectionRow = first,
+                    swipeToDelete = true,
+                    onMoveBy = { node, by -> clash.moveNode(service, node, by) },
+                    onRemove = { node -> clash.removeNode(service, node) },
+                ) { node, index, isFirst, isDragged, _, dragHandle ->
+                    val chosen = if (state != null && state.live) state.now == node else null
+                    val gone = state?.missing?.contains(node) ?: false
+                    val delay = ClashText.delay(delays, node)
+                    FormRow(
                         first = isFirst,
-                    ) { clash.select(service, node) }
+                        onClick = if (chosen == null || gone || dragState.isDragging) null else ({ clash.select(service, node) }),
+                    ) {
+                        if (chosen != null) ChoiceMark(chosen, box = false)
+                        ClashPriorityBadge(index = index, active = isDragged)
+                        Text(node, Modifier.weight(1f), color = Theme.ink, style = plain(16), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        if (gone) Text("Gone", color = Theme.waiting, style = mono(12))
+                        if (delay.isNotEmpty()) {
+                            Text(delay, color = if (delay == "Timeout") Theme.waiting else Theme.secondaryInk, style = mono(12), maxLines = 1)
+                        }
+                        dragHandle()
+                    }
                 }
             }
             NavRow(
-                { nav.push("clash:nodes:${service.rawValue}") { ClashNodesScreen(clash, service) } },
+                { if (!dragState.isDragging) nav.push("clash:nodes:${service.rawValue}") { ClashNodesScreen(clash, service) } },
                 first = first && nodes.isEmpty(),
             ) {
                 Text("Manage Nodes", color = Theme.ink, style = plain(16), maxLines = 1)
@@ -365,15 +384,17 @@ internal fun ClashNodesScreen(clash: ClashModel, service: ClashService) {
     var query by remember { mutableStateOf("") }
     var editing by remember { mutableStateOf(false) }
     val view = clash.view
-    val chosen = view?.settings?.get(service)?.nodes ?: emptyList()
+    val chosen = clash.displayNodes(service)
     val delays = clash.delays[service] ?: emptyMap()
     val asked = query.trim()
     val all = (view?.nodes ?: emptyList()).let { nodes -> if (asked.isEmpty()) nodes else nodes.filter { it.contains(asked, ignoreCase = true) } }
     val testing = service in clash.testing
     val showEdit = chosen.size > 1 || editing
+    val dragState = rememberClashDragReorderState(clash, service)
 
     ProxyPage(
         "${service.title} Nodes", service.title,
+        scrollEnabled = !dragState.isDragging,
         trailing = {
             if (testing) BrailleSpinner(Modifier.padding(horizontal = 12.dp)) else BarWord("Test All", { clash.test(service, all = true) }, enabled = view?.running == true)
         },
@@ -381,21 +402,31 @@ internal fun ClashNodesScreen(clash: ClashModel, service: ClashService) {
         SearchField(query, { query = it })
         if (chosen.isNotEmpty()) {
             // The iPhone's bar holds `Edit` beside `Test All`; here the two would crowd the title, so it sits by the group's label.
-            ChosenGroup(showEdit, editing, { editing = !editing }) {
-                chosen.forEachIndexed { i, node ->
-                    val row: @Composable () -> Unit = {
-                        FormRow(first = i == 0) {
-                            Text(node, Modifier.weight(1f), color = Theme.ink, style = plain(16), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            if (view?.state(service)?.missing?.contains(node) == true) Text("Gone", color = Theme.waiting, style = mono(12))
-                            Text(ClashText.delay(delays, node), color = Theme.secondaryInk, style = mono(12), maxLines = 1)
-                            if (editing) {
-                                EditGlyph("↑", "上移", enabled = i > 0) { clash.moveNode(service, node, -1) }
-                                EditGlyph("↓", "下移", enabled = i < chosen.size - 1) { clash.moveNode(service, node, 1) }
-                                EditGlyph("×", "移除", enabled = true) { clash.removeNode(service, node) }
-                            }
+            ChosenGroup(showEdit, editing, { if (!dragState.isDragging) editing = !editing }, chosen.size > 1) {
+                ClashDraggableNodesColumn(
+                    nodes = chosen,
+                    dragState = dragState,
+                    firstSectionRow = true,
+                    swipeToDelete = !editing,
+                    onMoveBy = { node, by -> clash.moveNode(service, node, by) },
+                    onRemove = { node -> clash.removeNode(service, node) },
+                ) { node, index, isFirst, isDragged, _, dragHandle ->
+                    val delay = ClashText.delay(delays, node)
+                    val total = if (dragState.isDragging) dragState.previewOrder.size else chosen.size
+                    FormRow(first = isFirst) {
+                        ClashPriorityBadge(index = index, active = isDragged)
+                        Text(node, Modifier.weight(1f), color = Theme.ink, style = plain(16), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        if (view?.state(service)?.missing?.contains(node) == true) Text("Gone", color = Theme.waiting, style = mono(12))
+                        if (!editing && delay.isNotEmpty()) {
+                            Text(delay, color = if (delay == "Timeout") Theme.waiting else Theme.secondaryInk, style = mono(12), maxLines = 1)
                         }
+                        if (editing) {
+                            EditGlyph("↑", "上移", enabled = index > 0 && !dragState.isDragging) { clash.moveNode(service, node, -1) }
+                            EditGlyph("↓", "下移", enabled = index < total - 1 && !dragState.isDragging) { clash.moveNode(service, node, 1) }
+                            EditGlyph("×", "移除", enabled = !dragState.isDragging) { clash.removeNode(service, node) }
+                        }
+                        dragHandle()
                     }
-                    if (editing) row() else SwipeRow({ clash.removeNode(service, node) }) { row() }
                 }
             }
         }
@@ -403,7 +434,10 @@ internal fun ClashNodesScreen(clash: ClashModel, service: ClashService) {
             all.forEachIndexed { i, node ->
                 val on = node in chosen
                 val delay = ClashText.delay(delays, node)
-                FormRow(first = i == 0, onClick = { if (on) clash.removeNode(service, node) else clash.addNode(service, node) }) {
+                FormRow(
+                    first = i == 0,
+                    onClick = if (dragState.isDragging) null else ({ if (on) clash.removeNode(service, node) else clash.addNode(service, node) }),
+                ) {
                     ChoiceMark(on, box = true)
                     Text(node, Modifier.weight(1f), color = Theme.ink, style = plain(16), maxLines = 1, overflow = TextOverflow.Ellipsis)
                     Text(delay, color = if (delay == "Timeout") Theme.waiting else Theme.secondaryInk, style = mono(12), maxLines = 1)
@@ -415,7 +449,13 @@ internal fun ClashNodesScreen(clash: ClashModel, service: ClashService) {
 
 /** A `FormSection` labelled `Chosen`, with `Edit` / `Done` at the right of its label. */
 @Composable
-private fun ChosenGroup(showEdit: Boolean, editing: Boolean, toggle: () -> Unit, content: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit) {
+private fun ChosenGroup(
+    showEdit: Boolean,
+    editing: Boolean,
+    toggle: () -> Unit,
+    canReorder: Boolean,
+    content: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit,
+) {
     androidx.compose.foundation.layout.Column(Modifier.fillMaxWidth().padding(top = 8.dp)) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             SectionLabel("Chosen", Modifier.padding(start = 16.dp))
@@ -428,7 +468,12 @@ private fun ChosenGroup(showEdit: Boolean, editing: Boolean, toggle: () -> Unit,
             else Modifier.fillMaxWidth().deck(),
             content = content,
         )
-        Text("从上到下，用第一个连得上的", Modifier.padding(start = 16.dp, end = 16.dp, top = 7.dp), color = Theme.secondaryInk, style = plain(13))
+        Text(
+            if (canReorder) "拖动右侧手柄调整优先级（#1 最高），从上到下用第一个连得上的" else "从上到下，用第一个连得上的",
+            Modifier.padding(start = 16.dp, end = 16.dp, top = 7.dp),
+            color = Theme.secondaryInk,
+            style = plain(13),
+        )
     }
 }
 
