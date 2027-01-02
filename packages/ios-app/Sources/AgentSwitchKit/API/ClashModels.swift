@@ -624,6 +624,134 @@ public enum ClashText {
         if state.automatic { return (state.autoNow.map { "Automatic → \($0)" } ?? "Automatic", false) }
         return (state.now ?? "", false)
     }
+
+    /// Priority badge label (`#1`, `#2`, ...) for a 1-based service node rank (`#8595`, `#8597`).
+    public static func priorityLabel(rank: Int) -> String {
+        "#\(max(1, rank))"
+    }
+}
+
+/// Pure per-service optimistic priority-order buffer (`#8595`, `#8597`):
+/// Keeps SwiftUI `.onMove`, `.onDelete`, and node-toggle interactions instantaneous (zero visual snap-back)
+/// while `OneAtATime` serializes atomic `PUT /clash/settings` writes. Clears an optimistic preview ONLY when
+/// the latest generation token for that service finishes — seamlessly committing server truth on success,
+/// rolling back cleanly on failure, and preventing intermediate saves from flickering while a newer drag is queued.
+public struct ClashNodeOrderBuffer: Sendable, Equatable {
+    public struct PendingMove: Sendable, Equatable {
+        public let token: UInt64
+        public let moved: RowsMoved
+        public let preview: [String]
+    }
+
+    public struct PendingUpdate: Sendable, Equatable {
+        public let token: UInt64
+        public let preview: [String]
+    }
+
+    private struct Entry: Sendable, Equatable {
+        var token: UInt64
+        var pending: [String]?
+    }
+
+    private var entries: [ClashService: Entry] = [:]
+
+    public init() {}
+
+    /// Displayed node list for `service`: optimistic preview while an edit is in flight, else committed server order.
+    public func displayed(for service: ClashService, committed: [String]) -> [String] {
+        entries[service]?.pending ?? committed
+    }
+
+    /// Whether `service` currently has an in-flight optimistic priority mutation.
+    public func isPending(for service: ClashService) -> Bool {
+        entries[service]?.pending != nil
+    }
+
+    /// Computes SwiftUI `onMove` `(from, to)` offsets for moving `node` by `delta` (`-1` up, `+1` down) in `shown`.
+    /// Returns `nil` when `node` is missing or the move would go out of bounds.
+    public static func stepMoveOffsets(of node: String, delta: Int, in shown: [String]) -> (from: IndexSet, to: Int)? {
+        guard delta != 0, let index = shown.firstIndex(of: node) else { return nil }
+        let targetIndex = index + delta
+        guard shown.indices.contains(targetIndex) else { return nil }
+        let to = delta > 0 ? targetIndex + 1 : targetIndex
+        return (IndexSet(integer: index), to)
+    }
+
+    /// Begins an optimistic drag-reorder against `shown`. Returns `nil` for no-op moves (no token churn, no save).
+    public mutating func beginMove(
+        for service: ClashService,
+        from: IndexSet,
+        to: Int,
+        in shown: [String]
+    ) -> PendingMove? {
+        let moved = RowsMoved(from, to: to, in: shown)
+        var preview = shown
+        moved.apply(to: &preview)
+        guard preview != shown else { return nil }
+        let token = nextToken(for: service, preview: preview)
+        return PendingMove(token: token, moved: moved, preview: preview)
+    }
+
+    /// Begins an optimistic step move (`-1` up / `+1` down) for accessibility/keyboard fallback.
+    public mutating func beginStepMove(
+        for service: ClashService,
+        node: String,
+        delta: Int,
+        in shown: [String]
+    ) -> PendingMove? {
+        guard let step = Self.stepMoveOffsets(of: node, delta: delta, in: shown) else { return nil }
+        return beginMove(for: service, from: step.from, to: step.to, in: shown)
+    }
+
+    /// Begins an optimistic removal of `removing` node names against `shown`. Returns `nil` if nothing changed.
+    public mutating func beginRemove(
+        for service: ClashService,
+        removing: [String],
+        in shown: [String]
+    ) -> PendingUpdate? {
+        let drop = Set(removing)
+        let preview = shown.filter { !drop.contains($0) }
+        guard preview != shown else { return nil }
+        let token = nextToken(for: service, preview: preview)
+        return PendingUpdate(token: token, preview: preview)
+    }
+
+    /// Begins an optimistic add/remove toggle of `node` against `shown`.
+    public mutating func beginToggle(
+        for service: ClashService,
+        node: String,
+        in shown: [String]
+    ) -> PendingUpdate {
+        var preview = shown
+        if preview.contains(node) {
+            preview.removeAll { $0 == node }
+        } else {
+            preview.append(node)
+        }
+        let token = nextToken(for: service, preview: preview)
+        return PendingUpdate(token: token, preview: preview)
+    }
+
+    /// Releases the optimistic preview ONLY when `token` matches the latest mutation for `service`.
+    public mutating func finish(for service: ClashService, token: UInt64) {
+        guard var entry = entries[service], entry.token == token else { return }
+        entry.pending = nil
+        entries[service] = entry
+    }
+
+    /// Clears all pending previews while preserving monotonic tokens so late responses never revive stale state.
+    public mutating func clearPending() {
+        for key in entries.keys {
+            entries[key]?.pending = nil
+        }
+    }
+
+    private mutating func nextToken(for service: ClashService, preview: [String]) -> UInt64 {
+        let raw = (entries[service]?.token ?? 0) &+ 1
+        let token = raw == 0 ? 1 : raw
+        entries[service] = Entry(token: token, pending: preview)
+        return token
+    }
 }
 
 /// Shared bilingual v3 copy for Clash Integration's `How It Works` sheet (v1.5.36, #5263): defaults to English (`EN`)

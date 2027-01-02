@@ -29,11 +29,112 @@ final class ClashModel {
     /// How long every node took when all were tried, whatever they are used for; and that they are being tried.
     var allDelays: [String: Int?] = [:]
     var testingAll = false
+    /// Per-service optimistic node-order previews while `PUT /clash/settings` is in flight (`#8595`, `#8597`).
+    private var orderBuffer = ClashNodeOrderBuffer()
     /// The Mac the page was opened on: all it asks goes there, and what an earlier one answers late is let go (lead #4402).
     @ObservationIgnored var call: MacCall?
     @ObservationIgnored var failed: (Error, MacCall) -> Void = { _, _ in }
     /// Reads and changes alike go one at a time: a change sends the settings whole, from what the one before it left.
     @ObservationIgnored private let line = OneAtATime()
+
+    func nodes(for service: ClashService) -> [String] {
+        orderBuffer.displayed(for: service, committed: view?.settings[service].nodes ?? [])
+    }
+
+    @discardableResult
+    func moveNodes(for service: ClashService, from: IndexSet, to: Int, in shown: [String]) -> Bool {
+        let moved = RowsMoved(from, to: to, in: shown)
+        var preview = shown
+        moved.apply(to: &preview)
+        guard preview != shown else { return false }
+        guard let call else {
+            #if DEBUG
+            if var next = view?.settings {
+                moved.apply(to: &next[service].nodes)
+                view = DemoData.clash(with: next)
+            }
+            #endif
+            return true
+        }
+        guard let pending = orderBuffer.beginMove(for: service, from: from, to: to, in: shown) else { return false }
+        Task {
+            await line.run { [self] in
+                defer { orderBuffer.finish(for: service, token: pending.token) }
+                guard let now = view?.settings else { return }
+                var next = now
+                pending.moved.apply(to: &next[service].nodes)
+                guard next != now else { return }
+                let asked = next
+                take(await call.ask { try await $0.saveClash(asked) }, from: call)
+            }
+        }
+        return true
+    }
+
+    @discardableResult
+    func moveNodeStep(for service: ClashService, node: String, delta: Int, in shown: [String]) -> Bool {
+        guard let step = ClashNodeOrderBuffer.stepMoveOffsets(of: node, delta: delta, in: shown) else { return false }
+        return moveNodes(for: service, from: step.from, to: step.to, in: shown)
+    }
+
+    func removeNodes(for service: ClashService, at offsets: IndexSet, in shown: [String]) {
+        let gone = offsets.filter(shown.indices.contains).map { shown[$0] }
+        guard !gone.isEmpty else { return }
+        guard let call else {
+            #if DEBUG
+            if var next = view?.settings {
+                next[service].nodes.removeAll(where: gone.contains)
+                view = DemoData.clash(with: next)
+            }
+            #endif
+            return
+        }
+        guard let pending = orderBuffer.beginRemove(for: service, removing: gone, in: shown) else { return }
+        Task {
+            await line.run { [self] in
+                defer { orderBuffer.finish(for: service, token: pending.token) }
+                guard let now = view?.settings else { return }
+                var next = now
+                next[service].nodes.removeAll(where: gone.contains)
+                guard next != now else { return }
+                let asked = next
+                take(await call.ask { try await $0.saveClash(asked) }, from: call)
+            }
+        }
+    }
+
+    func toggleNode(for service: ClashService, node: String, in shown: [String]) {
+        let shouldInclude = !shown.contains(node)
+        guard let call else {
+            #if DEBUG
+            if var next = view?.settings {
+                if shouldInclude {
+                    if !next[service].nodes.contains(node) { next[service].nodes.append(node) }
+                } else {
+                    next[service].nodes.removeAll { $0 == node }
+                }
+                view = DemoData.clash(with: next)
+            }
+            #endif
+            return
+        }
+        let pending = orderBuffer.beginToggle(for: service, node: node, in: shown)
+        Task {
+            await line.run { [self] in
+                defer { orderBuffer.finish(for: service, token: pending.token) }
+                guard let now = view?.settings else { return }
+                var next = now
+                if shouldInclude {
+                    if !next[service].nodes.contains(node) { next[service].nodes.append(node) }
+                } else {
+                    next[service].nodes.removeAll { $0 == node }
+                }
+                guard next != now else { return }
+                let asked = next
+                take(await call.ask { try await $0.saveClash(asked) }, from: call)
+            }
+        }
+    }
 
     func load() async {
         guard let call else {
@@ -630,22 +731,32 @@ struct ClashScreen: View {
     }
 }
 
-/// One service's proxy group (`Claude`, `OpenAI`, `Grok`, `Antigravity`; #5186): pick `Automatic` or one of its
-/// chosen nodes, swipe to remove, test delays from the toolbar, or jump into `Manage Nodes`.
+/// One service's proxy group (`Claude`, `OpenAI`, `Grok`, `Antigravity`; #5186, #8595, #8597): pick `Automatic`
+/// (pinned at top) or one of its prioritized nodes, long-press drag or tap `Edit` to reorder priority directly here,
+/// swipe to remove, test delays from the toolbar, or jump into `Manage Nodes`.
 private struct ClashServiceScreen: View {
     let clash: ClashModel
     let service: ClashService
     @Environment(\.interfaceLook) private var look
+    @Environment(\.paletteSignature) private var paletteSignature
+    @State private var editing: EditMode = .inactive
+    @State private var reorderTick = 0
 
     private var view: ClashView? { clash.view }
     private var state: ClashServiceState? { view?.state(service) }
-    private var nodes: [String] { view?.settings[service].nodes ?? [] }
+    private var nodes: [String] { clash.nodes(for: service) }
     private var live: Bool { state?.live ?? false }
     private var delays: [String: Int?] { clash.delays[service] ?? [:] }
     private var allGone: Bool { !nodes.isEmpty && (state.map { s in nodes.allSatisfy(s.missing.contains) } ?? false) }
 
     var body: some View {
+        let _ = paletteSignature
+        let nodes = nodes
+        let rankByNode = Dictionary(nodes.enumerated().map { ($0.element, $0.offset + 1) }, uniquingKeysWith: { first, _ in first })
         LookForm {
+            if let error = clash.error {
+                Section { ClashErrorBanner(message: error) { clash.error = nil } }
+            }
             if allGone {
                 Section {
                     Text("选的节点在现在这个订阅里都没有了（标着 Gone）：\(service.title) 的流量将被拒绝，请在 Manage Nodes 里重新选几个；用不着的向左滑拿掉")
@@ -657,22 +768,34 @@ private struct ClashServiceScreen: View {
                         .font(.footnote).foregroundStyle(.secondary)
                 }
             }
-            if live || !nodes.isEmpty {
+            if let state, state.live {
                 Section {
-                    if let state, state.live {
-                        ClashRadioRow(title: "Automatic", detail: state.autoNow.map { "→ \($0)" } ?? "", chosen: state.automatic, disabled: false) {
-                            clash.select(service, node: nil)
+                    ClashRadioRow(title: "Automatic", detail: state.autoNow.map { "→ \($0)" } ?? "", chosen: state.automatic, disabled: editing.isEditing) {
+                        clash.select(service, node: nil)
+                    }
+                    .moveDisabled(true)
+                    .deleteDisabled(true)
+                }
+            }
+            if !nodes.isEmpty {
+                Section {
+                    ForEach(nodes, id: \.self) { node in
+                        let rank = rankByNode[node] ?? 1
+                        serviceNodeRow(node, rank: rank, in: nodes)
+                            .moveDisabled(nodes.count < 2)
+                    }
+                    .onMove { from, to in
+                        if clash.moveNodes(for: service, from: from, to: to, in: nodes) {
+                            reorderTick &+= 1
                         }
                     }
-                    ForEach(nodes, id: \.self) { node in
-                        serviceNodeRow(node)
-                    }
                     .onDelete { offsets in
-                        let gone = offsets.map { nodes[$0] }
-                        clash.change { $0[service].nodes.removeAll(where: gone.contains) }
+                        clash.removeNodes(for: service, at: offsets, in: nodes)
                     }
+                } header: {
+                    SectionLabel("Priority")
                 } footer: {
-                    if let note = footer { Text(note) }
+                    if let note = footer(count: nodes.count) { Text(note) }
                 }
             }
             Section {
@@ -689,35 +812,149 @@ private struct ClashServiceScreen: View {
                     Button("Test") { clash.test(service, all: false) }.disabled(nodes.isEmpty || view?.running != true)
                 }
             }
+            ToolbarItem(placement: .topBarTrailing) {
+                if nodes.count > 1 || editing.isEditing {
+                    Button(editing.isEditing ? "Done" : "Edit") {
+                        withAnimation { editing = editing.isEditing ? .inactive : .active }
+                    }
+                }
+            }
+        }
+        .environment(\.editMode, $editing)
+        .sensoryFeedback(.selection, trigger: reorderTick)
+        .onChange(of: nodes.isEmpty) { _, empty in
+            if empty && editing.isEditing { editing = .inactive }
         }
     }
 
-    private func serviceNodeRow(_ node: String) -> some View {
+    @ViewBuilder
+    private func serviceNodeRow(_ node: String, rank: Int, in shown: [String]) -> some View {
         let gone = state?.missing.contains(node) ?? false
         let chosen: Bool? = live ? state?.now == node : nil
         let detail = ClashText.delay(delays[node])
-        return Button { clash.select(service, node: node) } label: {
-            HStack(spacing: Theme.Space.s) {
-                if let chosen {
-                    if look.isClassic {
-                        Image(systemName: chosen ? "largecircle.fill.circle" : "circle").font(.system(size: 17)).foregroundStyle(chosen ? Theme.signal : Color.secondary)
-                    } else {
-                        Text(chosen ? "<x>" : "< >").mono(13).foregroundStyle(chosen ? Theme.ink : Color.secondary)
-                    }
+        let rowContent = HStack(spacing: Theme.Space.s) {
+            if let chosen {
+                if look.isClassic {
+                    Image(systemName: chosen ? "largecircle.fill.circle" : "circle").font(.system(size: 17)).foregroundStyle(chosen ? Theme.signal : Color.secondary)
+                } else {
+                    Text(chosen ? "<x>" : "< >").mono(13).foregroundStyle(chosen ? Theme.ink : Color.secondary)
                 }
-                Text(node).lineLimit(1).foregroundStyle(Theme.ink)
-                Spacer(minLength: Theme.Space.s)
-                if gone { Text("Gone").mono(12).foregroundStyle(Theme.waiting) }
-                Text(detail).mono(12).foregroundStyle(detail == "Timeout" ? Theme.waiting : Color.secondary).lineLimit(1)
+            }
+            ClashPriorityBadge(rank: rank)
+            Text(node).lineLimit(1).foregroundStyle(gone ? Color.secondary : Theme.ink)
+            Spacer(minLength: Theme.Space.s)
+            if gone { Text("Gone").mono(12).foregroundStyle(Theme.waiting) }
+            Text(detail).mono(12).foregroundStyle(detail == "Timeout" ? Theme.waiting : Color.secondary).lineLimit(1)
+        }
+        .contentShape(Rectangle())
+
+        Group {
+            if chosen != nil && !gone && !editing.isEditing {
+                Button { clash.select(service, node: node) } label: { rowContent }
+            } else {
+                rowContent
             }
         }
-        .disabled(chosen == nil || gone)
+        .modifier(ClashPriorityReorderAccessibility(rank: rank, total: shown.count, moveUp: {
+            if clash.moveNodeStep(for: service, node: node, delta: -1, in: shown) {
+                reorderTick &+= 1
+            }
+        }, moveDown: {
+            if clash.moveNodeStep(for: service, node: node, delta: 1, in: shown) {
+                reorderTick &+= 1
+            }
+        }))
     }
 
-    private var footer: String? {
-        guard let state, !nodes.isEmpty, !allGone else { return nil }
+    private func footer(count: Int) -> String? {
+        guard let state, count > 0, !allGone else { return nil }
         let groups = "Clash 里是两组：\(state.auto) 按从上到下的顺序用第一个连得上的节点；\(state.group) 决定 \(service.title) 的流量走哪里"
-        return live ? groups + "，点一行就改用那一个" : groups + "，\(view?.clientName ?? "Clash 客户端") 用上 AgentSwitch 订阅之后，可以在这里点选用哪一个"
+        if count > 1 {
+            return live
+                ? groups + "，点一行切换节点，长按拖动或点 Edit 拖柄调整优先级"
+                : groups + "，长按拖动或点 Edit 拖柄调整优先级；\(view?.clientName ?? "Clash 客户端") 用上 AgentSwitch 订阅后可点选节点"
+        }
+        return live
+            ? groups + "，点一行就改用那一个"
+            : groups + "，\(view?.clientName ?? "Clash 客户端") 用上 AgentSwitch 订阅之后，可以在这里点选用哪一个"
+    }
+}
+
+/// Compact `#1/#2` priority rank chip adapting cleanly to both Classic and Pixel looks (`#8595`, `#8597`).
+private struct ClashPriorityBadge: View {
+    let rank: Int
+    @Environment(\.interfaceLook) private var look
+    @Environment(\.paletteSignature) private var paletteSignature
+
+    var body: some View {
+        let _ = paletteSignature
+        let isTop = rank == 1
+        Text(ClashText.priorityLabel(rank: rank))
+            .mono(11, weight: isTop ? .semibold : .medium)
+            .monospacedDigit()
+            .foregroundStyle(isTop ? (look.isClassic ? Theme.signal : Theme.ink) : Theme.secondaryInk)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 2)
+            .frame(minWidth: 26)
+            .background {
+                if look.isClassic {
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .fill(isTop ? Theme.signal.opacity(0.14) : Theme.raised)
+                } else {
+                    Rectangle()
+                        .fill(Theme.raised)
+                        .overlay(Rectangle().strokeBorder(isTop ? Theme.ink : Theme.line, lineWidth: 1))
+                }
+            }
+            .fixedSize()
+            .accessibilityLabel("Priority \(rank)")
+    }
+}
+
+/// Inline dismissible error banner using a plain closure callback instead of a custom get/set binding.
+private struct ClashErrorBanner: View {
+    let message: String
+    let dismiss: () -> Void
+
+    var body: some View {
+        HStack(alignment: .top) {
+            PixelSprite(rows: PixelArt.square, pixel: 2, color: Theme.failed).padding(.top, 4)
+            Text(message).font(.footnote)
+            Spacer()
+            Button(action: dismiss) { LookGlyph(glyph: "×", symbol: "xmark", size: 15) }
+                .buttonStyle(.plain).foregroundStyle(.secondary)
+                .accessibilityLabel("close")
+        }
+    }
+}
+
+/// Exposes priority rank and boundary-aware VoiceOver reorder actions (`Move Up` / `Move Down`) only when valid.
+private struct ClashPriorityReorderAccessibility: ViewModifier {
+    let rank: Int
+    let total: Int
+    let moveUp: () -> Void
+    let moveDown: () -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .accessibilityValue("Priority \(rank) of \(total)")
+            .modifier(OptionalAccessibilityAction(enabled: rank > 1, name: "Move Up", action: moveUp))
+            .modifier(OptionalAccessibilityAction(enabled: rank < total, name: "Move Down", action: moveDown))
+    }
+}
+
+private struct OptionalAccessibilityAction: ViewModifier {
+    let enabled: Bool
+    let name: String
+    let action: () -> Void
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if enabled {
+            content.accessibilityAction(named: name, action)
+        } else {
+            content
+        }
     }
 }
 
@@ -844,16 +1081,18 @@ private struct ClashGroupScreen: View {
     }
 }
 
-/// A service's nodes: the ones chosen, in their order (dragged in `Edit`), and every node of the subscription to
-/// take in or leave out with a tap. `Test All` says how long each takes.
+/// A service's nodes: the ones chosen, in their priority order (`#1/#2`, long-press drag or drag handles in `Edit`),
+/// and every node of the subscription to take in or leave out with a tap. `Test All` says how long each takes.
 private struct ClashNodesScreen: View {
     let clash: ClashModel
     let service: ClashService
     @Environment(\.interfaceLook) private var look
+    @Environment(\.paletteSignature) private var paletteSignature
     @State private var query = ""
     @State private var editing: EditMode = .inactive
+    @State private var reorderTick = 0
 
-    private var chosen: [String] { clash.view?.settings[service].nodes ?? [] }
+    private var chosen: [String] { clash.nodes(for: service) }
     private var delays: [String: Int?] { clash.delays[service] ?? [:] }
     private var all: [String] {
         let nodes = clash.view?.nodes ?? []
@@ -862,40 +1101,58 @@ private struct ClashNodesScreen: View {
     }
 
     var body: some View {
+        let _ = paletteSignature
         // The rows as drawn, for what is done to them too: by the time it is, the list may be another (review #4570).
         let chosen = chosen
+        let rankByNode = Dictionary(chosen.enumerated().map { ($0.element, $0.offset + 1) }, uniquingKeysWith: { first, _ in first })
         LookForm {
+            if let error = clash.error {
+                Section { ClashErrorBanner(message: error) { clash.error = nil } }
+            }
             if !chosen.isEmpty {
                 Section {
                     ForEach(chosen, id: \.self) { node in
-                        HStack {
-                            Text(node).lineLimit(1)
-                            Spacer()
-                            if clash.view?.state(service)?.missing.contains(node) == true { Text("Gone").mono(12).foregroundStyle(Theme.waiting) }
-                            Text(ClashText.delay(delays[node])).mono(12).foregroundStyle(.secondary)
+                        let rank = rankByNode[node] ?? 1
+                        let gone = clash.view?.state(service)?.missing.contains(node) == true
+                        let detail = ClashText.delay(delays[node])
+                        HStack(spacing: Theme.Space.s) {
+                            ClashPriorityBadge(rank: rank)
+                            Text(node).lineLimit(1).foregroundStyle(gone ? Color.secondary : Theme.ink)
+                            Spacer(minLength: Theme.Space.s)
+                            if gone { Text("Gone").mono(12).foregroundStyle(Theme.waiting) }
+                            Text(detail).mono(12).foregroundStyle(detail == "Timeout" ? Theme.waiting : Color.secondary).lineLimit(1)
                         }
+                        .contentShape(Rectangle())
+                        .moveDisabled(chosen.count < 2)
+                        .modifier(ClashPriorityReorderAccessibility(rank: rank, total: chosen.count, moveUp: {
+                            if clash.moveNodeStep(for: service, node: node, delta: -1, in: chosen) {
+                                reorderTick &+= 1
+                            }
+                        }, moveDown: {
+                            if clash.moveNodeStep(for: service, node: node, delta: 1, in: chosen) {
+                                reorderTick &+= 1
+                            }
+                        }))
                     }
                     .onMove { from, to in
-                        let moved = RowsMoved(from, to: to, in: chosen)
-                        clash.change { moved.apply(to: &$0[service].nodes) }
+                        if clash.moveNodes(for: service, from: from, to: to, in: chosen) {
+                            reorderTick &+= 1
+                        }
                     }
                     .onDelete { offsets in
-                        let gone = offsets.map { chosen[$0] }
-                        clash.change { $0[service].nodes.removeAll(where: gone.contains) }
+                        clash.removeNodes(for: service, at: offsets, in: chosen)
                     }
                 } header: {
                     SectionLabel("Chosen")
                 } footer: {
-                    Text("从上到下，用第一个连得上的")
+                    Text(chosen.count > 1 ? "从上到下优先用第一个连得上的节点，长按拖动或点 Edit 拖柄调整优先级" : "从上到下，用第一个连得上的")
                 }
             }
             Section {
                 ForEach(all, id: \.self) { node in
                     let on = chosen.contains(node)
                     Button {
-                        clash.change { settings in
-                            if on { settings[service].nodes.removeAll { $0 == node } } else if !settings[service].nodes.contains(node) { settings[service].nodes.append(node) }
-                        }
+                        clash.toggleNode(for: service, node: node, in: chosen)
                     } label: {
                         HStack(spacing: Theme.Space.s) {
                             if look.isClassic {
@@ -905,7 +1162,8 @@ private struct ClashNodesScreen: View {
                             }
                             Text(node).lineLimit(1).foregroundStyle(Theme.ink)
                             Spacer(minLength: Theme.Space.s)
-                            Text(ClashText.delay(delays[node])).mono(12).foregroundStyle(ClashText.delay(delays[node]) == "Timeout" ? Theme.waiting : Color.secondary)
+                            let detail = ClashText.delay(delays[node])
+                            Text(detail).mono(12).foregroundStyle(detail == "Timeout" ? Theme.waiting : Color.secondary)
                         }
                     }
                 }
@@ -930,6 +1188,10 @@ private struct ClashNodesScreen: View {
             }
         }
         .environment(\.editMode, $editing)
+        .sensoryFeedback(.selection, trigger: reorderTick)
+        .onChange(of: chosen.isEmpty) { _, empty in
+            if empty && editing.isEditing { editing = .inactive }
+        }
     }
 }
 

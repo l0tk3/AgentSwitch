@@ -345,6 +345,144 @@ final class ProxyTests: XCTestCase {
         }
     }
 
+    /// Clash priority drag-to-reorder (`#8595`, `#8597`): `#1/#2` labels, optimistic non-flicker multi-drag buffer,
+    /// no-op short-circuit, accessibility step move, delete/toggle interleaving, failure rollback, and atomic PUT serialization.
+    @MainActor
+    func testClashPriorityOrderBufferAndAtomicSaveSequence() async throws {
+        // 1) `#1/#2` labels clamp cleanly
+        XCTAssertEqual(ClashText.priorityLabel(rank: 1), "#1")
+        XCTAssertEqual(ClashText.priorityLabel(rank: 2), "#2")
+        XCTAssertEqual(ClashText.priorityLabel(rank: 10), "#10")
+        XCTAssertEqual(ClashText.priorityLabel(rank: 0), "#1")
+
+        var buffer = ClashNodeOrderBuffer()
+        var committed = ["JP-1", "JP-2", "US-1", "SG-1"]
+
+        // 2) No-op moves return nil (no pending preview, no token churn)
+        XCTAssertNil(buffer.beginMove(for: .claude, from: IndexSet(integer: 0), to: 0, in: committed))
+        XCTAssertNil(buffer.beginMove(for: .claude, from: IndexSet(integer: 0), to: 1, in: committed))
+        XCTAssertNil(buffer.beginMove(for: .claude, from: IndexSet(integer: 3), to: 4, in: committed))
+        XCTAssertFalse(buffer.isPending(for: .claude))
+        XCTAssertEqual(buffer.displayed(for: .claude, committed: committed), committed)
+
+        // 3) Back-to-back drags: Drag 1 in flight while Drag 2 arrives -> intermediate finish must NOT flicker preview
+        let m1 = try XCTUnwrap(buffer.beginMove(for: .claude, from: IndexSet(integer: 2), to: 0, in: committed))
+        XCTAssertEqual(m1.preview, ["US-1", "JP-1", "JP-2", "SG-1"])
+        XCTAssertEqual(buffer.displayed(for: .claude, committed: committed), ["US-1", "JP-1", "JP-2", "SG-1"])
+        XCTAssertTrue(buffer.isPending(for: .claude))
+
+        let m2 = try XCTUnwrap(buffer.beginMove(for: .claude, from: IndexSet(integer: 3), to: 1, in: m1.preview))
+        XCTAssertEqual(m2.preview, ["US-1", "SG-1", "JP-1", "JP-2"])
+        XCTAssertEqual(buffer.displayed(for: .claude, committed: committed), ["US-1", "SG-1", "JP-1", "JP-2"])
+
+        // Other services remain completely independent
+        XCTAssertEqual(buffer.displayed(for: .openai, committed: ["A", "B"]), ["A", "B"])
+        XCTAssertFalse(buffer.isPending(for: .openai))
+
+        // Drag 1 server reply arrives: committed updates to m1, but displayed stays at m2 until m2 finishes
+        m1.moved.apply(to: &committed)
+        XCTAssertEqual(committed, ["US-1", "JP-1", "JP-2", "SG-1"])
+        buffer.finish(for: .claude, token: m1.token)
+        XCTAssertTrue(buffer.isPending(for: .claude))
+        XCTAssertEqual(buffer.displayed(for: .claude, committed: committed), ["US-1", "SG-1", "JP-1", "JP-2"])
+
+        // Drag 2 server reply arrives: committed matches m2, pending clears cleanly
+        m2.moved.apply(to: &committed)
+        XCTAssertEqual(committed, ["US-1", "SG-1", "JP-1", "JP-2"])
+        buffer.finish(for: .claude, token: m2.token)
+        XCTAssertFalse(buffer.isPending(for: .claude))
+        XCTAssertEqual(buffer.displayed(for: .claude, committed: committed), ["US-1", "SG-1", "JP-1", "JP-2"])
+
+        // 4) Failure rollback: when the latest save fails, finish releases pending and UI rolls back to committed
+        let mFail = try XCTUnwrap(buffer.beginMove(for: .claude, from: IndexSet(integer: 3), to: 0, in: committed))
+        XCTAssertEqual(buffer.displayed(for: .claude, committed: committed), ["JP-2", "US-1", "SG-1", "JP-1"])
+        buffer.finish(for: .claude, token: mFail.token) // server rejected, `committed` unchanged
+        XCTAssertFalse(buffer.isPending(for: .claude))
+        XCTAssertEqual(buffer.displayed(for: .claude, committed: committed), ["US-1", "SG-1", "JP-1", "JP-2"])
+
+        // 5) Accessibility step move (`Move Up` / `Move Down`) and boundary guards
+        XCTAssertNil(buffer.beginStepMove(for: .claude, node: "US-1", delta: -1, in: committed))
+        XCTAssertNil(buffer.beginStepMove(for: .claude, node: "JP-2", delta: 1, in: committed))
+        XCTAssertNil(buffer.beginStepMove(for: .claude, node: "missing", delta: 1, in: committed))
+        let stepDown = try XCTUnwrap(buffer.beginStepMove(for: .claude, node: "US-1", delta: 1, in: committed))
+        XCTAssertEqual(stepDown.preview, ["SG-1", "US-1", "JP-1", "JP-2"])
+        let stepUp = try XCTUnwrap(buffer.beginStepMove(for: .claude, node: "JP-2", delta: -1, in: stepDown.preview))
+        XCTAssertEqual(stepUp.preview, ["SG-1", "US-1", "JP-2", "JP-1"])
+        stepDown.moved.apply(to: &committed)
+        stepUp.moved.apply(to: &committed)
+        XCTAssertEqual(committed, ["SG-1", "US-1", "JP-2", "JP-1"])
+        buffer.finish(for: .claude, token: stepDown.token)
+        buffer.finish(for: .claude, token: stepUp.token)
+        XCTAssertFalse(buffer.isPending(for: .claude))
+
+        // 6) Interleaved remove + toggle stay consistent through `OneAtATime` atomic `PUT /clash/settings`
+        let del = try XCTUnwrap(buffer.beginRemove(for: .claude, removing: ["JP-1"], in: committed))
+        XCTAssertEqual(del.preview, ["SG-1", "US-1", "JP-2"])
+        XCTAssertNil(buffer.beginRemove(for: .claude, removing: ["nonexistent"], in: del.preview))
+        let addBack = buffer.beginToggle(for: .claude, node: "JP-1", in: del.preview)
+        XCTAssertEqual(addBack.preview, ["SG-1", "US-1", "JP-2", "JP-1"])
+        let removeAgain = buffer.beginToggle(for: .claude, node: "US-1", in: addBack.preview)
+        XCTAssertEqual(removeAgain.preview, ["SG-1", "JP-2", "JP-1"])
+        buffer.clearPending()
+        XCTAssertFalse(buffer.isPending(for: .claude))
+
+        // 7) End-to-end atomic `PUT /clash/settings` serialization over `OneAtATime` + `AgentSwitchAPI`
+        var serverObj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(Self.clash.utf8)) as? [String: Any])
+        var initSettings = try XCTUnwrap(serverObj["settings"] as? [String: Any])
+        initSettings["claude"] = ["nodes": ["🇯🇵 日本家宽-01", "🇯🇵 日本家宽-02", "🇺🇸 美国-01"]]
+        serverObj["settings"] = initSettings
+        let basePayload = try JSONSerialization.data(withJSONObject: serverObj)
+        var currentView = try JSONDecoder().decode(ClashView.self, from: basePayload)
+
+        let sentOrders = LockedBox<[[String]]>([])
+        let transport = FakeTransport { req, _ in
+            if req.httpMethod == "PUT", req.url?.path == "/clash/settings", let body = req.httpBody,
+               let parsed = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+               let claude = parsed["claude"] as? [String: Any],
+               let nodes = claude["nodes"] as? [String],
+               var nextObj = try? JSONSerialization.jsonObject(with: basePayload) as? [String: Any] {
+                sentOrders.withLock { $0.append(nodes) }
+                nextObj["settings"] = parsed
+                return (try JSONSerialization.data(withJSONObject: nextObj), httpResponse(req.url))
+            }
+            return (basePayload, httpResponse(req.url))
+        }
+        let api = AgentSwitchAPI(endpoints: FixedEndpoint(lan), transport: transport, token: "tok")
+        let line = OneAtATime()
+        var liveBuf = ClashNodeOrderBuffer()
+
+        let shown1 = liveBuf.displayed(for: .claude, committed: currentView.settings[.claude].nodes)
+        let move1 = try XCTUnwrap(liveBuf.beginMove(for: .claude, from: IndexSet(integer: 2), to: 0, in: shown1))
+        let shown2 = liveBuf.displayed(for: .claude, committed: currentView.settings[.claude].nodes)
+        let move2 = try XCTUnwrap(liveBuf.beginMove(for: .claude, from: IndexSet(integer: 2), to: 1, in: shown2))
+
+        let t1 = Task { @MainActor in
+            await line.run {
+                defer { liveBuf.finish(for: .claude, token: move1.token) }
+                var next = currentView.settings
+                move1.moved.apply(to: &next[.claude].nodes)
+                if let updated = try? await api.saveClash(next) { currentView = updated }
+            }
+        }
+        let t2 = Task { @MainActor in
+            await line.run {
+                defer { liveBuf.finish(for: .claude, token: move2.token) }
+                var next = currentView.settings
+                move2.moved.apply(to: &next[.claude].nodes)
+                if let updated = try? await api.saveClash(next) { currentView = updated }
+            }
+        }
+        await t1.value
+        await t2.value
+
+        XCTAssertEqual(sentOrders.withLock { $0 }, [
+            ["🇺🇸 美国-01", "🇯🇵 日本家宽-01", "🇯🇵 日本家宽-02"],
+            ["🇺🇸 美国-01", "🇯🇵 日本家宽-02", "🇯🇵 日本家宽-01"],
+        ])
+        XCTAssertEqual(currentView.settings[.claude].nodes, ["🇺🇸 美国-01", "🇯🇵 日本家宽-02", "🇯🇵 日本家宽-01"])
+        XCTAssertFalse(liveBuf.isPending(for: .claude))
+    }
+
     func testAMacThatKeepsProxiesToItselfShowsNothing() async throws {
         for status in [403, 404] {
             let transport = FakeTransport { req, _ in (Data(#"{"error":"Clash is set up on the Mac"}"#.utf8), httpResponse(req.url, status: status)) }
